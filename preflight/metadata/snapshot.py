@@ -1,0 +1,849 @@
+"""Capture a schema + statistics snapshot from a (production) database.
+
+Only system catalogs and statistics views are queried; no user table is ever
+scanned. References (PostgreSQL 18 docs):
+
+* pg_class:        https://www.postgresql.org/docs/18/catalog-pg-class.html
+  (``reltuples = -1`` means the table has never been vacuumed/analyzed;
+  ``relallfrozen`` is new in PostgreSQL 18)
+* pg_stats:        https://www.postgresql.org/docs/18/view-pg-stats.html
+  (only rows for columns the current user may read are visible)
+* pg_trigger:      https://www.postgresql.org/docs/18/catalog-pg-trigger.html
+  (``tgtype`` bit layout: src/include/catalog/pg_trigger.h, TRIGGER_TYPE_*)
+* pg_constraint:   https://www.postgresql.org/docs/18/catalog-pg-constraint.html
+  (``conenforced`` is new in PostgreSQL 18)
+"""
+
+from __future__ import annotations
+
+import datetime as dt
+from typing import Any, Callable, Iterable
+
+import psycopg
+from psycopg import errors as pg_errors
+from psycopg.rows import dict_row
+
+from preflight import __version__
+from preflight.common import FK_ACTIONS, Note, Severity
+from preflight.metadata.connection import connect_readonly
+from preflight.metadata.models import (
+    SNAPSHOT_FORMAT_VERSION,
+    Column,
+    ColumnStats,
+    Constraint,
+    ExtendedStatistic,
+    Extension,
+    ForeignKey,
+    Function,
+    Index,
+    Rule,
+    Sequence,
+    ServerInfo,
+    Snapshot,
+    Table,
+    Trigger,
+    UserType,
+    View,
+)
+
+MIN_SUPPORTED_VERSION_NUM = 180000
+
+# pg_trigger.tgtype bits, src/include/catalog/pg_trigger.h
+_TRIGGER_TYPE_ROW = 1 << 0
+_TRIGGER_TYPE_BEFORE = 1 << 1
+_TRIGGER_TYPE_INSERT = 1 << 2
+_TRIGGER_TYPE_DELETE = 1 << 3
+_TRIGGER_TYPE_UPDATE = 1 << 4
+_TRIGGER_TYPE_TRUNCATE = 1 << 5
+_TRIGGER_TYPE_INSTEAD = 1 << 6
+
+
+# pg_rewrite.ev_type codes
+_RULE_EVENTS = {"1": "SELECT", "2": "UPDATE", "3": "INSERT", "4": "DELETE"}
+
+# Planner-relevant settings outside the "Query Tuning" categories.
+_EXTRA_SETTINGS = [
+    "work_mem",
+    "maintenance_work_mem",
+    "max_parallel_workers",
+    "max_parallel_workers_per_gather",
+    "max_parallel_maintenance_workers",
+    "block_size",
+    "lock_timeout",
+    "statement_timeout",
+    "deadlock_timeout",
+    "max_locks_per_transaction",
+    "search_path",
+]
+
+_SYSTEM_SCHEMA_FILTER = """
+    n.nspname NOT IN ('pg_catalog', 'information_schema')
+    AND n.nspname NOT LIKE 'pg\\_toast%%'
+    AND n.nspname NOT LIKE 'pg\\_temp\\_%%'
+    AND (%(schemas)s::text[] IS NULL OR n.nspname = ANY(%(schemas)s::text[]))
+"""
+
+
+def decode_trigger_type(tgtype: int) -> tuple[str, list[str], str]:
+    """Return (timing, events, level) from pg_trigger.tgtype."""
+    if tgtype & _TRIGGER_TYPE_INSTEAD:
+        timing = "INSTEAD OF"
+    elif tgtype & _TRIGGER_TYPE_BEFORE:
+        timing = "BEFORE"
+    else:
+        timing = "AFTER"
+    events = [
+        name
+        for bit, name in (
+            (_TRIGGER_TYPE_INSERT, "INSERT"),
+            (_TRIGGER_TYPE_UPDATE, "UPDATE"),
+            (_TRIGGER_TYPE_DELETE, "DELETE"),
+            (_TRIGGER_TYPE_TRUNCATE, "TRUNCATE"),
+        )
+        if tgtype & bit
+    ]
+    level = "ROW" if tgtype & _TRIGGER_TYPE_ROW else "STATEMENT"
+    return timing, events, level
+
+
+def _iso(value: Any) -> str | None:
+    return value.isoformat() if isinstance(value, (dt.datetime, dt.date)) else value
+
+
+def _fetch(conn: psycopg.Connection, sql: str, params: dict[str, Any] | None = None) -> list[dict[str, Any]]:
+    with conn.cursor(row_factory=dict_row) as cur:
+        cur.execute(sql, params or {})
+        return cur.fetchall()
+
+
+# --------------------------------------------------------------------------- queries
+
+
+def _server_info(conn: psycopg.Connection) -> ServerInfo:
+    row = _fetch(
+        conn,
+        """
+        SELECT current_setting('server_version')          AS version,
+               current_setting('server_version_num')::int AS version_num,
+               current_database()                          AS database,
+               pg_is_in_recovery()                         AS in_recovery,
+               current_setting('block_size')::int          AS block_size,
+               current_user::text                          AS current_user
+        """,
+    )[0]
+    return ServerInfo(**row)
+
+
+def _settings(conn: psycopg.Connection) -> dict[str, dict[str, Any]]:
+    rows = _fetch(
+        conn,
+        """
+        SELECT name, setting, unit, category, context
+        FROM pg_settings
+        WHERE category LIKE 'Query Tuning%%' OR name = ANY(%(extra)s)
+        ORDER BY name
+        """,
+        {"extra": _EXTRA_SETTINGS},
+    )
+    return {r["name"]: {"setting": r["setting"], "unit": r["unit"], "context": r["context"]} for r in rows}
+
+
+def _tables(conn: psycopg.Connection, schemas: list[str] | None, version_num: int) -> list[dict[str, Any]]:
+    relallfrozen = "c.relallfrozen" if version_num >= 180000 else "NULL::int"
+    return _fetch(
+        conn,
+        f"""
+        SELECT c.oid,
+               n.nspname AS schema,
+               c.relname AS name,
+               c.relkind AS kind,
+               c.relpersistence AS persistence,
+               c.reltuples,
+               c.relpages,
+               c.relallvisible,
+               {relallfrozen} AS relallfrozen,
+               c.relispartition AS is_partition,
+               c.relreplident AS replica_identity,
+               coalesce(c.reloptions, '{{}}') AS reloptions,
+               (SELECT pn.nspname || '.' || pc.relname
+                  FROM pg_inherits i
+                  JOIN pg_class pc ON pc.oid = i.inhparent
+                  JOIN pg_namespace pn ON pn.oid = pc.relnamespace
+                 WHERE i.inhrelid = c.oid
+                 LIMIT 1) AS parent,
+               has_table_privilege(c.oid, 'SELECT') AS can_read_stats,
+               s.last_analyze, s.last_autoanalyze,
+               s.n_live_tup, s.n_dead_tup, s.n_mod_since_analyze
+        FROM pg_class c
+        JOIN pg_namespace n ON n.oid = c.relnamespace
+        LEFT JOIN pg_stat_all_tables s ON s.relid = c.oid
+        WHERE c.relkind IN ('r', 'p', 'm', 'f') AND {_SYSTEM_SCHEMA_FILTER}
+        ORDER BY n.nspname, c.relname
+        """,
+        {"schemas": schemas},
+    )
+
+
+# Several catalog functions take AccessShareLock on the relation they describe, so
+# they wait while a DDL holds ACCESS EXCLUSIVE on it. Verified on PostgreSQL 18
+# (tests/test_metadata.py::test_locked_table_does_not_block_snapshot):
+#   lock:     pg_relation_size, pg_total_relation_size, pg_get_indexdef,
+#             pg_get_expr (column defaults), pg_get_constraintdef (CHECK)
+#   no lock:  pg_get_constraintdef (PK/FK/NOT NULL), pg_get_triggerdef,
+#             pg_get_statisticsobjdef, format_type, has_table_privilege,
+#             pg_stats, pg_stat_all_tables
+# Queries that use the locking functions go through _fetch_lock_tolerant(): with a
+# short lock_timeout a locked relation fails fast, is retried alone, and if it is
+# still locked it is described with a lock-free query (deparsed text = NULL).
+
+
+def _fetch_lock_tolerant(
+    conn: psycopg.Connection,
+    query: Callable[..., list[dict[str, Any]]],
+    oids: list[int],
+    *args: Any,
+) -> tuple[list[dict[str, Any]], set[int]]:
+    """Run ``query(conn, oids, *args, safe=False)``; returns (rows, locked oids)."""
+    if not oids:
+        return [], set()
+    try:
+        return query(conn, oids, *args, safe=False), set()
+    except pg_errors.LockNotAvailable:
+        pass
+    rows: list[dict[str, Any]] = []
+    locked: set[int] = set()
+    for oid in oids:
+        try:
+            rows.extend(query(conn, [oid], *args, safe=False))
+        except pg_errors.LockNotAvailable:
+            locked.add(oid)
+            rows.extend(query(conn, [oid], *args, safe=True))
+    return rows, locked
+
+
+def _sizes(conn: psycopg.Connection, oids: list[int], safe: bool = False) -> list[dict[str, Any]]:
+    """Exact on-disk sizes; in safe mode NULL (caller estimates from relpages)."""
+    if safe:
+        return [{"oid": oid, "size": None, "total": None} for oid in oids]
+    return _fetch(
+        conn,
+        """
+        SELECT oid, pg_relation_size(oid) AS size, pg_total_relation_size(oid) AS total
+        FROM pg_class WHERE oid = ANY(%(oids)s)
+        """,
+        {"oids": oids},
+    )
+
+
+def _columns(conn: psycopg.Connection, oids: list[int], safe: bool = False) -> list[dict[str, Any]]:
+    default = "NULL::text" if safe else "pg_get_expr(d.adbin, d.adrelid)"
+    return _fetch(
+        conn,
+        f"""
+        SELECT a.attrelid AS oid, a.attname AS name, a.attnum,
+               format_type(a.atttypid, a.atttypmod) AS type,
+               a.attnotnull AS not_null,
+               {default} AS default,
+               d.adbin IS NOT NULL AS has_default,
+               NULLIF(a.attgenerated, '') AS generated,
+               NULLIF(a.attidentity, '') AS identity,
+               a.attstattarget::int AS stats_target,
+               CASE WHEN a.attcollation <> 0 AND a.attcollation <> t.typcollation
+                    THEN quote_ident(cn.nspname) || '.' || quote_ident(co.collname) END AS collation
+        FROM pg_attribute a
+        JOIN pg_type t ON t.oid = a.atttypid
+        LEFT JOIN pg_collation co ON co.oid = a.attcollation
+        LEFT JOIN pg_namespace cn ON cn.oid = co.collnamespace
+        LEFT JOIN pg_attrdef d ON d.adrelid = a.attrelid AND d.adnum = a.attnum
+        WHERE a.attrelid = ANY(%(oids)s) AND a.attnum > 0 AND NOT a.attisdropped
+        ORDER BY a.attrelid, a.attnum
+        """,
+        {"oids": oids},
+    )
+
+
+def _indexes(conn: psycopg.Connection, oids: list[int], safe: bool = False) -> list[dict[str, Any]]:
+    definition = "NULL::text" if safe else "pg_get_indexdef(i.indexrelid)"
+    return _fetch(
+        conn,
+        f"""
+        SELECT i.indrelid AS table_oid,
+               i.indexrelid AS index_oid,
+               (SELECT con.conname FROM pg_constraint con
+                 WHERE con.conindid = i.indexrelid AND con.conrelid = i.indrelid
+                   AND con.contype IN ('p', 'u', 'x') LIMIT 1) AS constraint,
+               ic.relname AS name,
+               n.nspname AS schema,
+               {definition} AS definition,
+               am.amname AS method,
+               ARRAY(
+                   SELECT a.attname
+                   FROM unnest(i.indkey::int2[]) WITH ORDINALITY AS k(attnum, ord)
+                   LEFT JOIN pg_attribute a ON a.attrelid = i.indrelid AND a.attnum = k.attnum
+                   ORDER BY k.ord
+               ) AS columns,
+               i.indisunique AS is_unique,
+               i.indisprimary AS is_primary,
+               i.indisvalid AS is_valid,
+               i.indisready AS is_ready,
+               i.indpred IS NOT NULL AS is_partial,
+               EXISTS (SELECT 1 FROM pg_inherits ih WHERE ih.inhrelid = i.indexrelid) AS is_inherited,
+               ic.reltuples, ic.relpages
+        FROM pg_index i
+        JOIN pg_class ic ON ic.oid = i.indexrelid
+        JOIN pg_namespace n ON n.oid = ic.relnamespace
+        JOIN pg_am am ON am.oid = ic.relam
+        WHERE i.indrelid = ANY(%(oids)s)
+        ORDER BY i.indrelid, ic.relname
+        """,
+        {"oids": oids},
+    )
+
+
+def _constraints(
+    conn: psycopg.Connection, oids: list[int], version_num: int, safe: bool = False
+) -> list[dict[str, Any]]:
+    enforced = "con.conenforced" if version_num >= 180000 else "true"
+    definition = "NULL::text" if safe else "pg_get_constraintdef(con.oid)"
+    return _fetch(
+        conn,
+        f"""
+        SELECT con.conrelid AS oid, con.conname AS name, con.contype AS type,
+               {definition} AS definition,
+               con.convalidated AS validated, {enforced} AS enforced, con.conislocal AS is_local
+        FROM pg_constraint con
+        WHERE con.conrelid = ANY(%(oids)s)
+        ORDER BY con.conrelid, con.conname
+        """,
+        {"oids": oids},
+    )
+
+
+def _foreign_keys(conn: psycopg.Connection, oids: list[int], version_num: int) -> list[dict[str, Any]]:
+    enforced = "con.conenforced" if version_num >= 180000 else "true"
+    return _fetch(
+        conn,
+        f"""
+        SELECT con.conname AS name,
+               n.nspname AS schema, c.relname AS table,
+               ARRAY(SELECT a.attname
+                       FROM unnest(con.conkey) WITH ORDINALITY AS k(attnum, ord)
+                       JOIN pg_attribute a ON a.attrelid = con.conrelid AND a.attnum = k.attnum
+                      ORDER BY k.ord) AS columns,
+               rn.nspname AS ref_schema, rc.relname AS ref_table,
+               ARRAY(SELECT a.attname
+                       FROM unnest(con.confkey) WITH ORDINALITY AS k(attnum, ord)
+                       JOIN pg_attribute a ON a.attrelid = con.confrelid AND a.attnum = k.attnum
+                      ORDER BY k.ord) AS ref_columns,
+               con.confdeltype, con.confupdtype,
+               con.condeferrable AS deferrable, con.condeferred AS initially_deferred,
+               con.convalidated AS validated, {enforced} AS enforced,
+               con.conparentid <> 0 AS is_inherited,
+               pg_get_constraintdef(con.oid) AS definition
+        FROM pg_constraint con
+        JOIN pg_class c ON c.oid = con.conrelid
+        JOIN pg_namespace n ON n.oid = c.relnamespace
+        JOIN pg_class rc ON rc.oid = con.confrelid
+        JOIN pg_namespace rn ON rn.oid = rc.relnamespace
+        WHERE con.contype = 'f'
+          AND (con.conrelid = ANY(%(oids)s) OR con.confrelid = ANY(%(oids)s))
+        ORDER BY n.nspname, c.relname, con.conname
+        """,
+        {"oids": oids},
+    )
+
+
+def _triggers(conn: psycopg.Connection, oids: list[int]) -> list[dict[str, Any]]:
+    # Internal triggers (FK enforcement) are excluded; FKs are captured separately.
+    return _fetch(
+        conn,
+        """
+        SELECT t.tgrelid AS oid, t.tgname AS name, t.tgtype::int AS tgtype,
+               t.tgenabled AS enabled, t.tgconstraint <> 0 AS is_constraint_trigger,
+               pg_get_triggerdef(t.oid) AS definition,
+               pn.nspname || '.' || p.proname AS function,
+               l.lanname AS function_language,
+               p.prosrc AS function_source
+        FROM pg_trigger t
+        JOIN pg_proc p ON p.oid = t.tgfoid
+        JOIN pg_namespace pn ON pn.oid = p.pronamespace
+        JOIN pg_language l ON l.oid = p.prolang
+        WHERE t.tgrelid = ANY(%(oids)s) AND NOT t.tgisinternal
+        ORDER BY t.tgrelid, t.tgname
+        """,
+        {"oids": oids},
+    )
+
+
+def _rules(conn: psycopg.Connection, oids: list[int], safe: bool = False) -> list[dict[str, Any]]:
+    definition = "NULL::text" if safe else "pg_get_ruledef(r.oid)"
+    return _fetch(
+        conn,
+        f"""
+        SELECT r.ev_class AS oid, r.rulename AS name, r.ev_type AS event,
+               {definition} AS definition
+        FROM pg_rewrite r
+        WHERE r.ev_class = ANY(%(oids)s) AND r.rulename <> '_RETURN'
+        ORDER BY r.ev_class, r.rulename
+        """,
+        {"oids": oids},
+    )
+
+
+def _stats(conn: psycopg.Connection, schemas: list[str] | None) -> list[dict[str, Any]]:
+    # Array columns are cast to text: their element type varies per column
+    # (anyarray) and the text form is what the stats import functions accept.
+    return _fetch(
+        conn,
+        f"""
+        SELECT s.schemaname, s.tablename, s.attname, s.inherited,
+               s.null_frac, s.avg_width, s.n_distinct,
+               s.most_common_vals::text       AS most_common_vals,
+               s.most_common_freqs,
+               s.histogram_bounds::text       AS histogram_bounds,
+               s.correlation,
+               s.most_common_elems::text      AS most_common_elems,
+               s.most_common_elem_freqs,
+               s.elem_count_histogram,
+               s.range_length_histogram::text AS range_length_histogram,
+               s.range_empty_frac,
+               s.range_bounds_histogram::text AS range_bounds_histogram
+        FROM pg_stats s
+        JOIN pg_namespace n ON n.nspname = s.schemaname
+        WHERE {_SYSTEM_SCHEMA_FILTER}
+        ORDER BY s.schemaname, s.tablename, s.attname, s.inherited
+        """,
+        {"schemas": schemas},
+    )
+
+
+def _relation_defs(conn: psycopg.Connection, oids: list[int], safe: bool = False) -> list[dict[str, Any]]:
+    """Partition key / bound and materialized view query (these deparse functions lock)."""
+    if safe:
+        key = bound = view = "NULL::text"
+    else:
+        key = "CASE WHEN c.relkind = 'p' THEN pg_get_partkeydef(c.oid) END"
+        bound = "CASE WHEN c.relispartition THEN pg_get_expr(c.relpartbound, c.oid) END"
+        view = "CASE WHEN c.relkind = 'm' THEN pg_get_viewdef(c.oid) END"
+    return _fetch(
+        conn,
+        f"""
+        SELECT c.oid, {key} AS partition_key, {bound} AS partition_bound, {view} AS view_definition
+        FROM pg_class c
+        WHERE c.oid = ANY(%(oids)s) AND (c.relkind IN ('p', 'm') OR c.relispartition)
+        """,
+        {"oids": oids},
+    )
+
+
+def _views(conn: psycopg.Connection, oids: list[int], safe: bool = False) -> list[dict[str, Any]]:
+    definition = "NULL::text" if safe else "pg_get_viewdef(c.oid)"
+    return _fetch(
+        conn,
+        f"""
+        SELECT c.oid, n.nspname AS schema, c.relname AS name, {definition} AS definition
+        FROM pg_class c JOIN pg_namespace n ON n.oid = c.relnamespace
+        WHERE c.oid = ANY(%(oids)s)
+        ORDER BY c.oid
+        """,
+        {"oids": oids},
+    )
+
+
+def _view_oids(conn: psycopg.Connection, schemas: list[str] | None) -> list[int]:
+    rows = _fetch(
+        conn,
+        f"""
+        SELECT c.oid FROM pg_class c JOIN pg_namespace n ON n.oid = c.relnamespace
+        WHERE c.relkind = 'v' AND {_SYSTEM_SCHEMA_FILTER}
+        """,
+        {"schemas": schemas},
+    )
+    return [r["oid"] for r in rows]
+
+
+def _not_extension_member(oid_expr: str) -> str:
+    return (
+        "NOT EXISTS (SELECT 1 FROM pg_depend dep WHERE dep.classid = %(catalog)s::regclass "
+        f"AND dep.objid = {oid_expr} AND dep.deptype = 'e')"
+    )
+
+
+def _extensions(conn: psycopg.Connection) -> list[dict[str, Any]]:
+    return _fetch(
+        conn,
+        """
+        SELECT e.extname AS name, e.extversion AS version, n.nspname AS schema
+        FROM pg_extension e JOIN pg_namespace n ON n.oid = e.extnamespace
+        WHERE e.extname <> 'plpgsql'
+        ORDER BY e.oid
+        """,
+    )
+
+
+def _types(conn: psycopg.Connection, schemas: list[str] | None) -> list[dict[str, Any]]:
+    return _fetch(
+        conn,
+        f"""
+        SELECT n.nspname AS schema, t.typname AS name,
+               CASE t.typtype WHEN 'e' THEN 'enum' WHEN 'd' THEN 'domain'
+                              WHEN 'c' THEN 'composite' WHEN 'r' THEN 'range' ELSE 'other' END AS kind,
+               ARRAY(SELECT e.enumlabel::text FROM pg_enum e WHERE e.enumtypid = t.oid
+                     ORDER BY e.enumsortorder) AS enum_labels,
+               CASE WHEN t.typtype = 'd' THEN format_type(t.typbasetype, t.typtypmod) END AS base_type,
+               t.typnotnull AS domain_not_null,
+               t.typdefault AS domain_default,
+               ARRAY(SELECT pg_get_constraintdef(con.oid) FROM pg_constraint con
+                     WHERE con.contypid = t.oid AND con.contype = 'c' ORDER BY con.oid) AS domain_constraints,
+               ARRAY(SELECT ARRAY[a.attname::text, format_type(a.atttypid, a.atttypmod)]
+                     FROM pg_attribute a WHERE a.attrelid = t.typrelid AND a.attnum > 0
+                       AND NOT a.attisdropped ORDER BY a.attnum) AS attributes
+        FROM pg_type t
+        JOIN pg_namespace n ON n.oid = t.typnamespace
+        WHERE t.typtype IN ('e', 'd', 'c', 'r')
+          AND (t.typtype <> 'c' OR (SELECT relkind FROM pg_class WHERE oid = t.typrelid) = 'c')
+          AND {_SYSTEM_SCHEMA_FILTER}
+          AND {_not_extension_member("t.oid")}
+        ORDER BY t.oid
+        """,
+        {"schemas": schemas, "catalog": "pg_type"},
+    )
+
+
+def _sequences(conn: psycopg.Connection, schemas: list[str] | None) -> list[dict[str, Any]]:
+    # pg_sequence holds the definition only; pg_sequences.last_value would expose sequence
+    # state. Identity sequences are skipped: the identity column recreates them.
+    return _fetch(
+        conn,
+        f"""
+        SELECT n.nspname AS schema, c.relname AS name, format_type(s.seqtypid, NULL) AS data_type,
+               s.seqstart AS start, s.seqincrement AS increment, s.seqmin AS min_value,
+               s.seqmax AS max_value, s.seqcache AS cache, s.seqcycle AS cycle
+        FROM pg_sequence s
+        JOIN pg_class c ON c.oid = s.seqrelid
+        JOIN pg_namespace n ON n.oid = c.relnamespace
+        WHERE {_SYSTEM_SCHEMA_FILTER}
+          AND NOT EXISTS (SELECT 1 FROM pg_depend d
+                          WHERE d.classid = 'pg_class'::regclass AND d.objid = c.oid AND d.deptype = 'i')
+          AND {_not_extension_member("c.oid")}
+        ORDER BY c.oid
+        """,
+        {"schemas": schemas, "catalog": "pg_class"},
+    )
+
+
+def _functions(conn: psycopg.Connection, schemas: list[str] | None) -> list[dict[str, Any]]:
+    # C-language functions cannot be recreated without their shared library.
+    return _fetch(
+        conn,
+        f"""
+        SELECT n.nspname AS schema, p.proname AS name,
+               pg_get_function_identity_arguments(p.oid) AS signature,
+               pg_get_functiondef(p.oid) AS definition
+        FROM pg_proc p
+        JOIN pg_namespace n ON n.oid = p.pronamespace
+        JOIN pg_language l ON l.oid = p.prolang
+        WHERE p.prokind IN ('f', 'p', 'w') AND l.lanname NOT IN ('c', 'internal')
+          AND {_SYSTEM_SCHEMA_FILTER}
+          AND {_not_extension_member("p.oid")}
+        ORDER BY p.oid
+        """,
+        {"schemas": schemas, "catalog": "pg_proc"},
+    )
+
+
+def _extended_stats(conn: psycopg.Connection, oids: list[int]) -> list[dict[str, Any]]:
+    return _fetch(
+        conn,
+        """
+        SELECT n.nspname AS schema, s.stxname AS name,
+               cn.nspname || '.' || c.relname AS table,
+               pg_get_statisticsobjdef(s.oid) AS definition,
+               s.stxkind::text[] AS kinds
+        FROM pg_statistic_ext s
+        JOIN pg_namespace n ON n.oid = s.stxnamespace
+        JOIN pg_class c ON c.oid = s.stxrelid
+        JOIN pg_namespace cn ON cn.oid = c.relnamespace
+        WHERE s.stxrelid = ANY(%(oids)s)
+        ORDER BY 1, 2
+        """,
+        {"oids": oids},
+    )
+
+
+# --------------------------------------------------------------------------- assembly
+
+
+def _group(rows: Iterable[dict[str, Any]], key: str) -> dict[Any, list[dict[str, Any]]]:
+    out: dict[Any, list[dict[str, Any]]] = {}
+    for r in rows:
+        out.setdefault(r[key], []).append(r)
+    return out
+
+
+def _column_stats(row: dict[str, Any]) -> ColumnStats:
+    return ColumnStats(**{k: v for k, v in row.items() if k not in {"schemaname", "tablename"}})
+
+
+def capture(conn: psycopg.Connection, schemas: list[str] | None = None) -> Snapshot:
+    """Build a :class:`Snapshot` using an already open (read-only) connection."""
+    notes: list[Note] = []
+    server = _server_info(conn)
+    if server.version_num < MIN_SUPPORTED_VERSION_NUM:
+        notes.append(
+            Note(
+                "UNSUPPORTED_SERVER_VERSION",
+                f"Sunucu sürümü {server.version}; SQL PreFlight PostgreSQL 18 için tasarlandı. "
+                "Sonuçlar eksik veya hatalı olabilir.",
+                Severity.WARNING,
+            )
+        )
+
+    table_rows = _tables(conn, schemas, server.version_num)
+    oids = [r["oid"] for r in table_rows]
+
+    size_rows, size_locked = _fetch_lock_tolerant(conn, _sizes, oids)
+    sizes = {r["oid"]: (r["size"], r["total"]) for r in size_rows if r["size"] is not None}
+    column_rows, col_locked = _fetch_lock_tolerant(conn, _columns, oids)
+    index_rows, idx_locked = _fetch_lock_tolerant(conn, _indexes, oids)
+    constraint_rows, con_locked = _fetch_lock_tolerant(conn, _constraints, oids, server.version_num)
+    rule_rows, rule_locked = _fetch_lock_tolerant(conn, _rules, oids)
+    reldef_rows, reldef_locked = _fetch_lock_tolerant(conn, _relation_defs, oids)
+    definitions_locked = col_locked | idx_locked | con_locked | rule_locked | reldef_locked
+    reldefs = {r["oid"]: r for r in reldef_rows}
+    index_oids = [i["index_oid"] for i in index_rows]
+    index_size_rows, _ = _fetch_lock_tolerant(conn, _sizes, index_oids)
+    index_sizes = {r["oid"]: r["size"] for r in index_size_rows}
+
+    columns = _group(column_rows, "oid")
+    indexes = _group(index_rows, "table_oid")
+    constraints = _group(constraint_rows, "oid")
+    rules = _group(rule_rows, "oid")
+    triggers = _group(_triggers(conn, oids), "oid") if oids else {}
+    stats_by_rel = {}
+    for row in _stats(conn, schemas):
+        stats_by_rel.setdefault((row["schemaname"], row["tablename"]), []).append(_column_stats(row))
+
+    tables: list[Table] = []
+    size_estimated: list[str] = []
+    incomplete: list[str] = []
+    for r in table_rows:
+        oid = r["oid"]
+        qualified = f"{r['schema']}.{r['name']}"
+        size = sizes.get(oid)
+        if size is None:
+            size_estimated.append(qualified)
+            size = (r["relpages"] * server.block_size, None)
+        if oid in definitions_locked:
+            incomplete.append(qualified)
+
+        table_indexes = [
+            Index(
+                name=i["name"],
+                definition=i["definition"],
+                method=i["method"],
+                columns=list(i["columns"]),
+                is_unique=i["is_unique"],
+                is_primary=i["is_primary"],
+                is_valid=i["is_valid"],
+                is_ready=i["is_ready"],
+                is_partial=i["is_partial"],
+                is_inherited=i["is_inherited"],
+                reltuples=i["reltuples"],
+                relpages=i["relpages"],
+                size_bytes=index_sizes.get(i["index_oid"]),
+                constraint=i["constraint"],
+                stats=stats_by_rel.get((i["schema"], i["name"]), []),
+            )
+            for i in indexes.get(oid, [])
+        ]
+        table_triggers = []
+        for t in triggers.get(oid, []):
+            timing, events, level = decode_trigger_type(t["tgtype"])
+            table_triggers.append(
+                Trigger(
+                    name=t["name"],
+                    timing=timing,
+                    events=events,
+                    level=level,
+                    enabled=t["enabled"],
+                    is_constraint_trigger=t["is_constraint_trigger"],
+                    definition=t["definition"],
+                    function=t["function"],
+                    function_language=t["function_language"],
+                    function_source=t["function_source"],
+                )
+            )
+
+        table = Table(
+            schema=r["schema"],
+            name=r["name"],
+            kind=r["kind"],
+            persistence=r["persistence"],
+            reltuples=r["reltuples"],
+            relpages=r["relpages"],
+            relallvisible=r["relallvisible"],
+            relallfrozen=r["relallfrozen"],
+            size_bytes=size[0],
+            total_size_bytes=size[1],
+            size_is_estimate=oid not in sizes,
+            definitions_incomplete=oid in definitions_locked,
+            is_partition=r["is_partition"],
+            parent=r["parent"],
+            replica_identity=r["replica_identity"],
+            can_read_stats=r["can_read_stats"],
+            reloptions=list(r["reloptions"] or []),
+            partition_key=reldefs.get(oid, {}).get("partition_key"),
+            partition_bound=reldefs.get(oid, {}).get("partition_bound"),
+            view_definition=reldefs.get(oid, {}).get("view_definition"),
+            last_analyze=_iso(r["last_analyze"]),
+            last_autoanalyze=_iso(r["last_autoanalyze"]),
+            n_live_tup=r["n_live_tup"],
+            n_dead_tup=r["n_dead_tup"],
+            n_mod_since_analyze=r["n_mod_since_analyze"],
+            columns=[Column(**{k: v for k, v in c.items() if k != "oid"}) for c in columns.get(oid, [])],
+            indexes=table_indexes,
+            constraints=[
+                Constraint(**{k: v for k, v in c.items() if k != "oid"}) for c in constraints.get(oid, [])
+            ],
+            triggers=table_triggers,
+            rules=[
+                Rule(name=x["name"], event=_RULE_EVENTS.get(x["event"], x["event"]), definition=x["definition"])
+                for x in rules.get(oid, [])
+            ],
+            stats=stats_by_rel.get((r["schema"], r["name"]), []),
+        )
+        tables.append(table)
+        notes.extend(_table_notes(table))
+
+    if size_estimated:
+        notes.append(
+            Note(
+                "SIZE_ESTIMATED",
+                "Şu tablolar o anda kilitli olduğu için boyutları ölçülemedi; relpages × block_size "
+                "ile tahmin edildi: " + ", ".join(size_estimated),
+                Severity.WARNING,
+            )
+        )
+    if incomplete:
+        notes.append(
+            Note(
+                "DEFINITIONS_INCOMPLETE",
+                "Şu tablolar o anda kilitli olduğu için indeks / CHECK kısıtı / varsayılan değer "
+                "tanımlarının metni alınamadı (definition = null): " + ", ".join(incomplete)
+                + ". Kilit kalktıktan sonra snapshot'ı yenileyin.",
+                Severity.WARNING,
+            )
+        )
+
+    fks = []
+    for f in _foreign_keys(conn, oids, server.version_num) if oids else []:
+        on_delete = FK_ACTIONS.get(f.pop("confdeltype"), "?")
+        on_update = FK_ACTIONS.get(f.pop("confupdtype"), "?")
+        fks.append(ForeignKey(on_delete=on_delete, on_update=on_update, **f))
+
+    ext = [ExtendedStatistic(**e) for e in (_extended_stats(conn, oids) if oids else [])]
+    if ext:
+        notes.append(
+            Note(
+                "EXTENDED_STATS_VALUES_NOT_CAPTURED",
+                f"{len(ext)} genişletilmiş istatistik nesnesinin yalnızca tanımı alındı, değerleri "
+                "alınmadı. Bu nesnelerin etkilediği sorgularda gölge veritabanı planı canlıdan "
+                "farklı olabilir.",
+                Severity.WARNING,
+            )
+        )
+
+    view_rows, views_locked = _fetch_lock_tolerant(conn, _views, _view_oids(conn, schemas))
+    views = [View(schema=v["schema"], name=v["name"], definition=v["definition"]) for v in view_rows]
+    if views_locked:
+        notes.append(
+            Note(
+                "VIEW_DEFINITIONS_INCOMPLETE",
+                f"{len(views_locked)} view o anda kilitli olduğu için tanımı alınamadı.",
+                Severity.WARNING,
+            )
+        )
+    types = []
+    for t in _types(conn, schemas):
+        t["attributes"] = [list(a) for a in t["attributes"]]
+        types.append(UserType(**t))
+
+    return Snapshot(
+        format_version=SNAPSHOT_FORMAT_VERSION,
+        captured_at=dt.datetime.now(dt.timezone.utc).isoformat(),
+        tool_version=__version__,
+        server=server,
+        schemas=sorted({t.schema for t in tables}),
+        settings=_settings(conn),
+        tables=tables,
+        foreign_keys=fks,
+        extended_statistics=ext,
+        extensions=[Extension(**e) for e in _extensions(conn)],
+        types=types,
+        sequences=[Sequence(**q) for q in _sequences(conn, schemas)],
+        functions=[Function(**f) for f in _functions(conn, schemas)],
+        views=views,
+        notes=notes,
+    )
+
+
+def _table_notes(table: Table) -> list[Note]:
+    notes: list[Note] = []
+    if not table.can_read_stats:
+        notes.append(
+            Note(
+                "STATS_NOT_VISIBLE",
+                f"{table.qualified}: kullanıcının SELECT yetkisi olmadığı için pg_stats satırları "
+                "görünmüyor; bu tablo için seçicilik tahminleri varsayılan değerlerle yapılacak.",
+                Severity.WARNING,
+            )
+        )
+    elif table.kind in {"r", "m", "p"} and table.reltuples < 0:
+        notes.append(
+            Note(
+                "NEVER_ANALYZED",
+                f"{table.qualified}: tablo hiç ANALYZE/VACUUM edilmemiş (reltuples = -1); "
+                "satır tahminleri güvenilmez.",
+                Severity.WARNING,
+            )
+        )
+    elif table.kind in {"r", "m"} and not table.stats and table.reltuples > 0:
+        notes.append(
+            Note(
+                "NO_COLUMN_STATS",
+                f"{table.qualified}: kolon istatistiği bulunamadı; seçicilik tahminleri "
+                "varsayılan değerlerle yapılacak.",
+                Severity.WARNING,
+            )
+        )
+    for trig in table.triggers:
+        if trig.enabled == "D":
+            continue
+        src = (trig.function_source or "").upper()
+        if trig.function_language not in {"plpgsql", "sql"} or "EXECUTE" in src:
+            notes.append(
+                Note(
+                    "TRIGGER_NOT_STATICALLY_ANALYZABLE",
+                    f"{table.qualified}.{trig.name}: trigger fonksiyonu ({trig.function}, "
+                    f"{trig.function_language}) dinamik SQL veya statik olarak incelenemeyen kod "
+                    "içeriyor; etkisi tam analiz edilemez.",
+                    Severity.WARNING,
+                )
+            )
+    if table.rules:
+        notes.append(
+            Note(
+                "RULES_PRESENT",
+                f"{table.qualified}: tabloda RULE tanımlı ({', '.join(r.name for r in table.rules)}); "
+                "DML ifadeleri yeniden yazılabilir.",
+                Severity.WARNING,
+            )
+        )
+    return notes
+
+
+def take_snapshot(dsn: str, schemas: list[str] | None = None, **connect_kwargs: Any) -> Snapshot:
+    """Connect read-only to ``dsn`` and capture a snapshot."""
+    with connect_readonly(dsn, **connect_kwargs) as conn:
+        return capture(conn, schemas)

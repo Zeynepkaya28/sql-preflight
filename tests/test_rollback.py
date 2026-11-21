@@ -1,0 +1,205 @@
+"""Rollback: backups are taken read-only and the generated script really restores the data.
+
+Round trip: back up → run the statement → run the generated rollback script → every
+affected row (including FK-cascaded children) must be identical to before. Everything
+happens in one test transaction that is rolled back at the end.
+"""
+
+from __future__ import annotations
+
+import json
+
+import psycopg
+import pytest
+from typer.testing import CliRunner
+
+from preflight.analyzers.resolver import Resolver
+from preflight.analyzers.rollback import RollbackBuilder, literal
+from preflight.cli import EXIT_INPUT_ERROR, app
+from preflight.metadata import connect_readonly
+from preflight.parser import parse
+
+runner = CliRunner()
+
+
+def test_literal_round_trip_format():
+    assert literal(None, "integer") == "NULL::integer"
+    assert literal("O'Reilly", "text") == "'O''Reilly'::text"
+    assert literal("{a,b}", "text[]") == "'{a,b}'::text[]"
+
+
+pytestmark_pg = pytest.mark.postgres
+
+
+def build(admin_dsn, snapshot, sql, max_rows=10_000):
+    with connect_readonly(admin_dsn) as conn:
+        return RollbackBuilder(conn, snapshot, Resolver(snapshot), max_rows).build(parse(sql).statements)
+
+
+def script_body(script: str) -> str:
+    """The script without BEGIN/COMMIT so it can run inside the test transaction."""
+    return "\n".join(l for l in script.splitlines() if l.strip() not in {"BEGIN;", "COMMIT;"})
+
+
+def rows(conn, sql) -> list[tuple]:
+    return sorted(conn.execute(sql).fetchall(), key=repr)
+
+
+STATE = {
+    "users": "SELECT u::text FROM shop.users u WHERE id IN (250, 251)",
+    "orders": "SELECT o::text FROM shop.orders o WHERE user_id IN (250, 251)",
+    "items": "SELECT i::text FROM shop.order_items i WHERE order_id IN "
+             "(SELECT id FROM shop.orders WHERE user_id IN (250, 251))",
+    "reviews": "SELECT r::text FROM shop.reviews r WHERE id IN (249, 250)",
+}
+
+
+@pytestmark_pg
+def test_delete_with_cascade_round_trip(admin_dsn, snapshot):
+    sql = "DELETE FROM shop.users WHERE id IN (250, 251)"
+    package = build(admin_dsn, snapshot, sql)
+    plan = package.plans[0]
+    assert plan.supported, plan.notes
+    kinds = {(s.table, s.kind) for s in plan.sets}
+    assert {("shop.users", "deleted"), ("shop.orders", "deleted"), ("shop.order_items", "deleted"),
+            ("shop.reviews", "set_null")} <= kinds
+    assert "OVERRIDING SYSTEM VALUE" in package.script            # users.id is GENERATED ALWAYS
+    assert "email_len" not in package.script.split("INSERT INTO")[1].split("VALUES")[0]  # generated column skipped
+    assert any(n.code == "ROLLBACK_TRIGGER_SIDE_EFFECTS" for n in plan.notes)  # orders_audit
+
+    with psycopg.connect(admin_dsn) as conn:
+        before = {k: rows(conn, q) for k, q in STATE.items()}
+        assert before["orders"] and before["items"] and before["reviews"]
+        conn.execute(sql)
+        assert rows(conn, STATE["users"]) == []
+        conn.execute(script_body(package.script))
+        after = {k: rows(conn, q) for k, q in STATE.items()}
+        conn.rollback()
+    assert after == before
+
+
+@pytestmark_pg
+def test_update_round_trip_with_guard(admin_dsn, snapshot):
+    sql = "UPDATE shop.orders SET total = total + 1, status = 'x' WHERE user_id = 7"
+    package = build(admin_dsn, snapshot, sql)
+    s = package.plans[0].sets[0]
+    assert s.kind == "updated" and s.guard_columns == ["total", "status"] and len(s.rows) == 5
+    with psycopg.connect(admin_dsn) as conn:
+        q = "SELECT id, total, status FROM shop.orders WHERE user_id = 7 ORDER BY id"
+        before = conn.execute(q).fetchall()
+        conn.execute(sql)
+        # someone else changes one of the rows after our update
+        changed_id = before[0][0]
+        conn.execute("UPDATE shop.orders SET status = 'by-someone-else' WHERE id = %s", (changed_id,))
+        conn.execute(script_body(package.script))
+        after = conn.execute(q).fetchall()
+        conn.rollback()
+    assert after[1:] == before[1:]                       # restored
+    assert after[0][2] == "by-someone-else"              # the guard did not overwrite the later change
+
+
+@pytestmark_pg
+def test_update_with_from_and_partial_guard(admin_dsn, snapshot):
+    sql = ("UPDATE shop.orders o SET status = 'paused', created_at = now() FROM shop.users u "
+           "WHERE u.id = o.user_id AND u.id = 8")
+    package = build(admin_dsn, snapshot, sql)
+    plan = package.plans[0]
+    assert plan.supported and plan.sets[0].guard_columns == ["status"]
+    assert any(n.code == "ROLLBACK_PARTIAL_GUARD" and "created_at" in n.message for n in plan.notes)
+    with psycopg.connect(admin_dsn) as conn:
+        q = "SELECT o::text FROM shop.orders o WHERE user_id = 8 ORDER BY id"
+        before = conn.execute(q).fetchall()
+        conn.execute(sql)
+        conn.execute(script_body(package.script))
+        after = conn.execute(q).fetchall()
+        conn.rollback()
+    assert after == before
+
+
+@pytestmark_pg
+def test_delete_using_join(admin_dsn, snapshot):
+    # the target (orders) has a key; its child order_items has none and holds duplicate rows,
+    # which the cascade backup must keep (no DISTINCT on child rows)
+    sql = "DELETE FROM shop.orders o USING shop.users u WHERE u.id = o.user_id AND u.email = 'user700@example.com'"
+    package = build(admin_dsn, snapshot, sql)
+    assert package.plans[0].supported, package.plans[0].notes
+    with psycopg.connect(admin_dsn) as conn:
+        owner = conn.execute("SELECT id FROM shop.users WHERE email = 'user700@example.com'").fetchone()[0]
+        q = ("SELECT x FROM (SELECT i::text AS x FROM shop.order_items i WHERE order_id IN "
+             f"(SELECT id FROM shop.orders WHERE user_id = {owner}) UNION ALL "
+             f"SELECT o::text FROM shop.orders o WHERE user_id = {owner}) t(x)")
+        before = rows(conn, q)
+        conn.execute(sql)
+        assert rows(conn, q) == []                      # the statement really removed these rows
+        conn.execute(script_body(package.script))
+        after = rows(conn, q)
+        conn.rollback()
+    assert len(before) > 5 and len(set(before)) < len(before)   # includes duplicate child rows
+    assert after == before
+
+
+@pytestmark_pg
+@pytest.mark.parametrize(("sql", "code"), [
+    ("INSERT INTO shop.audit_log (tbl, op) VALUES ('a', 'b')", "ROLLBACK_INSERT"),
+    ("UPDATE shop.orders SET status = 'x' WHERE id = $1", "ROLLBACK_PARAMETERS"),
+    ("DELETE FROM shop.audit_log WHERE id = 1", "ROLLBACK_NO_KEY"),            # no primary key
+    ("DELETE FROM shop.order_items WHERE qty > 4", "ROLLBACK_NO_KEY"),         # duplicate rows possible
+    ("UPDATE shop.orders SET id = id + 1 WHERE id = 1", "ROLLBACK_TOO_LARGE"),   # key update refused
+    ("TRUNCATE shop.orders", "ROLLBACK_UNSUPPORTED"),
+    ("ALTER TABLE shop.orders DROP COLUMN status", "ROLLBACK_UNSUPPORTED"),
+])
+def test_unsupported_statements_are_explained(admin_dsn, snapshot, sql, code):
+    plan = build(admin_dsn, snapshot, sql).plans[0]
+    assert not plan.supported
+    assert plan.notes[0].code == code
+
+
+@pytestmark_pg
+def test_row_limit(admin_dsn, snapshot):
+    package = build(admin_dsn, snapshot, "UPDATE shop.orders SET status = 'x' WHERE total > 0", max_rows=100)
+    plan = package.plans[0]
+    assert not plan.supported and "100" in plan.notes[0].message
+    assert "GERİ ALINAMAZ" in package.script
+
+
+@pytestmark_pg
+def test_multiple_statements_are_undone_in_reverse_order(admin_dsn, snapshot):
+    sql = ("UPDATE shop.reviews SET stars = 1 WHERE id = 10;\n"
+           "DELETE FROM shop.reviews WHERE id = 10;")
+    package = build(admin_dsn, snapshot, sql)
+    script = package.script
+    assert script.index("#2 DELETE geri alınıyor") < script.index("#1 UPDATE geri alınıyor")
+    with psycopg.connect(admin_dsn) as conn:
+        before = rows(conn, "SELECT r::text FROM shop.reviews r WHERE id = 10")
+        conn.execute(sql)
+        conn.execute(script_body(script))
+        after = rows(conn, "SELECT r::text FROM shop.reviews r WHERE id = 10")
+        conn.rollback()
+    assert after == before
+
+
+@pytestmark_pg
+def test_cli_rollback(admin_dsn, tmp_path, monkeypatch):
+    sql = tmp_path / "q.sql"
+    sql.write_text("DELETE FROM shop.users WHERE id = 500;", encoding="utf-8")
+    out = tmp_path / "rb"
+    declined = runner.invoke(app, ["rollback", str(sql), "--dsn", admin_dsn, "-o", str(out)], input="n\n")
+    assert declined.exit_code == 0 and not out.exists()           # nothing read without consent
+
+    monkeypatch.setenv("PF_TEST_DSN", admin_dsn)
+    result = runner.invoke(app, ["rollback", str(sql), "--dsn-env", "PF_TEST_DSN", "-o", str(out), "--yes", "--json"])
+    assert result.exit_code == 0, result.output
+    report = json.loads(result.stdout)
+    assert report["plans"][0]["supported"] and report["plans"][0]["rows"] > 1
+    assert (out / ".gitignore").read_text(encoding="utf-8") == "*\n"
+    assert "INSERT INTO" in (out / "rollback.sql").read_text(encoding="utf-8")
+    backup = json.loads((out / "backup.json").read_text(encoding="utf-8"))
+    assert backup["plans"][0]["sets"][0]["table"] == "shop.users"
+
+
+def test_cli_rollback_requires_connection(tmp_path, monkeypatch):
+    sql = tmp_path / "q.sql"
+    sql.write_text("DELETE FROM t WHERE id = 1;", encoding="utf-8")
+    assert runner.invoke(app, ["rollback", str(sql), "--yes"]).exit_code == EXIT_INPUT_ERROR
+    monkeypatch.delenv("NOPE_DSN", raising=False)
+    assert runner.invoke(app, ["rollback", str(sql), "--dsn-env", "NOPE_DSN", "--yes"]).exit_code == EXIT_INPUT_ERROR

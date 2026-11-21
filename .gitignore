@@ -1,0 +1,9 @@
+*.egg-info/
+*.py[cod]
+.preflight-rollback/
+.pytest_cache/
+.venv/
+__pycache__/
+build/
+dist/
+snapshot*.json

@@ -1,0 +1,27 @@
+# SQL PreFlight proje yapılandırması (depo köküne .preflight.toml olarak koyun)
+fail_on = "red"                       # red | yellow | never
+include = ["migrations/**/*.sql"]
+exclude = ["migrations/archive/**"]
+queries = "db/critical_queries.sql"   # planları migration öncesi/sonrası karşılaştırılır
+search_path = ["public"]
+shadow = true
+max_snapshot_age_days = 3
+
+[ignore]
+# Ekip olarak kabul edilen riskler: KOD = "gerekçe" (gerekçe zorunlu)
+# FK_NOT_INDEXED = "Alt tablolar 1000 satırın altında."
+
+[thresholds]
+rows_yellow = 10000
+rows_red = 1000000
+lock_seconds_yellow = 1
+lock_seconds_red = 10
+
+# Kilit süresi tahminlerinde kullanılan canlı sunucu hızları. Varsayılanlar bilerek temkinlidir
+# (tarama 150 MB/sn, indeks 50, yeniden yazım 40, DML 20.000 satır/sn). Kendi donanımınız için
+# 'python benchmarks/run_benchmark.py' çalıştırın; rapor bu bölümü hazır olarak üretir.
+# [throughput]
+# scan_mb_per_s = 800
+# index_build_mb_per_s = 300
+# rewrite_mb_per_s = 100
+# dml_rows_per_s = 45000

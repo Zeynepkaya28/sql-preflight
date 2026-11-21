@@ -1,0 +1,289 @@
+"""Run every available analyzer over a SQL script.
+
+Per statement: impact → (shadow: apply DDL and measure its real effect) → locks (using
+the measured work) → migration findings → risk. Script level: transaction blocks,
+optional plan comparison of ``queries_sql`` before/after the script, overall risk.
+"""
+
+from __future__ import annotations
+
+from dataclasses import dataclass, field
+from typing import Any
+
+from preflight.analyzers.estimates import EstimateSource
+from preflight.analyzers.impact import ImpactAnalyzer, ImpactReport
+from preflight.analyzers.lock_catalog import LockMode, Throughput
+from preflight.analyzers.locks import LockAnalyzer, LockReport, ScriptContext, TableLock, fmt_seconds
+from preflight.analyzers.migration import MigrationAnalyzer, MigrationReport, measured_work
+from preflight.analyzers.plan_compare import (
+    baseline_plans,
+    detect_stats_lost,
+    diff_after,
+    parse_queries,
+    touched_tables,
+    update_diff_context,
+)
+from preflight.analyzers.plan_diff import DiffContext, PlanDiff
+from preflight.analyzers.resolver import Resolver
+from preflight.common import Note, Severity
+from preflight.metadata.models import Snapshot
+from preflight.parser import ParsedStatement, ParseResult, StatementCategory, parse
+from preflight.scoring import RiskAssessment, RiskLevel, RiskThresholds, assess_script, assess_statement
+from preflight.scoring.suppress import apply_acceptance, inline_suppressions
+
+_TX_OPEN = {"BEGIN", "START"}
+_TX_CLOSE = {"COMMIT", "ROLLBACK", "PREPARE", "COMMIT PREPARED", "ROLLBACK PREPARED"}
+
+
+@dataclass
+class StatementAnalysis:
+    statement: ParsedStatement
+    impact: ImpactReport | None = None
+    locks: LockReport | None = None
+    migration: MigrationReport | None = None
+    risk: RiskAssessment | None = None
+    notes: list[Note] = field(default_factory=list)
+
+
+@dataclass
+class TransactionBlock:
+    begin_statement: int
+    end_statement: int | None = None
+    statements: list[int] = field(default_factory=list)
+    locks: list[TableLock] = field(default_factory=list)
+    estimated_seconds: float | None = None
+    notes: list[Note] = field(default_factory=list)
+
+
+@dataclass
+class ScriptAnalysis:
+    parse: ParseResult
+    statements: list[StatementAnalysis]
+    transactions: list[TransactionBlock] = field(default_factory=list)
+    analysis_scope: list[str] = field(default_factory=lambda: ["parse"])
+    snapshot: dict[str, Any] | None = None
+    estimate_source: str | None = None
+    search_path: list[str] | None = None
+    plan_diffs: list[PlanDiff] = field(default_factory=list)
+    plan_notes: list[Note] = field(default_factory=list)
+    risk: RiskAssessment | None = None
+    notes: list[Note] = field(default_factory=list)
+
+
+def _snapshot_summary(snap: Snapshot) -> dict[str, Any]:
+    return {
+        "database": snap.server.database,
+        "server_version": snap.server.version,
+        "captured_at": snap.captured_at,
+        "tables": len(snap.tables),
+    }
+
+
+def analyze_script(
+    sql: str,
+    snapshot: Snapshot | None = None,
+    source: EstimateSource | None = None,
+    search_path: list[str] | None = None,
+    queries_sql: str | None = None,
+    thresholds: RiskThresholds | None = None,
+    accepted: dict[str, str] | None = None,
+    created_tables: set[str] | None = None,
+    throughput: Throughput | None = None,
+) -> ScriptAnalysis:
+    """Analyze a script.
+
+    ``source`` gives row estimates; when it is a shadow database (has ``apply_ddl``), the
+    script's DDL is applied to it one statement at a time and its real effect (rewrite,
+    scan, index build) is measured. ``queries_sql`` - only with a shadow - are planned
+    before and after the script to find plan regressions.
+    """
+    thresholds = thresholds or RiskThresholds()
+    parsed = parse(sql)
+    result = ScriptAnalysis(parse=parsed, statements=[StatementAnalysis(s) for s in parsed.statements])
+    if not parsed.ok:
+        return result
+    if snapshot is None:
+        result.notes.append(Note(
+            "SNAPSHOT_MISSING",
+            "Snapshot verilmedi: yalnızca ayrıştırma yapıldı. Etki, kilit ve migration analizi için "
+            "--snapshot veya --dsn kullanın.",
+            Severity.WARNING,
+        ))
+        result.analysis_scope = ["parse", "risk"]
+        for sa in result.statements:
+            _score(sa, thresholds, accepted)
+        result.risk = _overall(result, thresholds, accepted)
+        return result
+
+    resolver = Resolver(snapshot, search_path)
+    if created_tables is not None:  # shared across the files of one CI run
+        resolver.created_in_script = created_tables
+    impact_analyzer = ImpactAnalyzer(resolver, source)
+    lock_analyzer = LockAnalyzer(resolver, throughput)
+    migration_analyzer = MigrationAnalyzer(resolver)
+    apply_ddl = getattr(source, "apply_ddl", None)
+    result.analysis_scope = ["parse", "impact", "locks", "migration", "risk"]
+    result.snapshot = _snapshot_summary(snapshot)
+    result.estimate_source = source.name if source else None
+    result.search_path = resolver.search_path
+    if source is None:
+        result.notes.append(Note(
+            "NO_ESTIMATE_SOURCE",
+            "Planlayıcı tahmini kaynağı yok: WHERE koşullu ifadelerin satır sayısı tahmin edilemez. "
+            "Canlıya salt-okunur bağlantı (--dsn) veya gölge veritabanı (--shadow) kullanın.",
+            Severity.WARNING,
+        ))
+
+    queries: list[ParsedStatement] = []
+    before: dict[int, Any] = {}
+    context = DiffContext()
+    touched_all: set[str] = set()
+    if queries_sql:
+        if apply_ddl is None:
+            result.notes.append(Note(
+                "QUERIES_NEED_SHADOW",
+                "--queries ile plan karşılaştırması yalnızca gölge veritabanıyla (--shadow) yapılır.",
+                Severity.WARNING,
+            ))
+        else:
+            queries, query_notes = parse_queries(queries_sql)
+            result.plan_notes.extend(query_notes)
+            before = baseline_plans(source, queries)
+            result.analysis_scope.append("plan_diff")
+
+    ctx = ScriptContext()
+    local_timeout = False
+    schema_changed: list[int] = []
+    block: TransactionBlock | None = None
+    for sa in result.statements:
+        stmt = sa.statement
+        if stmt.category is StatementCategory.TRANSACTION:
+            if stmt.statement_type in _TX_OPEN and block is None:
+                block = TransactionBlock(begin_statement=stmt.index)
+                ctx.in_transaction = True
+            elif stmt.statement_type in _TX_CLOSE and block is not None:
+                block.end_statement = stmt.index
+                _finish_block(block, result)
+                block = None
+                ctx.in_transaction = False
+                if local_timeout:
+                    ctx.lock_timeout_set, local_timeout = False, False
+            _score(sa, thresholds, accepted)
+            continue
+        if stmt.statement_type == "SET" and stmt.ddl and stmt.ddl.object_name == "lock_timeout":
+            value = (stmt.ddl.options.get("value") or "").strip("'")
+            ctx.lock_timeout_set = value not in {"0", ""}
+            local_timeout = bool(stmt.ddl.options.get("local"))
+        elif stmt.statement_type == "RESET" and stmt.ddl and stmt.ddl.object_name in {"lock_timeout", None}:
+            ctx.lock_timeout_set = False
+
+        sa.impact = impact_analyzer.analyze(stmt)
+        if sa.impact is not None and schema_changed and any(n.code == "ESTIMATE_FAILED" for n in sa.impact.notes):
+            earlier = ", #".join(map(str, schema_changed))
+            sa.impact.info(
+                "DEPENDS_ON_EARLIER_DDL",
+                f"Bu ifade, script'te daha önce yapılan şema değişikliklerine (#{earlier}) bağlı olabilir; "
+                "canlıda henüz olmayan nesneler için tahmin alınamaz. Gölge veritabanı (--shadow) önceki "
+                "değişiklikleri uygulayarak bu ifadeyi de tahmin edebilir.",
+            )
+
+        effects = None
+        if stmt.category is StatementCategory.DDL:
+            schema_changed.append(stmt.index)
+            if apply_ddl is not None:
+                touched = touched_tables(stmt, resolver)
+                touched_all |= set(touched)
+                update_diff_context(context, stmt)
+                effects = apply_ddl(stmt.sql, touched)
+                if effects.error:
+                    sa.notes.append(Note(
+                        "SHADOW_DDL_FAILED",
+                        f"İfade gölge veritabanında hata verdi: {effects.error}. Gölge şeması canlıyla aynı "
+                        "olduğu için bu ifade canlıda da büyük olasılıkla hata verir.",
+                        Severity.WARNING,
+                    ))
+
+        sa.locks = lock_analyzer.analyze(stmt, sa.impact, ctx, measured_work(stmt, effects, resolver))
+        sa.migration = migration_analyzer.analyze(stmt, sa.locks, effects, lock_timeout_set=ctx.lock_timeout_set)
+        _score(sa, thresholds, accepted)
+        if block is not None and sa.locks is not None:
+            block.statements.append(stmt.index)
+            _merge_block_locks(block, sa)
+
+    if block is not None:
+        block.notes.append(Note(
+            "UNCLOSED_TRANSACTION",
+            f"#{block.begin_statement}'de açılan transaction script sonunda kapanmıyor; kilitler "
+            "COMMIT/ROLLBACK edilene kadar tutulur.",
+            Severity.WARNING,
+        ))
+        _finish_block(block, result)
+
+    if queries:
+        result.plan_notes.extend(detect_stats_lost(source.shadow, touched_all, context))
+        diffs, notes = diff_after(source, queries, before, context)
+        result.plan_diffs.extend(diffs)
+        result.plan_notes.extend(notes)
+    result.risk = _overall(result, thresholds, accepted)
+    return result
+
+
+def _merge_block_locks(block: TransactionBlock, sa: StatementAnalysis) -> None:
+    existing = {l.table: l for l in block.locks}
+    for lock in sa.locks.tables:
+        reason = f"#{sa.statement.index} {sa.statement.statement_type}"
+        cur = existing.get(lock.table)
+        if cur is None:
+            new = TableLock(lock.table, lock.mode, lock.level, lock.provenance, [reason], lock.conditional)
+            block.locks.append(new)
+            existing[lock.table] = new
+        else:
+            if reason not in cur.reasons:
+                cur.reasons.append(reason)
+            if lock.level > cur.level:
+                cur.mode, cur.level, cur.provenance = lock.mode, lock.level, lock.provenance
+            cur.conditional = cur.conditional and lock.conditional
+
+
+def _finish_block(block: TransactionBlock, result: ScriptAnalysis) -> None:
+    by_index = {sa.statement.index: sa for sa in result.statements}
+    seconds: float | None = 0.0
+    for idx in block.statements:
+        d = by_index[idx].locks.duration if by_index[idx].locks else None
+        if d is None or d.seconds is None:
+            seconds = None
+            break
+        seconds += d.seconds
+    block.estimated_seconds = seconds
+    block.locks.sort(key=lambda l: (-l.level, l.table))
+    for lock in block.locks:
+        if lock.level < int(LockMode.SHARE):
+            continue
+        first = lock.reasons[0]
+        first_idx = int(first.split()[0].lstrip("#"))
+        later = [i for i in block.statements if i > first_idx]
+        if later:
+            span = f"~{fmt_seconds(seconds)}" if seconds is not None else "süresi bilinmiyor"
+            block.notes.append(Note(
+                "LOCK_HELD_ACROSS_STATEMENTS",
+                f"{lock.table}: {lock.mode} kilidi {first}'de alınıp transaction sonuna kadar "
+                f"({len(later)} ifade daha) tutulur; toplam {span}.",
+                Severity.WARNING,
+            ))
+    result.transactions.append(block)
+
+
+def _score(sa: StatementAnalysis, thresholds: RiskThresholds, accepted: dict[str, str] | None) -> None:
+    sa.risk = assess_statement(sa, thresholds)
+    inline, notes = inline_suppressions(sa.statement.leading_comments)
+    sa.notes.extend(notes)
+    apply_acceptance(sa.risk, inline, origin="inline")
+    apply_acceptance(sa.risk, accepted or {}, origin="config")
+
+
+def _overall(result: ScriptAnalysis, thresholds: RiskThresholds, accepted: dict[str, str] | None) -> RiskAssessment:
+    risk = apply_acceptance(assess_script(result, thresholds), accepted or {}, origin="config")
+    if risk.level is RiskLevel.GREEN and not risk.reasons:
+        risk.add(RiskLevel.GREEN, "NO_RISK_FOUND",
+                 "Kabul edilen riskler dışında belirgin bir risk bulunmadı.", "analysis")
+    return risk

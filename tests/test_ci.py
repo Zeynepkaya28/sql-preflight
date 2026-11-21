@@ -1,0 +1,469 @@
+"""CI mode: configuration, file discovery, suppressions, markdown report, GitHub API, action."""
+
+from __future__ import annotations
+
+import copy
+import datetime as dt
+import http.server
+import json
+import os
+import re
+import shutil
+import subprocess
+import threading
+from pathlib import Path
+
+import pytest
+import yaml
+from typer.testing import CliRunner
+
+from preflight.ci import discover_files, glob_to_regex, matches, run_ci, should_fail, snapshot_age_note
+from preflight.cli import EXIT_INPUT_ERROR, EXIT_RISK, app
+from preflight.config import Config, ConfigError, load_config
+from preflight.github import GitHubClient, GitHubContext, GitHubError, write_outputs, write_step_summary
+from preflight.report_md import COMMENT_MARKER, MAX_COMMENT_CHARS, cell, code_block, render, text
+from preflight.scoring import RiskLevel
+from preflight.scoring.suppress import inline_suppressions
+
+ROOT = Path(__file__).parent.parent
+runner = CliRunner()
+
+
+# --------------------------------------------------------------------------- configuration
+
+
+def test_default_config(tmp_path):
+    config = load_config(root=tmp_path)
+    assert config.fail_on == "red" and config.include == ["**/*.sql"] and config.source is None
+
+
+def test_config_file(tmp_path):
+    (tmp_path / ".preflight.toml").write_text(
+        'fail_on = "yellow"\ninclude = ["migrations/**/*.sql"]\nmax_snapshot_age_days = 2\n'
+        '[ignore]\nfk_not_indexed = "küçük tablolar"\n[thresholds]\nrows_red = 500\n', encoding="utf-8")
+    config = load_config(root=tmp_path)
+    assert config.fail_on == "yellow"
+    assert config.ignore == {"FK_NOT_INDEXED": "küçük tablolar"}
+    assert config.thresholds.rows_red == 500 and config.thresholds.rows_yellow == 10_000
+
+
+def test_example_config_is_valid():
+    config = load_config(ROOT / "examples" / ".preflight.toml")
+    assert config.queries == "db/critical_queries.sql"
+
+
+@pytest.mark.parametrize("content", [
+    'unknown_key = 1',
+    'fail_on = "orange"',
+    '[ignore]\nFK_NOT_INDEXED = ""',
+    '[thresholds]\nrows_purple = 1',
+    'include = "migrations"',
+    'fail_on = ',
+])
+def test_invalid_config(tmp_path, content):
+    path = tmp_path / "c.toml"
+    path.write_text(content, encoding="utf-8")
+    with pytest.raises(ConfigError):
+        load_config(path)
+
+
+# --------------------------------------------------------------------------- file discovery
+
+
+@pytest.mark.parametrize(("pattern", "path", "ok"), [
+    ("**/*.sql", "a.sql", True),
+    ("**/*.sql", "db/migrations/V1.sql", True),
+    ("migrations/**/*.sql", "migrations/V1.sql", True),
+    ("migrations/**/*.sql", "migrations/2026/V1.sql", True),
+    ("migrations/*.sql", "migrations/2026/V1.sql", False),
+    ("migrations/**/*.sql", "other/V1.sql", False),
+    ("db/V?.sql", "db/V1.sql", True),
+])
+def test_glob(pattern, path, ok):
+    assert bool(glob_to_regex(pattern).match(path)) is ok
+
+
+def test_include_exclude():
+    assert matches("migrations/V1.sql", ["**/*.sql"], [])
+    assert not matches("migrations/archive/V0.sql", ["**/*.sql"], ["migrations/archive/**"])
+    assert matches("migrations\\V1.sql", ["migrations/*.sql"], [])
+
+
+def _git(cwd, *args):
+    subprocess.run(["git", "-c", "user.email=t@example.com", "-c", "user.name=t", *args], cwd=cwd, check=True,
+                   capture_output=True)
+
+
+@pytest.mark.skipif(shutil.which("git") is None, reason="git yok")
+def test_changed_files_from_git(tmp_path):
+    _git(tmp_path, "init", "-q", "-b", "main")
+    (tmp_path / "migrations").mkdir()
+    (tmp_path / "migrations" / "V1__old.sql").write_text("SELECT 1;", encoding="utf-8")
+    _git(tmp_path, "add", ".")
+    _git(tmp_path, "commit", "-q", "-m", "base")
+    _git(tmp_path, "checkout", "-q", "-b", "feature")
+    (tmp_path / "migrations" / "V2__new.sql").write_text("SELECT 2;", encoding="utf-8")
+    (tmp_path / "migrations" / "V1__old.sql").write_text("SELECT 11;", encoding="utf-8")
+    (tmp_path / "notes.txt").write_text("x", encoding="utf-8")
+    (tmp_path / "scratch.sql").write_text("SELECT 3;", encoding="utf-8")
+    _git(tmp_path, "add", ".")
+    _git(tmp_path, "commit", "-q", "-m", "change")
+    config = Config(include=["migrations/**/*.sql"])
+    assert discover_files(config, tmp_path, base_ref="main") == ["migrations/V1__old.sql", "migrations/V2__new.sql"]
+    assert discover_files(Config(), tmp_path) == ["migrations/V1__old.sql", "migrations/V2__new.sql", "scratch.sql"]
+    assert discover_files(config, tmp_path, explicit=["b.sql", "a.sql"]) == ["a.sql", "b.sql"]
+
+
+# --------------------------------------------------------------------------- suppressions
+
+
+def test_inline_suppressions():
+    accepted, notes = inline_suppressions(
+        "-- açıklama\n-- preflight-ignore: index_not_concurrent, LOCK_QUEUE -- gece bakım penceresi\n")
+    assert accepted == {"INDEX_NOT_CONCURRENT": "gece bakım penceresi", "LOCK_QUEUE": "gece bakım penceresi"}
+    assert notes == []
+    accepted, notes = inline_suppressions("-- preflight-ignore: DATA_LOSS\n")
+    assert accepted == {} and notes[0].code == "SUPPRESSION_WITHOUT_REASON"
+    accepted, notes = inline_suppressions("-- preflight-ignore DATA_LOSS gerekçe\n")
+    assert accepted == {} and notes[0].code == "SUPPRESSION_INVALID"
+
+
+# --------------------------------------------------------------------------- run_ci without a database
+
+
+def _write(root: Path, rel: str, sql: str) -> str:
+    path = root / rel
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(sql, encoding="utf-8")
+    return rel
+
+
+def test_run_ci_without_snapshot(tmp_path):
+    files = [_write(tmp_path, "m/V1.sql", "SELECT 1;"), _write(tmp_path, "m/V2.sql", "SELECT 2;")]
+    report = run_ci(files, tmp_path, Config(), None, None)
+    codes = [r.code for r in report.risk.reasons]
+    assert codes.count("SNAPSHOT_MISSING") == 1   # reported once for the run, not per file
+    assert report.risk.level is RiskLevel.YELLOW and not report.failed
+
+
+def test_parse_error_fails_the_run(tmp_path):
+    files = [_write(tmp_path, "bad.sql", "SELEC 1;")]
+    report = run_ci(files, tmp_path, Config(), None, None)
+    assert report.risk.level is RiskLevel.RED and report.failed
+    assert report.files[0].error
+
+
+def test_config_ignore_is_applied_and_visible(tmp_path):
+    files = [_write(tmp_path, "do.sql", "DO $$ BEGIN END $$;")]
+    config = Config(ignore={"DYNAMIC_CODE": "bakım betiği", "SNAPSHOT_MISSING": "test"})
+    report = run_ci(files, tmp_path, config, None, None)
+    assert report.risk.level is RiskLevel.GREEN
+    accepted = {a.code: a for a in report.risk.accepted}
+    assert accepted["DYNAMIC_CODE"].reason == "bakım betiği" and accepted["DYNAMIC_CODE"].origin == "config"
+
+
+def test_should_fail():
+    assert should_fail(RiskLevel.RED, "red") and not should_fail(RiskLevel.YELLOW, "red")
+    assert should_fail(RiskLevel.YELLOW, "yellow") and not should_fail(RiskLevel.RED, "never")
+
+
+def test_snapshot_age(snapshot_stub):
+    now = dt.datetime(2026, 11, 20, tzinfo=dt.timezone.utc)
+    snapshot_stub.captured_at = "2026-11-10T00:00:00+00:00"
+    assert snapshot_age_note(snapshot_stub, 7, now).code == "SNAPSHOT_STALE"
+    snapshot_stub.captured_at = "2026-11-19T00:00:00+00:00"
+    assert snapshot_age_note(snapshot_stub, 7, now) is None
+
+
+@pytest.fixture
+def snapshot_stub():
+    from preflight.metadata.models import SNAPSHOT_FORMAT_VERSION, ServerInfo, Snapshot
+
+    return Snapshot(format_version=SNAPSHOT_FORMAT_VERSION, captured_at="", tool_version="t",
+                    server=ServerInfo("18.1", 180001, "prod", False, 8192), schemas=[], settings={})
+
+
+# --------------------------------------------------------------------------- markdown
+
+
+def test_markdown_escaping():
+    assert "@​" in text("@team ping")
+    assert "&lt;script&gt;" in text("<script>")
+    assert "\\|" in cell("a | b")
+    assert "\n" not in cell("a\nb")
+    block = code_block("SELECT 1; ```\n## başlık")
+    assert block.count("```") == 2
+
+
+def test_markdown_report(tmp_path):
+    files = [_write(tmp_path, "m/V1.sql", "-- @admin bak\nDO $$ BEGIN EXECUTE 'x'; END $$;"),
+             _write(tmp_path, "m/V2.sql", "SELEC broken")]
+    report = run_ci(files, tmp_path, Config(), None, None)
+    md = render(report, run_url="https://github.example/run/1")
+    assert md.startswith(COMMENT_MARKER)
+    assert "## 🔴 SQL PreFlight: Yüksek risk" in md
+    assert "başarısız" in md
+    assert "| 🔴 | `m/V2.sql` |" in md
+    assert "<details>" in md and "```sql" in md
+    assert "@admin" not in md  # mentions are neutralised
+    assert "tam rapor (JSON)" in md
+
+
+def test_markdown_is_truncated(tmp_path):
+    sql = "\n".join(f"DO $$ BEGIN EXECUTE 'x{i}'; END $$;" for i in range(800))
+    files = [_write(tmp_path, "big.sql", sql)]
+    md = render(run_ci(files, tmp_path, Config(), None, None))
+    assert len(md) <= MAX_COMMENT_CHARS
+    assert "kısaltıldı" in md
+    assert md.count("<details>") == md.count("</details>")
+
+
+# --------------------------------------------------------------------------- GitHub API (fake server)
+
+
+class _FakeGitHub(http.server.BaseHTTPRequestHandler):
+    comments: list[dict] = []
+    requests: list[tuple[str, str, dict | None]] = []
+    fail_with: int | None = None
+
+    def log_message(self, *args):  # silence
+        pass
+
+    def _send(self, code, payload):
+        body = json.dumps(payload).encode()
+        self.send_response(code)
+        self.send_header("Content-Type", "application/json")
+        self.send_header("Content-Length", str(len(body)))
+        self.end_headers()
+        self.wfile.write(body)
+
+    def _body(self):
+        n = int(self.headers.get("Content-Length") or 0)
+        return json.loads(self.rfile.read(n)) if n else None
+
+    def do_GET(self):
+        type(self).requests.append(("GET", self.path, None))
+        assert self.headers["Authorization"] == "Bearer secret-token"
+        if type(self).fail_with:
+            return self._send(type(self).fail_with, {"message": "nope"})
+        page = int(re.search(r"[?&]page=(\d+)", self.path).group(1))
+        self._send(200, type(self).comments[(page - 1) * 100: page * 100])
+
+    def do_POST(self):
+        body = self._body()
+        type(self).requests.append(("POST", self.path, body))
+        if type(self).fail_with:
+            return self._send(type(self).fail_with, {"message": "nope"})
+        comment = {"id": 999, "body": body["body"], "html_url": "https://github.example/c/999"}
+        type(self).comments.append(comment)
+        self._send(201, comment)
+
+    def do_PATCH(self):
+        body = self._body()
+        type(self).requests.append(("PATCH", self.path, body))
+        cid = int(self.path.rsplit("/", 1)[1])
+        for c in type(self).comments:
+            if c["id"] == cid:
+                c["body"] = body["body"]
+                return self._send(200, {**c, "html_url": f"https://github.example/c/{cid}"})
+        self._send(404, {})
+
+
+@pytest.fixture
+def fake_github():
+    _FakeGitHub.comments, _FakeGitHub.requests, _FakeGitHub.fail_with = [], [], None
+    server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), _FakeGitHub)
+    thread = threading.Thread(target=server.serve_forever, daemon=True)
+    thread.start()
+    yield f"http://127.0.0.1:{server.server_address[1]}"
+    server.shutdown()
+
+
+def test_comment_is_created_then_updated(fake_github):
+    client = GitHubClient("secret-token", "acme/app", fake_github)
+    # 150 unrelated comments: the report comment must be found on page 2 later
+    _FakeGitHub.comments.extend({"id": i, "body": f"yorum {i}"} for i in range(150))
+    assert client.upsert_comment(7, COMMENT_MARKER + "\nilk", COMMENT_MARKER)[0] == "created"
+    assert client.upsert_comment(7, COMMENT_MARKER + "\nikinci", COMMENT_MARKER)[0] == "updated"
+    report = [c for c in _FakeGitHub.comments if c["body"].startswith(COMMENT_MARKER)]
+    assert len(report) == 1 and report[0]["body"].endswith("ikinci")
+    assert ("PATCH", "/repos/acme/app/issues/comments/999") in [(m, p) for m, p, _ in _FakeGitHub.requests]
+
+
+def test_comment_permission_error_is_explained(fake_github):
+    _FakeGitHub.fail_with = 403
+    client = GitHubClient("secret-token", "acme/app", fake_github)
+    with pytest.raises(GitHubError, match="pull-requests: write"):
+        client.upsert_comment(7, "x", COMMENT_MARKER)
+
+
+def test_context_from_env(tmp_path):
+    event = tmp_path / "event.json"
+    event.write_text(json.dumps({"pull_request": {"number": 42}}), encoding="utf-8")
+    ctx = GitHubContext.from_env({"GITHUB_TOKEN": "t", "GITHUB_REPOSITORY": "acme/app", "GITHUB_EVENT_PATH": str(event),
+                                  "GITHUB_SERVER_URL": "https://github.com", "GITHUB_RUN_ID": "5"})
+    assert ctx.pr_number == 42 and ctx.can_comment
+    assert ctx.run_url == "https://github.com/acme/app/actions/runs/5"
+    assert not GitHubContext.from_env({}).can_comment
+
+
+def test_summary_and_outputs(tmp_path):
+    env = {"GITHUB_STEP_SUMMARY": str(tmp_path / "s.md"), "GITHUB_OUTPUT": str(tmp_path / "o.txt")}
+    assert write_step_summary("# rapor", env) and write_outputs({"risk-level": "red"}, env)
+    assert "# rapor" in (tmp_path / "s.md").read_text(encoding="utf-8")
+    assert "risk-level=red" in (tmp_path / "o.txt").read_text(encoding="utf-8")
+
+
+# --------------------------------------------------------------------------- CLI ci command
+
+
+def test_cli_ci_end_to_end_with_github(tmp_path, fake_github, monkeypatch):
+    repo = tmp_path / "repo"
+    _write(repo, "migrations/V1.sql", "DO $$ BEGIN EXECUTE 'x'; END $$;")
+    event = tmp_path / "event.json"
+    event.write_text(json.dumps({"number": 3}), encoding="utf-8")
+    for key, value in {
+        "GITHUB_TOKEN": "secret-token", "GITHUB_REPOSITORY": "acme/app", "GITHUB_EVENT_PATH": str(event),
+        "GITHUB_API_URL": fake_github, "GITHUB_STEP_SUMMARY": str(tmp_path / "summary.md"),
+        "GITHUB_OUTPUT": str(tmp_path / "out.txt"),
+    }.items():
+        monkeypatch.setenv(key, value)
+
+    ok = runner.invoke(app, ["ci", "--root", str(repo), "--github", "--json-out", str(tmp_path / "r.json")])
+    assert ok.exit_code == 0, ok.output              # yellow < default fail_on=red
+    failed = runner.invoke(app, ["ci", "--root", str(repo), "--github", "--fail-on", "yellow"])
+    assert failed.exit_code == EXIT_RISK
+
+    report_comments = [c for c in _FakeGitHub.comments if c["body"].startswith(COMMENT_MARKER)]
+    assert len(report_comments) == 1                 # second run updated the same comment
+    assert "risk-level=yellow" in (tmp_path / "out.txt").read_text(encoding="utf-8")
+    assert "SQL PreFlight" in (tmp_path / "summary.md").read_text(encoding="utf-8")
+    data = json.loads((tmp_path / "r.json").read_text(encoding="utf-8"))
+    assert data["risk"]["level"] == "yellow" and data["files"][0]["path"] == "migrations/V1.sql"
+
+
+def test_cli_ci_no_files_and_bad_config(tmp_path):
+    result = runner.invoke(app, ["ci", "--root", str(tmp_path)])
+    assert result.exit_code == 0 and "0 dosya" in result.output
+    (tmp_path / ".preflight.toml").write_text("oops = 1", encoding="utf-8")
+    assert runner.invoke(app, ["ci", "--root", str(tmp_path)]).exit_code == EXIT_INPUT_ERROR
+
+
+def test_check_fail_on(tmp_path):
+    sql = tmp_path / "q.sql"
+    sql.write_text("DO $$ BEGIN END $$;", encoding="utf-8")
+    assert runner.invoke(app, ["check", str(sql)]).exit_code == 0
+    assert runner.invoke(app, ["check", str(sql), "--fail-on", "yellow"]).exit_code == EXIT_RISK
+    assert runner.invoke(app, ["check", str(sql), "--fail-on", "blue"]).exit_code == EXIT_INPUT_ERROR
+
+
+# --------------------------------------------------------------------------- GitHub Action definition
+
+
+def _action():
+    return yaml.safe_load((ROOT / "action.yml").read_text(encoding="utf-8"))
+
+
+def test_action_never_interpolates_inputs_into_scripts():
+    """Script injection guard: ${{ }} must not appear inside run: scripts."""
+    for step in _action()["runs"]["steps"]:
+        assert "${{" not in step.get("run", ""), step.get("name")
+
+
+def test_action_inputs_are_wired():
+    action = _action()
+    step = next(s for s in action["runs"]["steps"] if s.get("id") == "preflight")
+    env_values = " ".join(step["env"].values())
+    for name in action["inputs"]:
+        if name in {"python-version", "working-directory"}:
+            continue
+        assert f"inputs.{name}" in env_values, name
+    for out in action["outputs"].values():
+        assert "steps.preflight.outputs." in out["value"]
+
+
+def _bash() -> str | None:
+    """A POSIX bash. On Windows 'bash' on PATH is usually the WSL launcher, which cannot see
+    Windows paths; Git for Windows ships the bash that GitHub's Windows runners use too."""
+    if os.name == "nt":
+        git = shutil.which("git")
+        if git is None:
+            return None
+        for parent in list(Path(git).parents)[:3]:  # ...\Git\cmd\git.exe or ...\Git\mingw64\bin\git.exe
+            candidate = parent / "bin" / "bash.exe"
+            if candidate.exists() and "system32" not in str(candidate).lower():
+                return str(candidate)
+        return None
+    return shutil.which("bash")
+
+
+@pytest.mark.skipif(_bash() is None, reason="bash yok")
+def test_action_script_builds_arguments(tmp_path):
+    step = next(s for s in _action()["runs"]["steps"] if s.get("id") == "preflight")
+    # stand-in for the real CLI (a shell function, so no PATH tricks are needed on any OS)
+    stub = 'preflight() { for a in "$@"; do printf "%s\\n" "$a"; done > args.txt; }\n'
+    env = {**os.environ, "RUNNER_TEMP": ".", "GITHUB_OUTPUT": "out.txt",
+           "INPUT_SNAPSHOT": "snap.json", "INPUT_FILES": "", "INPUT_BASE_REF": "abc123", "INPUT_CONFIG": "",
+           "INPUT_QUERIES": "q.sql", "INPUT_FAIL_ON": "yellow", "INPUT_SHADOW": "true", "INPUT_COMMENT": "false",
+           "INPUT_DSN": "", "GITHUB_TOKEN": "t"}
+    # a value that would be dangerous if it were interpolated into the script
+    env["INPUT_QUERIES"] = 'q.sql"; touch pwned; echo "'
+    script = tmp_path / "step.sh"
+    script.write_text(stub + step["run"], encoding="utf-8", newline="\n")
+    subprocess.run([_bash(), str(script)], env=env, cwd=tmp_path, check=True)
+    args = (tmp_path / "args.txt").read_text(encoding="utf-8").splitlines()
+    assert args[:2] == ["ci", "--root"]
+    assert args[args.index("--snapshot") + 1] == "snap.json"
+    assert args[args.index("--queries") + 1] == 'q.sql"; touch pwned; echo "'
+    assert args[args.index("--base-ref") + 1] == "abc123"
+    assert "--shadow" in args and "--no-comment" in args and "--dsn" not in args
+    assert not (tmp_path / "pwned").exists()
+
+
+# --------------------------------------------------------------------------- redaction (needs PostgreSQL)
+
+
+@pytest.mark.postgres
+def test_redaction_removes_sampled_values_and_shadow_still_builds(app_snapshot, shadow_server):
+    from preflight.metadata.redact import redact_snapshot
+    from preflight.shadow import ShadowDatabase
+
+    snap = copy.deepcopy(app_snapshot)
+    count = redact_snapshot(snap, ["*.customers.country", "app.orders.*"])
+    assert count > 0
+    country = next(s for s in snap.table("customers", "app").stats if s.attname == "country")
+    assert country.most_common_vals is None and country.histogram_bounds is None
+    assert country.n_distinct is not None and country.null_frac is not None   # value-free stats kept
+    tier = next(s for s in snap.table("customers", "app").stats if s.attname == "tier")
+    assert tier.most_common_vals is not None                                    # not matched
+    assert "STATS_REDACTED" in {n.code for n in snap.notes}
+    db = ShadowDatabase(shadow_server, snap).build()
+    try:
+        assert db.report.stats_problems == []
+    finally:
+        db.drop()
+
+
+@pytest.mark.postgres
+def test_run_ci_multiple_files_share_the_shadow(tmp_path, app_snapshot, app_shadow):
+    from preflight.shadow import ShadowExplainSource
+
+    files = [
+        _write(tmp_path, "migrations/V1__table.sql",
+               "CREATE TABLE app.shipments (id bigint PRIMARY KEY, order_id bigint);"),
+        _write(tmp_path, "migrations/V2__index.sql",
+               "CREATE INDEX shipments_order ON app.shipments (order_id);\n"
+               "SET lock_timeout = '3s';\n"
+               "-- preflight-ignore: DROP_INDEX_NOT_CONCURRENT -- deploy penceresinde\n"
+               "DROP INDEX app.orders_customer;"),
+    ]
+    report = run_ci(files, tmp_path, Config(), app_snapshot, ShadowExplainSource(app_shadow),
+                    "SELECT * FROM app.orders WHERE customer_id = 9;")
+    v2 = report.files[1].analysis
+    # the table created by V1 is known in V2: no "not in snapshot" warning, no CONCURRENTLY advice
+    assert v2.statements[0].migration.findings == []
+    assert report.plan_diffs[0].verdict == "regression"
+    assert report.risk.level is RiskLevel.RED and report.failed
+    assert any(a.code == "DROP_INDEX_NOT_CONCURRENT" for a in report.risk.accepted)
+    md = render(report)
+    assert "Kritik sorguların planları" in md and "Kabul edilen riskler" in md

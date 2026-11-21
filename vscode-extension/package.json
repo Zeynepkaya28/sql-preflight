@@ -1,0 +1,124 @@
+{
+  "name": "sql-preflight",
+  "displayName": "SQL PreFlight",
+  "description": "PostgreSQL 18 sorgularının ve migration'larının canlıdaki etkisini çalıştırmadan önce gösterir: risk, satır tahmini, kilitler, güvenli alternatifler ve geri alma betiği.",
+  "version": "0.1.0",
+  "publisher": "sql-preflight",
+  "license": "MIT",
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/Zeynepkaya28/sql-preflight",
+    "directory": "vscode-extension"
+  },
+  "engines": {
+    "vscode": "^1.90.0"
+  },
+  "categories": [
+    "Linters",
+    "Other"
+  ],
+  "main": "./out/src/extension.js",
+  "activationEvents": [
+    "onLanguage:sql"
+  ],
+  "contributes": {
+    "commands": [
+      {
+        "command": "sqlPreflight.analyze",
+        "title": "SQL PreFlight: Dosyayı analiz et",
+        "icon": "$(shield)"
+      },
+      {
+        "command": "sqlPreflight.analyzeSelection",
+        "title": "SQL PreFlight: Seçimi analiz et"
+      },
+      {
+        "command": "sqlPreflight.rollback",
+        "title": "SQL PreFlight: Geri alma betiği oluştur (canlıdan okur)"
+      },
+      {
+        "command": "sqlPreflight.setConnection",
+        "title": "SQL PreFlight: Canlı bağlantıyı ayarla"
+      },
+      {
+        "command": "sqlPreflight.clearConnection",
+        "title": "SQL PreFlight: Canlı bağlantıyı sil"
+      }
+    ],
+    "menus": {
+      "editor/title": [
+        {
+          "command": "sqlPreflight.analyze",
+          "when": "editorLangId == sql",
+          "group": "navigation"
+        }
+      ],
+      "editor/context": [
+        {
+          "command": "sqlPreflight.analyzeSelection",
+          "when": "editorLangId == sql && editorHasSelection",
+          "group": "sqlPreflight"
+        },
+        {
+          "command": "sqlPreflight.rollback",
+          "when": "editorLangId == sql",
+          "group": "sqlPreflight"
+        }
+      ]
+    },
+    "configuration": {
+      "title": "SQL PreFlight",
+      "properties": {
+        "sqlPreflight.cliPath": {
+          "type": "string",
+          "default": "preflight",
+          "description": "preflight komutunun yolu (pip install ile kurulan CLI)."
+        },
+        "sqlPreflight.snapshot": {
+          "type": "string",
+          "default": "",
+          "description": "'preflight snapshot' ile alınmış snapshot dosyası (çalışma alanına göre yol). Boşsa ve canlı bağlantı varsa snapshot canlıdan alınır."
+        },
+        "sqlPreflight.estimateSource": {
+          "type": "string",
+          "enum": [
+            "none",
+            "shadow",
+            "live"
+          ],
+          "enumDescriptions": [
+            "Satır tahmini yok: yalnızca snapshot ile analiz (en hızlı).",
+            "Gölge veritabanı (Docker gerekir): canlıya bağlanmadan tahmin ve DDL ölçümü.",
+            "Canlıda düz EXPLAIN (salt-okunur bağlantı; kısa kilitler alır, bkz. README)."
+          ],
+          "default": "none",
+          "description": "Satır tahminlerinin kaynağı."
+        },
+        "sqlPreflight.searchPath": {
+          "type": "string",
+          "default": "",
+          "description": "Nitelenmemiş tablo adları için şema sırası, ör. 'app,public'."
+        },
+        "sqlPreflight.analyzeOnSave": {
+          "type": "boolean",
+          "default": true,
+          "description": "SQL dosyası kaydedildiğinde otomatik analiz et."
+        },
+        "sqlPreflight.maxRollbackRows": {
+          "type": "number",
+          "default": 10000,
+          "description": "Geri alma için ifade başına en fazla yedeklenecek satır."
+        }
+      }
+    }
+  },
+  "scripts": {
+    "compile": "tsc -p .",
+    "test": "tsc -p . && node --test \"out/test/**/*.test.js\""
+  },
+  "devDependencies": {
+    "@types/node": "^20.11.0",
+    "@types/vscode": "^1.90.0",
+    "typescript": "^5.4.0"
+  }
+}

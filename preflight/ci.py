@@ -1,0 +1,268 @@
+"""CI mode: analyze the SQL files changed by a pull request and decide pass / fail.
+
+* Files are taken from the command line, or from ``git diff <base>...HEAD`` filtered by
+  the ``include`` / ``exclude`` globs of the configuration.
+* Files are analyzed in sorted order (migration tools name them V1__, V2__, ...) on one
+  shared shadow database, so a later migration sees the schema of the earlier ones.
+* Optional critical queries are planned before the first and after the last file.
+* The overall risk decides the exit code according to ``fail_on``.
+"""
+
+from __future__ import annotations
+
+import datetime as dt
+import re
+import subprocess
+from dataclasses import dataclass, field
+from pathlib import Path
+from typing import Any
+
+from preflight.analyzers.estimates import EstimateSource
+from preflight.analyzers.pipeline import ScriptAnalysis, analyze_script
+from preflight.analyzers.plan_compare import (
+    baseline_plans,
+    detect_stats_lost,
+    diff_after,
+    parse_queries,
+    update_diff_context,
+)
+from preflight.analyzers.plan_diff import DiffContext, PlanDiff
+from preflight.common import Note, Severity
+from preflight.config import Config
+from preflight.metadata.models import Snapshot
+from preflight.parser.models import StatementCategory
+from preflight.scoring import RiskAssessment, RiskLevel
+from preflight.scoring.suppress import apply_acceptance
+
+
+class CiError(RuntimeError):
+    pass
+
+
+@dataclass
+class FileResult:
+    path: str
+    analysis: ScriptAnalysis | None = None
+    error: str | None = None
+
+    @property
+    def level(self) -> RiskLevel:
+        if self.error or self.analysis is None or self.analysis.risk is None:
+            return RiskLevel.RED
+        return self.analysis.risk.level
+
+
+@dataclass
+class CiReport:
+    files: list[FileResult] = field(default_factory=list)
+    plan_diffs: list[PlanDiff] = field(default_factory=list)
+    plan_notes: list[Note] = field(default_factory=list)
+    notes: list[Note] = field(default_factory=list)
+    risk: RiskAssessment = field(default_factory=RiskAssessment)
+    fail_on: str = "red"
+    failed: bool = False
+    snapshot: dict[str, Any] | None = None
+    estimate_source: str | None = None
+    config_source: str | None = None
+
+    @property
+    def statement_count(self) -> int:
+        return sum(len(f.analysis.statements) for f in self.files if f.analysis)
+
+
+# ----------------------------------------------------------------- file discovery
+
+
+def glob_to_regex(pattern: str) -> re.Pattern[str]:
+    """Translate a glob with ``**`` (any number of directories) to a regex on '/' paths."""
+    out, i = "", 0
+    while i < len(pattern):
+        if pattern.startswith("**/", i):
+            out += "(?:.*/)?"
+            i += 3
+        elif pattern.startswith("**", i):
+            out += ".*"
+            i += 2
+        elif pattern[i] == "*":
+            out += "[^/]*"
+            i += 1
+        elif pattern[i] == "?":
+            out += "[^/]"
+            i += 1
+        else:
+            out += re.escape(pattern[i])
+            i += 1
+    return re.compile(f"^{out}$")
+
+
+def matches(path: str, include: list[str], exclude: list[str]) -> bool:
+    path = path.replace("\\", "/")
+    return any(glob_to_regex(p).match(path) for p in include) and not any(glob_to_regex(p).match(path) for p in exclude)
+
+
+def changed_files(base_ref: str, root: Path) -> list[str]:
+    """Files added / modified / renamed between ``base_ref`` and HEAD (merge-base diff)."""
+    try:
+        proc = subprocess.run(
+            ["git", "diff", "--name-only", "--diff-filter=ACMR", f"{base_ref}...HEAD"],
+            cwd=root, capture_output=True, text=True, check=True,
+        )
+    except FileNotFoundError as exc:
+        raise CiError("git bulunamadı.") from exc
+    except subprocess.CalledProcessError as exc:
+        raise CiError(
+            f"'git diff {base_ref}...HEAD' başarısız: {exc.stderr.strip()} "
+            "(CI'da checkout için 'fetch-depth: 0' gerekebilir)") from exc
+    return [line.strip() for line in proc.stdout.splitlines() if line.strip()]
+
+
+def discover_files(config: Config, root: Path, explicit: list[str] | None = None,
+                   base_ref: str | None = None) -> list[str]:
+    if explicit:
+        files = [f.replace("\\", "/") for f in explicit]
+    elif base_ref:
+        files = [f for f in changed_files(base_ref, root) if matches(f, config.include, config.exclude)]
+    else:
+        files = [p.relative_to(root).as_posix() for p in root.rglob("*.sql") if p.is_file()]
+        files = [f for f in files if matches(f, config.include, config.exclude)]
+    return sorted(dict.fromkeys(files))
+
+
+# ----------------------------------------------------------------- run
+
+
+def snapshot_age_note(snapshot: Snapshot, max_days: float, now: dt.datetime | None = None) -> Note | None:
+    now = now or dt.datetime.now(dt.timezone.utc)
+    try:
+        captured = dt.datetime.fromisoformat(snapshot.captured_at)
+    except ValueError:
+        return Note("SNAPSHOT_AGE_UNKNOWN", "Snapshot'ın alınma zamanı okunamadı.", Severity.WARNING)
+    age_days = (now - captured).total_seconds() / 86400
+    if age_days > max_days:
+        return Note("SNAPSHOT_STALE",
+                    f"Snapshot {age_days:.1f} gün önce alınmış (sınır {max_days:g} gün); şema ve istatistikler "
+                    "canlıdan farklı olabilir. Snapshot'ı yenileyin.", Severity.WARNING)
+    return None
+
+
+def run_ci(
+    files: list[str],
+    root: Path,
+    config: Config,
+    snapshot: Snapshot | None,
+    source: EstimateSource | None,
+    queries_sql: str | None = None,
+) -> CiReport:
+    report = CiReport(fail_on=config.fail_on, config_source=config.source,
+                      estimate_source=source.name if source else None)
+    if snapshot is not None:
+        report.snapshot = {"database": snapshot.server.database, "server_version": snapshot.server.version,
+                           "captured_at": snapshot.captured_at}
+        stale = snapshot_age_note(snapshot, config.max_snapshot_age_days)
+        if stale:
+            report.notes.append(stale)
+    elif files:
+        report.notes.append(Note("SNAPSHOT_MISSING",
+                                 "Snapshot verilmedi: yalnızca ayrıştırma yapıldı; etki, kilit ve migration analizi "
+                                 "için --snapshot gerekir.", Severity.WARNING))
+    if snapshot is not None and files and source is None:
+        report.notes.append(Note("NO_ESTIMATE_SOURCE",
+                                 "Satır tahmini kaynağı yok (gölge veritabanı kapalı): WHERE koşullu ifadelerin "
+                                 "etkisi bilinmiyor.", Severity.WARNING))
+
+    apply_ddl = getattr(source, "apply_ddl", None)
+    queries, before, context = [], {}, DiffContext()
+    touched: set[str] = set()
+    if queries_sql and apply_ddl is not None:
+        queries, query_notes = parse_queries(queries_sql)
+        report.plan_notes.extend(query_notes)
+        before = baseline_plans(source, queries)
+    elif queries_sql:
+        report.notes.append(Note("QUERIES_NEED_SHADOW",
+                                 "Kritik sorguların plan karşılaştırması için gölge veritabanı gerekir.",
+                                 Severity.WARNING))
+
+    created: set[str] = set()
+    for rel in files:
+        path = root / rel
+        try:
+            sql = path.read_text(encoding="utf-8-sig")
+        except (OSError, UnicodeDecodeError) as exc:
+            report.files.append(FileResult(rel, error=f"Dosya okunamadı: {exc}"))
+            continue
+        analysis = analyze_script(sql, snapshot, source, config.search_path, None, config.thresholds,
+                                  accepted=config.ignore, created_tables=created, throughput=config.throughput)
+        if not analysis.parse.ok:
+            err = analysis.parse.errors[0]
+            report.files.append(FileResult(rel, analysis, error=f"{err.message} (satır {err.line})"))
+            continue
+        if queries:
+            from preflight.analyzers.plan_compare import touched_tables
+            from preflight.analyzers.resolver import Resolver
+
+            resolver = Resolver(snapshot, config.search_path)
+            for sa in analysis.statements:
+                if sa.statement.category is StatementCategory.DDL:
+                    update_diff_context(context, sa.statement)
+                    touched |= set(touched_tables(sa.statement, resolver))
+        report.files.append(FileResult(rel, analysis))
+
+    if queries:
+        report.plan_notes.extend(detect_stats_lost(source.shadow, touched, context))
+        diffs, notes = diff_after(source, queries, before, context)
+        report.plan_diffs.extend(diffs)
+        report.plan_notes.extend(notes)
+
+    report.risk = _overall(report, config)
+    report.failed = should_fail(report.risk.level, config.fail_on)
+    return report
+
+
+def should_fail(level: RiskLevel, fail_on: str) -> bool:
+    if fail_on == "never":
+        return False
+    threshold = RiskLevel.RED if fail_on == "red" else RiskLevel.YELLOW
+    return level.rank >= threshold.rank
+
+
+# Reasons that describe the whole run, not a file: reported once as a CI note.
+_RUN_LEVEL_CODES = {"SNAPSHOT_MISSING", "NO_ESTIMATE_SOURCE"}
+
+
+def _located(path: str, message: str) -> str:
+    return f"{path} {message}" if message.startswith("#") else f"{path}: {message}"
+
+
+def _overall(report: CiReport, config: Config) -> RiskAssessment:
+    from preflight.scoring.risk import AcceptedRisk
+
+    risk = RiskAssessment()
+    for note in report.notes:
+        if note.severity is Severity.WARNING:
+            risk.add(RiskLevel.YELLOW, note.code, note.message, "ci")
+    for f in report.files:
+        if f.error:
+            risk.add(RiskLevel.RED, "FILE_ERROR", f"{f.path}: {f.error}", "ci")
+            continue
+        for r in f.analysis.risk.reasons:
+            if r.level is not RiskLevel.GREEN and r.code not in _RUN_LEVEL_CODES:
+                risk.add(r.level, r.code, _located(f.path, r.message), r.source)
+        for a in f.analysis.risk.accepted:
+            risk.accepted.append(AcceptedRisk(a.level, a.code, _located(f.path, a.message), a.reason, a.origin))
+    t = config.thresholds
+    for diff in report.plan_diffs:
+        if diff.verdict == "broken":
+            risk.add(RiskLevel.RED, "QUERY_BREAKS", f"{diff.label}: {diff.changes[0].message}", "plan")
+        elif diff.verdict == "regression":
+            level = RiskLevel.RED if (diff.cost_ratio or 0) >= t.plan_cost_ratio_red else RiskLevel.YELLOW
+            main = next((c.message for c in diff.changes if c.impact == "regression"), "plan geriledi")
+            risk.add(level, "PLAN_REGRESSION", f"{diff.label}: {main}", "plan")
+    for note in report.plan_notes:
+        if note.code == "STATS_LOST_AFTER_MIGRATION":
+            risk.add(RiskLevel.YELLOW, note.code, note.message, "plan")
+    apply_acceptance(risk, config.ignore, origin="config")
+    if not report.files:
+        risk.add(RiskLevel.GREEN, "NO_FILES", "Analiz edilecek değişmiş SQL dosyası yok.", "ci")
+    elif risk.level is RiskLevel.GREEN and not risk.reasons:
+        risk.add(RiskLevel.GREEN, "NO_RISK_FOUND", "Yapılan analizlerde belirgin bir risk bulunmadı.", "ci")
+    return risk.finish()

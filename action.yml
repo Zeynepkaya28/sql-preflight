@@ -1,0 +1,119 @@
+name: "SQL PreFlight"
+description: "PostgreSQL 18 migration'larının ve sorgularının canlıdaki etkisini PR'da analiz eder; 🔴 riskte kontrolü başarısız sayar."
+author: "SQL PreFlight"
+branding:
+  icon: database
+  color: blue
+
+inputs:
+  snapshot:
+    description: "'preflight snapshot' ile alınmış JSON snapshot dosyasının yolu (önerilen)."
+    required: false
+    default: ""
+  files:
+    description: "Analiz edilecek SQL dosyaları (boşlukla ayrılmış). Boşsa base-ref'ten bu yana değişen dosyalar."
+    required: false
+    default: ""
+  base-ref:
+    description: "Değişen dosyaların bulunacağı karşılaştırma referansı."
+    required: false
+    default: ${{ github.event.pull_request.base.sha }}
+  config:
+    description: "Yapılandırma dosyası (varsayılan: .preflight.toml)."
+    required: false
+    default: ""
+  queries:
+    description: "Planları migration öncesi/sonrası karşılaştırılacak kritik sorgular (.sql)."
+    required: false
+    default: ""
+  fail-on:
+    description: "Kontrolün başarısız sayılacağı risk seviyesi: red | yellow | never (varsayılan: yapılandırma, o da yoksa red)."
+    required: false
+    default: ""
+  shadow:
+    description: "Gölge veritabanı (Docker) kullanılsın mı: true | false."
+    required: false
+    default: "true"
+  comment:
+    description: "PR'a rapor yorumu yazılsın/güncellensin mi: true | false."
+    required: false
+    default: "true"
+  dsn:
+    description: "Snapshot yerine canlıya salt-okunur bağlantı (önerilmez: PR iş akışlarında canlı erişim kullanmayın)."
+    required: false
+    default: ""
+  github-token:
+    description: "PR yorumu için token (pull-requests: write)."
+    required: false
+    default: ${{ github.token }}
+  python-version:
+    description: "Python sürümü."
+    required: false
+    default: "3.12"
+  working-directory:
+    description: "Depo kök dizini."
+    required: false
+    default: "."
+
+outputs:
+  risk-level:
+    description: "Genel risk seviyesi: green | yellow | red."
+    value: ${{ steps.preflight.outputs.risk-level }}
+  failed:
+    description: "Risk eşiği aşıldı mı: true | false."
+    value: ${{ steps.preflight.outputs.failed }}
+  report-json:
+    description: "JSON raporun yolu."
+    value: ${{ steps.preflight.outputs.report-json }}
+
+runs:
+  using: composite
+  steps:
+    - uses: actions/setup-python@v5
+      with:
+        python-version: ${{ inputs.python-version }}
+
+    - name: Install sql-preflight
+      shell: bash
+      env:
+        ACTION_PATH: ${{ github.action_path }}
+      run: python -m pip install --disable-pip-version-check --quiet "$ACTION_PATH"
+
+    # Inputs reach the script only through environment variables (never ${{ }} inside
+    # the script), so values from a pull request cannot inject shell commands.
+    - name: Run SQL PreFlight
+      id: preflight
+      shell: bash
+      working-directory: ${{ inputs.working-directory }}
+      env:
+        INPUT_SNAPSHOT: ${{ inputs.snapshot }}
+        INPUT_FILES: ${{ inputs.files }}
+        INPUT_BASE_REF: ${{ inputs.base-ref }}
+        INPUT_CONFIG: ${{ inputs.config }}
+        INPUT_QUERIES: ${{ inputs.queries }}
+        INPUT_FAIL_ON: ${{ inputs.fail-on }}
+        INPUT_SHADOW: ${{ inputs.shadow }}
+        INPUT_COMMENT: ${{ inputs.comment }}
+        INPUT_DSN: ${{ inputs.dsn }}
+        GITHUB_TOKEN: ${{ inputs.github-token }}
+      run: |
+        set -euo pipefail
+        report_dir="${RUNNER_TEMP:-/tmp}"
+        args=(ci --root . --github
+              --json-out "$report_dir/preflight-report.json"
+              --markdown-out "$report_dir/preflight-report.md")
+        if [ -n "$INPUT_SNAPSHOT" ]; then args+=(--snapshot "$INPUT_SNAPSHOT"); fi
+        if [ -n "$INPUT_CONFIG" ]; then args+=(--config "$INPUT_CONFIG"); fi
+        if [ -n "$INPUT_QUERIES" ]; then args+=(--queries "$INPUT_QUERIES"); fi
+        if [ -n "$INPUT_FAIL_ON" ]; then args+=(--fail-on "$INPUT_FAIL_ON"); fi
+        if [ -n "$INPUT_DSN" ]; then args+=(--dsn "$INPUT_DSN"); fi
+        if [ "$INPUT_SHADOW" = "true" ]; then args+=(--shadow); else args+=(--no-shadow); fi
+        if [ "$INPUT_COMMENT" = "true" ]; then args+=(--comment); else args+=(--no-comment); fi
+        if [ -n "$INPUT_FILES" ]; then
+          read -r -a files <<< "$INPUT_FILES"
+          args+=("${files[@]}")
+        elif [ -n "$INPUT_BASE_REF" ]; then
+          args+=(--base-ref "$INPUT_BASE_REF")
+        fi
+        echo "report-json=$report_dir/preflight-report.json" >> "$GITHUB_OUTPUT"
+        preflight "${args[@]}"

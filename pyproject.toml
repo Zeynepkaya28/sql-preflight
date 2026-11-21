@@ -1,0 +1,40 @@
+[build-system]
+requires = ["hatchling>=1.25"]
+build-backend = "hatchling.build"
+
+[project]
+name = "sql-preflight"
+version = "0.1.0"
+description = "Simulate the production impact of PostgreSQL queries without touching production data."
+readme = "README.md"
+requires-python = ">=3.12"
+license = { text = "MIT" }
+dependencies = [
+    # pglast 8.x embeds libpg_query built from the PostgreSQL 18 parser.
+    "pglast>=8.0,<9",
+    "psycopg[binary]>=3.2",
+    "typer>=0.12",
+    "rich>=13",
+]
+
+[project.urls]
+Repository = "https://github.com/Zeynepkaya28/sql-preflight"
+
+[project.optional-dependencies]
+dev = [
+    "pytest>=8",
+    "testcontainers[postgres]>=4.8",
+    "pyyaml>=6",
+]
+
+[project.scripts]
+preflight = "preflight.cli:app"
+
+[tool.hatch.build.targets.wheel]
+packages = ["preflight"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+markers = [
+    "postgres: test needs a real PostgreSQL 18 server (started via Docker/testcontainers)",
+]

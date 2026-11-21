@@ -1,0 +1,290 @@
+"""Table-level lock modes, their conflicts, and which statements take which lock.
+
+Sources:
+* Lock modes and conflict matrix: PostgreSQL 18 docs, "Explicit Locking", Table 13.2
+  https://www.postgresql.org/docs/18/explicit-locking.html#LOCKING-TABLES
+* ALTER TABLE: "An ACCESS EXCLUSIVE lock is acquired unless explicitly noted"
+  https://www.postgresql.org/docs/18/sql-altertable.html
+
+Every rule carries a provenance:
+* ``pg_locks`` - measured on PostgreSQL 18 by running the statement inside a
+  transaction and reading pg_locks; re-verified continuously by
+  tests/test_lock_catalog.py.
+* ``docs``     - statement cannot run inside a transaction block (CONCURRENTLY,
+  VACUUM) so it is taken from the documentation above.
+* ``default``  - not listed explicitly; ALTER TABLE's documented default
+  (ACCESS EXCLUSIVE) is assumed. Conservative by construction.
+"""
+
+from __future__ import annotations
+
+import enum
+import re
+from dataclasses import dataclass
+from typing import Any
+
+
+class LockMode(enum.IntEnum):
+    ACCESS_SHARE = 1
+    ROW_SHARE = 2
+    ROW_EXCLUSIVE = 3
+    SHARE_UPDATE_EXCLUSIVE = 4
+    SHARE = 5
+    SHARE_ROW_EXCLUSIVE = 6
+    EXCLUSIVE = 7
+    ACCESS_EXCLUSIVE = 8
+
+    @property
+    def label(self) -> str:
+        return self.name.replace("_", " ")
+
+
+M = LockMode
+
+# Table 13.2 "Conflicting Lock Modes"
+CONFLICTS: dict[LockMode, frozenset[LockMode]] = {
+    M.ACCESS_SHARE: frozenset({M.ACCESS_EXCLUSIVE}),
+    M.ROW_SHARE: frozenset({M.EXCLUSIVE, M.ACCESS_EXCLUSIVE}),
+    M.ROW_EXCLUSIVE: frozenset({M.SHARE, M.SHARE_ROW_EXCLUSIVE, M.EXCLUSIVE, M.ACCESS_EXCLUSIVE}),
+    M.SHARE_UPDATE_EXCLUSIVE: frozenset(
+        {M.SHARE_UPDATE_EXCLUSIVE, M.SHARE, M.SHARE_ROW_EXCLUSIVE, M.EXCLUSIVE, M.ACCESS_EXCLUSIVE}
+    ),
+    M.SHARE: frozenset(
+        {M.ROW_EXCLUSIVE, M.SHARE_UPDATE_EXCLUSIVE, M.SHARE_ROW_EXCLUSIVE, M.EXCLUSIVE, M.ACCESS_EXCLUSIVE}
+    ),
+    M.SHARE_ROW_EXCLUSIVE: frozenset(
+        {M.ROW_EXCLUSIVE, M.SHARE_UPDATE_EXCLUSIVE, M.SHARE, M.SHARE_ROW_EXCLUSIVE, M.EXCLUSIVE,
+         M.ACCESS_EXCLUSIVE}
+    ),
+    M.EXCLUSIVE: frozenset(
+        {M.ROW_SHARE, M.ROW_EXCLUSIVE, M.SHARE_UPDATE_EXCLUSIVE, M.SHARE, M.SHARE_ROW_EXCLUSIVE,
+         M.EXCLUSIVE, M.ACCESS_EXCLUSIVE}
+    ),
+    M.ACCESS_EXCLUSIVE: frozenset(LockMode),
+}
+
+# Everyday operations that need each mode (Table 13.2 / section 13.3.1 examples).
+TYPICAL_OPERATIONS: dict[LockMode, str] = {
+    M.ACCESS_SHARE: "SELECT",
+    M.ROW_SHARE: "SELECT ... FOR UPDATE/SHARE",
+    M.ROW_EXCLUSIVE: "INSERT / UPDATE / DELETE / MERGE",
+    M.SHARE_UPDATE_EXCLUSIVE: "VACUUM, ANALYZE, CREATE INDEX CONCURRENTLY",
+    M.SHARE: "CREATE INDEX",
+    M.SHARE_ROW_EXCLUSIVE: "CREATE TRIGGER, FOREIGN KEY ekleme",
+    M.EXCLUSIVE: "REFRESH MATERIALIZED VIEW CONCURRENTLY",
+    M.ACCESS_EXCLUSIVE: "ALTER TABLE / DROP / TRUNCATE / VACUUM FULL",
+}
+
+
+def conflicts(a: LockMode, b: LockMode) -> bool:
+    return b in CONFLICTS[a]
+
+
+def blocked_operations(mode: LockMode) -> list[str]:
+    """Typical operations that must wait while ``mode`` is held on a table."""
+    return [TYPICAL_OPERATIONS[m] for m in LockMode if m in CONFLICTS[mode]]
+
+
+class Work(str, enum.Enum):
+    """How much physical work a statement does while holding its lock."""
+
+    NONE = "none"                # no work on the table itself
+    METADATA = "metadata"        # catalog change only: instant once the lock is granted
+    ROWS = "rows"                # proportional to affected rows (DML)
+    SCAN = "scan"                # reads the whole table (e.g. validating a constraint)
+    INDEX_BUILD = "index_build"  # sorts the table to build an index
+    REWRITE = "rewrite"          # writes a new copy of the table (and its indexes)
+    UNKNOWN = "unknown"
+
+
+@dataclass(frozen=True)
+class LockRule:
+    mode: LockMode
+    provenance: str              # pg_locks | docs | default
+
+
+# ----------------------------------------------------------------- statement rules
+
+STATEMENT_LOCKS: dict[str, LockRule] = {
+    "SELECT": LockRule(M.ACCESS_SHARE, "pg_locks"),
+    "SELECT FOR": LockRule(M.ROW_SHARE, "pg_locks"),
+    "DML_TARGET": LockRule(M.ROW_EXCLUSIVE, "pg_locks"),
+    "FK_PARENT_CHECK": LockRule(M.ROW_SHARE, "pg_locks"),        # INSERT/UPDATE of child
+    "FK_CHILD_ACTION": LockRule(M.ROW_EXCLUSIVE, "pg_locks"),    # CASCADE / SET NULL / SET DEFAULT
+    "FK_CHILD_CHECK": LockRule(M.ROW_SHARE, "pg_locks"),         # NO ACTION / RESTRICT
+    "TRUNCATE": LockRule(M.ACCESS_EXCLUSIVE, "pg_locks"),
+    "CREATE INDEX": LockRule(M.SHARE, "pg_locks"),
+    "CREATE INDEX CONCURRENTLY": LockRule(M.SHARE_UPDATE_EXCLUSIVE, "docs"),
+    "DROP INDEX": LockRule(M.ACCESS_EXCLUSIVE, "pg_locks"),
+    "DROP INDEX CONCURRENTLY": LockRule(M.SHARE_UPDATE_EXCLUSIVE, "docs"),
+    "REINDEX": LockRule(M.SHARE, "pg_locks"),
+    "REINDEX CONCURRENTLY": LockRule(M.SHARE_UPDATE_EXCLUSIVE, "docs"),
+    "VACUUM": LockRule(M.SHARE_UPDATE_EXCLUSIVE, "docs"),
+    "VACUUM FULL": LockRule(M.ACCESS_EXCLUSIVE, "docs"),
+    "ANALYZE": LockRule(M.SHARE_UPDATE_EXCLUSIVE, "pg_locks"),
+    "CLUSTER": LockRule(M.ACCESS_EXCLUSIVE, "pg_locks"),
+    "REFRESH MATERIALIZED VIEW": LockRule(M.ACCESS_EXCLUSIVE, "docs"),
+    "REFRESH MATERIALIZED VIEW CONCURRENTLY": LockRule(M.EXCLUSIVE, "docs"),
+    "CREATE TRIGGER": LockRule(M.SHARE_ROW_EXCLUSIVE, "pg_locks"),
+    "COMMENT": LockRule(M.SHARE_UPDATE_EXCLUSIVE, "pg_locks"),
+    "GRANT": LockRule(M.ACCESS_SHARE, "pg_locks"),
+    "DROP TABLE": LockRule(M.ACCESS_EXCLUSIVE, "pg_locks"),
+    # Dropping a FK (DROP CONSTRAINT, DROP TABLE of the child) removes the RI triggers
+    # on the referenced table, which takes ACCESS EXCLUSIVE on that table too.
+    "FK_DROP_REFERENCED": LockRule(M.ACCESS_EXCLUSIVE, "pg_locks"),
+    "CREATE TABLE REFERENCES": LockRule(M.SHARE_ROW_EXCLUSIVE, "pg_locks"),
+    "CREATE TABLE PARTITION OF": LockRule(M.ACCESS_EXCLUSIVE, "pg_locks"),
+    "RENAME": LockRule(M.ACCESS_EXCLUSIVE, "pg_locks"),
+    "SET SCHEMA": LockRule(M.ACCESS_EXCLUSIVE, "pg_locks"),
+    "ADD FOREIGN KEY": LockRule(M.SHARE_ROW_EXCLUSIVE, "pg_locks"),  # both tables
+    "ATTACH PARTITION (parent)": LockRule(M.SHARE_UPDATE_EXCLUSIVE, "pg_locks"),
+    "ATTACH PARTITION (partition)": LockRule(M.ACCESS_EXCLUSIVE, "pg_locks"),
+    "DETACH PARTITION": LockRule(M.ACCESS_EXCLUSIVE, "pg_locks"),        # parent and partition
+    "DETACH PARTITION CONCURRENTLY": LockRule(M.SHARE_UPDATE_EXCLUSIVE, "docs"),
+}
+
+# ----------------------------------------------------------------- ALTER TABLE
+
+_ALTER_SUE = {
+    "AT_SetStatistics", "AT_SetOptions", "AT_ResetOptions", "AT_ValidateConstraint",
+    "AT_ClusterOn", "AT_DropCluster",
+}
+_ALTER_SRE = {
+    "AT_EnableTrig", "AT_EnableAlwaysTrig", "AT_EnableReplicaTrig", "AT_DisableTrig",
+    "AT_EnableTrigAll", "AT_DisableTrigAll", "AT_EnableTrigUser", "AT_DisableTrigUser",
+}
+# Storage parameters that only need SHARE UPDATE EXCLUSIVE (ALTER TABLE docs, SET (...)):
+# fillfactor, toast and autovacuum parameters, and the planner parameter parallel_workers.
+_SUE_RELOPTIONS = re.compile(r"^(fillfactor|parallel_workers|autovacuum_\w+|toast\.\w+|toast_tuple_target)$")
+
+_ALTER_VERIFIED = {
+    # measured with pg_locks (tests/test_lock_catalog.py)
+    "AT_AddColumn", "AT_DropColumn", "AT_AlterColumnType", "AT_ColumnDefault", "AT_SetNotNull",
+    "AT_DropNotNull", "AT_SetStatistics", "AT_SetOptions", "AT_SetStorage", "AT_SetCompression",
+    "AT_AddConstraint", "AT_ValidateConstraint", "AT_DropConstraint", "AT_DisableTrig",
+    "AT_EnableTrig", "AT_SetRelOptions", "AT_SetUnLogged", "AT_ClusterOn", "AT_ChangeOwner",
+    "AT_ReplicaIdentity", "AT_EnableRowSecurity", "AT_AlterConstraint", "AT_SetTableSpace",
+    "AT_AttachPartition", "AT_DetachPartition",
+}
+
+
+def alter_subcommand_lock(raw_type: str, details: dict[str, Any]) -> LockRule:
+    """Lock taken on the altered table by one ALTER TABLE subcommand."""
+    provenance = "pg_locks" if raw_type in _ALTER_VERIFIED else "default"
+    if raw_type in _ALTER_SUE:
+        return LockRule(M.SHARE_UPDATE_EXCLUSIVE, provenance)
+    if raw_type in _ALTER_SRE:
+        return LockRule(M.SHARE_ROW_EXCLUSIVE, provenance)
+    if raw_type in {"AT_SetRelOptions", "AT_ResetRelOptions"}:
+        options = details.get("options") or []
+        if options and all(_SUE_RELOPTIONS.match(o) for o in options):
+            return LockRule(M.SHARE_UPDATE_EXCLUSIVE, provenance)
+        return LockRule(M.ACCESS_EXCLUSIVE, provenance)
+    if raw_type == "AT_AddConstraint" and details.get("constraint_type") == "FOREIGN":
+        return LockRule(M.SHARE_ROW_EXCLUSIVE, provenance)
+    if raw_type == "AT_AttachPartition":
+        return STATEMENT_LOCKS["ATTACH PARTITION (parent)"]
+    if raw_type == "AT_DetachPartition":
+        key = "DETACH PARTITION CONCURRENTLY" if details.get("concurrent") else "DETACH PARTITION"
+        return STATEMENT_LOCKS[key]
+    return LockRule(M.ACCESS_EXCLUSIVE, provenance)
+
+
+# Functions whose result differs per row: a DEFAULT using them forces a table rewrite
+# when adding a column. now()/current_timestamp are STABLE and do not.
+_VOLATILE_DEFAULT_FUNCS = {
+    "random", "clock_timestamp", "timeofday", "gen_random_uuid", "uuidv4", "uuidv7",
+    "nextval", "txid_current", "random_normal",
+}
+_KNOWN_NONVOLATILE_FUNCS = {
+    "now", "current_timestamp", "current_date", "localtimestamp", "transaction_timestamp",
+    "statement_timestamp", "lower", "upper", "length", "coalesce", "make_interval",
+    "to_timestamp", "to_date", "jsonb_build_object", "json_build_object",
+}
+_SERIAL_TYPES = {"serial", "bigserial", "smallserial", "serial4", "serial8", "serial2"}
+
+
+def alter_subcommand_work(raw_type: str, details: dict[str, Any]) -> tuple[Work, str | None]:
+    """Physical work done by an ALTER TABLE subcommand, with an optional caveat.
+
+    This is a first approximation used for lock-duration estimates; phase 4's
+    migration analyzer refines it (binary-coercible type changes, existing CHECK
+    constraints that make SET NOT NULL skip the scan, ...).
+    """
+    if raw_type == "AT_AddColumn":
+        ctype = (details.get("type") or "").lower()
+        if details.get("generated_kind") == "STORED" or details.get("identity") or ctype in _SERIAL_TYPES:
+            return Work.REWRITE, "Stored generated / identity / serial kolon tüm satırları yazar."
+        constraints = details.get("constraints") or []
+        if {"PRIMARY", "UNIQUE"} & set(constraints):
+            return Work.INDEX_BUILD, None
+        default = details.get("default")
+        if default:
+            calls = {c.lower() for c in re.findall(r"([A-Za-z_][\w.]*)\s*\(", default)}
+            calls = {c.split(".")[-1] for c in calls}
+            if calls & _VOLATILE_DEFAULT_FUNCS:
+                return Work.REWRITE, "Volatile DEFAULT ifadesi her satıra ayrı değer yazar (tablo yeniden yazılır)."
+            unknown = calls - _KNOWN_NONVOLATILE_FUNCS
+            if unknown:
+                return Work.UNKNOWN, (
+                    f"DEFAULT içindeki fonksiyonların ({', '.join(sorted(unknown))}) volatility'si "
+                    "bilinmiyor; VOLATILE ise tablo yeniden yazılır."
+                )
+        if "CHECK" in constraints or "FOREIGN" in constraints:
+            return Work.SCAN, None
+        if details.get("not_null") and not default:
+            return Work.SCAN, "DEFAULT olmadan NOT NULL kolon, tablo boş değilse hata verir."
+        return Work.METADATA, None
+    if raw_type == "AT_AlterColumnType":
+        return Work.REWRITE, (
+            "Tip değişikliği genellikle tabloyu ve indeksleri yeniden yazar; bazı değişiklikler "
+            "(ör. varchar(n) büyütme, varchar → text) yazmaz. Kesin sonuç için --shadow ile ölçün."
+        )
+    if raw_type == "AT_SetNotNull":
+        return Work.SCAN, "Geçerli bir CHECK (kolon IS NOT NULL) kısıtı varsa tarama atlanır."
+    if raw_type == "AT_AddConstraint":
+        ctype = details.get("constraint_type")
+        if ctype in {"FOREIGN", "CHECK", "NOTNULL"}:
+            return (Work.METADATA, None) if details.get("not_valid") else (Work.SCAN, None)
+        if ctype in {"PRIMARY", "UNIQUE"}:
+            return (Work.SCAN, None) if details.get("using_index") else (Work.INDEX_BUILD, None)
+        if ctype == "EXCLUSION":
+            return Work.INDEX_BUILD, None
+        return Work.UNKNOWN, None
+    if raw_type == "AT_ValidateConstraint":
+        return Work.SCAN, None
+    if raw_type in {"AT_SetLogged", "AT_SetUnLogged", "AT_SetTableSpace", "AT_SetAccessMethod"}:
+        return Work.REWRITE, None
+    if raw_type == "AT_AttachPartition":
+        return Work.SCAN, "Bölümleme kısıtını doğrulayan uygun bir CHECK yoksa eklenen bölüm taranır."
+    return Work.METADATA, None
+
+
+# ----------------------------------------------------------------- duration model
+
+@dataclass(frozen=True)
+class Throughput:
+    """How fast the production server does each kind of work; drives lock-duration estimates.
+
+    The defaults are deliberately conservative. The phase 7 benchmark measured 5-12x higher
+    speeds on a 16-core NVMe machine with a warm cache (benchmarks/RESULTS.md), but real
+    production servers have cold caches, concurrent load and replication. Teams calibrate
+    them for their own hardware with ``[throughput]`` in .preflight.toml; the benchmark
+    (benchmarks/run_benchmark.py) prints a suggested section.
+    """
+
+    scan_mb_per_s: float = 150.0
+    index_build_mb_per_s: float = 50.0
+    rewrite_mb_per_s: float = 40.0
+    dml_rows_per_s: float = 20_000.0
+    source: str = "varsayılan"   # where the values came from, shown in reports
+
+    def mb_per_s(self, work: Work) -> float:
+        return {Work.SCAN: self.scan_mb_per_s, Work.INDEX_BUILD: self.index_build_mb_per_s,
+                Work.REWRITE: self.rewrite_mb_per_s}[work]
+
+
+DEFAULT_THROUGHPUT = Throughput()
+# Kept for callers that only need the defaults (e.g. the benchmark's calibration table).
+THROUGHPUT_MB_PER_S = {w: DEFAULT_THROUGHPUT.mb_per_s(w) for w in (Work.SCAN, Work.INDEX_BUILD, Work.REWRITE)}
+DML_ROWS_PER_S = DEFAULT_THROUGHPUT.dml_rows_per_s

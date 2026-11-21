@@ -1,0 +1,1098 @@
+{
+  "tool": "sql-preflight",
+  "tool_version": "0.1.0",
+  "report_version": 3,
+  "source": "q.sql",
+  "parser_postgres_version": "18.6",
+  "analysis_scope": [
+    "parse",
+    "impact",
+    "locks",
+    "migration",
+    "risk"
+  ],
+  "snapshot": {
+    "database": "prod",
+    "server_version": "18.7 (Debian 18.7-1.pgdg13+2)",
+    "captured_at": "2026-11-21T10:38:22.713166+00:00",
+    "tables": 11
+  },
+  "estimate_source": null,
+  "search_path": [
+    "admin",
+    "public"
+  ],
+  "ok": true,
+  "errors": [],
+  "notes": [
+    {
+      "code": "NO_ESTIMATE_SOURCE",
+      "message": "Planlayıcı tahmini kaynağı yok: WHERE koşullu ifadelerin satır sayısı tahmin edilemez. Canlıya salt-okunur bağlantı (--dsn) veya gölge veritabanı (--shadow) kullanın.",
+      "severity": "warning"
+    }
+  ],
+  "risk": {
+    "level": "yellow",
+    "reasons": [
+      {
+        "level": "yellow",
+        "code": "NO_ESTIMATE_SOURCE",
+        "message": "Planlayıcı tahmini kaynağı yok: WHERE koşullu ifadelerin satır sayısı tahmin edilemez. Canlıya salt-okunur bağlantı (--dsn) veya gölge veritabanı (--shadow) kullanın.",
+        "source": "analysis"
+      },
+      {
+        "level": "yellow",
+        "code": "LOCK_QUEUE",
+        "message": "#3: shop.orders: lock_timeout olmadan ACCESS EXCLUSIVE; kilit beklenirken tüm sorgular kuyrukta bekler.",
+        "source": "locks"
+      },
+      {
+        "level": "yellow",
+        "code": "CHECK_VALIDATION_SCAN",
+        "message": "#3: CHECK eklenirken tüm satırlar doğrulanır; tarama boyunca ACCESS EXCLUSIVE kilidi tutulur.",
+        "source": "migration"
+      },
+      {
+        "level": "yellow",
+        "code": "FK_RESTRICT",
+        "message": "#5: shop.shipments tablosu shipments_order_id_fkey ile referans veriyor (ON DELETE NO ACTION): etkilenen satırlara referans varsa ifade hata verir.",
+        "source": "impact"
+      },
+      {
+        "level": "yellow",
+        "code": "IMPACT_INCOMPLETE",
+        "message": "#5: Etki tam analiz edilemedi: shop.users: etkilenecek satır sayısı tahmin edilemedi. Canlıya salt-okunur bağlantı (--dsn) ile EXPLAIN tahmini alınabilir.",
+        "source": "analysis"
+      },
+      {
+        "level": "yellow",
+        "code": "IMPACT_INCOMPLETE",
+        "message": "#6: Etki tam analiz edilemedi: shop.orders: etkilenecek satır sayısı tahmin edilemedi. Canlıya salt-okunur bağlantı (--dsn) ile EXPLAIN tahmini alınabilir.",
+        "source": "analysis"
+      },
+      {
+        "level": "yellow",
+        "code": "MANY_ROWS",
+        "message": "#7: DELETE shop.audit_log: ~5,000 satır etkilenir (tablonun %100'i).",
+        "source": "impact"
+      }
+    ],
+    "accepted": [
+      {
+        "level": "yellow",
+        "code": "INDEX_NOT_CONCURRENT",
+        "message": "#1: CREATE INDEX, tablo (~0 MB) indekslenirken SHARE kilidiyle tüm INSERT/UPDATE/DELETE'leri bloklar.",
+        "reason": "tablo yeni, boş",
+        "origin": "inline"
+      }
+    ]
+  },
+  "statements": [
+    {
+      "index": 1,
+      "sql": "CREATE INDEX orders_status ON shop.orders (status)",
+      "line": 2,
+      "statement_type": "CREATE INDEX",
+      "category": "ddl",
+      "node_type": "IndexStmt",
+      "tables_read": [],
+      "tables_written": [
+        {
+          "name": "orders",
+          "schema": "shop",
+          "only": false
+        }
+      ],
+      "where": [],
+      "has_where": null,
+      "row_locking": [],
+      "modifications": [],
+      "functions_called": [],
+      "ctes": [],
+      "ddl": {
+        "operation": "CREATE INDEX",
+        "object_type": "INDEX",
+        "object_name": "orders_status",
+        "target_table": {
+          "name": "orders",
+          "schema": "shop",
+          "only": false
+        },
+        "subcommands": [],
+        "options": {
+          "concurrent": false,
+          "unique": false,
+          "method": "btree",
+          "columns": [
+            "status"
+          ],
+          "partial_predicate": null,
+          "if_not_exists": false
+        }
+      },
+      "leading_comments": "-- preflight-ignore: INDEX_NOT_CONCURRENT -- tablo yeni, boş",
+      "notes": [],
+      "impact": null,
+      "locks": {
+        "tables": [
+          {
+            "table": "shop.orders",
+            "mode": "SHARE",
+            "level": 5,
+            "provenance": "pg_locks",
+            "reasons": [
+              "CREATE INDEX"
+            ],
+            "conditional": false
+          }
+        ],
+        "strongest": "SHARE",
+        "blocked_operations": [
+          "INSERT / UPDATE / DELETE / MERGE",
+          "VACUUM, ANALYZE, CREATE INDEX CONCURRENTLY",
+          "CREATE TRIGGER, FOREIGN KEY ekleme",
+          "REFRESH MATERIALIZED VIEW CONCURRENTLY",
+          "ALTER TABLE / DROP / TRUNCATE / VACUUM FULL"
+        ],
+        "row_locks": [],
+        "duration": {
+          "seconds": 0.0065625,
+          "work": "index_build",
+          "basis": "indeks oluşturma: 0.3 MB / 50 MB/sn (varsayılan)",
+          "confidence": "low"
+        },
+        "held_until": "statement",
+        "notes": [
+          {
+            "code": "BLOCKS_WRITES",
+            "message": "shop.orders: SHARE kilidi tutulduğu sürece INSERT/UPDATE/DELETE bekler (okumalar devam eder).",
+            "severity": "warning"
+          }
+        ],
+        "complete": true
+      },
+      "migration": {
+        "work": "index_build",
+        "work_source": "rules",
+        "rewritten": [],
+        "scanned": [],
+        "new_indexes": [],
+        "findings": [
+          {
+            "code": "INDEX_NOT_CONCURRENT",
+            "severity": "warning",
+            "message": "CREATE INDEX, tablo (~0 MB) indekslenirken SHARE kilidiyle tüm INSERT/UPDATE/DELETE'leri bloklar.",
+            "alternative": {
+              "title": "CREATE INDEX CONCURRENTLY",
+              "steps": [
+                "CREATE INDEX CONCURRENTLY orders_status ON shop.orders (status);"
+              ],
+              "explanation": "Yazmaları bloklamaz (SHARE UPDATE EXCLUSIVE). Transaction dışında çalıştırılmalıdır; başarısız olursa geride INVALID bir indeks kalır ve DROP INDEX CONCURRENTLY ile silinmelidir."
+            }
+          }
+        ]
+      },
+      "risk": {
+        "level": "green",
+        "reasons": [],
+        "accepted": [
+          {
+            "level": "yellow",
+            "code": "INDEX_NOT_CONCURRENT",
+            "message": "CREATE INDEX, tablo (~0 MB) indekslenirken SHARE kilidiyle tüm INSERT/UPDATE/DELETE'leri bloklar.",
+            "reason": "tablo yeni, boş",
+            "origin": "inline"
+          }
+        ]
+      }
+    },
+    {
+      "index": 2,
+      "sql": "BEGIN",
+      "line": 3,
+      "statement_type": "BEGIN",
+      "category": "transaction",
+      "node_type": "TransactionStmt",
+      "tables_read": [],
+      "tables_written": [],
+      "where": [],
+      "has_where": null,
+      "row_locking": [],
+      "modifications": [],
+      "functions_called": [],
+      "ctes": [],
+      "ddl": null,
+      "leading_comments": "",
+      "notes": [],
+      "impact": null,
+      "locks": null,
+      "migration": null,
+      "risk": {
+        "level": "green",
+        "reasons": [],
+        "accepted": []
+      }
+    },
+    {
+      "index": 3,
+      "sql": "ALTER TABLE shop.orders ADD CONSTRAINT total_pos CHECK (total >= 0)",
+      "line": 3,
+      "statement_type": "ALTER TABLE",
+      "category": "ddl",
+      "node_type": "AlterTableStmt",
+      "tables_read": [],
+      "tables_written": [
+        {
+          "name": "orders",
+          "schema": "shop",
+          "only": false
+        }
+      ],
+      "where": [],
+      "has_where": null,
+      "row_locking": [],
+      "modifications": [],
+      "functions_called": [],
+      "ctes": [],
+      "ddl": {
+        "operation": "ALTER TABLE",
+        "object_type": "TABLE",
+        "object_name": "shop.orders",
+        "target_table": {
+          "name": "orders",
+          "schema": "shop",
+          "only": false
+        },
+        "subcommands": [
+          {
+            "action": "ADD CONSTRAINT",
+            "raw_type": "AT_AddConstraint",
+            "target": "total_pos",
+            "details": {
+              "constraint_type": "CHECK",
+              "not_valid": false,
+              "expression": "total >= 0"
+            }
+          }
+        ],
+        "options": {
+          "if_exists": false,
+          "only": false
+        }
+      },
+      "leading_comments": "",
+      "notes": [],
+      "impact": null,
+      "locks": {
+        "tables": [
+          {
+            "table": "shop.orders",
+            "mode": "ACCESS EXCLUSIVE",
+            "level": 8,
+            "provenance": "pg_locks",
+            "reasons": [
+              "ADD CONSTRAINT total_pos"
+            ],
+            "conditional": false
+          }
+        ],
+        "strongest": "ACCESS EXCLUSIVE",
+        "blocked_operations": [
+          "SELECT",
+          "SELECT ... FOR UPDATE/SHARE",
+          "INSERT / UPDATE / DELETE / MERGE",
+          "VACUUM, ANALYZE, CREATE INDEX CONCURRENTLY",
+          "CREATE INDEX",
+          "CREATE TRIGGER, FOREIGN KEY ekleme",
+          "REFRESH MATERIALIZED VIEW CONCURRENTLY",
+          "ALTER TABLE / DROP / TRUNCATE / VACUUM FULL"
+        ],
+        "row_locks": [],
+        "duration": {
+          "seconds": 0.0021875,
+          "work": "scan",
+          "basis": "tam tarama: 0.3 MB / 150 MB/sn (varsayılan)",
+          "confidence": "low"
+        },
+        "held_until": "transaction",
+        "notes": [
+          {
+            "code": "BLOCKS_ALL",
+            "message": "shop.orders: kilit tutulduğu sürece SELECT dahil tüm sorgular bekler.",
+            "severity": "warning"
+          },
+          {
+            "code": "HELD_UNTIL_COMMIT",
+            "message": "Kilitler transaction COMMIT/ROLLBACK edilene kadar tutulur.",
+            "severity": "info"
+          }
+        ],
+        "complete": true
+      },
+      "migration": {
+        "work": "scan",
+        "work_source": "rules",
+        "rewritten": [],
+        "scanned": [],
+        "new_indexes": [],
+        "findings": [
+          {
+            "code": "CHECK_VALIDATION_SCAN",
+            "severity": "warning",
+            "message": "CHECK eklenirken tüm satırlar doğrulanır; tarama boyunca ACCESS EXCLUSIVE kilidi tutulur.",
+            "alternative": {
+              "title": "NOT VALID + VALIDATE CONSTRAINT",
+              "steps": [
+                "ALTER TABLE shop.orders ADD CONSTRAINT total_pos CHECK (total >= 0) NOT VALID;",
+                "ALTER TABLE shop.orders VALIDATE CONSTRAINT total_pos;"
+              ],
+              "explanation": "İlk adım taramasızdır ve yeni satırlar için kuralı hemen uygular; VALIDATE ise mevcut satırları SHARE UPDATE EXCLUSIVE ile doğrular (yazmalar devam eder)."
+            }
+          },
+          {
+            "code": "LOCK_TIMEOUT_MISSING",
+            "severity": "warning",
+            "message": "ACCESS EXCLUSIVE kilit öncesinde lock_timeout ayarlanmamış: kilit beklenirken tablodaki tüm sorgular kuyrukta bekler.",
+            "alternative": {
+              "title": "Kısa lock_timeout ile dene, başarısız olursa tekrar dene",
+              "steps": [
+                "SET lock_timeout = '5s';",
+                "ALTER TABLE shop.orders ADD CONSTRAINT total_pos CHECK (total >= 0);"
+              ],
+              "explanation": "Kilit 5 sn içinde alınamazsa ifade iptal olur ve diğer sorgular etkilenmez; migration aracınızda yeniden deneme (retry) kullanın."
+            }
+          }
+        ]
+      },
+      "risk": {
+        "level": "yellow",
+        "reasons": [
+          {
+            "level": "yellow",
+            "code": "LOCK_QUEUE",
+            "message": "shop.orders: lock_timeout olmadan ACCESS EXCLUSIVE; kilit beklenirken tüm sorgular kuyrukta bekler.",
+            "source": "locks"
+          },
+          {
+            "level": "yellow",
+            "code": "CHECK_VALIDATION_SCAN",
+            "message": "CHECK eklenirken tüm satırlar doğrulanır; tarama boyunca ACCESS EXCLUSIVE kilidi tutulur.",
+            "source": "migration"
+          }
+        ],
+        "accepted": []
+      }
+    },
+    {
+      "index": 4,
+      "sql": "COMMIT",
+      "line": 3,
+      "statement_type": "COMMIT",
+      "category": "transaction",
+      "node_type": "TransactionStmt",
+      "tables_read": [],
+      "tables_written": [],
+      "where": [],
+      "has_where": null,
+      "row_locking": [],
+      "modifications": [],
+      "functions_called": [],
+      "ctes": [],
+      "ddl": null,
+      "leading_comments": "",
+      "notes": [],
+      "impact": null,
+      "locks": null,
+      "migration": null,
+      "risk": {
+        "level": "green",
+        "reasons": [],
+        "accepted": []
+      }
+    },
+    {
+      "index": 5,
+      "sql": "DELETE FROM shop.users WHERE status = 'passive'",
+      "line": 4,
+      "statement_type": "DELETE",
+      "category": "dml",
+      "node_type": "DeleteStmt",
+      "tables_read": [],
+      "tables_written": [
+        {
+          "name": "users",
+          "schema": "shop",
+          "only": false
+        }
+      ],
+      "where": [
+        {
+          "expression": "status = 'passive'",
+          "columns": [
+            "status"
+          ]
+        }
+      ],
+      "has_where": true,
+      "row_locking": [],
+      "modifications": [
+        {
+          "table": {
+            "name": "users",
+            "schema": "shop",
+            "only": false
+          },
+          "operation": "DELETE",
+          "events": [
+            "DELETE"
+          ],
+          "columns": null,
+          "has_where": true,
+          "nested": false
+        }
+      ],
+      "functions_called": [],
+      "ctes": [],
+      "ddl": null,
+      "leading_comments": "",
+      "notes": [],
+      "impact": {
+        "modifications": [
+          {
+            "table": "shop.users",
+            "operation": "DELETE",
+            "events": [
+              "DELETE"
+            ],
+            "columns": null,
+            "nested": false,
+            "in_snapshot": true,
+            "estimate": {
+              "rows": null,
+              "table_rows": 1000.0,
+              "percent": null,
+              "source": "none",
+              "confidence": "unknown",
+              "reasons": [
+                "WHERE koşulu var ama planlayıcı tahmini yok (--dsn verilmedi)."
+              ]
+            },
+            "access_paths": []
+          }
+        ],
+        "read_estimate": null,
+        "cascade": [
+          {
+            "table": "shop.notes",
+            "action": "NONE",
+            "fk": "notes_user_fk",
+            "fk_columns": [
+              "user_id"
+            ],
+            "rule": "ON DELETE NO ACTION (NOT ENFORCED)",
+            "estimated_rows": 0.0,
+            "confidence": "high",
+            "reasons": [
+              "NOT ENFORCED: kontrol veya cascade yapılmaz."
+            ],
+            "fk_indexed": null,
+            "may_fail": false,
+            "children": []
+          },
+          {
+            "table": "shop.orders",
+            "action": "DELETE",
+            "fk": "orders_user_id_fkey",
+            "fk_columns": [
+              "user_id"
+            ],
+            "rule": "ON DELETE CASCADE",
+            "estimated_rows": null,
+            "confidence": "unknown",
+            "reasons": [
+              "Üst tablodaki etkilenen satır sayısı bilinmiyor."
+            ],
+            "fk_indexed": true,
+            "may_fail": false,
+            "children": [
+              {
+                "table": "shop.order_items",
+                "action": "DELETE",
+                "fk": "order_items_order_id_fkey",
+                "fk_columns": [
+                  "order_id"
+                ],
+                "rule": "ON DELETE CASCADE",
+                "estimated_rows": null,
+                "confidence": "unknown",
+                "reasons": [
+                  "Üst tablodaki etkilenen satır sayısı bilinmiyor."
+                ],
+                "fk_indexed": false,
+                "may_fail": false,
+                "children": []
+              },
+              {
+                "table": "shop.shipments",
+                "action": "CHECK",
+                "fk": "shipments_order_id_fkey",
+                "fk_columns": [
+                  "order_id"
+                ],
+                "rule": "ON DELETE NO ACTION",
+                "estimated_rows": null,
+                "confidence": "unknown",
+                "reasons": [
+                  "Üst tablodaki etkilenen satır sayısı bilinmiyor."
+                ],
+                "fk_indexed": false,
+                "may_fail": true,
+                "children": []
+              }
+            ]
+          },
+          {
+            "table": "shop.reviews",
+            "action": "UPDATE",
+            "fk": "reviews_user_id_fkey",
+            "fk_columns": [
+              "user_id"
+            ],
+            "rule": "ON DELETE SET NULL",
+            "estimated_rows": null,
+            "confidence": "unknown",
+            "reasons": [
+              "Üst tablodaki etkilenen satır sayısı bilinmiyor."
+            ],
+            "fk_indexed": false,
+            "may_fail": false,
+            "children": []
+          }
+        ],
+        "triggers": [
+          {
+            "table": "shop.orders",
+            "trigger": "orders_audit",
+            "timing": "AFTER",
+            "level": "ROW",
+            "events": [
+              "DELETE"
+            ],
+            "function": "shop.audit",
+            "fires": null,
+            "conditional": false,
+            "condition": null,
+            "origin": "cascade (orders_user_id_fkey)",
+            "depth": 1,
+            "body": {
+              "language": "plpgsql",
+              "analyzable": true,
+              "reads": [],
+              "writes": [
+                {
+                  "table": "shop.audit_log",
+                  "operation": "INSERT"
+                }
+              ],
+              "calls": [],
+              "dynamic_sql": false,
+              "may_raise": false,
+              "problems": []
+            }
+          }
+        ],
+        "estimate_source": null,
+        "notes": [
+          {
+            "code": "ESTIMATE_UNAVAILABLE",
+            "message": "shop.users: etkilenecek satır sayısı tahmin edilemedi. Canlıya salt-okunur bağlantı (--dsn) ile EXPLAIN tahmini alınabilir.",
+            "severity": "warning"
+          },
+          {
+            "code": "FK_NOT_INDEXED",
+            "message": "shop.order_items.(order_id) üzerinde indeks yok: shop.orders tablosunda DELETE edilen her satır için shop.order_items tablosu baştan sona taranır.",
+            "severity": "info"
+          },
+          {
+            "code": "FK_NOT_INDEXED",
+            "message": "shop.shipments.(order_id) üzerinde indeks yok: shop.orders tablosunda DELETE edilen her satır için shop.shipments tablosu baştan sona taranır.",
+            "severity": "info"
+          },
+          {
+            "code": "FK_RESTRICT",
+            "message": "shop.shipments tablosu shipments_order_id_fkey ile referans veriyor (ON DELETE NO ACTION): etkilenen satırlara referans varsa ifade hata verir.",
+            "severity": "warning"
+          },
+          {
+            "code": "FK_NOT_INDEXED",
+            "message": "shop.reviews.(user_id) üzerinde indeks yok: shop.users tablosunda DELETE edilen her satır için shop.reviews tablosu baştan sona taranır.",
+            "severity": "info"
+          }
+        ],
+        "complete": false
+      },
+      "locks": {
+        "tables": [
+          {
+            "table": "shop.audit_log",
+            "mode": "ROW EXCLUSIVE",
+            "level": 3,
+            "provenance": "pg_locks",
+            "reasons": [
+              "trigger orders_audit"
+            ],
+            "conditional": true
+          },
+          {
+            "table": "shop.order_items",
+            "mode": "ROW EXCLUSIVE",
+            "level": 3,
+            "provenance": "pg_locks",
+            "reasons": [
+              "FK ON DELETE CASCADE (order_items_order_id_fkey)"
+            ],
+            "conditional": true
+          },
+          {
+            "table": "shop.orders",
+            "mode": "ROW EXCLUSIVE",
+            "level": 3,
+            "provenance": "pg_locks",
+            "reasons": [
+              "FK ON DELETE CASCADE (orders_user_id_fkey)"
+            ],
+            "conditional": true
+          },
+          {
+            "table": "shop.reviews",
+            "mode": "ROW EXCLUSIVE",
+            "level": 3,
+            "provenance": "pg_locks",
+            "reasons": [
+              "FK ON DELETE SET NULL (reviews_user_id_fkey)"
+            ],
+            "conditional": true
+          },
+          {
+            "table": "shop.users",
+            "mode": "ROW EXCLUSIVE",
+            "level": 3,
+            "provenance": "pg_locks",
+            "reasons": [
+              "DELETE"
+            ],
+            "conditional": false
+          },
+          {
+            "table": "shop.shipments",
+            "mode": "ROW SHARE",
+            "level": 2,
+            "provenance": "pg_locks",
+            "reasons": [
+              "FK ON DELETE NO ACTION (shipments_order_id_fkey)"
+            ],
+            "conditional": true
+          }
+        ],
+        "strongest": "ROW EXCLUSIVE",
+        "blocked_operations": [
+          "CREATE INDEX",
+          "CREATE TRIGGER, FOREIGN KEY ekleme",
+          "REFRESH MATERIALIZED VIEW CONCURRENTLY",
+          "ALTER TABLE / DROP / TRUNCATE / VACUUM FULL"
+        ],
+        "row_locks": [
+          {
+            "table": "shop.users",
+            "kind": "FOR UPDATE",
+            "estimated_rows": null
+          },
+          {
+            "table": "shop.orders",
+            "kind": "FOR UPDATE",
+            "estimated_rows": null
+          },
+          {
+            "table": "shop.order_items",
+            "kind": "FOR UPDATE",
+            "estimated_rows": null
+          },
+          {
+            "table": "shop.reviews",
+            "kind": "FOR NO KEY UPDATE",
+            "estimated_rows": null
+          }
+        ],
+        "duration": {
+          "seconds": null,
+          "work": "rows",
+          "basis": "Etkilenen satır sayısı bilinmiyor.",
+          "confidence": "unknown"
+        },
+        "held_until": "statement",
+        "notes": [
+          {
+            "code": "CONDITIONAL_LOCKS",
+            "message": "Koşullu kilitler (cascade/trigger) yalnızca ilgili satırlar etkilenirse alınır.",
+            "severity": "info"
+          }
+        ],
+        "complete": true
+      },
+      "migration": null,
+      "risk": {
+        "level": "yellow",
+        "reasons": [
+          {
+            "level": "yellow",
+            "code": "FK_RESTRICT",
+            "message": "shop.shipments tablosu shipments_order_id_fkey ile referans veriyor (ON DELETE NO ACTION): etkilenen satırlara referans varsa ifade hata verir.",
+            "source": "impact"
+          },
+          {
+            "level": "yellow",
+            "code": "IMPACT_INCOMPLETE",
+            "message": "Etki tam analiz edilemedi: shop.users: etkilenecek satır sayısı tahmin edilemedi. Canlıya salt-okunur bağlantı (--dsn) ile EXPLAIN tahmini alınabilir.",
+            "source": "analysis"
+          }
+        ],
+        "accepted": []
+      }
+    },
+    {
+      "index": 6,
+      "sql": "UPDATE shop.orders SET status = 'x' WHERE id = 1",
+      "line": 5,
+      "statement_type": "UPDATE",
+      "category": "dml",
+      "node_type": "UpdateStmt",
+      "tables_read": [],
+      "tables_written": [
+        {
+          "name": "orders",
+          "schema": "shop",
+          "only": false
+        }
+      ],
+      "where": [
+        {
+          "expression": "id = 1",
+          "columns": [
+            "id"
+          ]
+        }
+      ],
+      "has_where": true,
+      "row_locking": [],
+      "modifications": [
+        {
+          "table": {
+            "name": "orders",
+            "schema": "shop",
+            "only": false
+          },
+          "operation": "UPDATE",
+          "events": [
+            "UPDATE"
+          ],
+          "columns": [
+            "status"
+          ],
+          "has_where": true,
+          "nested": false
+        }
+      ],
+      "functions_called": [],
+      "ctes": [],
+      "ddl": null,
+      "leading_comments": "",
+      "notes": [],
+      "impact": {
+        "modifications": [
+          {
+            "table": "shop.orders",
+            "operation": "UPDATE",
+            "events": [
+              "UPDATE"
+            ],
+            "columns": [
+              "status"
+            ],
+            "nested": false,
+            "in_snapshot": true,
+            "estimate": {
+              "rows": null,
+              "table_rows": 5000.0,
+              "percent": null,
+              "source": "none",
+              "confidence": "unknown",
+              "reasons": [
+                "WHERE koşulu var ama planlayıcı tahmini yok (--dsn verilmedi)."
+              ]
+            },
+            "access_paths": []
+          }
+        ],
+        "read_estimate": null,
+        "cascade": [],
+        "triggers": [
+          {
+            "table": "shop.orders",
+            "trigger": "orders_audit",
+            "timing": "AFTER",
+            "level": "ROW",
+            "events": [
+              "UPDATE"
+            ],
+            "function": "shop.audit",
+            "fires": null,
+            "conditional": false,
+            "condition": null,
+            "origin": "ifadenin kendisi",
+            "depth": 0,
+            "body": {
+              "language": "plpgsql",
+              "analyzable": true,
+              "reads": [],
+              "writes": [
+                {
+                  "table": "shop.audit_log",
+                  "operation": "INSERT"
+                }
+              ],
+              "calls": [],
+              "dynamic_sql": false,
+              "may_raise": false,
+              "problems": []
+            }
+          }
+        ],
+        "estimate_source": null,
+        "notes": [
+          {
+            "code": "ESTIMATE_UNAVAILABLE",
+            "message": "shop.orders: etkilenecek satır sayısı tahmin edilemedi. Canlıya salt-okunur bağlantı (--dsn) ile EXPLAIN tahmini alınabilir.",
+            "severity": "warning"
+          }
+        ],
+        "complete": false
+      },
+      "locks": {
+        "tables": [
+          {
+            "table": "shop.audit_log",
+            "mode": "ROW EXCLUSIVE",
+            "level": 3,
+            "provenance": "pg_locks",
+            "reasons": [
+              "trigger orders_audit"
+            ],
+            "conditional": true
+          },
+          {
+            "table": "shop.orders",
+            "mode": "ROW EXCLUSIVE",
+            "level": 3,
+            "provenance": "pg_locks",
+            "reasons": [
+              "UPDATE"
+            ],
+            "conditional": false
+          }
+        ],
+        "strongest": "ROW EXCLUSIVE",
+        "blocked_operations": [
+          "CREATE INDEX",
+          "CREATE TRIGGER, FOREIGN KEY ekleme",
+          "REFRESH MATERIALIZED VIEW CONCURRENTLY",
+          "ALTER TABLE / DROP / TRUNCATE / VACUUM FULL"
+        ],
+        "row_locks": [
+          {
+            "table": "shop.orders",
+            "kind": "FOR NO KEY UPDATE",
+            "estimated_rows": null
+          }
+        ],
+        "duration": {
+          "seconds": null,
+          "work": "rows",
+          "basis": "Etkilenen satır sayısı bilinmiyor.",
+          "confidence": "unknown"
+        },
+        "held_until": "statement",
+        "notes": [
+          {
+            "code": "CONDITIONAL_LOCKS",
+            "message": "Koşullu kilitler (cascade/trigger) yalnızca ilgili satırlar etkilenirse alınır.",
+            "severity": "info"
+          }
+        ],
+        "complete": true
+      },
+      "migration": null,
+      "risk": {
+        "level": "yellow",
+        "reasons": [
+          {
+            "level": "yellow",
+            "code": "IMPACT_INCOMPLETE",
+            "message": "Etki tam analiz edilemedi: shop.orders: etkilenecek satır sayısı tahmin edilemedi. Canlıya salt-okunur bağlantı (--dsn) ile EXPLAIN tahmini alınabilir.",
+            "source": "analysis"
+          }
+        ],
+        "accepted": []
+      }
+    },
+    {
+      "index": 7,
+      "sql": "DELETE FROM shop.audit_log",
+      "line": 6,
+      "statement_type": "DELETE",
+      "category": "dml",
+      "node_type": "DeleteStmt",
+      "tables_read": [],
+      "tables_written": [
+        {
+          "name": "audit_log",
+          "schema": "shop",
+          "only": false
+        }
+      ],
+      "where": [],
+      "has_where": false,
+      "row_locking": [],
+      "modifications": [
+        {
+          "table": {
+            "name": "audit_log",
+            "schema": "shop",
+            "only": false
+          },
+          "operation": "DELETE",
+          "events": [
+            "DELETE"
+          ],
+          "columns": null,
+          "has_where": false,
+          "nested": false
+        }
+      ],
+      "functions_called": [],
+      "ctes": [],
+      "ddl": null,
+      "leading_comments": "",
+      "notes": [
+        {
+          "code": "NO_WHERE_CLAUSE",
+          "message": "DELETE ifadesinde WHERE koşulu yok: tablodaki tüm satırlar etkilenir.",
+          "severity": "warning"
+        }
+      ],
+      "impact": {
+        "modifications": [
+          {
+            "table": "shop.audit_log",
+            "operation": "DELETE",
+            "events": [
+              "DELETE"
+            ],
+            "columns": null,
+            "nested": false,
+            "in_snapshot": true,
+            "estimate": {
+              "rows": 5000.0,
+              "table_rows": 5000.0,
+              "percent": 100.0,
+              "source": "no_where",
+              "confidence": "high",
+              "reasons": []
+            },
+            "access_paths": []
+          }
+        ],
+        "read_estimate": null,
+        "cascade": [],
+        "triggers": [],
+        "estimate_source": null,
+        "notes": [],
+        "complete": true
+      },
+      "locks": {
+        "tables": [
+          {
+            "table": "shop.audit_log",
+            "mode": "ROW EXCLUSIVE",
+            "level": 3,
+            "provenance": "pg_locks",
+            "reasons": [
+              "DELETE"
+            ],
+            "conditional": false
+          }
+        ],
+        "strongest": "ROW EXCLUSIVE",
+        "blocked_operations": [
+          "CREATE INDEX",
+          "CREATE TRIGGER, FOREIGN KEY ekleme",
+          "REFRESH MATERIALIZED VIEW CONCURRENTLY",
+          "ALTER TABLE / DROP / TRUNCATE / VACUUM FULL"
+        ],
+        "row_locks": [
+          {
+            "table": "shop.audit_log",
+            "kind": "FOR UPDATE",
+            "estimated_rows": 5000.0
+          }
+        ],
+        "duration": {
+          "seconds": 0.25,
+          "work": "rows",
+          "basis": "~5,000 satır / 20,000 satır/sn (varsayılan)",
+          "confidence": "low"
+        },
+        "held_until": "statement",
+        "notes": [],
+        "complete": true
+      },
+      "migration": null,
+      "risk": {
+        "level": "yellow",
+        "reasons": [
+          {
+            "level": "yellow",
+            "code": "MANY_ROWS",
+            "message": "DELETE shop.audit_log: ~5,000 satır etkilenir (tablonun %100'i).",
+            "source": "impact"
+          }
+        ],
+        "accepted": []
+      }
+    }
+  ],
+  "transactions": [
+    {
+      "begin_statement": 2,
+      "end_statement": 4,
+      "statements": [
+        3
+      ],
+      "locks": [
+        {
+          "table": "shop.orders",
+          "mode": "ACCESS EXCLUSIVE",
+          "level": 8,
+          "provenance": "pg_locks",
+          "reasons": [
+            "#3 ALTER TABLE"
+          ],
+          "conditional": false
+        }
+      ],
+      "estimated_seconds": 0.0021875,
+      "notes": []
+    }
+  ],
+  "plan_diffs": [],
+  "plan_notes": []
+}

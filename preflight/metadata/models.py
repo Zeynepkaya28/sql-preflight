@@ -1,0 +1,276 @@
+"""Metadata snapshot model: schema + statistics of a production database.
+
+The snapshot never contains row data. It holds catalog information only
+(pg_class, pg_attribute, pg_index, pg_constraint, pg_trigger, pg_stats,
+pg_settings) and is serialized to JSON so later phases (shadow DB, analyzers)
+and CI runs can work without a live production connection.
+"""
+
+from __future__ import annotations
+
+import json
+from dataclasses import dataclass, field
+from pathlib import Path
+from typing import Any
+
+from preflight.common import Note, from_dict, to_jsonable
+
+SNAPSHOT_FORMAT_VERSION = 2
+
+
+@dataclass
+class ServerInfo:
+    version: str
+    version_num: int
+    database: str
+    in_recovery: bool
+    block_size: int
+    current_user: str | None = None
+
+
+@dataclass
+class Column:
+    name: str
+    attnum: int
+    type: str
+    not_null: bool
+    default: str | None = None     # None also when has_default but the text was unavailable
+    has_default: bool = False
+    generated: str | None = None   # "s" stored, "v" virtual (PG18), None
+    identity: str | None = None    # "a" always, "d" by default, None
+    stats_target: int | None = None  # NULL in PG17+ means "use default_statistics_target"
+    collation: str | None = None   # only when different from the type's default collation
+
+
+@dataclass
+class ColumnStats:
+    """One row of pg_stats. Array-valued fields are kept in their PostgreSQL text
+    form (e.g. ``{1,2,3}``) because that is what the stats import functions accept."""
+
+    attname: str
+    inherited: bool
+    null_frac: float | None = None
+    avg_width: int | None = None
+    n_distinct: float | None = None
+    most_common_vals: str | None = None
+    most_common_freqs: list[float] | None = None
+    histogram_bounds: str | None = None
+    correlation: float | None = None
+    most_common_elems: str | None = None
+    most_common_elem_freqs: list[float] | None = None
+    elem_count_histogram: list[float] | None = None
+    range_length_histogram: str | None = None
+    range_empty_frac: float | None = None
+    range_bounds_histogram: str | None = None
+
+
+@dataclass
+class Index:
+    name: str
+    definition: str | None         # None: table was locked during the snapshot
+    method: str
+    columns: list[str | None]      # None = expression column
+    is_unique: bool
+    is_primary: bool
+    is_valid: bool
+    is_ready: bool
+    is_partial: bool
+    reltuples: float
+    relpages: int
+    size_bytes: int | None = None
+    constraint: str | None = None  # owning PRIMARY KEY / UNIQUE / EXCLUDE constraint
+    is_inherited: bool = False     # partition index attached to a parent index
+    stats: list[ColumnStats] = field(default_factory=list)  # expression indexes only
+
+
+@dataclass
+class Constraint:
+    name: str
+    type: str            # p, u, c, f, x, n (PG18: NOT NULL constraints are cataloged)
+    definition: str | None  # None: table was locked during the snapshot
+    validated: bool
+    enforced: bool = True  # PG18: constraints can be NOT ENFORCED
+    is_local: bool = True  # False: inherited from a partitioned parent
+
+
+@dataclass
+class Trigger:
+    name: str
+    timing: str          # BEFORE | AFTER | INSTEAD OF
+    events: list[str]    # INSERT, UPDATE, DELETE, TRUNCATE
+    level: str           # ROW | STATEMENT
+    enabled: str         # O (origin), D (disabled), R (replica), A (always)
+    is_constraint_trigger: bool
+    definition: str
+    function: str
+    function_language: str
+    function_source: str | None = None
+
+
+@dataclass
+class Rule:
+    name: str
+    event: str
+    definition: str | None
+
+
+@dataclass
+class Table:
+    schema: str
+    name: str
+    kind: str            # r table, p partitioned, m matview, f foreign
+    persistence: str     # p permanent, u unlogged, t temp
+    reltuples: float     # -1: never vacuumed/analyzed
+    relpages: int
+    relallvisible: int
+    relallfrozen: int | None
+    size_bytes: int | None
+    total_size_bytes: int | None
+    size_is_estimate: bool
+    definitions_incomplete: bool
+    is_partition: bool
+    parent: str | None
+    replica_identity: str
+    can_read_stats: bool
+    reloptions: list[str] = field(default_factory=list)
+    partition_key: str | None = None     # PARTITION BY ... (partitioned tables)
+    partition_bound: str | None = None   # FOR VALUES ... (partitions)
+    view_definition: str | None = None   # materialized views
+    last_analyze: str | None = None
+    last_autoanalyze: str | None = None
+    n_live_tup: int | None = None
+    n_dead_tup: int | None = None
+    n_mod_since_analyze: int | None = None
+    columns: list[Column] = field(default_factory=list)
+    indexes: list[Index] = field(default_factory=list)
+    constraints: list[Constraint] = field(default_factory=list)
+    triggers: list[Trigger] = field(default_factory=list)
+    rules: list[Rule] = field(default_factory=list)
+    stats: list[ColumnStats] = field(default_factory=list)
+
+    @property
+    def qualified(self) -> str:
+        return f"{self.schema}.{self.name}"
+
+
+@dataclass
+class ForeignKey:
+    name: str
+    schema: str
+    table: str
+    columns: list[str]
+    ref_schema: str
+    ref_table: str
+    ref_columns: list[str]
+    on_delete: str       # NO ACTION | RESTRICT | CASCADE | SET NULL | SET DEFAULT
+    on_update: str
+    deferrable: bool
+    initially_deferred: bool
+    validated: bool
+    enforced: bool
+    is_inherited: bool   # partition-level clone of a parent's FK (conparentid <> 0)
+    definition: str
+
+
+@dataclass
+class Extension:
+    name: str
+    version: str
+    schema: str
+
+
+@dataclass
+class UserType:
+    schema: str
+    name: str
+    kind: str                          # enum | domain | composite | range | other
+    enum_labels: list[str] = field(default_factory=list)
+    base_type: str | None = None       # domain
+    domain_not_null: bool = False
+    domain_default: str | None = None
+    domain_constraints: list[str] = field(default_factory=list)
+    attributes: list[list[str]] = field(default_factory=list)  # composite: [name, type]
+
+
+@dataclass
+class Sequence:
+    schema: str
+    name: str
+    data_type: str
+    start: int
+    increment: int
+    min_value: int
+    max_value: int
+    cache: int
+    cycle: bool
+
+
+@dataclass
+class Function:
+    schema: str
+    name: str
+    signature: str
+    definition: str                    # pg_get_functiondef output
+
+
+@dataclass
+class View:
+    schema: str
+    name: str
+    definition: str | None             # None: locked during the snapshot
+
+
+@dataclass
+class ExtendedStatistic:
+    schema: str
+    name: str
+    table: str
+    definition: str
+    kinds: list[str]
+
+
+@dataclass
+class Snapshot:
+    format_version: int
+    captured_at: str
+    tool_version: str
+    server: ServerInfo
+    schemas: list[str]
+    settings: dict[str, dict[str, Any]]
+    tables: list[Table] = field(default_factory=list)
+    foreign_keys: list[ForeignKey] = field(default_factory=list)
+    extended_statistics: list[ExtendedStatistic] = field(default_factory=list)
+    extensions: list[Extension] = field(default_factory=list)
+    types: list[UserType] = field(default_factory=list)
+    sequences: list[Sequence] = field(default_factory=list)
+    functions: list[Function] = field(default_factory=list)
+    views: list[View] = field(default_factory=list)
+    notes: list[Note] = field(default_factory=list)
+
+    def table(self, name: str, schema: str | None = None) -> Table | None:
+        for t in self.tables:
+            if t.name == name and (schema is None or t.schema == schema):
+                return t
+        return None
+
+    def to_dict(self) -> dict[str, Any]:
+        return to_jsonable(self)
+
+    def save(self, path: str | Path) -> None:
+        Path(path).write_text(
+            json.dumps(self.to_dict(), ensure_ascii=False, indent=2), encoding="utf-8"
+        )
+
+    @classmethod
+    def from_dict(cls, data: dict[str, Any]) -> "Snapshot":
+        version = data.get("format_version")
+        if version != SNAPSHOT_FORMAT_VERSION:
+            raise ValueError(
+                f"Desteklenmeyen snapshot biçimi: {version} (beklenen {SNAPSHOT_FORMAT_VERSION}). "
+                "Snapshot'ı bu sürümle yeniden alın."
+            )
+        return from_dict(cls, data)
+
+    @classmethod
+    def load(cls, path: str | Path) -> "Snapshot":
+        return cls.from_dict(json.loads(Path(path).read_text(encoding="utf-8")))

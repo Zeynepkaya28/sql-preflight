@@ -1,0 +1,398 @@
+"""Benchmark: SQL PreFlight's predictions vs what really happens, on TPC-H-shaped data.
+
+    python benchmarks/run_benchmark.py --sf 1
+
+Steps (two disposable PostgreSQL 18 containers: "production" and the shadow server):
+1. load TPC-H-shaped data at scale factor SF into "production", VACUUM ANALYZE;
+2. take a snapshot with the tool, build a shadow database from it;
+3. plans: production EXPLAIN vs shadow EXPLAIN (same shape?) and EXPLAIN ANALYZE
+   (how good is the planner itself - an upper bound for any EXPLAIN-based estimate);
+4. DML: predicted rows (shadow and live EXPLAIN), predicted cascade rows and duration,
+   then the statement really runs in a transaction that is rolled back;
+5. DDL: predicted work (measured in a fresh shadow database / rules only), lock and
+   duration, then the statement really runs in production in a rolled-back transaction
+   and its work is classified from relfilenodes and scan counters.
+
+Order matters: predictions use pristine data; DDL runs before DML (every DDL is rolled
+back, so no table grows); after each DML the table is VACUUMed to remove dead tuples.
+Production runs with autovacuum off so statistics do not change during the run.
+"""
+
+from __future__ import annotations
+
+import argparse
+import datetime as dt
+import json
+import platform
+import statistics
+import subprocess
+import sys
+import time
+from pathlib import Path
+from typing import Any
+
+import psycopg
+
+ROOT = Path(__file__).resolve().parent.parent
+sys.path.insert(0, str(ROOT))
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+
+from preflight.analyzers import LiveExplainSource, analyze_script  # noqa: E402
+from preflight.analyzers.lock_catalog import DML_ROWS_PER_S, THROUGHPUT_MB_PER_S, Work  # noqa: E402
+from preflight.analyzers.plan_diff import same_shape  # noqa: E402
+from preflight.metadata import connect_readonly, take_snapshot  # noqa: E402
+from preflight.shadow import ShadowDatabase, ShadowExplainSource, ShadowServer  # noqa: E402
+from workload import DDL, DML, QUERIES  # noqa: E402
+
+PROD_ARGS = ["-c", "shared_buffers=1GB", "-c", "maintenance_work_mem=512MB", "-c", "max_wal_size=8GB",
+             "-c", "autovacuum=off", "-c", "max_connections=50"]
+_LOCK_NAMES = {
+    "AccessShareLock": "ACCESS SHARE", "RowShareLock": "ROW SHARE", "RowExclusiveLock": "ROW EXCLUSIVE",
+    "ShareUpdateExclusiveLock": "SHARE UPDATE EXCLUSIVE", "ShareLock": "SHARE",
+    "ShareRowExclusiveLock": "SHARE ROW EXCLUSIVE", "ExclusiveLock": "EXCLUSIVE",
+    "AccessExclusiveLock": "ACCESS EXCLUSIVE",
+}
+_LOCK_ORDER = list(_LOCK_NAMES.values())
+
+
+def log(msg: str) -> None:
+    print(f"[{dt.datetime.now():%H:%M:%S}] {msg}", flush=True)
+
+
+def q_error(estimate: float | None, actual: float | None) -> float | None:
+    if estimate is None or actual is None:
+        return None
+    e, a = max(float(estimate), 1.0), max(float(actual), 1.0)
+    return max(e / a, a / e)
+
+
+def summary(values: list[float]) -> dict[str, Any]:
+    vals = sorted(v for v in values if v is not None)
+    if not vals:
+        return {"n": 0}
+
+    def pct(p: float) -> float:
+        k = (len(vals) - 1) * p
+        lo, hi = int(k), min(int(k) + 1, len(vals) - 1)
+        return vals[lo] + (vals[hi] - vals[lo]) * (k - lo)
+
+    return {"n": len(vals), "median": statistics.median(vals), "p90": pct(0.9), "max": vals[-1],
+            "within_2x": sum(v <= 2 for v in vals) / len(vals), "within_10x": sum(v <= 10 for v in vals) / len(vals)}
+
+
+# ----------------------------------------------------------------- production
+
+
+def load(dsn: str, sf: float) -> dict[str, Any]:
+    t0 = time.perf_counter()
+    with psycopg.connect(dsn, autocommit=True) as c:
+        c.execute((Path(__file__).parent / "tpch_schema.sql").read_text(encoding="utf-8"))
+        c.execute((Path(__file__).parent / "tpch_data.sql").read_text(encoding="utf-8").replace("{sf}", repr(sf)))
+        c.execute("VACUUM ANALYZE")
+        sizes = c.execute(
+            "SELECT relname, reltuples::bigint, pg_relation_size(oid), pg_total_relation_size(oid) FROM pg_class "
+            "WHERE relnamespace = 'tpch'::regnamespace AND relkind = 'r' ORDER BY 4 DESC").fetchall()
+        version = c.execute("SHOW server_version").fetchone()[0]
+    return {"seconds": time.perf_counter() - t0, "server_version": version,
+            "tables": [{"table": r[0], "rows": r[1], "heap_bytes": r[2], "total_bytes": r[3]} for r in sizes]}
+
+
+def relfilenodes(c) -> dict[str, int]:
+    return dict(c.execute("SELECT n.nspname || '.' || c.relname, c.relfilenode FROM pg_class c "
+                          "JOIN pg_namespace n ON n.oid = c.relnamespace WHERE n.nspname = 'tpch'").fetchall())
+
+
+def xact_scans(c) -> dict[str, int]:
+    return dict(c.execute("SELECT schemaname || '.' || relname, coalesce(seq_scan, 0) + coalesce(idx_scan, 0) "
+                          "FROM pg_stat_xact_user_tables WHERE schemaname = 'tpch'").fetchall())
+
+
+def indexes(c, table: str) -> set[str]:
+    return {r[0] for r in c.execute("SELECT indexrelid::regclass::text FROM pg_index WHERE indrelid = %s::regclass",
+                                    (table,)).fetchall()}
+
+
+def strongest_lock(c, table: str) -> str | None:
+    modes = [_LOCK_NAMES.get(r[0], r[0]) for r in c.execute(
+        "SELECT mode FROM pg_locks WHERE pid = pg_backend_pid() AND relation = %s::regclass", (table,)).fetchall()]
+    return max(modes, key=_LOCK_ORDER.index) if modes else None
+
+
+# ----------------------------------------------------------------- phases
+
+
+def plans(dsn: str, shadow: ShadowDatabase) -> list[dict[str, Any]]:
+    out = []
+    with psycopg.connect(dsn, autocommit=True) as c:
+        for q in QUERIES:
+            prod = c.execute(f"EXPLAIN (FORMAT JSON) {q.sql}").fetchone()[0][0]
+            shad = shadow.explain(q.sql)
+            t0 = time.perf_counter()
+            analyzed = c.execute(f"EXPLAIN (ANALYZE, FORMAT JSON) {q.sql}").fetchone()[0][0]["Plan"]
+            elapsed = time.perf_counter() - t0
+            actual = analyzed["Actual Rows"] * analyzed.get("Actual Loops", 1)
+            out.append({
+                "id": q.id, "same_plan": same_shape(prod, shad),
+                "prod_rows": prod["Plan"]["Plan Rows"], "shadow_rows": shad["Plan"]["Plan Rows"],
+                "prod_cost": prod["Plan"]["Total Cost"], "shadow_cost": shad["Plan"]["Total Cost"],
+                "actual_rows": actual, "planner_q_error": q_error(analyzed["Plan Rows"], actual),
+                "seconds": elapsed,
+            })
+            log(f"plan {q.id}: same={out[-1]['same_plan']} est={prod['Plan']['Plan Rows']} actual={actual}")
+    return out
+
+
+def dml_predictions(dsn: str, snapshot, shadow: ShadowDatabase) -> dict[str, dict[str, Any]]:
+    out = {}
+    with connect_readonly(dsn) as ro:
+        live, shad = LiveExplainSource(ro), ShadowExplainSource(shadow)
+        for w in DML:
+            s = analyze_script(w.sql, snapshot, shad).statements[0]
+            lv = analyze_script(w.sql, snapshot, live).statements[0]
+            out[w.id] = {
+                "shadow_rows": s.impact.modifications[0].estimate.rows,
+                "live_rows": lv.impact.modifications[0].estimate.rows,
+                "confidence": s.impact.modifications[0].estimate.confidence,
+                "cascade_rows": s.impact.total_cascade_rows(),
+                "seconds": s.locks.duration.seconds if s.locks and s.locks.duration else None,
+                "risk": s.risk.level.value,
+            }
+    return out
+
+
+def dml_actuals(dsn: str) -> dict[str, dict[str, Any]]:
+    out = {}
+    for w in DML:
+        with psycopg.connect(dsn) as c:
+            child_before = c.execute(f"SELECT count(*) FROM {w.cascade}").fetchone()[0] if w.cascade else None
+            t0 = time.perf_counter()
+            cur = c.execute(w.sql)
+            elapsed = time.perf_counter() - t0
+            rows = cur.rowcount
+            cascade = child_before - c.execute(f"SELECT count(*) FROM {w.cascade}").fetchone()[0] if w.cascade else None
+            c.rollback()
+        target = w.sql.split()[2] if w.sql.startswith("DELETE") else w.sql.split()[1]
+        with psycopg.connect(dsn, autocommit=True) as c:
+            c.execute(f"VACUUM {target}")
+            if w.cascade:
+                c.execute(f"VACUUM {w.cascade}")
+        out[w.id] = {"rows": rows, "cascade_rows": cascade, "seconds": elapsed}
+        log(f"{w.id}: {rows} rows ({cascade if cascade is not None else '-'} cascaded) in {elapsed:.2f}s")
+    return out
+
+
+def ddl_predictions(server: ShadowServer, snapshot) -> dict[str, dict[str, Any]]:
+    out = {}
+    for d in DDL:
+        db = ShadowDatabase(server, snapshot).build()   # fresh shadow per statement
+        try:
+            s = analyze_script(d.sql, snapshot, ShadowExplainSource(db)).statements[0]
+        finally:
+            db.drop()
+        rules = analyze_script(d.sql, snapshot).statements[0]
+        out[d.id] = {
+            "work_shadow": s.migration.work, "work_source": s.migration.work_source,
+            "work_rules": rules.migration.work, "lock": s.locks.strongest,
+            "seconds": s.locks.duration.seconds, "risk": s.risk.level.value,
+            "findings": [f.code for f in s.migration.findings],
+        }
+        log(f"{d.id} predicted: {s.migration.work} ({s.migration.work_source}), rules={rules.migration.work}")
+    return out
+
+
+def ddl_actuals(dsn: str) -> dict[str, dict[str, Any]]:
+    out = {}
+    for d in DDL:
+        with psycopg.connect(dsn) as c:
+            files, scans, idx = relfilenodes(c), xact_scans(c), indexes(c, d.table)
+            t0 = time.perf_counter()
+            c.execute(d.sql)
+            elapsed = time.perf_counter() - t0
+            files_after, scans_after, idx_after = relfilenodes(c), xact_scans(c), indexes(c, d.table)
+            lock = strongest_lock(c, d.table)
+            c.rollback()
+        rewritten = files_after.get(d.table) != files.get(d.table)
+        scanned = [t for t, n in scans_after.items() if n > scans.get(t, 0)]
+        work = ("rewrite" if rewritten else "index_build" if idx_after - idx else "scan" if scanned else "metadata")
+        out[d.id] = {"work": work, "lock": lock, "seconds": elapsed, "scanned": scanned}
+        log(f"{d.id} actual: {work} lock={lock} {elapsed:.2f}s")
+    return out
+
+
+# ----------------------------------------------------------------- report
+
+
+def calibrate(snapshot, ddl_pred, ddl_act, dml_pred, dml_act) -> dict[str, Any]:
+    sizes = {t.qualified: t for t in snapshot.tables}
+    per_work: dict[str, list[float]] = {}
+    for d in DDL:
+        act = ddl_act[d.id]
+        if act["work"] in {"scan", "index_build", "rewrite"} and act["seconds"] > 0.05:
+            t = sizes[d.table]
+            size = t.total_size_bytes if act["work"] == "rewrite" and t.total_size_bytes else t.size_bytes
+            per_work.setdefault(act["work"], []).append(size / 1024 / 1024 / act["seconds"])
+    rows_per_s = [((a["rows"] or 0) + (a["cascade_rows"] or 0)) / a["seconds"]
+                  for a in dml_act.values() if (a["rows"] or 0) >= 1000 and a["seconds"] > 0]
+    return {
+        "mb_per_s": {w: {"measured_median": statistics.median(v), "samples": len(v),
+                         "current_default": THROUGHPUT_MB_PER_S[Work(w)]} for w, v in per_work.items()},
+        "dml_rows_per_s": {"measured_median": statistics.median(rows_per_s) if rows_per_s else None,
+                           "samples": len(rows_per_s), "current_default": DML_ROWS_PER_S},
+    }
+
+
+def write_markdown(path: Path, r: dict[str, Any]) -> None:
+    def fmt(v, digits=1):
+        if v is None:
+            return "—"
+        if isinstance(v, float):
+            return f"{v:,.{digits}f}"
+        return f"{v:,}" if isinstance(v, int) else str(v)
+
+    L = [f"# Benchmark sonuçları — TPC-H biçimli veri, SF {r['sf']}", "",
+         f"Tarih: {r['date']} · PostgreSQL {r['load']['server_version']} · {r['env']['cpus']} CPU, "
+         f"{r['env']['memory_gb']:.0f} GB (Docker) · veri yükleme {r['load']['seconds']:.0f} sn · "
+         f"snapshot {r['timings']['snapshot']:.1f} sn · gölge kurulum {r['timings']['shadow_build']:.1f} sn", "",
+         "| Tablo | Satır | Heap | Toplam |", "|---|---:|---:|---:|"]
+    for t in r["load"]["tables"]:
+        L.append(f"| {t['table']} | {t['rows']:,} | {t['heap_bytes'] / 2**20:,.0f} MB | {t['total_bytes'] / 2**20:,.0f} MB |")
+
+    L += ["", "## Planlar: gölge ve canlı", "",
+          "| Sorgu | Aynı plan | Canlı tahmin | Gölge tahmin | Gerçek satır | Planlayıcı q-error |",
+          "|---|:---:|---:|---:|---:|---:|"]
+    for p in r["plans"]:
+        L.append(f"| {p['id']} | {'✅' if p['same_plan'] else '❌'} | {fmt(p['prod_rows'])} | {fmt(p['shadow_rows'])} | "
+                 f"{fmt(p['actual_rows'])} | {fmt(p['planner_q_error'], 2)} |")
+
+    L += ["", "## DML: tahmin edilen ve gerçekleşen satırlar", "",
+          "| # | Durum | Gerçek | Gölge tahmini | q-error | Canlı EXPLAIN | q-error | Cascade tahmin / gerçek | "
+          "Süre tahmin / gerçek (sn) | Risk |",
+          "|---|---|---:|---:|---:|---:|---:|---:|---:|:---:|"]
+    for d in r["dml"]:
+        casc = f"{fmt(d['pred']['cascade_rows'], 0)} / {fmt(d['actual']['cascade_rows'])}" if d["cascade"] else "—"
+        L.append(f"| {d['id']} | {d['note']} | {fmt(d['actual']['rows'])} | {fmt(d['pred']['shadow_rows'], 0)} | "
+                 f"{fmt(d['q_shadow'], 2)} | {fmt(d['pred']['live_rows'], 0)} | {fmt(d['q_live'], 2)} | {casc} | "
+                 f"{fmt(d['pred']['seconds'], 2)} / {fmt(d['actual']['seconds'], 2)} | {d['pred']['risk']} |")
+    s = r["summary"]
+    L += ["", "| Ölçüt | n | Medyan | p90 | En kötü | 2× içinde | 10× içinde |", "|---|---:|---:|---:|---:|---:|---:|"]
+    for key, label in [("dml_q_shadow", "DML satır (gölge)"), ("dml_q_live", "DML satır (canlı EXPLAIN)"),
+                       ("cascade_q", "Cascade satır"), ("planner_q", "Planlayıcı (EXPLAIN ANALYZE)"),
+                       ("dml_seconds_ratio", "DML süre oranı"), ("ddl_seconds_ratio", "DDL süre oranı")]:
+        v = s[key]
+        if v.get("n"):
+            L.append(f"| {label} | {v['n']} | {v['median']:.2f} | {v['p90']:.2f} | {v['max']:.2f} | "
+                     f"{v['within_2x']:.0%} | {v['within_10x']:.0%} |")
+
+    L += ["", "## DDL: yapılan iş, kilit ve süre", "",
+          "| # | İfade | Gerçek iş | Gölge ölçümü | Kurallar | Kilit tahmin / gerçek | Süre tahmin / gerçek (sn) | Risk |",
+          "|---|---|---|---|---|---|---:|:---:|"]
+    for d in r["ddl"]:
+        ok_s = "✅" if d["pred"]["work_shadow"] == d["actual"]["work"] else "❌"
+        ok_r = "✅" if d["pred"]["work_rules"] == d["actual"]["work"] else "❌"
+        ok_l = "✅" if d["pred"]["lock"] == d["actual"]["lock"] else "❌"
+        L.append(f"| {d['id']} | `{d['sql']}` | {d['actual']['work']} | {ok_s} {d['pred']['work_shadow']} | "
+                 f"{ok_r} {d['pred']['work_rules']} | {ok_l} {d['pred']['lock']} / {d['actual']['lock']} | "
+                 f"{fmt(d['pred']['seconds'], 2)} / {fmt(d['actual']['seconds'], 2)} | {d['pred']['risk']} |")
+    L += ["", f"Gölge ölçümü doğruluğu: **{s['ddl_work_shadow_accuracy']:.0%}** · kurallar: "
+              f"**{s['ddl_work_rules_accuracy']:.0%}** · kilit seviyesi: **{s['ddl_lock_accuracy']:.0%}**"]
+
+    c = r["calibration"]
+    L += ["", "## Kalibrasyon (bu makinede ölçülen hızlar)", "", "| İş türü | Ölçülen (medyan) | Varsayılan | Örnek |",
+          "|---|---:|---:|---:|"]
+    for w, v in c["mb_per_s"].items():
+        L.append(f"| {w} | {v['measured_median']:,.0f} MB/sn | {v['current_default']:,.0f} MB/sn | {v['samples']} |")
+    d = c["dml_rows_per_s"]
+    if d["measured_median"]:
+        L.append(f"| DML | {d['measured_median']:,.0f} satır/sn | {d['current_default']:,.0f} satır/sn | {d['samples']} |")
+    snippet = suggested_throughput(c)
+    if snippet:
+        L += ["", f"Bu makine için önerilen ayar (ölçülenin %{SAFETY_FACTOR * 100:.0f}'i: ölçümler sıcak önbellekte ve "
+                  "eşzamanlı yük olmadan yapıldı). `.preflight.toml` dosyasına ekleyin:", "", "```toml", snippet, "```"]
+    path.write_text("\n".join(L) + "\n", encoding="utf-8")
+
+
+SAFETY_FACTOR = 0.5
+_THROUGHPUT_KEYS = {"scan": "scan_mb_per_s", "index_build": "index_build_mb_per_s", "rewrite": "rewrite_mb_per_s"}
+
+
+def suggested_throughput(calibration: dict[str, Any]) -> str:
+    """A ``[throughput]`` section for .preflight.toml from the measured speeds."""
+    lines = []
+    for work, key in _THROUGHPUT_KEYS.items():
+        measured = calibration["mb_per_s"].get(work, {}).get("measured_median")
+        if measured:
+            lines.append(f"{key} = {max(1, round(measured * SAFETY_FACTOR, -1)):g}")
+    rows = calibration["dml_rows_per_s"].get("measured_median")
+    if rows:
+        lines.append(f"dml_rows_per_s = {max(100, round(rows * SAFETY_FACTOR, -3)):g}")
+    return "[throughput]\n" + "\n".join(lines) if lines else ""
+
+
+def main() -> None:
+    ap = argparse.ArgumentParser()
+    ap.add_argument("--sf", type=float, default=1.0)
+    ap.add_argument("--out-dir", type=Path, default=Path(__file__).parent / "results")
+    args = ap.parse_args()
+    args.out_dir.mkdir(parents=True, exist_ok=True)
+    info = json.loads(subprocess.run(["docker", "info", "--format", "{{json .}}"], capture_output=True, text=True,
+                                     check=True).stdout)
+    result: dict[str, Any] = {"sf": args.sf, "date": dt.date.today().isoformat(),
+                              "env": {"cpus": info.get("NCPU"), "memory_gb": info.get("MemTotal", 0) / 2**30,
+                                      "host": platform.platform()}, "timings": {}}
+
+    with ShadowServer(server_args=PROD_ARGS, name_prefix="preflight-bench-prod") as prod, ShadowServer() as shadow_server:
+        dsn = prod.dsn("postgres")
+        log(f"loading TPC-H-shaped data, SF {args.sf} …")
+        result["load"] = load(dsn, args.sf)
+        log(f"loaded in {result['load']['seconds']:.0f}s")
+        t0 = time.perf_counter()
+        snapshot = take_snapshot(dsn, schemas=["tpch"])
+        result["timings"]["snapshot"] = time.perf_counter() - t0
+        t0 = time.perf_counter()
+        shadow = ShadowDatabase(shadow_server, snapshot).build()
+        result["timings"]["shadow_build"] = time.perf_counter() - t0
+        result["shadow_report"] = {"failed": shadow.report.failed, "stats_problems": shadow.report.stats_problems}
+
+        result["plans"] = plans(dsn, shadow)
+        dml_pred = dml_predictions(dsn, snapshot, shadow)
+        shadow.drop()
+        ddl_pred = ddl_predictions(shadow_server, snapshot)
+        ddl_act = ddl_actuals(dsn)
+        dml_act = dml_actuals(dsn)
+
+    result["dml"] = [{
+        "id": w.id, "sql": w.sql, "note": w.note, "cascade": w.cascade,
+        "pred": dml_pred[w.id], "actual": dml_act[w.id],
+        "q_shadow": q_error(dml_pred[w.id]["shadow_rows"], dml_act[w.id]["rows"]),
+        "q_live": q_error(dml_pred[w.id]["live_rows"], dml_act[w.id]["rows"]),
+        "q_cascade": q_error(dml_pred[w.id]["cascade_rows"], dml_act[w.id]["cascade_rows"]) if w.cascade else None,
+    } for w in DML]
+    result["ddl"] = [{"id": d.id, "sql": d.sql, "expected": d.expected, "pred": ddl_pred[d.id], "actual": ddl_act[d.id]}
+                     for d in DDL]
+    ratio = lambda p, a: (max(p, 1e-3) / max(a, 1e-3)) if p is not None and a else None  # noqa: E731
+    dml_ratios = [max(x, 1 / x) for x in (ratio(d["pred"]["seconds"], d["actual"]["seconds"]) for d in result["dml"])
+                  if x]
+    ddl_ratios = [max(x, 1 / x) for x in (ratio(d["pred"]["seconds"], d["actual"]["seconds"]) for d in result["ddl"]
+                                          if d["actual"]["work"] != "metadata") if x]
+    result["summary"] = {
+        "dml_q_shadow": summary([d["q_shadow"] for d in result["dml"]]),
+        "dml_q_live": summary([d["q_live"] for d in result["dml"]]),
+        "cascade_q": summary([d["q_cascade"] for d in result["dml"] if d["q_cascade"] is not None]),
+        "planner_q": summary([p["planner_q_error"] for p in result["plans"]]),
+        "dml_seconds_ratio": summary(dml_ratios),
+        "ddl_seconds_ratio": summary(ddl_ratios),
+        "plans_same": sum(p["same_plan"] for p in result["plans"]) / len(result["plans"]),
+        "ddl_work_shadow_accuracy": sum(d["pred"]["work_shadow"] == d["actual"]["work"] for d in result["ddl"]) / len(DDL),
+        "ddl_work_rules_accuracy": sum(d["pred"]["work_rules"] == d["actual"]["work"] for d in result["ddl"]) / len(DDL),
+        "ddl_lock_accuracy": sum(d["pred"]["lock"] == d["actual"]["lock"] for d in result["ddl"]) / len(DDL),
+    }
+    result["calibration"] = calibrate(snapshot, ddl_pred, ddl_act, dml_pred, dml_act)
+    stem = f"sf{args.sf:g}"
+    (args.out_dir / f"{stem}.json").write_text(json.dumps(result, indent=2, ensure_ascii=False, default=str),
+                                               encoding="utf-8")
+    write_markdown(args.out_dir / f"{stem}.md", result)
+    log(f"written {args.out_dir / (stem + '.md')}")
+
+
+if __name__ == "__main__":
+    main()
