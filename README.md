@@ -302,7 +302,7 @@ reddedilir ve uyarı olarak raporlanır. Yorum, ifadenin hemen üstündeki satı
 ### GitHub Action
 
 ```yaml
-- uses: Zeynepkaya28/sql-preflight@main   # canlı kullanımda belirli bir commit SHA'sına sabitleyin
+- uses: Zeynepkaya28/sql-preflight@v0   # en sıkı güvenlik için bir commit SHA'sına sabitleyin
   with:
     snapshot: .preflight/snapshot.json
     queries: db/critical_queries.sql
@@ -316,13 +316,24 @@ Tam örnekler:
   zamanlanmış snapshot
 
 Girdiler: `snapshot`, `files`, `base-ref`, `config`, `queries`, `fail-on`, `shadow`, `comment`, `dsn`,
-`github-token`, `python-version`, `working-directory`. Çıktılar: `risk-level`, `failed`, `report-json`.
+`github-token`, `python-version`, `working-directory`. Çıktılar: `risk-level`, `failed`, `report-json`
+(`report-json` yalnızca rapor üretildiyse dolu; araç hatasında — çıkış kodu 2 ve üstü — boştur).
+
+**Sürümler:** `@v0` en son 0.x sürümünü izler; belirli bir sürüm için `@v0.1.0`, en sıkı güvenlik için
+bir commit SHA'sı kullanın.
 
 **Güvenlik tasarımı**
 
+- **`pull_request` kullanın, asla `pull_request_target` değil.** Action, PR'daki DDL'i ölçmek için gölge
+  veritabanında (Docker container'ında, superuser olarak) çalıştırır; PR'daki bir fonksiyon orada kod
+  çalıştırabilir. `pull_request` tetikleyicisinde bu kod sır görmeyen, geçici bir runner'da kalır.
+  `pull_request_target` ise fork'tan gelen kodu sırlara ve yazma yetkili token'a erişen bir ortamda
+  çalıştırır.
 - **PR iş akışları canlıya bağlanmaz.** Canlı bağlantı bilgisi yalnızca zamanlanmış snapshot iş akışında,
   korumalı bir `environment` içinde tutulur. PR'daki (fork'tan gelenler dahil) kod bu sırra erişemez.
   Snapshot artifact olarak aktarılır; PR iş akışı onu `actions: read` izniyle indirir.
+- **Bağlantı dizesi komut satırına yazılmaz.** `dsn` girdisi CLI'ye ortam değişkeniyle
+  (`--dsn-env`) aktarılır, işlem listesinde görünmez.
 - **Script enjeksiyonu yok.** Action içinde girdiler betiğe `${{ }}` ile gömülmez, yalnızca ortam
   değişkenleriyle aktarılır. Testler bunu hem statik olarak hem de zararlı bir girdiyle betiği çalıştırarak
   doğrular.

@@ -43,6 +43,15 @@ class _Fail(Exception):
 
 
 def _console() -> Console:
+    # A console whose code page cannot encode the risk emoji (e.g. cp1254 on Windows) would
+    # otherwise crash with UnicodeEncodeError after the analysis is done; degrade to '?'.
+    for stream in (sys.stdout, sys.stderr):
+        encoding = (getattr(stream, "encoding", None) or "").lower().replace("-", "")
+        if encoding != "utf8" and hasattr(stream, "reconfigure"):
+            try:
+                stream.reconfigure(errors="replace")
+            except (ValueError, OSError):  # pragma: no cover - detached / closed streams
+                pass
     return Console(highlight=False)
 
 
@@ -432,6 +441,7 @@ def ci(
     dsn: Annotated[
         Optional[str], typer.Option("--dsn", help="--snapshot yoksa snapshot için canlı DB (önerilmez; bkz. README).")
     ] = None,
+    dsn_env: DsnEnvOpt = None,
     shadow: Annotated[
         Optional[bool], typer.Option("--shadow/--no-shadow", help="Gölge veritabanı kullan (varsayılan: yapılandırma).")
     ] = None,
@@ -459,6 +469,7 @@ def ci(
 
     console = _console()
     with _errors(console):
+        dsn = _resolve_dsn(dsn, dsn_env)
         try:
             config = load_config(config_path, root)
         except ConfigError as exc:

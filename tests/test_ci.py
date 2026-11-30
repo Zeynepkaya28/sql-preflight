@@ -10,6 +10,7 @@ import os
 import re
 import shutil
 import subprocess
+import sys
 import threading
 from pathlib import Path
 
@@ -349,6 +350,16 @@ def test_cli_ci_no_files_and_bad_config(tmp_path):
     assert runner.invoke(app, ["ci", "--root", str(tmp_path)]).exit_code == EXIT_INPUT_ERROR
 
 
+def test_cli_survives_a_console_without_emoji(tmp_path):
+    """A non-UTF-8 console (cp1254 on Turkish Windows) must not crash on the risk emoji."""
+    sql = tmp_path / "q.sql"
+    sql.write_text("CREATE INDEX a ON t (x);", encoding="utf-8")
+    env = {**os.environ, "PYTHONIOENCODING": "cp1254", "PYTHONUTF8": "0"}
+    for args in (["check", str(sql)], ["ci", "--root", str(tmp_path), "q.sql", "--fail-on", "never"]):
+        proc = subprocess.run([sys.executable, "-m", "preflight.cli", *args], env=env, capture_output=True)
+        assert proc.returncode == 0, proc.stderr.decode("cp1254", "replace")
+
+
 def test_check_fail_on(tmp_path):
     sql = tmp_path / "q.sql"
     sql.write_text("DO $$ BEGIN END $$;", encoding="utf-8")
@@ -405,7 +416,7 @@ def test_action_script_builds_arguments(tmp_path):
     env = {**os.environ, "RUNNER_TEMP": ".", "GITHUB_OUTPUT": "out.txt",
            "INPUT_SNAPSHOT": "snap.json", "INPUT_FILES": "", "INPUT_BASE_REF": "abc123", "INPUT_CONFIG": "",
            "INPUT_QUERIES": "q.sql", "INPUT_FAIL_ON": "yellow", "INPUT_SHADOW": "true", "INPUT_COMMENT": "false",
-           "INPUT_DSN": "", "GITHUB_TOKEN": "t"}
+           "PREFLIGHT_DSN": "", "GITHUB_TOKEN": "t"}
     # a value that would be dangerous if it were interpolated into the script
     env["INPUT_QUERIES"] = 'q.sql"; touch pwned; echo "'
     script = tmp_path / "step.sh"
@@ -418,6 +429,43 @@ def test_action_script_builds_arguments(tmp_path):
     assert args[args.index("--base-ref") + 1] == "abc123"
     assert "--shadow" in args and "--no-comment" in args and "--dsn" not in args
     assert not (tmp_path / "pwned").exists()
+
+
+def _run_action_script(tmp_path, stub: str, **overrides: str) -> subprocess.CompletedProcess:
+    step = next(s for s in _action()["runs"]["steps"] if s.get("id") == "preflight")
+    env = {**os.environ, "RUNNER_TEMP": ".", "GITHUB_OUTPUT": "out.txt", "INPUT_SNAPSHOT": "", "INPUT_FILES": "",
+           "INPUT_BASE_REF": "", "INPUT_CONFIG": "", "INPUT_QUERIES": "", "INPUT_FAIL_ON": "",
+           "INPUT_SHADOW": "false", "INPUT_COMMENT": "false", "PREFLIGHT_DSN": "", "GITHUB_TOKEN": "t", **overrides}
+    script = tmp_path / "step.sh"
+    script.write_text(stub + step["run"], encoding="utf-8", newline="\n")
+    (tmp_path / "out.txt").write_text("", encoding="utf-8")
+    return subprocess.run([_bash(), str(script)], env=env, cwd=tmp_path)
+
+
+@pytest.mark.skipif(_bash() is None, reason="bash yok")
+def test_action_script_keeps_dsn_off_the_command_line(tmp_path):
+    stub = 'preflight() { for a in "$@"; do printf "%s\\n" "$a"; done > args.txt; }\n'
+    secret = "postgresql://ro:s3cret@db/app"
+    assert _run_action_script(tmp_path, stub, PREFLIGHT_DSN=secret).returncode == 0
+    args = (tmp_path / "args.txt").read_text(encoding="utf-8").splitlines()
+    assert args[args.index("--dsn-env") + 1] == "PREFLIGHT_DSN"
+    assert "--dsn" not in args and not any("s3cret" in a for a in args)
+
+
+@pytest.mark.skipif(_bash() is None, reason="bash yok")
+@pytest.mark.parametrize("code, writes_report", [(0, True), (1, True), (2, False), (4, False)])
+def test_action_script_exit_code_and_report_output(tmp_path, code, writes_report):
+    stub = ("preflight() { " + ('echo {} > ./preflight-report.json; ' if writes_report else "")
+            + f"return {code}; }}\n")
+    assert _run_action_script(tmp_path, stub).returncode == code
+    outputs = (tmp_path / "out.txt").read_text(encoding="utf-8")
+    assert ("report-json=" in outputs) is writes_report
+
+
+def test_cli_ci_dsn_env(tmp_path, monkeypatch):
+    monkeypatch.delenv("PREFLIGHT_TEST_DSN", raising=False)
+    result = runner.invoke(app, ["ci", "--root", str(tmp_path), "--dsn-env", "PREFLIGHT_TEST_DSN"])
+    assert result.exit_code == EXIT_INPUT_ERROR and "PREFLIGHT_TEST_DSN" in result.output
 
 
 # --------------------------------------------------------------------------- redaction (needs PostgreSQL)
