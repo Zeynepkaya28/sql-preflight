@@ -80,12 +80,33 @@ def test_statistics_are_restored_exactly(app_shadow, app_snapshot):
     assert tags == snap_stats["tags"].most_common_elems
 
 
+def _shadow_state(app_dsn, shadow) -> dict:
+    """What production and the shadow believe about the tables, for diagnosing a mismatch.
+
+    Seen once in CI (not reproduced): the shadow estimated 1 row for app.customers where
+    production estimated 35,058. Table size, reltuples and the country statistics on both
+    sides tell whether stats, file size or production itself changed."""
+    sql = """
+        SELECT c.relname, c.relpages, c.reltuples, pg_relation_size(c.oid),
+               (SELECT s.n_distinct FROM pg_stats s WHERE s.schemaname = 'app' AND s.tablename = c.relname
+                  AND s.attname = 'country' LIMIT 1),
+               (SELECT s.most_common_vals::text FROM pg_stats s WHERE s.schemaname = 'app'
+                  AND s.tablename = c.relname AND s.attname = 'country' LIMIT 1)
+        FROM pg_class c JOIN pg_namespace n ON n.oid = c.relnamespace
+        WHERE n.nspname = 'app' AND c.relname IN ('customers', 'orders')"""
+    with psycopg.connect(app_dsn) as conn:
+        production = conn.execute(sql).fetchall()
+    return {"production": production, "shadow": shadow.admin.execute(sql).fetchall(),
+            "build": {"failed": shadow.report.failed, "stats_problems": shadow.report.stats_problems,
+                      "notes": [n.code for n in shadow.report.notes]}}
+
+
 def test_shadow_plans_match_production(app_dsn, app_shadow):
     queries = ";\n".join(QUERIES + EXTRA_QUERIES) + ";"
     with connect_readonly(app_dsn) as conn:
         report = verify_shadow(app_shadow, LiveExplainSource(conn), queries)
     different = [(d.label, [c.message for c in d.changes]) for d in report.diffs if d.verdict != "same"]
-    assert not different, different
+    assert not different, (different, _shadow_state(app_dsn, app_shadow))
     assert len(report.diffs) == len(QUERIES) + len(EXTRA_QUERIES)
     for diff in report.diffs:  # same plan shape and the same row estimate at the top
         assert diff.after_rows == pytest.approx(diff.before_rows, rel=0.01)
