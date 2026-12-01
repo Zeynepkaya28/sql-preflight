@@ -23,6 +23,7 @@ from preflight.analyzers.lock_catalog import (
     conflicts,
 )
 from preflight.analyzers.resolver import Resolver
+from preflight.analyzers.resources import ResourceEstimate, estimate_resources, fmt_bytes
 from preflight.common import Note, Severity
 from preflight.metadata.models import Table
 from preflight.parser.models import ParsedStatement, StatementCategory, TableRef
@@ -84,6 +85,7 @@ class LockReport:
     duration: DurationEstimate | None = None
     held_until: str = "statement"   # statement | transaction
     workload: list[BlockedWorkload] = field(default_factory=list)
+    resources: ResourceEstimate | None = None
     notes: list[Note] = field(default_factory=list)
     complete: bool = True
 
@@ -158,6 +160,7 @@ class LockAnalyzer:
             report.info("WORK_CAVEAT", note)
         report.duration = self._duration(work, work_table, impact)
         report.workload = self._blocked_workload(report)
+        report.resources = self._resources(stmt, work, work_table, impact, report)
         self._advice(report, ctx)
         return report
 
@@ -499,6 +502,31 @@ class LockAnalyzer:
             f"{label}: {size / 1024 / 1024:,.1f} MB / {mbps:,.0f} MB/sn ({self.throughput.source})",
             "low",
         )
+
+    def _resources(self, stmt: ParsedStatement, work: Work, table: Table | None, impact: ImpactReport | None,
+                   report: LockReport) -> ResourceEstimate | None:
+        rows = operation = None
+        if work is Work.ROWS and impact is not None:
+            top = [m for m in impact.modifications if not m.nested]
+            if len(top) != 1:
+                return None
+            rows, operation = top[0].estimate.rows, top[0].operation
+            table = self.resolver.table(top[0].table)
+        est = estimate_resources(self.resolver.snapshot, table, work, stmt.sql, rows, operation)
+        if est is None or not (est.disk_bytes or est.wal_bytes):
+            return est
+        parts = []
+        if est.disk_bytes:
+            parts.append(f"ek disk ~{fmt_bytes(est.disk_bytes)}")
+        if est.wal_bytes:
+            parts.append(f"WAL ~{fmt_bytes(est.wal_bytes)}")
+        report.info("RESOURCES", f"{', '.join(parts)} ({est.basis}; kaba tahmin).")
+        if est.wal_bytes and est.max_wal_size_bytes and est.wal_bytes > est.max_wal_size_bytes:
+            report.warn("WAL_EXCEEDS_MAX_WAL_SIZE",
+                        f"Üretilecek WAL (~{fmt_bytes(est.wal_bytes)}) max_wal_size değerini "
+                        f"({fmt_bytes(est.max_wal_size_bytes)}) aşıyor: ek checkpoint'ler G/Ç yükünü artırır, "
+                        "replikalar bu WAL'ı yeniden oynatana kadar geride kalır.")
+        return est
 
     def _blocked_workload(self, report: LockReport) -> list[BlockedWorkload]:
         """How many production queries wait while the lock is held.

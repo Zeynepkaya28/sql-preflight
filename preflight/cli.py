@@ -324,6 +324,10 @@ def setup_role(
         bool,
         typer.Option("--workload", help="pg_stat_statements'ın DML girdilerini de ver (kilit etkisi tahmini için)."),
     ] = False,
+    activity: Annotated[
+        bool,
+        typer.Option("--activity", help="Oturumların transaction yaşını da ver ('preflight gate' için; sorgu metni yok)."),
+    ] = False,
 ) -> None:
     """En az yetkili snapshot rolü için SQL üretir: tablolarda SELECT yetkisi olmadan istatistik okur.
 
@@ -332,7 +336,7 @@ def setup_role(
 
     console = _console()
     try:
-        script = setup_role_sql(role, schema, workload)
+        script = setup_role_sql(role, schema, workload, activity)
     except RoleSqlError as exc:
         console.print(f"[red]✖ {exc}[/red]")
         raise typer.Exit(EXIT_INPUT_ERROR) from exc
@@ -387,6 +391,62 @@ def snapshot(
                 "[yellow]⚠ Snapshot, pg_stats'tan örneklenmiş gerçek değerler içerir (most_common_vals, "
                 "histogram_bounds). Canlı ağın dışına çıkacaksa hassas kolonları --redact ile ayıklayın; "
                 "--redact '*' tüm örnek değerleri çıkarır.[/yellow]")
+
+
+@app.command()
+def gate(
+    file: Annotated[str, typer.Argument(help="Çalıştırılacak migration (.sql).")],
+    dsn: Annotated[Optional[str], typer.Option("--dsn", help="Canlıya salt-okunur bağlantı.")] = None,
+    dsn_env: DsnEnvOpt = None,
+    snapshot_path: SnapshotOpt = None,
+    search_path: SearchPathOpt = None,
+    lock_timeout: Annotated[
+        float, typer.Option("--lock-timeout", help="Migration'da kullanılacak lock_timeout (sn).")
+    ] = 2.0,
+    samples: Annotated[int, typer.Option("--samples", help="pg_locks kaç kez örneklensin.")] = 3,
+    interval: Annotated[float, typer.Option("--interval", help="Örnekler arası süre (sn).")] = 1.0,
+    json_output: JsonOpt = False,
+) -> None:
+    """Dağıtım anı kontrolü: migration'ın kilitlerini şu an tutan uzun transaction'lar var mı?
+
+    Çıkış kodu 0: şimdi çalıştırılabilir; 1: bekleyin (engelleyen oturumlar var)."""
+    from preflight.analyzers.pipeline import analyze_script
+    from preflight.common import to_jsonable
+    from preflight.gate import check_gate
+    from preflight.metadata import connect_readonly
+
+    console = _console()
+    with _errors(console):
+        dsn = _resolve_dsn(dsn, dsn_env) or os.environ.get("PREFLIGHT_DSN")
+        if not dsn:
+            raise _Fail("Canlıya bağlantı gerekir: --dsn, --dsn-env veya PREFLIGHT_DSN.", EXIT_INPUT_ERROR)
+        sql, _ = _read_sql(file)
+        snap = _snapshot(snapshot_path, dsn)
+        analysis = analyze_script(sql, snap, search_path=_search_path(search_path))
+        with connect_readonly(dsn) as conn:
+            report = check_gate(conn, analysis, samples=samples, interval=interval, lock_timeout_s=lock_timeout)
+    if json_output:
+        _write_stdout(dumps(to_jsonable(report)))
+    else:
+        ok = report.verdict == "go"
+        console.print(("[green]✔ ŞİMDİ ÇALIŞTIRILABİLİR[/green]" if ok else "[red]✖ BEKLEYİN[/red]")
+                      + f"  ({len(report.needed)} tablo, {report.sampled_seconds:.0f} sn örneklendi)")
+        for b in report.blockers:
+            s = b.session
+            who = f"{s.usename or '?'} / {s.application_name or '-'} / {s.state or '?'}" if s else "oturum bilgisi gizli"
+            age = f", transaction {s.xact_age:,.0f} sn" if s and s.xact_age is not None else ""
+            queue = " (kuyrukta bekliyor)" if not b.granted else ""
+            console.print(f"  • pid {b.pid}: {b.table} üzerinde {b.held_mode}{queue}; migration {b.needed_mode} "
+                          f"istiyor ({who}{age})")
+        for s in report.old_transactions:
+            console.print(f"  • pid {s.pid}: {s.xact_age:,.0f} sn'dir açık transaction ({s.usename or '?'} / "
+                          f"{s.state or '?'}); CONCURRENTLY bunu bekler")
+        for note in report.notes:
+            console.print(f"[yellow]⚠ {note.message}[/yellow]")
+        for line in report.advice:
+            console.print(f"[dim]→ {line}[/dim]")
+    if report.verdict != "go":
+        raise typer.Exit(EXIT_RISK)
 
 
 @app.command()

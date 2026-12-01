@@ -99,6 +99,14 @@ içerir. Örnekler:
   "koşullu" işaretlenir. PL/pgSQL gövdeleri PostgreSQL'in PL/pgSQL parser'ıyla çözülür ve
   trigger'ın yazdığı tablolar bulunur; zincir 3 seviyeye kadar izlenir. Dinamik SQL
   (`EXECUTE`), C/plpython gibi diller ve `RAISE EXCEPTION` ayrıca belirtilir.
+- **İlişkili kolonlar:** `WHERE` birden fazla kolonu `AND` ile koşulluyorsa planlayıcı bunları bağımsız
+  sayar; kolonlar ilişkiliyse gerçek satır sayısı çok daha yüksek olabilir (benchmark'ta 4,5 kat).
+  `CORRELATED_PREDICATES` notu bunu söyler ve `CREATE STATISTICS ... (dependencies)` önerir. Tahmin
+  5 katına çıktığında yüksek risk eşiğini aşacaksa `ESTIMATE_MAY_BE_LOW` 🟡 verilir. Öneride `mcv`
+  yoktur: PostgreSQL 18'de ölçtük, kombinasyonların hepsini tutamayan bir MCV listesi tahmini
+  düzeltmiyor (gerçek 285 satır: `dependencies` → 285, `dependencies, mcv` → 3). Canlıda zaten
+  genişletilmiş istatistik varsa gölge onu kullanamaz (PostgreSQL 18 aktaramıyor); bu
+  `EXT_STATS_NOT_IN_SHADOW` 🟡 olarak belirtilir.
 - **Asla sessizce "güvenli" denmez:** Tam analiz edilemeyen her durum `notes` içinde
   belirtilir ve `complete: false` olur.
 
@@ -167,9 +175,25 @@ bekletir: yaklaşık 14.000 sorgu (pg_stat_statements ortalaması, son 3 gün; y
   arkasında beklenen süre (kilit kuyruğu) istatistikten tahmin edilemez ve bu sayıya dahil değildir.
 - `pg_stat_statements` yoksa `WORKLOAD_UNAVAILABLE` notu eklenir. Rol diğer kullanıcıların sorgularını
   göremiyorsa bu açıkça `WORKLOAD_HIDDEN` uyarısıyla belirtilir ve yük olduğundan düşük görünür.
-  En az yetkili rol için `preflight setup-role --workload` kullanın. Bu seçenek yalnızca DML
+  En az yetkili rol için `preflight setup-role --workload` kullanın (`preflight gate` için
+  `--activity`). Bu seçenek yalnızca DML
   girdilerini döndüren bir fonksiyon ekler; `pg_read_all_stats` vermez, böylece rol çalışan diğer
   sorguları (`pg_stat_activity`) göremez.
+
+### Disk ve WAL
+
+Her ifade için kaba bir ek disk ve WAL hacmi verilir (`RESOURCES` notu):
+
+- **Tablo yeniden yazımı:** tablo ve indeksleri yeni dosyalara baştan yazılır; eski kopya COMMIT'e kadar
+  silinmez. Ek disk ≈ tablonun toplam boyutu, WAL da aynı kadar (`wal_level` replica/logical ise).
+- **İndeks oluşturma:** yeni indeksin boyutu (satır sayısı × indekslenen kolonların ortalama genişliği).
+- **UPDATE:** her satırın yeni bir sürümü yazılır; eski sürümler VACUUM'a kadar yer kaplar.
+  **DELETE:** yalnızca WAL.
+
+WAL `max_wal_size`'ı aşacaksa `WAL_EXCEEDS_MAX_WAL_SIZE` uyarısı verilir: ek checkpoint'ler G/Ç yükünü
+artırır ve replikalar geride kalır. Ek disk `[thresholds] disk_gb_yellow` (varsayılan 10 GB) değerini
+aşarsa 🟡 verilir; boş alanı araç göremez, kontrol etmeniz gerekir. Tahminler testlerde gerçek WAL
+ölçümünün (`pg_current_wal_insert_lsn` farkı) 4 katlık aralığında kaldı.
 
 ### `--dsn` ile EXPLAIN: canlıda ne olur?
 
@@ -226,6 +250,24 @@ istatistiklerden tahmin edilir:
 - `WILL_FAIL_NOT_NULL`: Dolu tabloya varsayılansız `NOT NULL` kolon eklemek.
 - `MAY_FAIL_DUPLICATES`: `n_distinct` değerine göre tekrar eden değerler varken `UNIQUE` eklemek.
 
+### Büyük UPDATE / DELETE: toplu çalıştırma
+
+Etkilenecek satır sayısı `rows_yellow` eşiğini aşan bir `UPDATE` veya `DELETE` için, aynı işi
+birincil anahtar sırasıyla 10.000 satırlık turlarla, her turu ayrı bir transaction'da yapan bir `DO`
+bloğu önerilir (`BATCH_ALTERNATIVE`, VS Code'da hızlı düzeltme). Satır kilitleri yalnızca bir tur boyunca
+tutulur, WAL parça parça üretilir ve yarıda kesilirse işlenen turlar kalıcıdır.
+
+- Satırlar anahtar sırasıyla **tam bir kez** ziyaret edilir. Bu, `SET v = v + 1` gibi satırın koşulu
+  sağlamaya devam ettiği durumlarda da geçerlidir; döngü sonsuz olmaz. İlk tur ve sonraki turlar ayrı
+  sorgulardır, böylece her tur indeks aralığıyla başlar ve büyük tablolarda karesel yavaşlama olmaz.
+- Yalnızca anlamı değişmeyecek ifadeler dönüştürülür. Hedef tek bir tablo olmalı; `FROM`, `USING`,
+  `WITH`, `RETURNING` ya da `WHERE CURRENT OF` içermemeli; anahtarı değiştirmemeli. Tabloda tek kolonlu,
+  NOT NULL bir benzersiz anahtar olmalı. Bunlardan biri sağlanmazsa öneri yapılmaz.
+- Testler, toplu sürümün orijinal ifadeyle **birebir aynı sonucu** verdiğini gerçek PostgreSQL 18'de
+  doğrular. Kapsanan durumlar: alias ve `OR` içeren koşul, `WHERE` içermeyen ifade, `v = v + 1` ve DELETE.
+- Fark: toplu çalıştırma atomik değildir; turlar arasında diğer işlemler kısmi sonucu görebilir.
+  Bir transaction bloğu içinde çalışmaz (PostgreSQL hata verir).
+
 ### Risk skoru (`risk`)
 
 Her ifade ve script'in tamamı 🟢 **Düşük risk**, 🟡 **Dikkat** veya 🔴 **Yüksek risk** olarak
@@ -251,6 +293,33 @@ puanlanır. Her seviyenin yanında onu belirleyen gerekçeler yazılır. Kuralla
 gösterir. 🔴/🟡 ifadeler Sorunlar panelinde görünür. Güvenli alternatifler tek tıkla uygulanır (hızlı
 düzeltme), ayrıntılar bir panelde açılır ve geri alma betiği editörden üretilir. Analizin tamamını
 `preflight` CLI'si yapar.
+
+### `preflight gate` — dağıtımdan hemen önce: şimdi çalıştırmak güvenli mi?
+
+Migration kesintilerinin en sık nedeni migration'ın kendi işi değil, **kilit kuyruğudur**. Bir
+`ALTER TABLE`, çakışan kilidi tutan uzun bir transaction'ı bekler ve tabloya gelen her yeni sorgu
+`ALTER`'ın arkasında sıraya girer. Bu, istatistikten tahmin edilemez; ancak dağıtım anında canlıya
+bakılarak görülebilir:
+
+```bash
+preflight gate migrations/V42__add_column.sql --dsn-env PREFLIGHT_DSN && psql -f migrations/V42__add_column.sql
+```
+
+```
+✖ BEKLEYİN  (1 tablo, 2 sn örneklendi)
+  • pid 4711: shop.users üzerinde ACCESS SHARE; migration ACCESS EXCLUSIVE istiyor
+    (report / report-job / idle in transaction, transaction 1.840 sn)
+→ Migration'ı 'SET lock_timeout = '2s';' ile ve hata durumunda birkaç kez yeniden deneyerek çalıştırın …
+```
+
+- `pg_locks` birkaç kez örneklenir. Migration'ın alacağı kilitlerle çakışan bir kilidi her örnekte tutan
+  oturumlar ve kuyrukta zaten bekleyenler engel sayılır. `pg_locks` her rol tarafından okunabilir.
+- `CREATE INDEX CONCURRENTLY` gibi işlemler veritabanındaki **tüm** eski transaction'ları bekler. Bunlar da
+  listelenir.
+- Transaction yaşı, durum ve uygulama adı `setup-role --activity` fonksiyonundan alınır. Bu fonksiyon sorgu
+  metni döndürmez. Yetkili bir rolde `pg_stat_activity` kullanılır. İkisi de yoksa `ACTIVITY_HIDDEN`
+  notu eklenir.
+- Çıkış kodu: `0` şimdi çalıştırılabilir, `1` bekleyin. Salt-okunurdur; hiçbir oturuma dokunmaz.
 
 ### `preflight rollback` — geri alma betiği
 

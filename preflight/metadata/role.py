@@ -24,6 +24,7 @@ STATS_SCHEMA = "preflight_stats"
 STATS_FUNCTION = f"{STATS_SCHEMA}.pg_stats()"
 SCHEMAS_FUNCTION = f"{STATS_SCHEMA}.visible_schemas()"
 STATEMENTS_FUNCTION = f"{STATS_SCHEMA}.statements()"
+ACTIVITY_FUNCTION = f"{STATS_SCHEMA}.activity()"
 _STATEMENTS_SQL = r'''
 -- pg_stat_statements'tan yalnızca DML girdileri (--workload). Sorgu metinleri araç tarafından
 -- yalnızca bellekte, tablo adlarını bulmak için ayrıştırılır; snapshot'a yazılmaz. Sahibinin
@@ -55,6 +56,22 @@ END
 $fn$;
 REVOKE ALL ON FUNCTION preflight_stats.statements() FROM PUBLIC;
 '''
+_ACTIVITY_SQL = r'''
+-- Oturumların transaction yaşı ve durumu (--activity, 'preflight gate' için). Sorgu metni
+-- döndürülmez. Sahibinin superuser ya da pg_read_all_stats üyesi olması gerekir.
+CREATE OR REPLACE FUNCTION preflight_stats.activity()
+    RETURNS TABLE (pid integer, usename name, application_name text, state text, backend_type text,
+                   xact_age double precision)
+    LANGUAGE sql STABLE SECURITY DEFINER
+    SET search_path = pg_catalog, pg_temp
+    AS $fn$
+        SELECT a.pid, a.usename, a.application_name, a.state, a.backend_type,
+               extract(epoch FROM now() - a.xact_start)::float8
+        FROM pg_catalog.pg_stat_activity a
+        WHERE a.datname = current_database() AND a.pid <> pg_catalog.pg_backend_pid()
+    $fn$;
+REVOKE ALL ON FUNCTION preflight_stats.activity() FROM PUBLIC;
+'''
 _NAME = re.compile(r"^[a-z_][a-z0-9_]{0,62}$")
 
 
@@ -69,7 +86,7 @@ def _check(name: str, what: str) -> str:
 
 
 def setup_role_sql(role: str = "preflight_ro", schemas: list[str] | None = None,
-                   workload: bool = False) -> str:
+                   workload: bool = False, activity: bool = False) -> str:
     """The script an administrator runs once in the production database.
 
     ``workload``: also expose pg_stat_statements' DML entries (for lock impact estimates)
@@ -79,8 +96,8 @@ def setup_role_sql(role: str = "preflight_ro", schemas: list[str] | None = None,
     schemas = [_check(s, "şema") for s in schemas or []]
     allowed = "NULL::text[]" if not schemas else "ARRAY[" + ", ".join(f"'{s}'" for s in schemas) + "]::text[]"
     scope = "tüm şemalar" if not schemas else ", ".join(schemas)
-    statements_sql = _STATEMENTS_SQL if workload else ""
-    statements_grant = f", {STATEMENTS_FUNCTION}" if workload else ""
+    statements_sql = (_STATEMENTS_SQL if workload else "") + (_ACTIVITY_SQL if activity else "")
+    statements_grant = (f", {STATEMENTS_FUNCTION}" if workload else "") + (f", {ACTIVITY_FUNCTION}" if activity else "")
     return f"""\
 -- SQL PreFlight: en az yetkili snapshot rolü ({role}; istatistik kapsamı: {scope}).
 --
