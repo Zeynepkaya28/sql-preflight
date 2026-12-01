@@ -141,10 +141,13 @@ def test_invalid_generators(tmp_path, toml, error):
 
 
 def test_remote_docker_daemon_is_reached_by_its_host_name():
-    assert docker_endpoint("") == ("127.0.0.1", "127.0.0.1::5432")
-    assert docker_endpoint("unix:///var/run/docker.sock") == ("127.0.0.1", "127.0.0.1::5432")
-    assert docker_endpoint("tcp://localhost:2375") == ("127.0.0.1", "127.0.0.1::5432")
-    assert docker_endpoint("tcp://docker:2375") == ("docker", "5432")   # GitLab docker:dind
+    assert docker_endpoint("", container=False) == ("127.0.0.1", "127.0.0.1::5432")
+    assert docker_endpoint("unix:///var/run/docker.sock", container=False) == ("127.0.0.1", "127.0.0.1::5432")
+    assert docker_endpoint("tcp://localhost:2375", container=False) == ("127.0.0.1", "127.0.0.1::5432")
+    assert docker_endpoint("tcp://docker:2375", container=False) == ("docker", "5432")   # GitLab docker:dind
+    # inside the published image, talking to the host daemon through its socket: reach the shadow by IP
+    assert docker_endpoint("", container=True) == (None, None)
+    assert docker_endpoint("tcp://docker:2375", container=True) == ("docker", "5432")
 
 
 def test_gitlab_example_uses_existing_options():

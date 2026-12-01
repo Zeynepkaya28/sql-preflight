@@ -9,6 +9,20 @@ description = "Simulate the production impact of PostgreSQL queries without touc
 readme = "README.md"
 requires-python = ">=3.12"
 license = { text = "MIT" }
+authors = [{ name = "Zeynepkaya28" }]
+keywords = ["postgresql", "migrations", "database", "locks", "ci", "sql", "explain"]
+classifiers = [
+    "Development Status :: 4 - Beta",
+    "Environment :: Console",
+    "Intended Audience :: Developers",
+    "License :: OSI Approved :: MIT License",
+    "Operating System :: OS Independent",
+    "Programming Language :: Python :: 3",
+    "Programming Language :: Python :: 3.12",
+    "Programming Language :: Python :: 3.13",
+    "Topic :: Database",
+    "Topic :: Software Development :: Quality Assurance",
+]
 dependencies = [
     # pglast 8.x embeds libpg_query built from the PostgreSQL 18 parser.
     "pglast>=8.0,<9",
@@ -19,6 +33,8 @@ dependencies = [
 
 [project.urls]
 Repository = "https://github.com/Zeynepkaya28/sql-preflight"
+Issues = "https://github.com/Zeynepkaya28/sql-preflight/issues"
+Changelog = "https://github.com/Zeynepkaya28/sql-preflight/releases"
 
 [project.optional-dependencies]
 dev = [
