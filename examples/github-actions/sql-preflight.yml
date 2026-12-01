@@ -17,6 +17,7 @@ permissions:
   contents: read
   pull-requests: write   # rapor yorumu
   actions: read          # son snapshot artifact'ını indirmek için
+  security-events: write # bulguları "Code scanning" sekmesine ve PR diff'ine yüklemek için
 
 jobs:
   preflight:
@@ -43,7 +44,16 @@ jobs:
           fi
 
       - uses: Zeynepkaya28/sql-preflight@v0   # en sıkı güvenlik için bir commit SHA'sına sabitleyin
+        id: preflight
         with:
           snapshot: ${{ steps.snapshot.outputs.path }}
           queries: db/critical_queries.sql
           fail-on: red
+
+      # Bulgular PR diff'inde ilgili satırda görünür. Fork'tan gelen PR'larda token salt-okunur
+      # olduğu için yükleme atlanır (rapor yorumu ve job özeti yine çalışır).
+      - uses: github/codeql-action/upload-sarif@915412ff23e8b7659517e607487dbeae018f2934  # v4.39.5
+        if: ${{ !cancelled() && steps.preflight.outputs.sarif != '' && github.event.pull_request.head.repo.full_name == github.repository }}
+        with:
+          sarif_file: ${{ steps.preflight.outputs.sarif }}
+          category: sql-preflight

@@ -147,6 +147,7 @@ içerir. Örnekler:
   ```
 
   `python benchmarks/run_benchmark.py --sf 1` bu bölümü, ölçülen hızların yarısı olarak hazır üretir.
+  Canlının kendi geçmişinden kalibre etmek için `preflight calibrate` kullanın (aşağıda).
   Raporlarda her süre tahminin hangi değere dayandığı yazar: `(varsayılan)` ya da
   `(.preflight.toml [throughput])`. `check`, `ci` ve VS Code eklentisi aynı dosyayı okur.
 
@@ -382,9 +383,40 @@ preflight ci --base-ref origin/main --snapshot snapshot.json --json-out r.json -
 
 Örnek: [examples/.preflight.toml](examples/.preflight.toml). Ayarlar: `fail_on`, `include`, `exclude`,
 `queries`, `search_path`, `shadow`, `shadow_image`, `max_snapshot_age_days`, `[ignore]`, `[thresholds]`,
-`[throughput]`. `ci` dosyayı depo kökünden, `check` çalışılan dizinden okur (veya `--config` ile verilir);
+`[throughput]`, `[[generate]]`. `ci` dosyayı depo kökünden, `check` çalışılan dizinden okur (veya `--config` ile verilir);
 `check` komutunun `--fail-on` değeri yapılandırmadan bağımsızdır.
 Bilinmeyen ayarlar hata verir; böylece yazım hataları sessizce yok sayılmaz.
+
+### Migration araçları: SQL olmayan migration dosyaları (`[[generate]]`)
+
+Migration'ları SQL dosyası olmayan araçlar için `ci`, değişen dosyadan SQL'i bir komutla üretir.
+Komut kabuksuz ve depo kökünde çalışır; standart çıktısındaki SQL analiz edilir. Komut hata verirse
+dosya 🔴 olarak raporlanır, atlanmaz. Satır numaraları üretilen SQL'e aittir (`GENERATED_SQL` notu).
+
+```toml
+# Django: app/migrations/0042_xxx.py -> python manage.py sqlmigrate app 0042_xxx
+[[generate]]
+preset = "django"
+
+# Kendi aracınız: 'match' depo-göreli yol için bir düzenli ifade; adlandırılmış grupları ve
+# {path} / {stem} / {parent} 'command' argümanlarını doldurur.
+[[generate]]
+name = "alembic"
+match = 'alembic/versions/(?P<rev>[0-9a-f]+)_\w+\.py$'
+command = ["sh", "scripts/alembic-sql.sh", "{rev}"]   # ör. 'alembic upgrade <önceki>:<rev> --sql'
+```
+
+| Araç | Yöntem |
+|---|---|
+| Flyway, Liquibase (SQL), Prisma (`migrations/*/migration.sql`), sqitch, dbmate, golang-migrate | Zaten SQL: ek ayar gerekmez |
+| Django | `preset = "django"` (`manage.py sqlmigrate`) |
+| Alembic | `alembic upgrade A:B --sql` çıktısını veren bir betikle `[[generate]]` |
+| Rails, Laravel, Knex vb. | SQL üretmeyen araçlar: SQL'i bir betikle üretip `[[generate]]` ya da `preflight check -` |
+
+`check` de standart girdiden okur: `python manage.py sqlmigrate shop 0042 | preflight check -`.
+
+> Komutlar depodaki `.preflight.toml`'dan gelir. Fork'tan gelen bir PR bu dosyayı da değiştirebilir, ama
+> `pull_request` tetikleyicisinde bu, PR'ın kendi kodunu sır görmeyen bir runner'da çalıştırmakla aynıdır.
 
 ### Riskleri kabul etmek (gerekçe zorunlu)
 
@@ -414,8 +446,20 @@ Tam örnekler:
   zamanlanmış snapshot
 
 Girdiler: `snapshot`, `files`, `base-ref`, `config`, `queries`, `fail-on`, `shadow`, `comment`, `dsn`,
-`github-token`, `python-version`, `working-directory`. Çıktılar: `risk-level`, `failed`, `report-json`
-(`report-json` yalnızca rapor üretildiyse dolu; araç hatasında — çıkış kodu 2 ve üstü — boştur).
+`github-token`, `python-version`, `working-directory`. Çıktılar: `risk-level`, `failed`, `report-json`,
+`sarif` (dosya yalnızca rapor üretildiyse dolu; araç hatasında — çıkış kodu 2 ve üstü — boştur).
+
+**Bulgular PR diff'inde:** `sarif` çıktısı `github/codeql-action/upload-sarif` ile yüklenince her bulgu
+ilgili satırda ve deponun *Code scanning* sekmesinde görünür. Kabul edilen riskler gerekçesiyle
+"suppressed" olarak kalır (örnek iş akışında hazır). `check --sarif` ve `ci --sarif-out` aynı çıktıyı
+üretir.
+
+### GitLab CI
+
+[examples/gitlab/.gitlab-ci.yml](examples/gitlab/.gitlab-ci.yml): zamanlanmış snapshot işi ve merge request
+kontrolü. Bulgular MR'daki **Code Quality** bölümünde görünür (`ci --codequality-out`). Markdown rapor
+artifact olarak eklenir. Gölge veritabanı `docker:dind` servisinde çalışır: `DOCKER_HOST=tcp://docker:2375`
+verildiğinde araç container'a `docker` adresinden bağlanır.
 
 **Sürümler:** `@v0` en son 0.x sürümünü izler; belirli bir sürüm için `@v0.2.0`, en sıkı güvenlik için
 bir commit SHA'sı kullanın.
@@ -519,6 +563,32 @@ karşılaştırılabilir.
 
 Çıkış kodları: `0` başarılı, `1` risk eşiği aşıldı (`--fail-on`), `2` dosya okunamadı / sözdizimi hatası / geçersiz snapshot, `3` bağlantı
 hatası, `4` gölge veritabanı başlatılamadı.
+
+### `preflight calibrate` — süre tahminlerini canlının geçmişinden ayarla
+
+```bash
+preflight calibrate --dsn-env PREFLIGHT_DSN
+```
+
+```
+  index_build_mb_per_s: 6 örnek (app.orders, app.events) → önerilen 240 (varsayılan 50)
+  rewrite_mb_per_s: 2 örnek (app.users) → önerilen 85 (varsayılan 40)
+  dml_rows_per_s: 11 örnek (app.events, app.orders) → önerilen 38.000 (varsayılan 20.000)
+  scan_mb_per_s: örnek yok (varsayılan 150 kalır)
+```
+
+`pg_stat_statements` geçmiş DDL'leri de kaydeder (`track_utility`). Bu komut, daha önce çalışmış
+`CREATE INDEX` / `ALTER TABLE` ifadelerinin yaptığı işi kilit analiziyle aynı kurallarla sınıflandırır
+ve MB/sn hesaplar. Büyük `UPDATE` / `DELETE`'lerden satır/sn hesaplar. Öneri, medyan hızın yarısıdır
+(`--safety-factor`).
+
+- DDL için `min_exec_time` kullanılır; ortalama, kilit için beklenen süreyi de içerir.
+- `CONCURRENTLY` ifadeleri ve 10 MB'tan küçük tablolar sayılmaz.
+- Tablo boyutları bugünküdür. Bir tip değişikliği zaten uygulanmışsa kurallar onu artık yeniden yazım
+  olarak görmez; en güvenilir örnekler `CREATE INDEX` ve büyük DML'dir.
+- Sorgu metinleri yalnızca bellekte ayrıştırılır; çıktıya yalnızca tablo adları ve sayılar yazılır.
+  Diğer kullanıcıların metinlerini görmek için superuser ya da `pg_read_all_stats` gerekir; görünmeyenler
+  `WORKLOAD_HIDDEN` ile belirtilir.
 
 ### `preflight snapshot` — canlıdan şema + istatistik al
 

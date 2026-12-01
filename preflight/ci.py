@@ -44,6 +44,7 @@ class FileResult:
     path: str
     analysis: ScriptAnalysis | None = None
     error: str | None = None
+    generated_by: str | None = None   # [[generate]] name when the SQL came from a command
 
     @property
     def level(self) -> RiskLevel:
@@ -116,16 +117,60 @@ def changed_files(base_ref: str, root: Path) -> list[str]:
     return [line.strip() for line in proc.stdout.splitlines() if line.strip()]
 
 
+def _selected(path: str, config: Config) -> bool:
+    if matches(path, config.include, config.exclude):
+        return True
+    generated = any(g.pattern().search(path) for g in config.generate)
+    return generated and not any(glob_to_regex(p).match(path) for p in config.exclude)
+
+
 def discover_files(config: Config, root: Path, explicit: list[str] | None = None,
                    base_ref: str | None = None) -> list[str]:
     if explicit:
         files = [f.replace("\\", "/") for f in explicit]
     elif base_ref:
-        files = [f for f in changed_files(base_ref, root) if matches(f, config.include, config.exclude)]
+        files = [f for f in changed_files(base_ref, root) if _selected(f, config)]
     else:
-        files = [p.relative_to(root).as_posix() for p in root.rglob("*.sql") if p.is_file()]
-        files = [f for f in files if matches(f, config.include, config.exclude)]
+        candidates = root.rglob("*") if config.generate else root.rglob("*.sql")
+        files = [p.relative_to(root).as_posix() for p in candidates if p.is_file()]
+        files = [f for f in files if _selected(f, config)]
     return sorted(dict.fromkeys(files))
+
+
+GENERATE_TIMEOUT_S = 120
+
+
+def generated_sql(rel: str, root: Path, config: Config) -> tuple[str, str] | None:
+    """(sql, generator name) when a [[generate]] rule matches ``rel``; None for plain SQL files.
+
+    The command runs without a shell in the repository root; its arguments are filled from
+    the match's named groups and {path} / {stem} / {parent}."""
+    for gen in config.generate:
+        m = gen.pattern().search(rel)
+        if m is None:
+            continue
+        p = Path(rel)
+        values = {"path": rel, "stem": p.stem, "parent": p.parent.as_posix(),
+                  **{k: v for k, v in m.groupdict().items() if v is not None}}
+        try:
+            argv = [arg.format(**values) for arg in gen.command]
+        except (KeyError, IndexError, ValueError) as exc:
+            raise CiError(f"[[generate]] {gen.name}: komut doldurulamadı ({exc}).") from exc
+        try:
+            proc = subprocess.run(argv, cwd=root, capture_output=True, text=True, encoding="utf-8",
+                                  timeout=GENERATE_TIMEOUT_S)
+        except FileNotFoundError as exc:
+            raise CiError(f"[[generate]] {gen.name}: '{argv[0]}' bulunamadı.") from exc
+        except subprocess.TimeoutExpired as exc:
+            raise CiError(f"[[generate]] {gen.name}: komut {GENERATE_TIMEOUT_S} sn içinde bitmedi.") from exc
+        if proc.returncode != 0:
+            tail = (proc.stderr or proc.stdout).strip().splitlines()[-3:]
+            raise CiError(f"[[generate]] {gen.name}: '{' '.join(argv)}' hata verdi ({proc.returncode}): "
+                          + " / ".join(tail))
+        if not proc.stdout.strip():
+            raise CiError(f"[[generate]] {gen.name}: '{' '.join(argv)}' SQL üretmedi.")
+        return proc.stdout, gen.name
+    return None
 
 
 # ----------------------------------------------------------------- run
@@ -185,16 +230,30 @@ def run_ci(
     created: set[str] = set()
     for rel in files:
         path = root / rel
+        generator = None
         try:
-            sql = path.read_text(encoding="utf-8-sig")
+            generated = generated_sql(rel, root, config)
+            if generated is not None:
+                sql, generator = generated
+            else:
+                sql = path.read_text(encoding="utf-8-sig")
+        except CiError as exc:
+            report.files.append(FileResult(rel, error=str(exc)))
+            continue
         except (OSError, UnicodeDecodeError) as exc:
             report.files.append(FileResult(rel, error=f"Dosya okunamadı: {exc}"))
             continue
         analysis = analyze_script(sql, snapshot, source, config.search_path, None, config.thresholds,
                                   accepted=config.ignore, created_tables=created, throughput=config.throughput)
+        if generator is not None:
+            analysis.notes.append(Note(
+                "GENERATED_SQL",
+                f"SQL, [[generate]] {generator} komutuyla üretildi; satır numaraları üretilen SQL'e aittir.",
+                Severity.INFO))
         if not analysis.parse.ok:
             err = analysis.parse.errors[0]
-            report.files.append(FileResult(rel, analysis, error=f"{err.message} (satır {err.line})"))
+            report.files.append(FileResult(rel, analysis, error=f"{err.message} (satır {err.line})",
+                                           generated_by=generator))
             continue
         if queries:
             from preflight.analyzers.plan_compare import touched_tables
@@ -205,7 +264,7 @@ def run_ci(
                 if sa.statement.category is StatementCategory.DDL:
                     update_diff_context(context, sa.statement)
                     touched |= set(touched_tables(sa.statement, resolver))
-        report.files.append(FileResult(rel, analysis))
+        report.files.append(FileResult(rel, analysis, generated_by=generator))
 
     if queries:
         report.plan_notes.extend(detect_stats_lost(source.shadow, touched, context))

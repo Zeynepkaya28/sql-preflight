@@ -65,6 +65,9 @@ outputs:
   report-json:
     description: "JSON raporun yolu."
     value: ${{ steps.preflight.outputs.report-json }}
+  sarif:
+    description: "SARIF 2.1.0 bulgu dosyasının yolu (github/codeql-action/upload-sarif ile yüklenebilir)."
+    value: ${{ steps.preflight.outputs.sarif }}
 
 runs:
   using: composite
@@ -108,7 +111,8 @@ runs:
         report_dir="${RUNNER_TEMP:-/tmp}"
         args=(ci --root . --github
               --json-out "$report_dir/preflight-report.json"
-              --markdown-out "$report_dir/preflight-report.md")
+              --markdown-out "$report_dir/preflight-report.md"
+              --sarif-out "$report_dir/preflight.sarif")
         if [ -n "$INPUT_SNAPSHOT" ]; then args+=(--snapshot "$INPUT_SNAPSHOT"); fi
         if [ -n "$INPUT_CONFIG" ]; then args+=(--config "$INPUT_CONFIG"); fi
         if [ -n "$INPUT_QUERIES" ]; then args+=(--queries "$INPUT_QUERIES"); fi
@@ -128,5 +132,8 @@ runs:
         # Exit codes: 0 ok, 1 risk threshold exceeded (report written), >=2 tool error (no report).
         if [ -f "$report_dir/preflight-report.json" ]; then
           echo "report-json=$report_dir/preflight-report.json" >> "$GITHUB_OUTPUT"
+        fi
+        if [ -f "$report_dir/preflight.sarif" ]; then
+          echo "sarif=$report_dir/preflight.sarif" >> "$GITHUB_OUTPUT"
         fi
         exit "$status"
