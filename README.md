@@ -319,7 +319,7 @@ Girdiler: `snapshot`, `files`, `base-ref`, `config`, `queries`, `fail-on`, `shad
 `github-token`, `python-version`, `working-directory`. Çıktılar: `risk-level`, `failed`, `report-json`
 (`report-json` yalnızca rapor üretildiyse dolu; araç hatasında — çıkış kodu 2 ve üstü — boştur).
 
-**Sürümler:** `@v0` en son 0.x sürümünü izler; belirli bir sürüm için `@v0.1.0`, en sıkı güvenlik için
+**Sürümler:** `@v0` en son 0.x sürümünü izler; belirli bir sürüm için `@v0.2.0`, en sıkı güvenlik için
 bir commit SHA'sı kullanın.
 
 **Güvenlik tasarımı**
@@ -425,6 +425,9 @@ preflight snapshot --dsn "postgresql://preflight_ro@db.example.com/prod" -o snap
 PREFLIGHT_DSN="postgresql://..." preflight snapshot -o snapshot.json --schema public --schema billing
 ```
 
+Bağlanan rol için `preflight setup-role` ile oluşturulan en az yetkili rol önerilir (bkz.
+[Güvenlik modeli](#güvenlik-modeli)).
+
 Snapshot (JSON) şunları içerir: sunucu sürümü, planlayıcıyı etkileyen ayarlar
 (`random_page_cost`, `work_mem`, `enable_*` …), tablolar (`reltuples`, `relpages`,
 `relallvisible`, `relallfrozen`, boyut), kolonlar, indeksler, kısıtlar, yabancı anahtarlar
@@ -447,20 +450,39 @@ tablo tarama sayaçlarının (`seq_scan`, `idx_scan`) değişmediği doğrulanar
 2. ardından `transaction_read_only` gerçekten `on` mu diye kontrol edilir, değilse bağlantı
    reddedilir (bkz. [SET TRANSACTION](https://www.postgresql.org/docs/18/sql-set-transaction.html)).
 
-Bu, araçtaki hatalara karşı bir güvenlik ağıdır, **yetki sınırı değildir**. Gerçek izolasyon
-için yazma yetkisi olmayan ayrı bir rol kullanın:
+Bu, araçtaki hatalara karşı bir güvenlik ağıdır, **yetki sınırı değildir**. Gerçek izolasyonu
+veritabanı yetkileri sağlar.
 
-```sql
-CREATE ROLE preflight_ro LOGIN PASSWORD '...';
-GRANT CONNECT ON DATABASE prod TO preflight_ro;
-GRANT USAGE ON SCHEMA public TO preflight_ro;
-GRANT SELECT ON ALL TABLES IN SCHEMA public TO preflight_ro;
+**En az yetkili snapshot rolü (önerilen).** `pg_stats` yalnızca kullanıcının okuma yetkisi olan
+kolonların istatistiklerini gösterir ([dokümantasyon](https://www.postgresql.org/docs/18/view-pg-stats.html)).
+Bu yüzden sıradan bir snapshot rolünün tablolarda `SELECT` yetkisi olması gerekirdi; yani rol isterse
+satır okuyabilirdi. `preflight setup-role` bunun yerine şu SQL'i üretir:
+
+```bash
+preflight setup-role --role preflight_ro --schema app -o preflight-role.sql
+psql -d prod -v ON_ERROR_STOP=1 -f preflight-role.sql      # bir yönetici, inceledikten sonra
+psql -d prod -c "ALTER ROLE preflight_ro PASSWORD '...'"
 ```
 
-> `pg_stats` yalnızca kullanıcının okuma yetkisi olan tabloların istatistiklerini gösterir
-> ([dokümantasyon](https://www.postgresql.org/docs/18/view-pg-stats.html)). Bu yüzden rolün
-> tablolarda `SELECT` yetkisi olması gerekir. Araç bu yetkiyi satır okumak için kullanmaz.
-> Yetkinin olmadığı tablolar snapshot'ta `STATS_NOT_VISIBLE` uyarısıyla açıkça belirtilir.
+- `preflight_stats.pg_stats()`: bir `SECURITY DEFINER` fonksiyon. Sahibi script'i çalıştıran
+  yöneticidir (superuser ya da `pg_read_all_data` üyesi; ikisi de test edildi). `pg_stats`
+  satırlarını yalnızca belirtilen şemalar için döndürür. `search_path` sabitlenmiştir
+  ([neden](https://www.postgresql.org/docs/18/sql-createfunction.html#SQL-CREATEFUNCTION-SECURITY)).
+- `preflight_ro` rolü yalnızca bu fonksiyonu çalıştırabilir. **Hiçbir tabloda `SELECT` yetkisi,
+  hatta şemalarda `USAGE` yetkisi yoktur.** Satır okuması veritabanı tarafından reddedilir.
+  Varsayılan olarak salt-okunurdur.
+- Snapshot bu fonksiyonu otomatik bulur ve kullanır (`STATS_VIA_FUNCTION` notu). Elde edilen
+  istatistikler superuser'ın gördükleriyle birebir aynıdır; testler bunu karşılaştırarak doğrular.
+- Araç bu SQL'i **kendisi çalıştırmaz**: canlıya hiçbir koşulda yazmaz.
+
+Fonksiyonun kapsamı dışındaki tablolar snapshot'ta `STATS_NOT_VISIBLE` uyarısıyla açıkça belirtilir.
+
+> `pg_stats`'taki `most_common_vals` ve `histogram_bounds` tablodan örneklenmiş değerlerdir. Bu rol de
+> onları görür; hassas kolonlar için `snapshot --redact` kullanın.
+>
+> Canlıda düz EXPLAIN (`--dsn`) ve geri alma (`rollback`) bu rolle çalışmaz. EXPLAIN, ifadenin
+> kendisiyle aynı tablo yetkilerini ister; geri alma ise satır okur. Önerilen akış
+> snapshot + gölge veritabanıdır; o akış bu rolle tam çalışır.
 
 **Canlıdaki işlemleri bloklamamak için:**
 

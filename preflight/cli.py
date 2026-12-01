@@ -310,6 +310,35 @@ def shadow_verify(
         render_plan_report(console, report, show_plans=show_plans)
 
 
+@app.command("setup-role")
+def setup_role(
+    role: Annotated[str, typer.Option("--role", help="Oluşturulacak snapshot rolünün adı.")] = "preflight_ro",
+    schema: Annotated[
+        Optional[list[str]],
+        typer.Option("--schema", "-s", help="İstatistikleri verilecek şema(lar) (tekrarlanabilir; boşsa tümü)."),
+    ] = None,
+    output: Annotated[
+        Optional[Path], typer.Option("--output", "-o", help="SQL'in yazılacağı dosya (boşsa standart çıktı).")
+    ] = None,
+) -> None:
+    """En az yetkili snapshot rolü için SQL üretir: tablolarda SELECT yetkisi olmadan istatistik okur.
+
+    SQL'i araç çalıştırmaz; bir yönetici inceleyip canlıda çalıştırır."""
+    from preflight.metadata.role import RoleSqlError, setup_role_sql
+
+    console = _console()
+    try:
+        script = setup_role_sql(role, schema)
+    except RoleSqlError as exc:
+        console.print(f"[red]✖ {exc}[/red]")
+        raise typer.Exit(EXIT_INPUT_ERROR) from exc
+    if output is None:
+        _write_stdout(script.rstrip("\n"))
+        return
+    output.write_text(script, encoding="utf-8", newline="\n")
+    console.print(f"SQL yazıldı: [bold]{output}[/bold]. İnceleyip canlıda bir yönetici rolüyle çalıştırın.")
+
+
 @app.command()
 def snapshot(
     output: Annotated[Path, typer.Option("--output", "-o", help="Snapshot'ın yazılacağı JSON dosyası.")],

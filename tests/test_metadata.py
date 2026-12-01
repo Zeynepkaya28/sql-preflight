@@ -268,3 +268,70 @@ def test_column_default_flag_without_definition(snapshot):
     users = {c.name: c for c in snapshot.table("users").columns}
     assert users["status"].has_default is True
     assert users["email"].has_default is False
+
+
+# --------------------------------------------------------------------------- least-privilege role
+
+
+@pytest.fixture
+def min_role_dsn(pg_container, admin_dsn, snapshot):
+    """Role created by 'preflight setup-role' (no SELECT on any table); removed afterwards."""
+    from preflight.metadata.role import setup_role_sql
+
+    with psycopg.connect(admin_dsn, autocommit=True) as conn:
+        conn.execute(setup_role_sql("pf_min", ["shop"]))
+        conn.execute("ALTER ROLE pf_min PASSWORD 'pf_min'")
+    host, port = pg_container.get_container_host_ip(), pg_container.get_exposed_port(5432)
+    yield f"postgresql://pf_min:pf_min@{host}:{port}/prod"
+    with psycopg.connect(admin_dsn, autocommit=True) as conn:
+        conn.execute("DROP SCHEMA preflight_stats CASCADE")
+        conn.execute("DROP OWNED BY pf_min")
+        conn.execute("DROP ROLE pf_min")
+        conn.execute("DROP ROLE IF EXISTS pf_owner")
+
+
+def _stats(snap: Snapshot) -> dict:
+    return {(t.qualified, s.attname, s.inherited): s for t in snap.tables for s in t.stats}
+
+
+def test_least_privilege_role_reads_statistics_but_no_rows(min_role_dsn, snapshot):
+    with psycopg.connect(min_role_dsn) as conn:
+        # not even USAGE on the schema: the name 'shop.users' cannot be resolved, so look up by oid
+        assert conn.execute(
+            "SELECT has_table_privilege(c.oid, 'SELECT') FROM pg_class c JOIN pg_namespace n "
+            "ON n.oid = c.relnamespace WHERE n.nspname = 'shop' AND c.relname = 'users'").fetchone()[0] is False
+        with pytest.raises(psycopg.errors.InsufficientPrivilege):
+            conn.execute("SELECT * FROM shop.users")
+    snap = take_snapshot(min_role_dsn, schemas=["shop"])
+    assert "STATS_VIA_FUNCTION" in codes(snap)
+    assert "STATS_NOT_VISIBLE" not in codes(snap)
+    # identical to what a superuser sees
+    assert _stats(snap) == _stats(snapshot) and _stats(snap)
+    assert [t.qualified for t in snap.tables] == [t.qualified for t in snapshot.tables]
+    # the helper schema itself never ends up in a snapshot
+    assert all(t.schema != "preflight_stats" for t in take_snapshot(min_role_dsn).tables)
+
+
+def test_least_privilege_role_is_limited_to_its_schemas(min_role_dsn, admin_dsn):
+    with psycopg.connect(admin_dsn, autocommit=True) as conn:
+        conn.execute("CREATE SCHEMA IF NOT EXISTS other")
+        conn.execute("CREATE TABLE IF NOT EXISTS other.t AS SELECT g AS x FROM generate_series(1, 100) g")
+        conn.execute("ANALYZE other.t")
+    try:
+        snap = take_snapshot(min_role_dsn, schemas=["other"])
+        assert snap.table("t", "other").stats == []
+        assert "STATS_NOT_VISIBLE" in codes(snap)   # said explicitly, never silently missing
+    finally:
+        with psycopg.connect(admin_dsn, autocommit=True) as conn:
+            conn.execute("DROP SCHEMA other CASCADE")
+
+
+def test_stats_function_works_when_owned_by_pg_read_all_data(min_role_dsn, admin_dsn, snapshot):
+    """The script says the owner may be a superuser *or* a pg_read_all_data member; check the latter."""
+    with psycopg.connect(admin_dsn, autocommit=True) as conn:
+        conn.execute("CREATE ROLE pf_owner NOLOGIN IN ROLE pg_read_all_data")
+        conn.execute("GRANT USAGE, CREATE ON SCHEMA preflight_stats TO pf_owner")
+        conn.execute("ALTER FUNCTION preflight_stats.pg_stats() OWNER TO pf_owner")
+        conn.execute("ALTER FUNCTION preflight_stats.visible_schemas() OWNER TO pf_owner")
+    snap = take_snapshot(min_role_dsn, schemas=["shop"])
+    assert _stats(snap) == _stats(snapshot)

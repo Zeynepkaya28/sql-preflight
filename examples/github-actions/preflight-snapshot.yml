@@ -1,4 +1,5 @@
 # Zamanlanmış snapshot: canlıya YALNIZCA bu iş akışı, salt-okunur bir rolle bağlanır.
+# Rol için 'preflight setup-role' önerilir: tablolarda SELECT yetkisi olmadan istatistik okur.
 # PR iş akışları canlı bağlantı bilgisini hiç görmez (fork'lardan gelen kod dahil).
 name: SQL PreFlight snapshot
 

@@ -7,7 +7,9 @@ scanned. References (PostgreSQL 18 docs):
   (``reltuples = -1`` means the table has never been vacuumed/analyzed;
   ``relallfrozen`` is new in PostgreSQL 18)
 * pg_stats:        https://www.postgresql.org/docs/18/view-pg-stats.html
-  (only rows for columns the current user may read are visible)
+  (only rows for columns the current user may read are visible; a least-privilege
+  role reads them through the SECURITY DEFINER function of ``preflight setup-role``,
+  see role.py)
 * pg_trigger:      https://www.postgresql.org/docs/18/catalog-pg-trigger.html
   (``tgtype`` bit layout: src/include/catalog/pg_trigger.h, TRIGGER_TYPE_*)
 * pg_constraint:   https://www.postgresql.org/docs/18/catalog-pg-constraint.html
@@ -26,6 +28,7 @@ from psycopg.rows import dict_row
 from preflight import __version__
 from preflight.common import FK_ACTIONS, Note, Severity
 from preflight.metadata.connection import connect_readonly
+from preflight.metadata.role import SCHEMAS_FUNCTION, STATS_FUNCTION, STATS_SCHEMA
 from preflight.metadata.models import (
     SNAPSHOT_FORMAT_VERSION,
     Column,
@@ -80,6 +83,7 @@ _SYSTEM_SCHEMA_FILTER = """
     n.nspname NOT IN ('pg_catalog', 'information_schema')
     AND n.nspname NOT LIKE 'pg\\_toast%%'
     AND n.nspname NOT LIKE 'pg\\_temp\\_%%'
+    AND n.nspname <> 'preflight_stats'
     AND (%(schemas)s::text[] IS NULL OR n.nspname = ANY(%(schemas)s::text[]))
 """
 
@@ -148,8 +152,27 @@ def _settings(conn: psycopg.Connection) -> dict[str, dict[str, Any]]:
     return {r["name"]: {"setting": r["setting"], "unit": r["unit"], "context": r["context"]} for r in rows}
 
 
-def _tables(conn: psycopg.Connection, schemas: list[str] | None, version_num: int) -> list[dict[str, Any]]:
+def _stats_function_available(conn: psycopg.Connection) -> bool:
+    """Whether ``preflight setup-role``'s SECURITY DEFINER stats function can be used."""
+    row = conn.execute(
+        """
+        SELECT EXISTS (
+            SELECT 1 FROM pg_proc p JOIN pg_namespace n ON n.oid = p.pronamespace
+            WHERE n.nspname = %s AND p.proname IN ('pg_stats', 'visible_schemas') AND p.pronargs = 0
+            GROUP BY n.oid HAVING count(*) = 2
+               AND bool_and(has_function_privilege(p.oid, 'EXECUTE'))
+               AND has_schema_privilege(n.oid, 'USAGE'))
+        """, (STATS_SCHEMA,)).fetchone()
+    return bool(row[0])
+
+
+def _tables(conn: psycopg.Connection, schemas: list[str] | None, version_num: int,
+            stats_via_function: bool = False) -> list[dict[str, Any]]:
     relallfrozen = "c.relallfrozen" if version_num >= 180000 else "NULL::int"
+    can_read_stats = "has_table_privilege(c.oid, 'SELECT')"
+    if stats_via_function:
+        can_read_stats = (f"({can_read_stats} OR {SCHEMAS_FUNCTION} IS NULL "
+                          f"OR n.nspname = ANY({SCHEMAS_FUNCTION}))")
     return _fetch(
         conn,
         f"""
@@ -171,7 +194,7 @@ def _tables(conn: psycopg.Connection, schemas: list[str] | None, version_num: in
                   JOIN pg_namespace pn ON pn.oid = pc.relnamespace
                  WHERE i.inhrelid = c.oid
                  LIMIT 1) AS parent,
-               has_table_privilege(c.oid, 'SELECT') AS can_read_stats,
+               {can_read_stats} AS can_read_stats,
                s.last_analyze, s.last_autoanalyze,
                s.n_live_tup, s.n_dead_tup, s.n_mod_since_analyze
         FROM pg_class c
@@ -390,9 +413,11 @@ def _rules(conn: psycopg.Connection, oids: list[int], safe: bool = False) -> lis
     )
 
 
-def _stats(conn: psycopg.Connection, schemas: list[str] | None) -> list[dict[str, Any]]:
+def _stats(conn: psycopg.Connection, schemas: list[str] | None,
+           via_function: bool = False) -> list[dict[str, Any]]:
     # Array columns are cast to text: their element type varies per column
     # (anyarray) and the text form is what the stats import functions accept.
+    source = STATS_FUNCTION if via_function else "pg_stats"
     return _fetch(
         conn,
         f"""
@@ -408,7 +433,7 @@ def _stats(conn: psycopg.Connection, schemas: list[str] | None) -> list[dict[str
                s.range_length_histogram::text AS range_length_histogram,
                s.range_empty_frac,
                s.range_bounds_histogram::text AS range_bounds_histogram
-        FROM pg_stats s
+        FROM {source} s
         JOIN pg_namespace n ON n.nspname = s.schemaname
         WHERE {_SYSTEM_SCHEMA_FILTER}
         ORDER BY s.schemaname, s.tablename, s.attname, s.inherited
@@ -599,7 +624,13 @@ def capture(conn: psycopg.Connection, schemas: list[str] | None = None) -> Snaps
             )
         )
 
-    table_rows = _tables(conn, schemas, server.version_num)
+    stats_via_function = _stats_function_available(conn)
+    if stats_via_function:
+        notes.append(Note(
+            "STATS_VIA_FUNCTION",
+            f"İstatistikler {STATS_FUNCTION} (SECURITY DEFINER) üzerinden okundu; bağlanan rolün "
+            "tablolarda SELECT yetkisi gerekmez.", Severity.INFO))
+    table_rows = _tables(conn, schemas, server.version_num, stats_via_function)
     oids = [r["oid"] for r in table_rows]
 
     size_rows, size_locked = _fetch_lock_tolerant(conn, _sizes, oids)
@@ -621,7 +652,7 @@ def capture(conn: psycopg.Connection, schemas: list[str] | None = None) -> Snaps
     rules = _group(rule_rows, "oid")
     triggers = _group(_triggers(conn, oids), "oid") if oids else {}
     stats_by_rel = {}
-    for row in _stats(conn, schemas):
+    for row in _stats(conn, schemas, stats_via_function):
         stats_by_rel.setdefault((row["schemaname"], row["tablename"]), []).append(_column_stats(row))
 
     tables: list[Table] = []

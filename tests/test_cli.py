@@ -218,3 +218,20 @@ def test_queries_require_shadow(tmp_path):
     q.write_text("SELECT 1;", encoding="utf-8")
     result = runner.invoke(app, ["check", str(q), "--queries", str(q)])
     assert result.exit_code == EXIT_INPUT_ERROR
+
+
+def test_setup_role_prints_reviewable_sql(tmp_path):
+    result = runner.invoke(app, ["setup-role", "--role", "pf_ro", "-s", "app", "-s", "shop"])
+    assert result.exit_code == 0, result.output
+    sql = result.stdout
+    assert "SECURITY DEFINER" in sql and "SET search_path = pg_catalog, pg_temp" in sql
+    assert "ARRAY['app', 'shop']" in sql and "GRANT SELECT" not in sql
+    assert "REVOKE ALL ON FUNCTION" in sql and "default_transaction_read_only = on" in sql
+    out = tmp_path / "role.sql"
+    assert runner.invoke(app, ["setup-role", "-o", str(out)]).exit_code == 0
+    assert "NULL::text[]" in out.read_text(encoding="utf-8")
+
+
+@pytest.mark.parametrize("args", [["--role", "x; DROP TABLE t"], ["--schema", "Shop"], ["--role", "a'b"]])
+def test_setup_role_rejects_unsafe_names(args):
+    assert runner.invoke(app, ["setup-role", *args]).exit_code == EXIT_INPUT_ERROR
