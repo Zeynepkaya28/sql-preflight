@@ -131,5 +131,8 @@ def test_english_markdown_ci_report(snapshot, tmp_path):
     text = md.read_text(encoding="utf-8")
     # strip the user's SQL (code blocks) and file paths, then look for Turkish
     prose = re.sub(r"```.*?```|`[^`]*`", "", text, flags=re.S)
+    # an accepted risk shows the user's own reason verbatim (here Turkish, from the SQL comment)
+    assert "**reason (inline comment):** tablo yeni, boş" in prose
+    prose = re.sub(r"\*\*reason \([^)]*\):\*\* .*", "", prose)
     assert "### Details" in prose or "### Reasons" in prose
     assert not _turkish([prose]), [line for line in prose.splitlines() if _turkish([line])]
