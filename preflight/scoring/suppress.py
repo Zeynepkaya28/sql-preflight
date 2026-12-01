@@ -12,6 +12,8 @@ with its reason. A suppression without a reason is rejected and reported.
 
 from __future__ import annotations
 
+from preflight.i18n import msg
+
 import re
 
 from preflight.common import Note, Severity
@@ -34,14 +36,15 @@ def inline_suppressions(sql: str) -> tuple[dict[str, str], list[Note]]:
         if match is None:
             if "preflight-ignore" in stripped:
                 notes.append(Note("SUPPRESSION_INVALID",
-                                  f"Anlaşılamayan preflight-ignore yorumu yok sayıldı: {stripped}", Severity.WARNING))
+                                  msg(f"Anlaşılamayan preflight-ignore yorumu yok sayıldı: {stripped}", f"Ignored an unrecognized preflight-ignore comment: {stripped}"), Severity.WARNING))
             continue
         codes = [c.strip().upper() for c in match.group("codes").split(",") if c.strip()]
         reason = (match.group("reason") or "").strip()
         if not reason:
             notes.append(Note("SUPPRESSION_WITHOUT_REASON",
-                              f"Gerekçesiz preflight-ignore kabul edilmez ({', '.join(codes)}); "
-                              "'-- preflight-ignore: KOD -- gerekçe' biçimini kullanın.", Severity.WARNING))
+                              msg(f"Gerekçesiz preflight-ignore kabul edilmez ({', '.join(codes)}); "
+                              "'-- preflight-ignore: KOD -- gerekçe' biçimini kullanın.", f"A preflight-ignore without a reason is not accepted ({', '.join(codes)}); "
+"use the form '-- preflight-ignore: CODE -- reason'."), Severity.WARNING))
             continue
         for code in codes:
             accepted[code] = reason

@@ -26,6 +26,8 @@ Every such statement is also cancelled from outside after ``statement_timeout_s`
 
 from __future__ import annotations
 
+from preflight.i18n import msg
+
 import contextlib
 import math
 import threading
@@ -71,7 +73,7 @@ class DdlEffects:
     def note(self) -> Note | None:
         if self.error is None:
             return None
-        return Note("SHADOW_DDL_FAILED", f"İfade gölge veritabanında uygulanamadı: {self.error}", Severity.WARNING)
+        return Note("SHADOW_DDL_FAILED", msg(f"İfade gölge veritabanında uygulanamadı: {self.error}", f"The statement could not be applied in the shadow database: {self.error}"), Severity.WARNING)
 
 
 @dataclass
@@ -147,8 +149,9 @@ class ShadowDatabase:
         if shadow_bs != self.snapshot.server.block_size:
             self.report.notes.append(Note(
                 "BLOCK_SIZE_MISMATCH",
-                f"Canlı block_size={self.snapshot.server.block_size}, gölge={shadow_bs}; dosya boyutları "
-                "ve maliyetler farklı olur.", Severity.WARNING))
+                msg(f"Canlı block_size={self.snapshot.server.block_size}, gölge={shadow_bs}; dosya boyutları "
+                "ve maliyetler farklı olur.", f"Production block_size={self.snapshot.server.block_size}, shadow={shadow_bs}; file sizes "
+"and costs will differ."), Severity.WARNING))
 
     def _apply_steps(self, steps: list[DdlStep]) -> None:
         pending = list(steps)
@@ -229,7 +232,7 @@ class ShadowDatabase:
                         self._restore_attribute(table.schema, idx.name, s)
             elif columns and idx.is_valid:
                 # e.g. a partition index attached under a custom name in production
-                self.report.stats_problems.append(f"{table.schema}.{idx.name} (gölgede bu adla indeks yok)")
+                self.report.stats_problems.append(msg(f"{table.schema}.{idx.name} (gölgede bu adla indeks yok)", f"{table.schema}.{idx.name} (no index with this name in the shadow)"))
         if columns:
             for s in table.stats:
                 if not self._restore_attribute(table.schema, table.name, s):
@@ -369,7 +372,7 @@ class ShadowDatabase:
         except psycopg.errors.QueryCanceled as exc:
             if fired.is_set():
                 raise psycopg.errors.QueryCanceled(
-                    f"gölge veritabanında {self.statement_timeout_s:g} sn zaman aşımı") from exc
+                    msg(f"gölge veritabanında {self.statement_timeout_s:g} sn zaman aşımı", f"timed out after {self.statement_timeout_s:g} s in the shadow database")) from exc
             raise
         finally:
             timer.cancel()
@@ -426,27 +429,30 @@ class ShadowDatabase:
             # maintains from real data; they cannot be transferred (prototypes/RESULTS.md).
             self.report.notes.append(Note(
                 "GIN_COSTS_APPROXIMATE",
-                f"GIN indekslerinin ({', '.join(gin[:5])}{' ...' if len(gin) > 5 else ''}) maliyeti indeksin "
+                msg(f"GIN indekslerinin ({', '.join(gin[:5])}{' ...' if len(gin) > 5 else ''}) maliyeti indeksin "
                 "kendi metasayfasındaki istatistiklerle hesaplanır ve bunlar veri olmadan aktarılamaz; bu "
-                "indeksleri kullanan sorgularda gölge planı canlıdan farklı olabilir (satır tahminleri etkilenmez).",
+                "indeksleri kullanan sorgularda gölge planı canlıdan farklı olabilir (satır tahminleri etkilenmez).", f"The cost of GIN indexes ({', '.join(gin[:5])}{' ...' if len(gin) > 5 else ''}) is computed from "
+"statistics in the index's own metapage, which cannot be transferred without data; for queries using "
+"these indexes the shadow plan may differ from production (row estimates are not affected)."),
                 Severity.WARNING))
         if self.report.failed:
             self.report.notes.append(Note(
                 "SHADOW_OBJECTS_FAILED",
-                f"{len(self.report.failed)} nesne gölgede oluşturulamadı; bunlara dokunan sorguların "
-                "planları canlıdan farklı olabilir: " + "; ".join(self.report.failed[:5])
+                msg(f"{len(self.report.failed)} nesne gölgede oluşturulamadı; bunlara dokunan sorguların "
+                "planları canlıdan farklı olabilir: ", f"{len(self.report.failed)} objects could not be created in the shadow; plans of queries touching "
+"them may differ from production: ") + "; ".join(self.report.failed[:5])
                 + (" ..." if len(self.report.failed) > 5 else ""),
                 Severity.WARNING))
         if self.report.skipped:
             self.report.notes.append(Note(
                 "SHADOW_OBJECTS_SKIPPED",
-                "Gölgede yeniden oluşturulmayanlar: " + "; ".join(self.report.skipped[:5])
+                msg("Gölgede yeniden oluşturulmayanlar: ", "Not recreated in the shadow: ") + "; ".join(self.report.skipped[:5])
                 + (" ..." if len(self.report.skipped) > 5 else ""),
                 Severity.WARNING))
         if self.report.stats_problems:
             self.report.notes.append(Note(
                 "STATS_RESTORE_PROBLEMS",
-                "Şu istatistikler tam aktarılamadı: " + ", ".join(self.report.stats_problems[:8]),
+                msg("Şu istatistikler tam aktarılamadı: ", "These statistics could not be transferred completely: ") + ", ".join(self.report.stats_problems[:8]),
                 Severity.WARNING))
 
 

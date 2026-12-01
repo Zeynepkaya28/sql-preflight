@@ -11,6 +11,8 @@
 
 from __future__ import annotations
 
+from preflight.i18n import msg
+
 import functools
 from dataclasses import dataclass, field
 from typing import Any
@@ -70,7 +72,7 @@ def trigger_spec(definition: str) -> TriggerSpec:
 def _absorb_sql(result: FunctionBodyAnalysis, sql: str) -> None:
     parsed = parse_sql_script(sql)
     if not parsed.ok:
-        result.problems.append(f"SQL ayrıştırılamadı: {sql[:80]}")
+        result.problems.append(msg(f"SQL ayrıştırılamadı: {sql[:80]}", f"Could not parse SQL: {sql[:80]}"))
         result.analyzable = False
         return
     for stmt in parsed.statements:
@@ -119,7 +121,7 @@ def analyze_function_body(language: str, source: str | None) -> FunctionBodyAnal
     result = FunctionBodyAnalysis(language=language, analyzable=True)
     if source is None:
         result.analyzable = False
-        result.problems.append("Fonksiyon kaynağı yok.")
+        result.problems.append(msg("Fonksiyon kaynağı yok.", "No function source."))
         return result
     if language == "plpgsql":
         wrapped = (
@@ -130,24 +132,24 @@ def analyze_function_body(language: str, source: str | None) -> FunctionBodyAnal
             tree = parse_plpgsql(wrapped)
         except ParseError as exc:
             result.analyzable = False
-            result.problems.append(f"PL/pgSQL gövdesi ayrıştırılamadı: {exc.args[0] if exc.args else exc}")
+            result.problems.append(msg(f"PL/pgSQL gövdesi ayrıştırılamadı: {exc.args[0] if exc.args else exc}", f"Could not parse the PL/pgSQL body: {exc.args[0] if exc.args else exc}"))
             return result
         _walk_plpgsql(tree, result)
     elif language == "sql":
         _absorb_sql(result, source)
     else:
         result.analyzable = False
-        result.problems.append(f"'{language}' dilindeki fonksiyonlar statik olarak analiz edilemez.")
+        result.problems.append(msg(f"'{language}' dilindeki fonksiyonlar statik olarak analiz edilemez.", f"Functions in the '{language}' language cannot be analyzed statically."))
         return result
     if result.dynamic_sql:
         result.analyzable = False
-        result.problems.append("Dinamik SQL (EXECUTE) içeriyor; çalıştırılacak sorgular bilinmiyor.")
+        result.problems.append(msg("Dinamik SQL (EXECUTE) içeriyor; çalıştırılacak sorgular bilinmiyor.", "Contains dynamic SQL (EXECUTE); the queries it runs are unknown."))
     opaque = [
         c for c in result.calls
         if not c.startswith("pg_catalog.") and c.lower() not in PURE_BUILTINS
     ]
     if opaque:
         result.problems.append(
-            "Çağrılan fonksiyonların (" + ", ".join(opaque) + ") içeriği analiz edilmedi."
+            msg("Çağrılan fonksiyonların (", "The bodies of the called functions (") + ", ".join(opaque) + msg(") içeriği analiz edilmedi.", ") were not analyzed.")
         )
     return result

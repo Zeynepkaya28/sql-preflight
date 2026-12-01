@@ -8,6 +8,8 @@ GITHUB_SERVER_URL + GITHUB_RUN_ID (link to the run).
 
 from __future__ import annotations
 
+from preflight.i18n import msg
+
 import json
 import os
 import urllib.error
@@ -83,11 +85,12 @@ class GitHubClient:
         except urllib.error.HTTPError as exc:
             hint = ""
             if exc.code in (403, 404):
-                hint = (" (token'ın 'pull-requests: write' izni olmayabilir; fork'tan gelen PR'larda GITHUB_TOKEN "
-                        "salt-okunurdur)")
+                hint = (msg(" (token'ın 'pull-requests: write' izni olmayabilir; fork'tan gelen PR'larda GITHUB_TOKEN "
+                        "salt-okunurdur)", " (the token may lack the 'pull-requests: write' permission; GITHUB_TOKEN is read-only for "
+"pull requests from forks)"))
             raise GitHubError(f"GitHub API {method} {path}: HTTP {exc.code}{hint}") from exc
         except urllib.error.URLError as exc:
-            raise GitHubError(f"GitHub API'ye ulaşılamadı: {exc.reason}") from exc
+            raise GitHubError(msg(f"GitHub API'ye ulaşılamadı: {exc.reason}", f"Cannot reach the GitHub API: {exc.reason}")) from exc
         return json.loads(payload) if payload else None
 
     def find_comment(self, pr_number: int, marker: str) -> dict[str, Any] | None:

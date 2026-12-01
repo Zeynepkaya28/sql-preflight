@@ -20,6 +20,8 @@ https://www.postgresql.org/docs/18/monitoring-stats.html#MONITORING-PG-STAT-ACTI
 
 from __future__ import annotations
 
+from preflight.i18n import msg
+
 import time
 from dataclasses import dataclass, field
 
@@ -154,22 +156,26 @@ def check_gate(conn: psycopg.Connection, analysis: ScriptAnalysis, *, samples: i
     elif concurrent:
         report.notes.append(Note(
             "OLD_TRANSACTIONS_UNKNOWN",
-            "CONCURRENTLY işlemleri veritabanındaki tüm eski transaction'ları bekler; transaction yaşları "
-            "görünmediği için kontrol edilemedi ('setup-role --activity').", Severity.WARNING))
+            msg("CONCURRENTLY işlemleri veritabanındaki tüm eski transaction'ları bekler; transaction yaşları "
+            "görünmediği için kontrol edilemedi ('setup-role --activity').", "CONCURRENTLY operations wait for every older transaction in the database; transaction ages are "
+"not visible, so this could not be checked ('setup-role --activity')."), Severity.WARNING))
     if report.activity_source is None:
         report.notes.append(Note(
             "ACTIVITY_HIDDEN",
-            f"Oturumların transaction yaşı görünmüyor; {report.sampled_seconds:.0f} sn boyunca her örnekte "
-            "çakışan kilidi tutan oturumlar engel sayıldı. Yaşları görmek için 'setup-role --activity'.",
+            msg(f"Oturumların transaction yaşı görünmüyor; {report.sampled_seconds:.0f} sn boyunca her örnekte "
+            "çakışan kilidi tutan oturumlar engel sayıldı. Yaşları görmek için 'setup-role --activity'.", f"Transaction ages of sessions are not visible; sessions holding a conflicting lock in every sample "
+f"over {report.sampled_seconds:.0f} s were counted as blockers. Use 'setup-role --activity' to see the ages."),
             Severity.INFO))
 
     if report.blockers or report.old_transactions:
         report.verdict = "wait"
     report.advice.append(
-        f"Migration'ı 'SET lock_timeout = '{lock_timeout_s:g}s';' ile ve hata durumunda birkaç kez yeniden "
-        "deneyerek çalıştırın: kilit alınamazsa sorgular kuyrukta beklemez, migration hata verip geri çekilir.")
+        msg(f"Migration'ı 'SET lock_timeout = '{lock_timeout_s:g}s';' ile ve hata durumunda birkaç kez yeniden "
+        "deneyerek çalıştırın: kilit alınamazsa sorgular kuyrukta beklemez, migration hata verip geri çekilir.", f"Run the migration with 'SET lock_timeout = '{lock_timeout_s:g}s';' and retry a few times on failure: "
+"if the lock cannot be taken, queries do not queue up behind it; the migration fails and backs off."))
     if report.verdict == "wait":
         report.advice.append(
-            "Engelleyen transaction'lar bitene kadar bekleyin ya da sahipleriyle görüşün; uzun süredir "
-            "'idle in transaction' olan oturumlar genellikle unutulmuş bağlantılardır.")
+            msg("Engelleyen transaction'lar bitene kadar bekleyin ya da sahipleriyle görüşün; uzun süredir "
+            "'idle in transaction' olan oturumlar genellikle unutulmuş bağlantılardır.", "Wait until the blocking transactions finish, or talk to their owners; sessions that have been "
+"'idle in transaction' for a long time are usually forgotten connections."))
     return report

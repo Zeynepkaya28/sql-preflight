@@ -8,6 +8,8 @@ from inside a SQL snippet.
 
 from __future__ import annotations
 
+from preflight.i18n import msg
+
 import datetime as dt
 
 from preflight import __version__
@@ -19,10 +21,16 @@ COMMENT_MARKER = "<!-- sql-preflight-report -->"
 MAX_COMMENT_CHARS = 60_000   # GitHub's limit is 65,536
 _ZWSP = "​"
 
-_FAIL_ON_TEXT = {"red": "🔴", "yellow": "🟡 ve üzeri", "never": "hiçbir zaman"}
-_VERDICT = {"regression": "🔴 gerileme", "broken": "🔴 bozuluyor", "improvement": "🟢 iyileşme",
-            "unchanged": "değişmedi", "changed": "🟡 değişti"}
-_SOURCE = {"shadow": "gölge veritabanı", "explain": "canlı EXPLAIN (salt-okunur)", None: "yok"}
+def _FAIL_ON_TEXT() -> dict:
+    # a function, not a constant: messages follow the current language
+    return {"red": "🔴", "yellow": msg("🟡 ve üzeri", "🟡 and above"), "never": msg("hiçbir zaman", "never")}
+def _VERDICT() -> dict:
+    # a function, not a constant: messages follow the current language
+    return {"regression": msg("🔴 gerileme", "🔴 regression"), "broken": msg("🔴 bozuluyor", "🔴 breaks"), "improvement": msg("🟢 iyileşme", "🟢 improved"),
+            "unchanged": msg("değişmedi", "unchanged"), "changed": msg("🟡 değişti", "🟡 changed")}
+def _SOURCE() -> dict:
+    # a function, not a constant: messages follow the current language
+    return {"shadow": msg("gölge veritabanı", "shadow database"), "explain": msg("canlı EXPLAIN (salt-okunur)", "production EXPLAIN (read-only)"), None: msg("yok", "none")}
 
 
 def text(value: object) -> str:
@@ -47,23 +55,24 @@ def _age(captured_at: str) -> str:
     except ValueError:
         return "?"
     hours = delta.total_seconds() / 3600
-    return f"{hours:.0f} saat önce" if hours < 48 else f"{hours / 24:.0f} gün önce"
+    return msg(f"{hours:.0f} saat önce", f"{hours:.0f} hours ago") if hours < 48 else msg(f"{hours / 24:.0f} gün önce", f"{hours / 24:.0f} days ago")
 
 
 def render(report: CiReport, *, run_url: str | None = None) -> str:
     level = report.risk.level
     lines = [COMMENT_MARKER, f"## {level.emoji} SQL PreFlight: {level.label}", ""]
 
-    meta = [f"**{len(report.files)} dosya, {report.statement_count} ifade**"]
+    meta = [msg(f"**{len(report.files)} dosya, {report.statement_count} ifade**", f"**{len(report.files)} files, {report.statement_count} statements**")]
     if report.snapshot:
         meta.append(f"snapshot `{cell(report.snapshot['database'])}` ({_age(report.snapshot['captured_at'])})")
-    meta.append(f"tahmin: {_SOURCE.get(report.estimate_source, report.estimate_source)}")
-    meta.append(f"başarısız olma eşiği: {_FAIL_ON_TEXT[report.fail_on]}")
+    meta.append(msg(f"tahmin: {_SOURCE().get(report.estimate_source, report.estimate_source)}", f"estimates: {_SOURCE().get(report.estimate_source, report.estimate_source)}"))
+    meta.append(msg(f"başarısız olma eşiği: {_FAIL_ON_TEXT()[report.fail_on]}", f"fails at: {_FAIL_ON_TEXT()[report.fail_on]}"))
     lines.append(" · ".join(meta))
     if report.failed:
         lines.append("")
-        lines.append(f"> ❌ Risk seviyesi eşiği aştığı için bu kontrol **başarısız**. Riskler kabul edilecekse "
-                     "ifadenin önüne `-- preflight-ignore: KOD -- gerekçe` yorumu ekleyin.")
+        lines.append(msg(f"> ❌ Risk seviyesi eşiği aştığı için bu kontrol **başarısız**. Riskler kabul edilecekse "
+                     "ifadenin önüne `-- preflight-ignore: KOD -- gerekçe` yorumu ekleyin.", f"> ❌ This check **failed** because the risk level exceeds the threshold. To accept a risk, put a "
+"`-- preflight-ignore: CODE -- reason` comment in front of the statement."))
     lines.append("")
 
     # -- summary table: only statements that need attention
@@ -79,25 +88,25 @@ def render(report: CiReport, *, run_url: str | None = None) -> str:
             rows.append(f"| {sa.risk.level.emoji} | `{cell(f.path)}:{sa.statement.line}` | "
                         f"{cell(sa.statement.statement_type)} | {cell(first)} |")
     if rows:
-        lines += ["| | Konum | İfade | Öne çıkan bulgu |", "|---|---|---|---|", *rows, ""]
+        lines += [msg("| | Konum | İfade | Öne çıkan bulgu |", "| | Location | Statement | Key finding |"), "|---|---|---|---|", *rows, ""]
     elif report.files:
-        lines += ["Dikkat gerektiren ifade bulunmadı.", ""]
+        lines += [msg("Dikkat gerektiren ifade bulunmadı.", "No statement needs attention."), ""]
 
     # -- plan comparison
     if report.plan_diffs:
-        lines += ["### Kritik sorguların planları (migration öncesi → sonrası)", "",
-                  "| | Sorgu | Maliyet | Değişim |", "|---|---|---|---|"]
+        lines += [msg("### Kritik sorguların planları (migration öncesi → sonrası)", "### Plans of critical queries (before → after the migration)"), "",
+                  msg("| | Sorgu | Maliyet | Değişim |", "| | Query | Cost | Change |"), "|---|---|---|---|"]
         for d in report.plan_diffs:
             cost = (f"{d.before_cost:,.0f} → {d.after_cost:,.0f}" if d.before_cost is not None and d.after_cost is not None
                     else "—")
             change = next((c.message for c in d.changes if c.impact == "regression"),
                           d.changes[0].message if d.changes else "")
-            lines.append(f"| {_VERDICT.get(d.verdict, d.verdict)} | {cell(d.label, 80)} | {cost} | {cell(change)} |")
+            lines.append(f"| {_VERDICT().get(d.verdict, d.verdict)} | {cell(d.label, 80)} | {cost} | {cell(change)} |")
         lines.append("")
 
     # -- overall reasons
     if report.risk.reasons and level is not RiskLevel.GREEN:
-        lines += ["### Gerekçeler", ""]
+        lines += [msg("### Gerekçeler", "### Reasons"), ""]
         for r in report.risk.reasons:
             lines.append(f"- {r.level.emoji} {text(r.message)}")
         lines.append("")
@@ -105,10 +114,10 @@ def render(report: CiReport, *, run_url: str | None = None) -> str:
         lines += [f"{text(report.risk.reasons[0].message) if report.risk.reasons else ''}", ""]
 
     if report.risk.accepted:
-        lines += ["### Kabul edilen riskler", ""]
+        lines += [msg("### Kabul edilen riskler", "### Accepted risks"), ""]
         for a in report.risk.accepted:
-            where = "satır içi yorum" if a.origin == "inline" else "yapılandırma"
-            lines.append(f"- {a.level.emoji} ~~{text(a.message)}~~ — **gerekçe ({where}):** {text(a.reason)}")
+            where = msg("satır içi yorum", "inline comment") if a.origin == "inline" else msg("yapılandırma", "configuration")
+            lines.append(msg(f"- {a.level.emoji} ~~{text(a.message)}~~ — **gerekçe ({where}):** {text(a.reason)}", f"- {a.level.emoji} ~~{text(a.message)}~~ — **reason ({where}):** {text(a.reason)}"))
         lines.append("")
 
     # -- per statement details
@@ -121,43 +130,44 @@ def render(report: CiReport, *, run_url: str | None = None) -> str:
                 continue
             details.append(_statement_details(f.path, sa))
     if details:
-        lines += ["### Ayrıntılar", "", *details]
+        lines += [msg("### Ayrıntılar", "### Details"), "", *details]
 
     limits = [n for n in report.notes + report.plan_notes if n.severity is not Severity.INFO]
     if limits:
-        lines += ["### Analiz notları", ""]
+        lines += [msg("### Analiz notları", "### Analysis notes"), ""]
         lines += [f"- ⚠️ {text(n.message)}" for n in limits]
         lines.append("")
 
     footer = f"<sub>sql-preflight {__version__} · PostgreSQL 18"
     if run_url:
-        footer += f" · [tam rapor (JSON)]({run_url})"
-    footer += " · Risk skoru yapılan analizlerin kapsamıyla sınırlıdır; tek başına güvenlik onayı değildir.</sub>"
+        footer += msg(f" · [tam rapor (JSON)]({run_url})", f" · [full report (JSON)]({run_url})")
+    footer += msg(" · Risk skoru yapılan analizlerin kapsamıyla sınırlıdır; tek başına güvenlik onayı değildir.</sub>", " · The risk score is limited to the scope of the analyses performed; on its own it is not a safety approval.</sub>")
     body = "\n".join(lines + ["---", footer])
     return _truncate(body, footer)
 
 
 def _statement_details(path: str, sa) -> str:
     stmt = sa.statement
-    parts = [f"<details><summary>{sa.risk.level.emoji} <code>{text(path)}</code> satır {stmt.line} — "
-             f"{text(stmt.statement_type)}</summary>", "", code_block(stmt.sql), ""]
+    parts = [msg(f"<details><summary>{sa.risk.level.emoji} <code>{text(path)}</code> satır {stmt.line} — "
+             f"{text(stmt.statement_type)}</summary>", f"<details><summary>{sa.risk.level.emoji} <code>{text(path)}</code> line {stmt.line} — "
+f"{text(stmt.statement_type)}</summary>"), "", code_block(stmt.sql), ""]
     for r in sa.risk.reasons:
         parts.append(f"- {r.level.emoji} {text(r.message)}")
     parts.append("")
     if sa.impact is not None:
         for m in sa.impact.modifications:
             if m.estimate.rows is not None:
-                parts.append(f"- Etkilenecek satır: **~{m.estimate.rows:,.0f}** ({text(m.table)}, güven: {m.estimate.confidence})")
+                parts.append(msg(f"- Etkilenecek satır: **~{m.estimate.rows:,.0f}** ({text(m.table)}, güven: {m.estimate.confidence})", f"- Rows affected: **~{m.estimate.rows:,.0f}** ({text(m.table)}, confidence: {m.estimate.confidence})"))
     if sa.locks is not None and sa.locks.tables:
         locks = ", ".join(f"{text(l.table)}: {l.mode}" for l in sa.locks.tables[:4])
-        parts.append(f"- Kilitler: {locks}")
+        parts.append(msg(f"- Kilitler: {locks}", f"- Locks: {locks}"))
     if sa.migration is not None:
-        source = "gölgede ölçüldü" if sa.migration.work_source == "shadow" else "kurallarla tahmin"
-        parts.append(f"- Yapılan iş: {sa.migration.work} ({source})")
+        source = msg("gölgede ölçüldü", "measured in the shadow") if sa.migration.work_source == "shadow" else msg("kurallarla tahmin", "estimated by rules")
+        parts.append(msg(f"- Yapılan iş: {sa.migration.work} ({source})", f"- Work done: {sa.migration.work} ({source})"))
         for f in sa.migration.findings:
             if f.alternative is None:
                 continue
-            parts += ["", f"**Güvenli alternatif — {text(f.alternative.title)}**"]
+            parts += ["", msg(f"**Güvenli alternatif — {text(f.alternative.title)}**", f"**Safe alternative — {text(f.alternative.title)}**")]
             if f.alternative.steps:
                 parts += ["", code_block("\n".join(f.alternative.steps))]
             parts += ["", text(f.alternative.explanation)]
@@ -171,4 +181,4 @@ def _truncate(body: str, footer: str) -> str:
     cut = body[: MAX_COMMENT_CHARS - len(footer) - 200]
     if "<details>" in cut[cut.rfind("</details>"):]:
         cut = cut[: cut.rfind("<details>")]
-    return cut + "\n\n> ✂️ Rapor GitHub yorum sınırı nedeniyle kısaltıldı; tamamı JSON çıktısında.\n\n---\n" + footer
+    return cut + msg("\n\n> ✂️ Rapor GitHub yorum sınırı nedeniyle kısaltıldı; tamamı JSON çıktısında.\n\n---\n", "\n\n> ✂️ The report was shortened because of GitHub's comment size limit; the full report is in the JSON output.\n\n---\n") + footer

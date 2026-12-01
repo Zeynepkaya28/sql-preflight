@@ -16,6 +16,8 @@ The rewrite is done on the AST (pglast) and deparsed, so quoting is pglast's.
 
 from __future__ import annotations
 
+from preflight.i18n import msg
+
 from pglast import ast, parse_sql
 from pglast.enums import (
     A_Expr_Kind, BoolExprType, LimitOption, LockClauseStrength, LockWaitPolicy, NullTestType, SetOperation,
@@ -126,15 +128,29 @@ def batched_alternative(sql: str, table: Table, rows: float | None,
                 f"                 pf_done AS ({RawStream()(dml)})\n"
                 f"            SELECT max({key_ident}), count(*) INTO pf_last_key, pf_rows FROM pf_done;")
 
-    block = f"""\
+    header = msg(
+        f"""\
 -- {verb} ifadesinin toplu (batch) sürümü: {key_col} sırasıyla her turda en fazla {batch_size:,} satır,
 -- her tur ayrı bir transaction. Bir transaction bloğu içinde ÇALIŞTIRMAYIN (COMMIT için üst seviyede
 -- çalışmalı). Yarıda kesilirse işlenmiş turlar kalıcıdır: kaldığı yerden devam etmek için son
 -- bildirilen {key_col} değerini aşağıdaki pf_last_key başlangıç değerine yazın. Baştan çalıştırmak
--- UPDATE'i işlenmiş satırlara ikinci kez uygular (ör. x = x + 1 iki kez artar).
+-- UPDATE'i işlenmiş satırlara ikinci kez uygular (ör. x = x + 1 iki kez artar).""",
+        f"""\
+-- Batched version of the {verb}: at most {batch_size:,} rows per turn, in {key_col} order,
+-- each turn its own transaction. Do NOT run it inside a transaction block (it must run at top
+-- level to COMMIT). If interrupted, completed turns are kept: to resume, put the last reported
+-- {key_col} value into the pf_last_key initial value below. Running it again from the start
+-- applies the UPDATE to the processed rows a second time (e.g. x = x + 1 increments twice).""")
+    resume = msg(f"devam: son bildirilen {key_col} değeri", f"resume: the last reported {key_col} value")
+    progress = msg(f"preflight batch: % satır işlendi (son {key_col} = %)",
+                   f"preflight batch: % rows processed (last {key_col} = %)")
+    pause = msg("replikaların ve autovacuum'un yetişmesi için kısa ara",
+                "short pause so replicas and autovacuum can keep up")
+    block = f"""\
+{header}
 DO $preflight_batch$
 DECLARE
-    pf_last_key {rel_text}.{key_ident}%TYPE := NULL;  -- devam: son bildirilen {key_col} değeri
+    pf_last_key {rel_text}.{key_ident}%TYPE := NULL;  -- {resume}
     pf_rows bigint;
     pf_total bigint := 0;
 BEGIN
@@ -147,20 +163,23 @@ BEGIN
         EXIT WHEN pf_rows = 0;
         pf_total := pf_total + pf_rows;
         COMMIT;
-        RAISE NOTICE 'preflight batch: % satır işlendi (son {key_col} = %)', pf_total, pf_last_key;
-        PERFORM pg_sleep(0.05);  -- replikaların ve autovacuum'un yetişmesi için kısa ara
+        RAISE NOTICE '{progress}', pf_total, pf_last_key;
+        PERFORM pg_sleep(0.05);  -- {pause}
     END LOOP;
 END
 $preflight_batch$;"""
-    total = f"~{rows:,.0f} satır, " if rows else ""
-    turns = f"~{max(1, -(-int(rows) // batch_size)):,} tur" if rows else "tur sayısı bilinmiyor"
+    total = msg(f"~{rows:,.0f} satır, ", f"~{rows:,.0f} rows, ") if rows else ""
+    turns = msg(f"~{max(1, -(-int(rows) // batch_size)):,} tur", f"~{max(1, -(-int(rows) // batch_size)):,} turns") if rows else msg("tur sayısı bilinmiyor", "number of turns unknown")
     return SafeAlternative(
-        title=f"Toplu çalıştır ({batch_size:,} satırlık turlar)",
+        title=msg(f"Toplu çalıştır ({batch_size:,} satırlık turlar)", f"Run in batches ({batch_size:,}-row turns)"),
         steps=[block],
         explanation=(
-            f"Tek ifade yerine {total}{turns}: her tur kısa bir transaction'dır. Satır kilitleri yalnızca bir tur "
+            msg(f"Tek ifade yerine {total}{turns}: her tur kısa bir transaction'dır. Satır kilitleri yalnızca bir tur "
             "boyunca tutulur, WAL parça parça üretilir (replika gecikmesi sınırlı kalır), yarıda kesilirse "
             f"işlenen turlar kalıcıdır. Satırlar {key_col} sırasıyla bir kez ziyaret edilir. Fark: toplu "
-            "çalıştırma atomik değildir; turlar arasında diğer işlemler kısmi sonucu görebilir."
+            "çalıştırma atomik değildir; turlar arasında diğer işlemler kısmi sonucu görebilir.", f"Instead of one statement: {total}{turns}, each turn a short transaction. Row locks are held for one turn "
+"only, WAL is produced in pieces (replica lag stays bounded), and if interrupted, completed turns are "
+f"kept. Rows are visited once, in {key_col} order. Difference: batched execution is not atomic; other "
+"transactions can see the partial result between turns.")
         ),
     )

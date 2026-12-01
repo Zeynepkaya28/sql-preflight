@@ -18,6 +18,8 @@ scanned. References (PostgreSQL 18 docs):
 
 from __future__ import annotations
 
+from preflight.i18n import msg
+
 import datetime as dt
 from typing import Any, Callable, Iterable
 
@@ -622,8 +624,9 @@ def capture(conn: psycopg.Connection, schemas: list[str] | None = None) -> Snaps
         notes.append(
             Note(
                 "UNSUPPORTED_SERVER_VERSION",
-                f"Sunucu sürümü {server.version}; SQL PreFlight PostgreSQL 18 için tasarlandı. "
-                "Sonuçlar eksik veya hatalı olabilir.",
+                msg(f"Sunucu sürümü {server.version}; SQL PreFlight PostgreSQL 18 için tasarlandı. "
+                "Sonuçlar eksik veya hatalı olabilir.", f"Server version {server.version}; SQL PreFlight is designed for PostgreSQL 18. "
+"Results may be incomplete or wrong."),
                 Severity.WARNING,
             )
         )
@@ -632,8 +635,9 @@ def capture(conn: psycopg.Connection, schemas: list[str] | None = None) -> Snaps
     if stats_via_function:
         notes.append(Note(
             "STATS_VIA_FUNCTION",
-            f"İstatistikler {STATS_FUNCTION} (SECURITY DEFINER) üzerinden okundu; bağlanan rolün "
-            "tablolarda SELECT yetkisi gerekmez.", Severity.INFO))
+            msg(f"İstatistikler {STATS_FUNCTION} (SECURITY DEFINER) üzerinden okundu; bağlanan rolün "
+            "tablolarda SELECT yetkisi gerekmez.", f"Statistics were read through {STATS_FUNCTION} (SECURITY DEFINER); the connecting role needs no "
+"SELECT privilege on the tables."), Severity.INFO))
     table_rows = _tables(conn, schemas, server.version_num, stats_via_function)
     oids = [r["oid"] for r in table_rows]
 
@@ -755,8 +759,9 @@ def capture(conn: psycopg.Connection, schemas: list[str] | None = None) -> Snaps
         notes.append(
             Note(
                 "SIZE_ESTIMATED",
-                "Şu tablolar o anda kilitli olduğu için boyutları ölçülemedi; relpages × block_size "
-                "ile tahmin edildi: " + ", ".join(size_estimated),
+                msg("Şu tablolar o anda kilitli olduğu için boyutları ölçülemedi; relpages × block_size "
+                "ile tahmin edildi: ", "These tables were locked at the time, so their size could not be measured; it was estimated "
+"as relpages × block_size: ") + ", ".join(size_estimated),
                 Severity.WARNING,
             )
         )
@@ -764,9 +769,10 @@ def capture(conn: psycopg.Connection, schemas: list[str] | None = None) -> Snaps
         notes.append(
             Note(
                 "DEFINITIONS_INCOMPLETE",
-                "Şu tablolar o anda kilitli olduğu için indeks / CHECK kısıtı / varsayılan değer "
-                "tanımlarının metni alınamadı (definition = null): " + ", ".join(incomplete)
-                + ". Kilit kalktıktan sonra snapshot'ı yenileyin.",
+                msg("Şu tablolar o anda kilitli olduğu için indeks / CHECK kısıtı / varsayılan değer "
+                "tanımlarının metni alınamadı (definition = null): ", "These tables were locked at the time, so the text of their index / CHECK constraint / default value "
+"definitions could not be read (definition = null): ") + ", ".join(incomplete)
+                + msg(". Kilit kalktıktan sonra snapshot'ı yenileyin.", ". Take the snapshot again once the lock is gone."),
                 Severity.WARNING,
             )
         )
@@ -782,9 +788,10 @@ def capture(conn: psycopg.Connection, schemas: list[str] | None = None) -> Snaps
         notes.append(
             Note(
                 "EXTENDED_STATS_VALUES_NOT_CAPTURED",
-                f"{len(ext)} genişletilmiş istatistik nesnesinin yalnızca tanımı alındı, değerleri "
+                msg(f"{len(ext)} genişletilmiş istatistik nesnesinin yalnızca tanımı alındı, değerleri "
                 "alınmadı. Bu nesnelerin etkilediği sorgularda gölge veritabanı planı canlıdan "
-                "farklı olabilir.",
+                "farklı olabilir.", f"Only the definition of {len(ext)} extended statistics objects was read, not their values. "
+"For queries affected by these objects the shadow database plan may differ from production."),
                 Severity.WARNING,
             )
         )
@@ -795,7 +802,7 @@ def capture(conn: psycopg.Connection, schemas: list[str] | None = None) -> Snaps
         notes.append(
             Note(
                 "VIEW_DEFINITIONS_INCOMPLETE",
-                f"{len(views_locked)} view o anda kilitli olduğu için tanımı alınamadı.",
+                msg(f"{len(views_locked)} view o anda kilitli olduğu için tanımı alınamadı.", f"{len(views_locked)} views were locked at the time, so their definitions could not be read."),
                 Severity.WARNING,
             )
         )
@@ -830,8 +837,9 @@ def _table_notes(table: Table) -> list[Note]:
         notes.append(
             Note(
                 "STATS_NOT_VISIBLE",
-                f"{table.qualified}: kullanıcının SELECT yetkisi olmadığı için pg_stats satırları "
-                "görünmüyor; bu tablo için seçicilik tahminleri varsayılan değerlerle yapılacak.",
+                msg(f"{table.qualified}: kullanıcının SELECT yetkisi olmadığı için pg_stats satırları "
+                "görünmüyor; bu tablo için seçicilik tahminleri varsayılan değerlerle yapılacak.", f"{table.qualified}: pg_stats rows are not visible because the user has no SELECT privilege; "
+"selectivity estimates for this table will use defaults."),
                 Severity.WARNING,
             )
         )
@@ -839,8 +847,9 @@ def _table_notes(table: Table) -> list[Note]:
         notes.append(
             Note(
                 "NEVER_ANALYZED",
-                f"{table.qualified}: tablo hiç ANALYZE/VACUUM edilmemiş (reltuples = -1); "
-                "satır tahminleri güvenilmez.",
+                msg(f"{table.qualified}: tablo hiç ANALYZE/VACUUM edilmemiş (reltuples = -1); "
+                "satır tahminleri güvenilmez.", f"{table.qualified}: the table was never ANALYZEd/VACUUMed (reltuples = -1); "
+"row estimates are unreliable."),
                 Severity.WARNING,
             )
         )
@@ -848,8 +857,9 @@ def _table_notes(table: Table) -> list[Note]:
         notes.append(
             Note(
                 "NO_COLUMN_STATS",
-                f"{table.qualified}: kolon istatistiği bulunamadı; seçicilik tahminleri "
-                "varsayılan değerlerle yapılacak.",
+                msg(f"{table.qualified}: kolon istatistiği bulunamadı; seçicilik tahminleri "
+                "varsayılan değerlerle yapılacak.", f"{table.qualified}: no column statistics found; selectivity estimates "
+"will use defaults."),
                 Severity.WARNING,
             )
         )
@@ -861,9 +871,11 @@ def _table_notes(table: Table) -> list[Note]:
             notes.append(
                 Note(
                     "TRIGGER_NOT_STATICALLY_ANALYZABLE",
-                    f"{table.qualified}.{trig.name}: trigger fonksiyonu ({trig.function}, "
+                    msg(f"{table.qualified}.{trig.name}: trigger fonksiyonu ({trig.function}, "
                     f"{trig.function_language}) dinamik SQL veya statik olarak incelenemeyen kod "
-                    "içeriyor; etkisi tam analiz edilemez.",
+                    "içeriyor; etkisi tam analiz edilemez.", f"{table.qualified}.{trig.name}: the trigger function ({trig.function}, "
+f"{trig.function_language}) contains dynamic SQL or code that cannot be inspected statically; "
+"its effect cannot be fully analyzed."),
                     Severity.WARNING,
                 )
             )
@@ -871,8 +883,9 @@ def _table_notes(table: Table) -> list[Note]:
         notes.append(
             Note(
                 "RULES_PRESENT",
-                f"{table.qualified}: tabloda RULE tanımlı ({', '.join(r.name for r in table.rules)}); "
-                "DML ifadeleri yeniden yazılabilir.",
+                msg(f"{table.qualified}: tabloda RULE tanımlı ({', '.join(r.name for r in table.rules)}); "
+                "DML ifadeleri yeniden yazılabilir.", f"{table.qualified}: RULEs are defined on the table ({', '.join(r.name for r in table.rules)}); "
+"DML statements may be rewritten."),
                 Severity.WARNING,
             )
         )

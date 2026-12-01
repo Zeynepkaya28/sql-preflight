@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+from preflight.i18n import msg
+
 import json
 from typing import Any
 
@@ -24,7 +26,9 @@ _SEVERITY_STYLE = {
     Severity.WARNING: ("⚠", "yellow"),
     Severity.ERROR: ("✖", "red"),
 }
-_CONFIDENCE_TR = {"high": "yüksek", "medium": "orta", "low": "düşük", "unknown": "bilinmiyor"}
+def _CONFIDENCE_TR() -> dict:
+    # a function, not a constant: messages follow the current language
+    return {"high": msg("yüksek", "high"), "medium": msg("orta", "medium"), "low": msg("düşük", "low"), "unknown": msg("bilinmiyor", "unknown")}
 _CONFIDENCE_STYLE = {"high": "green", "medium": "yellow", "low": "red", "unknown": "red"}
 
 
@@ -74,7 +78,7 @@ def _rows(value: float | None) -> str:
 
 
 def _confidence(level: str) -> Text:
-    return Text(f"güven: {_CONFIDENCE_TR[level]}", style=_CONFIDENCE_STYLE[level])
+    return Text(msg(f"güven: {_CONFIDENCE_TR()[level]}", f"confidence: {_CONFIDENCE_TR()[level]}"), style=_CONFIDENCE_STYLE[level])
 
 
 def _notes_text(notes: list[Note]) -> Text:
@@ -97,13 +101,13 @@ def _tables_text(refs: list[Any]) -> str:
 
 
 def _estimate_line(est: RowEstimate) -> Text:
-    line = Text(f"{_rows(est.rows)} satır")
+    line = Text(msg(f"{_rows(est.rows)} satır", f"{_rows(est.rows)} rows"))
     if est.percent is not None and est.table_rows:
         line.append(f" (%{est.percent:.1f} / {est.table_rows:,.0f})")
     line.append("  ")
     line.append_text(_confidence(est.confidence))
-    source = {"explain": "EXPLAIN", "explain_generic": "EXPLAIN (generic)", "no_where": "WHERE yok → tüm tablo",
-              "truncate": "tüm tablo", "none": "tahmin yok"}[est.source]
+    source = {"explain": "EXPLAIN", "explain_generic": "EXPLAIN (generic)", "no_where": msg("WHERE yok → tüm tablo", "no WHERE → whole table"),
+              "truncate": msg("tüm tablo", "whole table"), "none": msg("tahmin yok", "no estimate")}[est.source]
     line.append(f"  [{source}]", style="dim")
     return line
 
@@ -113,12 +117,12 @@ def _cascade_lines(nodes: list[CascadeNode], depth: int = 0) -> list[Text]:
     for n in nodes:
         t = Text("  " * depth + "└ ")
         t.append(n.table, style="bold")
-        action = "etki yok" if n.action == "NONE" else f"{n.action} {_rows(n.estimated_rows)}"
+        action = msg("etki yok", "no effect") if n.action == "NONE" else f"{n.action} {_rows(n.estimated_rows)}"
         t.append(f" {action}  ({n.rule}, {n.fk})")
         if n.fk_indexed is False:
-            t.append("  indeks yok!", style="yellow")
+            t.append(msg("  indeks yok!", "  no index!"), style="yellow")
         if n.may_fail:
-            t.append("  hata riski", style="red")
+            t.append(msg("  hata riski", "  error risk"), style="red")
         lines.append(t)
         lines.extend(_cascade_lines(n.children, depth + 1))
     return lines
@@ -130,11 +134,11 @@ def _impact_rows(grid: Table, impact: ImpactReport) -> None:
         line = _estimate_line(m.estimate)
         if m.access_paths:
             line.append(f"  {', '.join(m.access_paths)}", style="dim")
-        grid.add_row("Etkilenen satır", Text(label + ": ") + line)
+        grid.add_row(msg("Etkilenen satır", "Rows affected"), Text(label + ": ") + line)
         for reason in m.estimate.reasons:
             grid.add_row("", Text(f"  · {reason}", style="dim"))
     if impact.read_estimate is not None:
-        grid.add_row("Dönecek satır", _estimate_line(impact.read_estimate))
+        grid.add_row(msg("Dönecek satır", "Rows returned"), _estimate_line(impact.read_estimate))
         for reason in impact.read_estimate.reasons:
             grid.add_row("", Text(f"  · {reason}", style="dim"))
     cascade = _cascade_lines(impact.cascade)
@@ -145,15 +149,15 @@ def _impact_rows(grid: Table, impact: ImpactReport) -> None:
         for t in impact.triggers:
             line = Text("  " * t.depth + f"{t.table}.{t.trigger} ({t.timing} {t.level}) × {_rows(t.fires)}")
             if t.conditional:
-                line.append(" koşullu", style="dim")
+                line.append(msg(" koşullu", " conditional"), style="dim")
             writes = ", ".join(f"{w.operation} {w.table}" for w in t.body.writes)
             if writes:
                 line.append(f" → {writes}")
             if not t.body.analyzable:
-                line.append("  analiz edilemedi", style="red")
+                line.append(msg("  analiz edilemedi", "  not analyzed"), style="red")
             line.append(f"  [{t.origin}]", style="dim")
             lines.append(line)
-        grid.add_row("Trigger'lar", Text("\n").join(lines))
+        grid.add_row(msg("Trigger'lar", "Triggers"), Text("\n").join(lines))
 
 
 def _lock_rows(grid: Table, locks: LockReport) -> None:
@@ -165,28 +169,28 @@ def _lock_rows(grid: Table, locks: LockReport) -> None:
             line.append(lock.mode, style=style)
             line.append(f"  ({'; '.join(lock.reasons)})", style="dim")
             if lock.conditional:
-                line.append(" koşullu", style="dim")
+                line.append(msg(" koşullu", " conditional"), style="dim")
             if lock.provenance != "pg_locks":
                 line.append(f" [{lock.provenance}]", style="dim")
             lines.append(line)
-        grid.add_row("Tablo kilitleri", Text("\n").join(lines))
+        grid.add_row(msg("Tablo kilitleri", "Table locks"), Text("\n").join(lines))
         if locks.blocked_operations:
-            grid.add_row("Bekleyecekler", "; ".join(locks.blocked_operations))
+            grid.add_row(msg("Bekleyecekler", "Will wait"), "; ".join(locks.blocked_operations))
     if locks.row_locks:
         grid.add_row(
-            "Satır kilitleri",
-            "\n".join(f"{r.table}: {r.kind} {_rows(r.estimated_rows)} satır" for r in locks.row_locks),
+            msg("Satır kilitleri", "Row locks"),
+            "\n".join(msg(f"{r.table}: {r.kind} {_rows(r.estimated_rows)} satır", f"{r.table}: {r.kind} {_rows(r.estimated_rows)} rows") for r in locks.row_locks),
         )
     if locks.duration is not None:
         d = locks.duration
-        value = "bilinmiyor" if d.seconds is None else (
-            "anlık" if d.seconds == 0 else f"~{fmt_seconds(d.seconds)}")
+        value = msg("bilinmiyor", "unknown") if d.seconds is None else (
+            msg("anlık", "instant") if d.seconds == 0 else f"~{fmt_seconds(d.seconds)}")
         line = Text(f"{value}  ")
         line.append_text(_confidence(d.confidence))
         line.append(f"  {d.basis}", style="dim")
-        held = "transaction sonuna kadar" if locks.held_until == "transaction" else "ifade bitene kadar"
-        grid.add_row("Kilit süresi", line)
-        grid.add_row("", Text(f"  · kilitler {held} tutulur", style="dim"))
+        held = msg("transaction sonuna kadar", "until the end of the transaction") if locks.held_until == "transaction" else msg("ifade bitene kadar", "until the statement ends")
+        grid.add_row(msg("Kilit süresi", "Lock duration"), line)
+        grid.add_row("", Text(msg(f"  · kilitler {held} tutulur", f"  · locks are held {held}"), style="dim"))
 
 
 def _statement_panel(sa: StatementAnalysis) -> Panel:
@@ -195,9 +199,9 @@ def _statement_panel(sa: StatementAnalysis) -> Panel:
     grid.add_column(style="bold", no_wrap=True)
     grid.add_column()
 
-    grid.add_row("Kategori", stmt.category.value.upper())
-    grid.add_row("Okunan tablolar", _tables_text(stmt.tables_read))
-    grid.add_row("Yazılan/değişen", _tables_text(stmt.tables_written))
+    grid.add_row(msg("Kategori", "Category"), stmt.category.value.upper())
+    grid.add_row(msg("Okunan tablolar", "Tables read"), _tables_text(stmt.tables_read))
+    grid.add_row(msg("Yazılan/değişen", "Written/changed"), _tables_text(stmt.tables_written))
     if stmt.has_where is not None:
         if stmt.where:
             where = Text()
@@ -207,7 +211,7 @@ def _statement_panel(sa: StatementAnalysis) -> Panel:
                 where.append("• " + cond.expression)
             grid.add_row("WHERE", where)
         else:
-            grid.add_row("WHERE", Text("yok", style="yellow"))
+            grid.add_row("WHERE", Text(msg("yok", "none"), style="yellow"))
     if stmt.ddl is not None and stmt.ddl.subcommands:
         grid.add_row("DDL", "\n".join(
             f"• {s.action}" + (f" {s.target}" if s.target else "") for s in stmt.ddl.subcommands))
@@ -217,9 +221,9 @@ def _statement_panel(sa: StatementAnalysis) -> Panel:
     if sa.locks is not None:
         _lock_rows(grid, sa.locks)
     if sa.migration is not None:
-        work = _WORK_LABEL.get(sa.migration.work, sa.migration.work)
-        source = "gölgede ölçüldü" if sa.migration.work_source == "shadow" else "kurallarla tahmin"
-        grid.add_row("Yapılan iş", Text(f"{work}  ") + Text(f"[{source}]", style="dim"))
+        work = _WORK_LABEL().get(sa.migration.work, sa.migration.work)
+        source = msg("gölgede ölçüldü", "measured in the shadow") if sa.migration.work_source == "shadow" else msg("kurallarla tahmin", "estimated by rules")
+        grid.add_row(msg("Yapılan iş", "Work done"), Text(f"{work}  ") + Text(f"[{source}]", style="dim"))
 
     sql = stmt.sql if len(stmt.sql) <= 300 else stmt.sql[:297] + "..."
     parts: list[Any] = [Text(sql, style="dim"), grid]
@@ -236,20 +240,22 @@ def _statement_panel(sa: StatementAnalysis) -> Panel:
         parts.append(_risk_text(sa.risk))
 
     incomplete = (sa.impact is not None and not sa.impact.complete) or (sa.locks is not None and not sa.locks.complete)
-    title = f"#{stmt.index} {stmt.statement_type}  (satır {stmt.line})"
+    title = msg(f"#{stmt.index} {stmt.statement_type}  (satır {stmt.line})", f"#{stmt.index} {stmt.statement_type}  (line {stmt.line})")
     border = "blue"
     if sa.risk is not None:
         title = f"{sa.risk.level.emoji} {title}"
         border = _RISK_STYLE[sa.risk.level.value]
     if incomplete:
-        title += "  · analiz eksik"
+        title += msg("  · analiz eksik", "  · analysis incomplete")
     return Panel(Group(*parts), title=title, title_align="left", border_style=border)
 
 
-_WORK_LABEL = {
-    "none": "tabloda iş yok", "metadata": "yalnızca katalog değişikliği (anlık)", "rows": "satır işleme",
-    "scan": "tam tablo taraması", "index_build": "indeks oluşturma", "rewrite": "tablo yeniden yazımı",
-    "unknown": "bilinmiyor",
+def _WORK_LABEL() -> dict:
+    # a function, not a constant: messages follow the current language
+    return {
+    "none": msg("tabloda iş yok", "no work on the table"), "metadata": msg("yalnızca katalog değişikliği (anlık)", "catalog change only (instant)"), "rows": msg("satır işleme", "row processing"),
+    "scan": msg("tam tablo taraması", "full table scan"), "index_build": msg("indeks oluşturma", "index build"), "rewrite": msg("tablo yeniden yazımı", "table rewrite"),
+    "unknown": msg("bilinmiyor", "unknown"),
 }
 _RISK_STYLE = {"green": "green", "yellow": "yellow", "red": "red"}
 
@@ -262,7 +268,7 @@ def _findings(findings) -> Group:
         line.append(f"  ({f.code})", style="dim")
         parts.append(line)
         if f.alternative is not None:
-            alt = Text("   ↳ Güvenli alternatif: ", style="bold green")
+            alt = Text(msg("   ↳ Güvenli alternatif: ", "   ↳ Safe alternative: "), style="bold green")
             alt.append(f.alternative.title, style="green")
             parts.append(alt)
             for step in f.alternative.steps:
@@ -282,68 +288,69 @@ def render_check(console: Console, result: ScriptAnalysis, source: str) -> None:
     parsed = result.parse
     if parsed.errors:
         for err in parsed.errors:
-            loc = f" (satır {err.line}, sütun {err.column})" if err.line else ""
+            loc = msg(f" (satır {err.line}, sütun {err.column})", f" (line {err.line}, column {err.column})") if err.line else ""
             console.print(f"[red]✖ {err.message}{loc}[/red]")
         return
     if not parsed.statements:
-        console.print("[yellow]Dosyada SQL ifadesi bulunamadı.[/yellow]")
+        console.print(msg("[yellow]Dosyada SQL ifadesi bulunamadı.[/yellow]", "[yellow]No SQL statements found in the file.[/yellow]"))
         return
-    header = f"[bold]{source}[/bold]: {len(parsed.statements)} ifade (PostgreSQL {parsed.parser_postgres_version} ayrıştırıcısı)"
+    header = msg(f"[bold]{source}[/bold]: {len(parsed.statements)} ifade (PostgreSQL {parsed.parser_postgres_version} ayrıştırıcısı)", f"[bold]{source}[/bold]: {len(parsed.statements)} statements (PostgreSQL {parsed.parser_postgres_version} parser)")
     if result.snapshot:
         header += f" · snapshot: {result.snapshot['database']} ({result.snapshot['captured_at'][:19]})"
-    header += f" · tahmin: {result.estimate_source or 'yok'}"
+    header += msg(f" · tahmin: {result.estimate_source or 'yok'}", f" · estimates: {result.estimate_source or 'none'}")
     console.print(header)
     if result.notes:
         console.print(_notes_text(result.notes))
     for sa in result.statements:
         console.print(_statement_panel(sa))
     for block in result.transactions:
-        end = f"#{block.end_statement}" if block.end_statement else "kapanmıyor"
+        end = f"#{block.end_statement}" if block.end_statement else msg("kapanmıyor", "not closed")
         grid = Table.grid(padding=(0, 2))
         grid.add_column(style="bold", no_wrap=True)
         grid.add_column()
-        grid.add_row("İfadeler", ", ".join(f"#{i}" for i in block.statements) or "—")
-        grid.add_row("Tutulan kilitler", "\n".join(f"{l.table}: {l.mode}" for l in block.locks) or "—")
+        grid.add_row(msg("İfadeler", "Statements"), ", ".join(f"#{i}" for i in block.statements) or "—")
+        grid.add_row(msg("Tutulan kilitler", "Locks held"), "\n".join(f"{l.table}: {l.mode}" for l in block.locks) or "—")
         if block.estimated_seconds is not None:
-            grid.add_row("Tahmini süre", f"~{fmt_seconds(block.estimated_seconds)}")
+            grid.add_row(msg("Tahmini süre", "Estimated duration"), f"~{fmt_seconds(block.estimated_seconds)}")
         parts: list[Any] = [grid]
         if block.notes:
             parts.append(_notes_text(block.notes))
         console.print(Panel(Group(*parts), title=f"Transaction #{block.begin_statement} → {end}",
                             title_align="left", border_style="magenta"))
     if result.plan_diffs or result.plan_notes:
-        console.print("[bold]Sorgu planları (script öncesi / sonrası, gölgede)[/bold]")
+        console.print(msg("[bold]Sorgu planları (script öncesi / sonrası, gölgede)[/bold]", "[bold]Query plans (before / after the script, in the shadow)[/bold]"))
         for diff in result.plan_diffs:
             console.print(_diff_panel(diff, "migration", show_plans=False))
         if result.plan_notes:
             console.print(_notes_text(result.plan_notes))
     if result.risk is not None:
-        console.print(Panel(_risk_text(result.risk), title="Genel risk", title_align="left",
+        console.print(Panel(_risk_text(result.risk), title=msg("Genel risk", "Overall risk"), title_align="left",
                             border_style=_RISK_STYLE[result.risk.level.value]))
     console.print(
-        "[dim]Risk skoru yapılan analizlerin kapsamıyla sınırlıdır; analiz edilemeyen noktalar raporda "
-        "açıkça belirtilir. Bu çıktı tek başına bir güvenlik onayı değildir.[/dim]"
+        msg("[dim]Risk skoru yapılan analizlerin kapsamıyla sınırlıdır; analiz edilemeyen noktalar raporda "
+        "açıkça belirtilir. Bu çıktı tek başına bir güvenlik onayı değildir.[/dim]", "[dim]The risk score is limited to the scope of the analyses performed; what could not be analyzed is stated "
+"explicitly in the report. This output on its own is not a safety approval.[/dim]")
     )
 
 
 def render_snapshot_summary(console: Console, snap: Snapshot, path: str) -> None:
     table = Table(title=f"Snapshot: {snap.server.database} (PostgreSQL {snap.server.version})")
-    table.add_column("Tablo")
-    table.add_column("Tür", justify="center")
-    table.add_column("Tahmini satır", justify="right")
-    table.add_column("Boyut", justify="right")
-    table.add_column("İndeks", justify="right")
+    table.add_column(msg("Tablo", "Table"))
+    table.add_column(msg("Tür", "Kind"), justify="center")
+    table.add_column(msg("Tahmini satır", "Estimated rows"), justify="right")
+    table.add_column(msg("Boyut", "Size"), justify="right")
+    table.add_column(msg("İndeks", "Indexes"), justify="right")
     table.add_column("Trigger", justify="right")
-    table.add_column("İstatistikli kolon", justify="right")
+    table.add_column(msg("İstatistikli kolon", "Columns with stats"), justify="right")
     for t in snap.tables:
-        rows = "bilinmiyor" if t.reltuples < 0 else f"{int(t.reltuples):,}"
+        rows = msg("bilinmiyor", "unknown") if t.reltuples < 0 else f"{int(t.reltuples):,}"
         size = "?" if t.size_bytes is None else _human_bytes(t.size_bytes) + ("~" if t.size_is_estimate else "")
         table.add_row(
             t.qualified, t.kind, rows, size, str(len(t.indexes)), str(len(t.triggers)),
             str(len({s.attname for s in t.stats})),
         )
     console.print(table)
-    console.print(f"Yabancı anahtar: {len(snap.foreign_keys)}  •  Kaydedildi: [bold]{path}[/bold]")
+    console.print(msg(f"Yabancı anahtar: {len(snap.foreign_keys)}  •  Kaydedildi: [bold]{path}[/bold]", f"Foreign keys: {len(snap.foreign_keys)}  •  Saved: [bold]{path}[/bold]"))
     if snap.notes:
         console.print(_notes_text(snap.notes))
 
@@ -359,19 +366,23 @@ def _human_bytes(n: int) -> str:
 
 # --------------------------------------------------------------------------- plan comparison
 
-_VERDICT_STYLE = {
-    "regression": ("🔴 gerileme", "red"),
-    "broken": ("🔴 sorgu bozuluyor", "red"),
-    "improvement": ("🟢 iyileşme", "green"),
-    "unchanged": ("değişmedi", "dim"),
-    "changed": ("🟡 değişti", "yellow"),
-    "same": ("🟢 aynı plan", "green"),
-    "different": ("🟡 farklı plan", "yellow"),
+def _VERDICT_STYLE() -> dict:
+    # a function, not a constant: messages follow the current language
+    return {
+    "regression": (msg("🔴 gerileme", "🔴 regression"), "red"),
+    "broken": (msg("🔴 sorgu bozuluyor", "🔴 query breaks"), "red"),
+    "improvement": (msg("🟢 iyileşme", "🟢 improved"), "green"),
+    "unchanged": (msg("değişmedi", "unchanged"), "dim"),
+    "changed": (msg("🟡 değişti", "🟡 changed"), "yellow"),
+    "same": (msg("🟢 aynı plan", "🟢 same plan"), "green"),
+    "different": (msg("🟡 farklı plan", "🟡 different plan"), "yellow"),
 }
-_MODE_TITLE = {
-    "migration": "Migration öncesi / sonrası plan karşılaştırması",
-    "rewrite": "Sorgu eski / yeni sürüm plan karşılaştırması",
-    "verify": "Gölge veritabanı doğrulaması (canlı plan / gölge plan)",
+def _MODE_TITLE() -> dict:
+    # a function, not a constant: messages follow the current language
+    return {
+    "migration": msg("Migration öncesi / sonrası plan karşılaştırması", "Plan comparison before / after the migration"),
+    "rewrite": msg("Sorgu eski / yeni sürüm plan karşılaştırması", "Plan comparison of the old / new query version"),
+    "verify": msg("Gölge veritabanı doğrulaması (canlı plan / gölge plan)", "Shadow database verification (production plan / shadow plan)"),
 }
 
 
@@ -383,22 +394,23 @@ def plan_report_json(report, source: str) -> dict[str, Any]:
 
 
 def render_plan_report(console: Console, report, *, show_plans: bool = False) -> None:
-    console.print(f"[bold]{_MODE_TITLE[report.mode]}[/bold]")
+    console.print(f"[bold]{_MODE_TITLE()[report.mode]}[/bold]")
     if report.shadow:
         s = report.shadow
         console.print(
-            f"[dim]Gölge: {s['objects_created']} nesne oluşturuldu, {len(s['objects_failed'])} başarısız, "
-            f"{len(s['objects_skipped'])} atlandı; {s['settings_applied']} planlayıcı ayarı uygulandı.[/dim]"
+            msg(f"[dim]Gölge: {s['objects_created']} nesne oluşturuldu, {len(s['objects_failed'])} başarısız, "
+            f"{len(s['objects_skipped'])} atlandı; {s['settings_applied']} planlayıcı ayarı uygulandı.[/dim]", f"[dim]Shadow: {s['objects_created']} objects created, {len(s['objects_failed'])} failed, "
+f"{len(s['objects_skipped'])} skipped; {s['settings_applied']} planner settings applied.[/dim]")
         )
         shadow_notes = [Note(n["code"], n["message"], Severity(n["severity"])) for n in s["notes"]]
         if shadow_notes:
             console.print(_notes_text(shadow_notes))
     if report.migration_steps:
-        table = Table(title="Migration adımları (gölgede)", show_lines=False)
+        table = Table(title=msg("Migration adımları (gölgede)", "Migration steps (in the shadow)"), show_lines=False)
         table.add_column("#", justify="right")
-        table.add_column("İfade")
-        table.add_column("Uygulandı", justify="center")
-        table.add_column("Not")
+        table.add_column(msg("İfade", "Statement"))
+        table.add_column(msg("Uygulandı", "Applied"), justify="center")
+        table.add_column(msg("Not", "Note"))
         for step in report.migration_steps:
             table.add_row(str(step.index), step.statement_type, "✔" if step.applied else "—", step.note or "")
         console.print(table)
@@ -407,20 +419,20 @@ def render_plan_report(console: Console, report, *, show_plans: bool = False) ->
     if report.notes:
         console.print(_notes_text(report.notes))
     if report.mode != "verify":
-        console.print(f"[bold]Gerileme: {len(report.regressions)} / {len(report.diffs)} sorgu[/bold]")
+        console.print(msg(f"[bold]Gerileme: {len(report.regressions)} / {len(report.diffs)} sorgu[/bold]", f"[bold]Regressions: {len(report.regressions)} / {len(report.diffs)} queries[/bold]"))
 
 
 def _diff_panel(diff, mode: str, *, show_plans: bool) -> Panel:
     from preflight.analyzers.plan_diff import text_plan
 
-    label, color = _VERDICT_STYLE.get(diff.verdict, (diff.verdict, ""))
+    label, color = _VERDICT_STYLE().get(diff.verdict, (diff.verdict, ""))
     grid = Table.grid(padding=(0, 2))
     grid.add_column(style="bold", no_wrap=True)
     grid.add_column()
     if diff.before_cost is not None and diff.after_cost is not None:
         ratio = f"  (×{diff.cost_ratio:.2f})" if diff.cost_ratio else ""
-        grid.add_row("Maliyet", f"{diff.before_cost:,.0f} → {diff.after_cost:,.0f}{ratio}")
-        grid.add_row("Satır tahmini", f"{diff.before_rows:,.0f} → {diff.after_rows:,.0f}")
+        grid.add_row(msg("Maliyet", "Cost"), f"{diff.before_cost:,.0f} → {diff.after_cost:,.0f}{ratio}")
+        grid.add_row(msg("Satır tahmini", "Row estimate"), f"{diff.before_rows:,.0f} → {diff.after_rows:,.0f}")
     parts: list[Any] = [grid]
     if diff.changes:
         text = Text()
@@ -434,7 +446,7 @@ def _diff_panel(diff, mode: str, *, show_plans: bool) -> Panel:
     if diff.notes:
         parts.append(_notes_text(diff.notes))
     if show_plans or diff.verdict in {"regression", "different"}:
-        names = ("canlı", "gölge") if mode == "verify" else ("önce", "sonra")
+        names = (msg("canlı", "production"), msg("gölge", "shadow")) if mode == "verify" else (msg("önce", "before"), "sonra")
         for name, plan in zip(names, (diff.before_plan, diff.after_plan)):
             if plan:
                 parts.append(Text(f"{name}:\n" + "\n".join("  " + l for l in text_plan(plan)), style="dim"))

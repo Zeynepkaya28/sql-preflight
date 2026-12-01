@@ -1,5 +1,7 @@
 # SQL PreFlight
 
+**Türkçe** · [English](README.en.md)
+
 Bir SQL ifadesi canlı (production) PostgreSQL veritabanına ulaşmadan **önce**, canlıdaki
 etkisini canlı veriye dokunmadan simüle eden araç.
 
@@ -20,6 +22,19 @@ etkisini canlı veriye dokunmadan simüle eden araç.
 - Süre tahminleri varsayılan değerlerle güvenli yönde ama 3–15 kat fazla; `[throughput]` ile kendi donanımınıza göre ayarlanır.
 
 Yalnızca **PostgreSQL 18** desteklenir.
+
+## Dil
+
+Mesajlar, raporlar ve üretilen SQL yorumları varsayılan olarak Türkçedir; İngilizce de seçilebilir:
+
+```bash
+preflight --lang en check migration.sql        # tek komut için
+export PREFLIGHT_LANG=en                       # ortam değişkeni (--help metinleri de bununla değişir)
+```
+
+ya da `.preflight.toml` içinde `lang = "en"`; GitHub Action'da `lang` girdisi. Öncelik: `--lang` >
+`PREFLIGHT_LANG` > `lang` > Türkçe. Not kodları (ör. `LONG_BLOCKING_LOCK`), JSON alan adları ve rapor yapısı
+iki dilde de aynıdır.
 
 ## Kurulum
 
@@ -98,7 +113,7 @@ Her ifade için raporlanan alanlar:
 | `row_locking` | `FOR UPDATE SKIP LOCKED` gibi satır kilidi ifadeleri |
 | `notes` | Aracın **tam analiz edemediği** veya dikkat gerektiren durumlar |
 
-`notes` içindeki her kayıt makine tarafından okunabilir bir `code` ve Türkçe bir `message`
+`notes` içindeki her kayıt makine tarafından okunabilir bir `code` ve seçili dilde bir `message`
 içerir. Örnekler:
 
 | Kod | Ne zaman |
@@ -410,7 +425,7 @@ preflight ci --base-ref origin/main --snapshot snapshot.json --json-out r.json -
 
 ### Yapılandırma: `.preflight.toml`
 
-Örnek: [examples/.preflight.toml](examples/.preflight.toml). Ayarlar: `fail_on`, `include`, `exclude`,
+Örnek: [examples/.preflight.toml](examples/.preflight.toml). Ayarlar: `fail_on`, `lang`, `include`, `exclude`,
 `queries`, `search_path`, `shadow`, `shadow_image`, `max_snapshot_age_days`, `[ignore]`, `[thresholds]`,
 `[throughput]`, `[[generate]]`. `ci` dosyayı depo kökünden, `check` çalışılan dizinden okur (veya `--config` ile verilir);
 `check` komutunun `--fail-on` değeri yapılandırmadan bağımsızdır.
@@ -475,7 +490,7 @@ Tam örnekler:
   zamanlanmış snapshot
 
 Girdiler: `snapshot`, `files`, `base-ref`, `config`, `queries`, `fail-on`, `shadow`, `comment`, `dsn`,
-`github-token`, `python-version`, `working-directory`. Çıktılar: `risk-level`, `failed`, `report-json`,
+`github-token`, `python-version`, `working-directory`, `lang`. Çıktılar: `risk-level`, `failed`, `report-json`,
 `sarif` (dosya yalnızca rapor üretildiyse dolu; araç hatasında — çıkış kodu 2 ve üstü — boştur).
 
 **Bulgular PR diff'inde:** `sarif` çıktısı `github/codeql-action/upload-sarif` ile yüklenince her bulgu
@@ -737,6 +752,7 @@ prototypes/    İstatistik aktarımı prototipi ve sonuç raporu
   report_md.py PR yorumu / job özeti (Markdown)
   github.py    GitHub API (yapışkan PR yorumu), job özeti, step çıktıları
   config.py    .preflight.toml
+  i18n.py      mesaj dili (tr / en)
   cli.py       typer CLI
 action.yml     GitHub Action (composite)
 examples/      Örnek iş akışları ve yapılandırma

@@ -17,6 +17,8 @@ TRUNCATE, DDL, data-modifying CTEs, parameters ($1), updates of key columns.
 
 from __future__ import annotations
 
+from preflight.i18n import msg
+
 import datetime as dt
 from dataclasses import dataclass, field
 from typing import Any
@@ -136,8 +138,9 @@ class RollbackBuilder:
             self.conn.execute("ROLLBACK")
         package.notes.append(Note(
             "BACKUP_POINT_IN_TIME",
-            "Yedek, betiğin oluşturulduğu andaki veriyi içerir. Yedek ile asıl ifadenin çalıştırılması arasında "
-            "değişen satırlar yedekte yoktur; ifadeyi yedekten hemen sonra çalıştırın.", Severity.WARNING))
+            msg("Yedek, betiğin oluşturulduğu andaki veriyi içerir. Yedek ile asıl ifadenin çalıştırılması arasında "
+            "değişen satırlar yedekte yoktur; ifadeyi yedekten hemen sonra çalıştırın.", "The backup holds the data as of the moment the script was generated. Rows that change between the "
+"backup and running the statement are not in it; run the statement right after the backup."), Severity.WARNING))
         package.script = render_script(package)
         return package
 
@@ -152,27 +155,30 @@ class RollbackBuilder:
 
         if stmt.statement_type == "INSERT":
             return refuse("ROLLBACK_INSERT",
-                          "INSERT için otomatik geri alma yok: eklenen satırların anahtarları ifade çalışmadan "
-                          "bilinemez. İfadeyi 'RETURNING <anahtar>' ile çalıştırıp dönen anahtarları DELETE ile silin.")
+                          msg("INSERT için otomatik geri alma yok: eklenen satırların anahtarları ifade çalışmadan "
+                          "bilinemez. İfadeyi 'RETURNING <anahtar>' ile çalıştırıp dönen anahtarları DELETE ile silin.", "No automatic rollback for INSERT: the keys of the inserted rows cannot be known before the "
+"statement runs. Run it with 'RETURNING <key>' and DELETE the returned keys."))
         if stmt.statement_type not in {"UPDATE", "DELETE"}:
             return refuse("ROLLBACK_UNSUPPORTED",
-                          f"{stmt.statement_type} için otomatik geri alma desteklenmiyor"
-                          + ("; değişiklikten önce tabloyu pg_dump ile yedekleyin." if stmt.category is StatementCategory.DDL
+                          msg(f"{stmt.statement_type} için otomatik geri alma desteklenmiyor", f"Automatic rollback is not supported for {stmt.statement_type}")
+                          + (msg("; değişiklikten önce tabloyu pg_dump ile yedekleyin.", "; back up the table with pg_dump before the change.") if stmt.category is StatementCategory.DDL
                              or stmt.statement_type == "TRUNCATE" else "."))
         if any(n.code == "PARAMETERS_PRESENT" for n in stmt.notes):
-            return refuse("ROLLBACK_PARAMETERS", "Parametreli ($1, ...) ifadeler için hangi satırların değişeceği bilinemez; "
-                                                  "değerleri ifadeye yazarak tekrar deneyin.")
+            return refuse("ROLLBACK_PARAMETERS", msg("Parametreli ($1, ...) ifadeler için hangi satırların değişeceği bilinemez; "
+                                                  "değerleri ifadeye yazarak tekrar deneyin.", "For parameterized ($1, ...) statements the changed rows cannot be known; "
+"write the values into the statement and try again."))
         if any(m.nested for m in stmt.modifications):
-            return refuse("ROLLBACK_MODIFYING_CTE", "WITH içinde ek yazma işlemi olan ifadeler desteklenmiyor.")
+            return refuse("ROLLBACK_MODIFYING_CTE", msg("WITH içinde ek yazma işlemi olan ifadeler desteklenmiyor.", "Statements with additional writes inside WITH are not supported."))
 
         node = parse_sql(stmt.sql)[0].stmt
         table = self.resolver.table(TableRef(node.relation.relname, node.relation.schemaname))
         if table is None:
-            return refuse("ROLLBACK_TABLE_UNKNOWN", f"{node.relation.relname} snapshot'ta bulunamadı.")
+            return refuse("ROLLBACK_TABLE_UNKNOWN", msg(f"{node.relation.relname} snapshot'ta bulunamadı.", f"{node.relation.relname} was not found in the snapshot."))
         keys = _key_columns(table)
         if keys is None:
-            return refuse("ROLLBACK_NO_KEY", f"{table.qualified} tablosunda PRIMARY KEY veya NOT NULL kolonlu UNIQUE "
-                                             "indeks yok; satırlar güvenle eşleştirilemez.")
+            return refuse("ROLLBACK_NO_KEY", msg(f"{table.qualified} tablosunda PRIMARY KEY veya NOT NULL kolonlu UNIQUE "
+                                             "indeks yok; satırlar güvenle eşleştirilemez.", f"{table.qualified} has no PRIMARY KEY or UNIQUE index on NOT NULL columns; "
+"rows cannot be matched reliably."))
 
         ref = qi(node.relation.alias.aliasname) if node.relation.alias else qi(node.relation.relname)
         from_items = [_deparse(node.relation)]
@@ -193,22 +199,24 @@ class RollbackBuilder:
             return refuse("ROLLBACK_TOO_LARGE", str(exc))
         except psycopg.Error as exc:
             plan.sets.clear()
-            return refuse("ROLLBACK_QUERY_FAILED", f"Yedek sorgusu çalışmadı: {str(exc).splitlines()[0]}")
+            return refuse("ROLLBACK_QUERY_FAILED", msg(f"Yedek sorgusu çalışmadı: {str(exc).splitlines()[0]}", f"The backup query failed: {str(exc).splitlines()[0]}"))
 
         plan.supported = True
         trigger_tables = sorted({s.table for s in plan.sets if self._has_side_effect_triggers(s.table, s.kind)})
         if trigger_tables:
             plan.notes.append(Note(
                 "ROLLBACK_TRIGGER_SIDE_EFFECTS",
-                f"{', '.join(trigger_tables)} üzerindeki trigger'ların yan etkileri (ör. audit kayıtları) geri "
-                "alınmaz; geri alma betiği çalışırken aynı trigger'lar tekrar tetiklenir.", Severity.WARNING))
+                msg(f"{', '.join(trigger_tables)} üzerindeki trigger'ların yan etkileri (ör. audit kayıtları) geri "
+                "alınmaz; geri alma betiği çalışırken aynı trigger'lar tekrar tetiklenir.", f"Side effects of the triggers on {', '.join(trigger_tables)} (e.g. audit rows) are not "
+"rolled back; the same triggers fire again while the rollback script runs."), Severity.WARNING))
         return plan
 
     def _fetch(self, sql: str) -> list[list[str | None]]:
         rows = self.conn.execute(f"{sql} LIMIT {self.max_rows + 1}").fetchall()
         if len(rows) > self.max_rows:
-            raise RollbackError(f"Yedeklenecek satır sayısı {self.max_rows:,} sınırını aşıyor (--max-rows). "
-                                "Bu kadar büyük değişiklikler için pg_dump ile tablo yedeği alın.")
+            raise RollbackError(msg(f"Yedeklenecek satır sayısı {self.max_rows:,} sınırını aşıyor (--max-rows). "
+                                "Bu kadar büyük değişiklikler için pg_dump ile tablo yedeği alın.", f"The number of rows to back up exceeds the limit of {self.max_rows:,} (--max-rows). "
+"For changes this large, back up the table with pg_dump."))
         return [list(r) for r in rows]
 
     # ----------------------------------------------------------------- DELETE
@@ -230,7 +238,7 @@ class RollbackBuilder:
         """``parent_rows(cols)`` returns a subquery selecting ``cols`` of the parent rows being deleted."""
         if depth >= MAX_CASCADE_DEPTH:
             plan.notes.append(Note("ROLLBACK_CASCADE_DEPTH",
-                                   f"FK cascade {MAX_CASCADE_DEPTH} seviyeden derin; daha alt seviyeler yedeklenmedi.",
+                                   msg(f"FK cascade {MAX_CASCADE_DEPTH} seviyeden derin; daha alt seviyeler yedeklenmedi.", f"FK cascade deeper than {MAX_CASCADE_DEPTH} levels; deeper levels were not backed up."),
                                    Severity.WARNING))
             return
         for fk in self.resolver.foreign_keys_referencing(parent):
@@ -258,7 +266,7 @@ class RollbackBuilder:
                 keys = _key_columns(child)
                 if keys is None:
                     plan.notes.append(Note("ROLLBACK_NO_KEY",
-                                           f"{child.qualified} ({via}) anahtarsız; SET NULL geri alınamaz.", Severity.WARNING))
+                                           msg(f"{child.qualified} ({via}) anahtarsız; SET NULL geri alınamaz.", f"{child.qualified} ({via}) has no key; SET NULL cannot be rolled back."), Severity.WARNING))
                     continue
                 cols = keys + [c for c in fk.columns if c not in keys]
                 query = f"SELECT {', '.join(qi(c) + '::text' for c in cols)} FROM {name} WHERE {cond}"
@@ -271,12 +279,13 @@ class RollbackBuilder:
         targets = []
         for rt in node.targetList or ():
             if not isinstance(rt, ast.ResTarget) or rt.indirection or isinstance(rt.val, ast.MultiAssignRef):
-                raise RollbackError("Çoklu atama veya dizi/alan elemanı güncellemesi (a[1] = ..., (a, b) = ...) "
-                                    "desteklenmiyor.")
+                raise RollbackError(msg("Çoklu atama veya dizi/alan elemanı güncellemesi (a[1] = ..., (a, b) = ...) "
+                                    "desteklenmiyor.", "Multiple assignment or updates of array/field elements (a[1] = ..., (a, b) = ...) "
+"are not supported."))
             targets.append((rt.name, rt.val))
         changed = [name for name, _ in targets]
         if set(changed) & set(keys):
-            raise RollbackError("Anahtar kolonu güncelleniyor; eski ve yeni anahtar eşlemesi olmadan geri alınamaz.")
+            raise RollbackError(msg("Anahtar kolonu güncelleniyor; eski ve yeni anahtar eşlemesi olmadan geri alınamaz.", "A key column is updated; without a mapping of old to new keys it cannot be rolled back."))
         guarded = [name for name, expr in targets if _deterministic(expr) and not isinstance(expr, ast.SetToDefault)]
         unguarded = [c for c in changed if c not in guarded]
         select = [f"{ref}.{qi(k)}::text" for k in keys] + [f"{ref}.{qi(c)}::text" for c in changed]
@@ -288,8 +297,9 @@ class RollbackBuilder:
         if unguarded:
             plan.notes.append(Note(
                 "ROLLBACK_PARTIAL_GUARD",
-                f"{', '.join(unguarded)} kolon(lar)ının yeni değeri önceden hesaplanamıyor (fonksiyon/alt sorgu); "
-                "geri alma bu kolonlarda sonradan başkasının yaptığı değişikliklerin üzerine yazabilir.",
+                msg(f"{', '.join(unguarded)} kolon(lar)ının yeni değeri önceden hesaplanamıyor (fonksiyon/alt sorgu); "
+                "geri alma bu kolonlarda sonradan başkasının yaptığı değişikliklerin üzerine yazabilir.", f"The new value of column(s) {', '.join(unguarded)} cannot be computed in advance (function/subquery); "
+"the rollback may overwrite later changes others make to these columns."),
                 Severity.WARNING))
 
     # ----------------------------------------------------------------- helpers
@@ -318,26 +328,26 @@ def _values(rows: list[list[str | None]], types: list[str]) -> list[str]:
 def render_script(package: RollbackPackage) -> str:
     out = [
         "-- ============================================================================",
-        "-- SQL PreFlight geri alma betiği",
-        f"-- Oluşturulma: {package.created_at} · veritabanı: {package.database}",
-        "-- Bu betik otomatik çalıştırılmaz. Önce inceleyin, mümkünse bir test ortamında deneyin.",
-        "-- Tek bir transaction içinde çalışır; herhangi bir hata tüm geri almayı iptal eder.",
+        msg("-- SQL PreFlight geri alma betiği", "-- SQL PreFlight rollback script"),
+        msg(f"-- Oluşturulma: {package.created_at} · veritabanı: {package.database}", f"-- Generated: {package.created_at} · database: {package.database}"),
+        msg("-- Bu betik otomatik çalıştırılmaz. Önce inceleyin, mümkünse bir test ortamında deneyin.", "-- This script is not run automatically. Review it first, and try it in a test environment if possible."),
+        msg("-- Tek bir transaction içinde çalışır; herhangi bir hata tüm geri almayı iptal eder.", "-- It runs in a single transaction; any error cancels the whole rollback."),
         "-- ============================================================================",
     ]
     for note in package.notes:
-        out.append(f"-- UYARI: {note.message}")
+        out.append(msg(f"-- UYARI: {note.message}", f"-- WARNING: {note.message}"))
     supported = [p for p in package.plans if p.supported]
     for plan in package.plans:
-        status = f"{plan.row_count} satır yedeklendi" if plan.supported else "GERİ ALINAMAZ"
-        out.append(f"-- #{plan.statement_index} {plan.statement_type} (satır {plan.line}): {status}")
+        status = msg(f"{plan.row_count} satır yedeklendi", f"{plan.row_count} rows backed up") if plan.supported else msg("GERİ ALINAMAZ", "CANNOT BE ROLLED BACK")
+        out.append(msg(f"-- #{plan.statement_index} {plan.statement_type} (satır {plan.line}): {status}", f"-- #{plan.statement_index} {plan.statement_type} (line {plan.line}): {status}"))
         for note in plan.notes:
             out.append(f"--   ! {note.message}")
     if not supported:
-        out.append("-- Geri alınabilecek ifade yok.")
+        out.append(msg("-- Geri alınabilecek ifade yok.", "-- No statement can be rolled back."))
         return "\n".join(out) + "\n"
     out += ["", "BEGIN;", "SET LOCAL lock_timeout = '5s';", ""]
     for plan in reversed(supported):  # undo the last statement first
-        out.append(f"-- ---- #{plan.statement_index} {plan.statement_type} geri alınıyor ----")
+        out.append(msg(f"-- ---- #{plan.statement_index} {plan.statement_type} geri alınıyor ----", f"-- ---- rolling back #{plan.statement_index} {plan.statement_type} ----"))
         sets = plan.sets
         for s in [s for s in sets if s.kind == "deleted"]:
             out += _restore_deleted(s)
@@ -349,11 +359,11 @@ def render_script(package: RollbackPackage) -> str:
 
 def _restore_deleted(s: BackupSet) -> list[str]:
     if not s.rows:
-        return [f"-- {s.table}: silinecek satır yok", ""]
+        return [msg(f"-- {s.table}: silinecek satır yok", f"-- {s.table}: no rows to delete"), ""]
     schema, _, name = s.table.partition(".")
     cols = ", ".join(qi(c) for c in s.columns)
     override = " OVERRIDING SYSTEM VALUE" if s.identity_always else ""
-    out = [f"-- {s.table}: {len(s.rows)} silinen satır geri ekleniyor" + (f" (cascade: {s.via})" if s.via else "")]
+    out = [msg(f"-- {s.table}: {len(s.rows)} silinen satır geri ekleniyor", f"-- {s.table}: re-inserting {len(s.rows)} deleted rows") + (f" (cascade: {s.via})" if s.via else "")]
     for i in range(0, len(s.rows), _CHUNK):
         chunk = s.rows[i:i + _CHUNK]
         out.append(f"INSERT INTO {qn(schema, name)} ({cols}){override} VALUES")
@@ -363,7 +373,7 @@ def _restore_deleted(s: BackupSet) -> list[str]:
 
 def _restore_updated(s: BackupSet) -> list[str]:
     if not s.rows:
-        return [f"-- {s.table}: güncellenecek satır yok", ""]
+        return [msg(f"-- {s.table}: güncellenecek satır yok", f"-- {s.table}: no rows to update"), ""]
     schema, _, name = s.table.partition(".")
     changed = [c for c in s.columns if c not in s.key_columns]
     value_cols = s.columns + [f"__new_{c}" for c in s.guard_columns]
@@ -371,12 +381,13 @@ def _restore_updated(s: BackupSet) -> list[str]:
     sets = ", ".join(f"{qi(c)} = v.{qi(c)}" for c in changed)
     match = " AND ".join(f"t.{qi(k)} = v.{qi(k)}" for k in s.key_columns)
     guard = "".join(f" AND t.{qi(c)} IS NOT DISTINCT FROM v.{qi('__new_' + c)}" for c in s.guard_columns)
-    label = "SET NULL ile değişen FK değerleri" if s.kind == "set_null" else "güncellenen satırların eski değerleri"
-    out = [f"-- {s.table}: {len(s.rows)} satırın {label} geri yükleniyor"
+    label = msg("SET NULL ile değişen FK değerleri", "FK values changed by SET NULL") if s.kind == "set_null" else msg("güncellenen satırların eski değerleri", "old values of the updated rows")
+    out = [msg(f"-- {s.table}: {len(s.rows)} satırın {label} geri yükleniyor", f"-- {s.table}: restoring the {label} of {len(s.rows)} rows")
            + (f" (cascade: {s.via})" if s.via else "")]
     if s.guard_columns:
-        out.append(f"-- Koruma: yalnızca {', '.join(s.guard_columns)} değeri hâlâ ifadenin yazdığı değerde olan satırlar "
-                   "geri alınır (başkasının sonraki değişikliği ezilmez).")
+        out.append(msg(f"-- Koruma: yalnızca {', '.join(s.guard_columns)} değeri hâlâ ifadenin yazdığı değerde olan satırlar "
+                   "geri alınır (başkasının sonraki değişikliği ezilmez).", f"-- Guard: only rows whose {', '.join(s.guard_columns)} still hold the value the statement wrote "
+"are rolled back (a later change by someone else is not overwritten)."))
     for i in range(0, len(s.rows), _CHUNK):
         chunk = s.rows[i:i + _CHUNK]
         out.append(f"UPDATE {qn(schema, name)} AS t SET {sets} FROM (VALUES")
