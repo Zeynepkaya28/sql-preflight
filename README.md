@@ -461,7 +461,7 @@ kontrolü. Bulgular MR'daki **Code Quality** bölümünde görünür (`ci --code
 artifact olarak eklenir. Gölge veritabanı `docker:dind` servisinde çalışır: `DOCKER_HOST=tcp://docker:2375`
 verildiğinde araç container'a `docker` adresinden bağlanır.
 
-**Sürümler:** `@v0` en son 0.x sürümünü izler; belirli bir sürüm için `@v0.2.0`, en sıkı güvenlik için
+**Sürümler:** `@v0` en son 0.x sürümünü izler; belirli bir sürüm için `@v0.3.0`, en sıkı güvenlik için
 bir commit SHA'sı kullanın.
 
 **Güvenlik tasarımı**
