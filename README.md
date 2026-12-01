@@ -26,8 +26,36 @@ Yalnızca **PostgreSQL 18** desteklenir.
 Python 3.12+ gerekir.
 
 ```bash
-pip install -e ".[dev]"
+pip install sql-preflight          # PyPI
 ```
+
+ya da container imajı (linux/amd64, linux/arm64):
+
+```bash
+docker run --rm -v "$PWD:/work" ghcr.io/zeynepkaya28/sql-preflight check migration.sql --snapshot snapshot.json
+```
+
+Gölge veritabanı (`--shadow`) için imaj, ana makinenin Docker'ı üzerinden kardeş container başlatır.
+Bunun için Docker soketini bağlayın ve soketin grubunu ekleyin. İmaj root olmayan bir kullanıcıyla
+çalışır.
+
+```bash
+docker run --rm -v "$PWD:/work"   -v /var/run/docker.sock:/var/run/docker.sock --group-add "$(stat -c %g /var/run/docker.sock)"   ghcr.io/zeynepkaya28/sql-preflight check migration.sql --snapshot snapshot.json --shadow
+```
+
+İmaj bir container içinde çalıştığını algılar ve gölgeye container IP'si üzerinden bağlanır (ana makinenin
+`127.0.0.1`'i container'dan görünmez). Uzak bir Docker'da (`DOCKER_HOST=tcp://docker:2375`) o adres
+kullanılır.
+
+**Doğrulama:** PyPI paketi ve imaj, sürüm etiketinden GitHub Actions'ta derlenir ve Sigstore ile imzalı
+derleme kaydı taşır:
+
+```bash
+gh attestation verify sql_preflight-0.3.0-py3-none-any.whl --repo Zeynepkaya28/sql-preflight
+gh attestation verify oci://ghcr.io/zeynepkaya28/sql-preflight:0.3.0 --repo Zeynepkaya28/sql-preflight
+```
+
+Geliştirme için: `pip install -e ".[dev]"`.
 
 > **Windows notu:** `psycopg-binary` DLL'leri uzun yollarda yüklenemiyor
 > (`DLL load failed ... çok uzun`). Sanal ortamı kısa bir yola kurun

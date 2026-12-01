@@ -35,4 +35,7 @@ Ayrıntılar: [README — Güvenlik modeli](README.md#güvenlik-modeli).
 - Sürümler etiketten otomatik derlenir ve Sigstore ile imzalı derleme kaynağı (build provenance)
   kaydı eklenir. Bir wheel'i doğrulamak için:
   `gh attestation verify sql_preflight-<sürüm>-py3-none-any.whl --repo Zeynepkaya28/sql-preflight`
+- PyPI'a yalnızca bir release yayınlandığında, release'teki wheel'in derleme kaydı doğrulandıktan sonra,
+  token'sız (trusted publishing, OIDC) yükleme yapılır. Container imajı (`ghcr.io`) da imzalı derleme
+  kaydıyla yayınlanır; temel imajlar digest ile sabitlenmiştir ve imaj root olmayan bir kullanıcıyla çalışır.
 - Dependabot sabitlenmiş sürümleri günceller. CodeQL her push'ta kodu tarar.

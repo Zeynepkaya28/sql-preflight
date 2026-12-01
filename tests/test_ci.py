@@ -545,3 +545,22 @@ def test_action_installs_only_hashed_requirements():
     action_pins = (ROOT / "requirements" / "action.txt").read_text(encoding="utf-8")
     for dep in ("pglast", "psycopg", "typer", "rich"):
         assert re.search(rf"^{dep}==", action_pins, re.M), dep
+
+
+def test_dockerfile_base_images_are_pinned_and_user_is_not_root():
+    text = (ROOT / "Dockerfile").read_text(encoding="utf-8")
+    froms = re.findall(r"^FROM\s+(\S+)", text, re.M)
+    assert froms and all(re.search(r"@sha256:[0-9a-f]{64}$", f) for f in froms), froms
+    assert re.search(r"^USER\s+10001$", text, re.M)
+    assert text.count("--require-hashes") == 2
+
+
+def test_publish_workflow_only_runs_on_published_releases():
+    wf = yaml.safe_load((ROOT / ".github" / "workflows" / "publish.yml").read_text(encoding="utf-8"))
+    triggers = wf[True] if True in wf else wf["on"]   # YAML 1.1 reads the 'on' key as True
+    assert triggers == {"release": {"types": ["published"]}}
+    pypi = wf["jobs"]["pypi"]
+    assert pypi["environment"]["name"] == "pypi" and pypi["permissions"]["id-token"] == "write"
+    steps = " ".join(s.get("run", "") for s in pypi["steps"])
+    assert "gh attestation verify" in steps        # never publish an unverified wheel
+    assert "password" not in str(pypi)             # trusted publishing: no token

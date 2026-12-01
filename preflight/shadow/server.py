@@ -56,18 +56,42 @@ class ShadowServerError(RuntimeError):
     pass
 
 
-def docker_endpoint(docker_host: str | None = None) -> tuple[str, str]:
+def in_container() -> bool:
+    return os.path.exists("/.dockerenv") or os.environ.get("PREFLIGHT_IN_CONTAINER") == "1"
+
+
+def docker_endpoint(docker_host: str | None = None, container: bool | None = None) -> tuple[str | None, str | None]:
     """(host to connect to, -p publish spec) for the Docker daemon in use.
 
-    Locally the port is published on loopback only. With a remote daemon
-    (``DOCKER_HOST=tcp://docker:2375``, e.g. GitLab's docker:dind service) the container's
-    port lives on that host, so it is published there and reached by that host name."""
+    * Locally the port is published on loopback only.
+    * With a remote daemon (``DOCKER_HOST=tcp://docker:2375``, e.g. GitLab's docker:dind
+      service) the container's port lives on that host: published there, reached by that name.
+    * Inside a container that talks to the host's daemon through its socket (the published
+      SQL PreFlight image), the host's loopback is not reachable: nothing is published and the
+      shadow container is reached directly by its IP on a shared network: (None, None).
+    """
     docker_host = os.environ.get("DOCKER_HOST", "") if docker_host is None else docker_host
+    container = in_container() if container is None else container
     if docker_host.startswith("tcp://"):
         host = urlparse(docker_host).hostname
         if host and host not in {"localhost", "127.0.0.1", "::1"}:
             return host, "5432"
+    if container:
+        return None, None
     return "127.0.0.1", "127.0.0.1::5432"
+
+
+def _own_network() -> list[str]:
+    """``--network <name>`` of the container we run in, so the shadow is reachable by IP.
+
+    Docker sets a container's hostname to its short id; when that cannot be inspected the
+    default bridge is used, which also works when this container is on it."""
+    try:
+        out = _docker("inspect", "-f", "{{range $k, $v := .NetworkSettings.Networks}}{{$k}} {{end}}",
+                      os.environ.get("HOSTNAME", ""), timeout=10).stdout.split()
+    except (subprocess.CalledProcessError, subprocess.TimeoutExpired):
+        return []
+    return ["--network", out[0]] if out else []
 
 
 def _docker(*args: str, check: bool = True, timeout: float = 120) -> subprocess.CompletedProcess:
@@ -94,16 +118,22 @@ class ShadowServer:
 
     def start(self, timeout: float = 60) -> "ShadowServer":
         try:
+            placement = ["-p", self._publish] if self._publish else _own_network()
             _docker(
                 "run", "-d", "--rm", "--name", self.name,
                 "-e", f"POSTGRES_PASSWORD={self.password}",
-                "-p", self._publish,
+                *placement,
                 "--label", "sql-preflight=shadow",
                 *_SANDBOX_ARGS,
                 self.image, *self.server_args,
             )
-            mapping = _docker("port", self.name, "5432/tcp").stdout.strip().splitlines()[0]
-            self.port = int(mapping.rsplit(":", 1)[1])
+            if self._publish:
+                mapping = _docker("port", self.name, "5432/tcp").stdout.strip().splitlines()[0]
+                self.port = int(mapping.rsplit(":", 1)[1])
+            else:
+                fmt = "{{range .NetworkSettings.Networks}}{{.IPAddress}} {{end}}"
+                self.host = _docker("inspect", "-f", fmt, self.name).stdout.split()[0]
+                self.port = 5432
         except subprocess.CalledProcessError as exc:
             self.stop()
             raise ShadowServerError(f"Gölge container başlatılamadı: {exc.stderr.strip()}") from exc

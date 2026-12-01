@@ -64,7 +64,8 @@ def test_cli_prints_valid_toml_and_never_query_texts(history, tmp_path):
     assert MARKER not in result.stdout and "CREATE INDEX" not in result.stdout
     (tmp_path / ".preflight.toml").write_text(data["toml"], encoding="utf-8")
     config = load_config(root=tmp_path)                       # the suggestion is a valid configuration
-    assert config.throughput.index_build_mb_per_s == pytest.approx(data["suggested"]["index_build_mb_per_s"], rel=1e-3)
+    # the TOML suggestion is rounded to whole numbers
+    assert config.throughput.index_build_mb_per_s == round(data["suggested"]["index_build_mb_per_s"])
 
 
 def test_without_pg_stat_statements(admin_dsn, snapshot):
