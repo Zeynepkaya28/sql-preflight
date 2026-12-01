@@ -25,7 +25,7 @@ Yalnızca en son `0.x` sürümü (`v0` etiketi) güvenlik düzeltmesi alır.
 - Gölge veritabanında analiz edilen SQL, superuser olmayan bir rolle ve kısıtlı bir container'da çalışır.
 - GitHub Action'da girdiler betiklere enjekte edilemez. PR yorumu güvenilmeyen girdiyi temizler.
 
-Ayrıntılar: [README — Güvenlik modeli](README.md#güvenlik-modeli).
+Ayrıntılar: [README — Güvenlik modeli](README.tr.md#güvenlik-modeli) ([English](README.md#security-model)).
 
 ## Tedarik zinciri
 
