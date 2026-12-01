@@ -29,6 +29,7 @@ from preflight import __version__
 from preflight.common import FK_ACTIONS, Note, Severity
 from preflight.metadata.connection import connect_readonly
 from preflight.metadata.role import SCHEMAS_FUNCTION, STATS_FUNCTION, STATS_SCHEMA
+from preflight.metadata.workload import capture_workload
 from preflight.metadata.models import (
     SNAPSHOT_FORMAT_VERSION,
     Column,
@@ -795,6 +796,7 @@ def capture(conn: psycopg.Connection, schemas: list[str] | None = None) -> Snaps
                 Severity.WARNING,
             )
         )
+    notes.extend(capture_workload(conn, tables))
     types = []
     for t in _types(conn, schemas):
         t["attributes"] = [list(a) for a in t["attributes"]]

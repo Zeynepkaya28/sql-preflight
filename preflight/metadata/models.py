@@ -115,6 +115,21 @@ class Rule:
 
 
 @dataclass
+class TableWorkload:
+    """Average query rates on a table, aggregated from pg_stat_statements.
+
+    Only numbers are kept: query texts are parsed in memory to find the tables they touch
+    and are never stored (they may contain sensitive literals or comments)."""
+
+    reads_per_s: float           # statements that read the table and do not write it
+    writes_per_s: float          # INSERT / UPDATE / DELETE / MERGE on the table
+    read_mean_ms: float | None
+    write_mean_ms: float | None
+    observed_seconds: float      # shortest observation window among the contributing entries
+    statements: int              # distinct pg_stat_statements entries
+
+
+@dataclass
 class Table:
     schema: str
     name: str
@@ -147,6 +162,7 @@ class Table:
     triggers: list[Trigger] = field(default_factory=list)
     rules: list[Rule] = field(default_factory=list)
     stats: list[ColumnStats] = field(default_factory=list)
+    workload: TableWorkload | None = None
 
     @property
     def qualified(self) -> str:

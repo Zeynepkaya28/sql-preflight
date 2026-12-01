@@ -320,6 +320,10 @@ def setup_role(
     output: Annotated[
         Optional[Path], typer.Option("--output", "-o", help="SQL'in yazılacağı dosya (boşsa standart çıktı).")
     ] = None,
+    workload: Annotated[
+        bool,
+        typer.Option("--workload", help="pg_stat_statements'ın DML girdilerini de ver (kilit etkisi tahmini için)."),
+    ] = False,
 ) -> None:
     """En az yetkili snapshot rolü için SQL üretir: tablolarda SELECT yetkisi olmadan istatistik okur.
 
@@ -328,7 +332,7 @@ def setup_role(
 
     console = _console()
     try:
-        script = setup_role_sql(role, schema)
+        script = setup_role_sql(role, schema, workload)
     except RoleSqlError as exc:
         console.print(f"[red]✖ {exc}[/red]")
         raise typer.Exit(EXIT_INPUT_ERROR) from exc
