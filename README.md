@@ -142,6 +142,35 @@ içerir. Örnekler:
   Raporlarda her süre tahminin hangi değere dayandığı yazar: `(varsayılan)` ya da
   `(.preflight.toml [throughput])`. `check`, `ci` ve VS Code eklentisi aynı dosyayı okur.
 
+### Kilit kaç sorguyu bekletir? (`pg_stat_statements`)
+
+Canlıda [`pg_stat_statements`](https://www.postgresql.org/docs/18/pgstatstatements.html) kuruluysa
+snapshot, her tablo için saniyedeki okuma ve yazma sayısını da alır. Kilit analizi bunu kilit süresiyle
+çarpar:
+
+```
+shop.users: ACCESS EXCLUSIVE kilidi ~40 sn boyunca saniyede ortalama 350 okuma ve yazma sorgusunu
+bekletir: yaklaşık 14.000 sorgu (pg_stat_statements ortalaması, son 3 gün; yoğun saatlerde daha fazla).
+```
+
+- Hangi sorguların bekleyeceği kilit seviyesine göre belirlenir. `ACCESS EXCLUSIVE` okumaları ve
+  yazmaları, `SHARE` (ör. `CREATE INDEX`) yalnızca yazmaları bekletir. `SHARE UPDATE EXCLUSIVE`
+  (ör. `CREATE INDEX CONCURRENTLY`) ikisini de bekletmez.
+- Bekleyecek sorgu sayısı riski etkiler: varsayılan olarak 500 ve üstü 🟡, 10.000 ve üstü 🔴.
+  `.preflight.toml` içinde `[thresholds]` altında `blocked_queries_yellow` / `blocked_queries_red`
+  ile ayarlanır. Kısa bir kilit bile çok yoğun bir tabloda 🔴 olabilir.
+- **Sorgu metinleri saklanmaz.** Metinler yalnızca bellekte, hangi tablolara dokunduklarını bulmak için
+  ayrıştırılır; snapshot'a yalnızca tablo başına sayılar yazılır. Testler, metindeki bir yorumun
+  snapshot'a girmediğini doğrular.
+- Hızlar `stats_since`'ten bu yana ortalamadır; yoğun saatlerde daha yüksektir. Sayaçlar yakın zamanda
+  sıfırlandıysa `WORKLOAD_SHORT_WINDOW` notu eklenir. Kilit *alınmadan önce* uzun bir transaction'ın
+  arkasında beklenen süre (kilit kuyruğu) istatistikten tahmin edilemez ve bu sayıya dahil değildir.
+- `pg_stat_statements` yoksa `WORKLOAD_UNAVAILABLE` notu eklenir. Rol diğer kullanıcıların sorgularını
+  göremiyorsa bu açıkça `WORKLOAD_HIDDEN` uyarısıyla belirtilir ve yük olduğundan düşük görünür.
+  En az yetkili rol için `preflight setup-role --workload` kullanın. Bu seçenek yalnızca DML
+  girdilerini döndüren bir fonksiyon ekler; `pg_read_all_stats` vermez, böylece rol çalışan diğer
+  sorguları (`pg_stat_activity`) göremez.
+
 ### `--dsn` ile EXPLAIN: canlıda ne olur?
 
 `EXPLAIN` (ANALYZE **olmadan**) ifadeyi çalıştırmaz ve read-only transaction'da izin

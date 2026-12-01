@@ -20,6 +20,7 @@ from preflight.analyzers.lock_catalog import (
     alter_subcommand_lock,
     alter_subcommand_work,
     blocked_operations,
+    conflicts,
 )
 from preflight.analyzers.resolver import Resolver
 from preflight.common import Note, Severity
@@ -61,6 +62,20 @@ class DurationEstimate:
 
 
 @dataclass
+class BlockedWorkload:
+    """Production queries that would wait behind a lock (rates from pg_stat_statements)."""
+
+    table: str
+    blocks: str                       # all | writes
+    queries_per_s: float              # average rate of the blocked kinds of queries
+    seconds: float | None             # how long the lock is held (None: unknown)
+    blocked_queries: float | None     # queries_per_s * seconds
+    observed_seconds: float
+    conditional: bool
+    message: str
+
+
+@dataclass
 class LockReport:
     tables: list[TableLock] = field(default_factory=list)
     strongest: str | None = None
@@ -68,6 +83,7 @@ class LockReport:
     row_locks: list[RowLockInfo] = field(default_factory=list)
     duration: DurationEstimate | None = None
     held_until: str = "statement"   # statement | transaction
+    workload: list[BlockedWorkload] = field(default_factory=list)
     notes: list[Note] = field(default_factory=list)
     complete: bool = True
 
@@ -141,6 +157,7 @@ class LockAnalyzer:
         for note in work_notes:
             report.info("WORK_CAVEAT", note)
         report.duration = self._duration(work, work_table, impact)
+        report.workload = self._blocked_workload(report)
         self._advice(report, ctx)
         return report
 
@@ -482,6 +499,43 @@ class LockAnalyzer:
             f"{label}: {size / 1024 / 1024:,.1f} MB / {mbps:,.0f} MB/sn ({self.throughput.source})",
             "low",
         )
+
+    def _blocked_workload(self, report: LockReport) -> list[BlockedWorkload]:
+        """How many production queries wait while the lock is held.
+
+        Rates are averages over pg_stat_statements' observation window; peaks are higher.
+        Waiting *for* the lock (lock queue behind a long transaction) comes on top and
+        cannot be predicted from statistics."""
+        seconds = report.duration.seconds if report.duration else None
+        out: list[BlockedWorkload] = []
+        for lock in report.tables:
+            mode = LockMode(lock.level)
+            blocks_reads = conflicts(mode, LockMode.ACCESS_SHARE)
+            blocks_writes = conflicts(mode, LockMode.ROW_EXCLUSIVE)
+            if not blocks_writes:
+                continue
+            table = self.resolver.table(lock.table)
+            w = table.workload if table is not None else None
+            if w is None:
+                continue
+            qps = w.writes_per_s + (w.reads_per_s if blocks_reads else 0.0)
+            what = "okuma ve yazma" if blocks_reads else "yazma"
+            window = fmt_seconds(w.observed_seconds) if w.observed_seconds >= 1 else "kısa bir süre"
+            source = f"pg_stat_statements ortalaması, son {window}; yoğun saatlerde daha fazla"
+            if seconds is None:
+                blocked = None
+                message = (f"{lock.table}: tabloya saniyede ortalama {qps:,.1f} {what} sorgusu geliyor; kilit süresi "
+                           f"bilinmediği için kaç sorgunun bekleyeceği hesaplanamadı ({source}).")
+            else:
+                blocked = qps * seconds
+                message = (f"{lock.table}: {lock.mode} kilidi ~{fmt_seconds(seconds)} boyunca saniyede ortalama "
+                           f"{qps:,.1f} {what} sorgusunu bekletir: yaklaşık {blocked:,.0f} sorgu ({source}).")
+            if qps <= 0:
+                continue
+            out.append(BlockedWorkload(lock.table, "all" if blocks_reads else "writes", qps, seconds, blocked,
+                                       w.observed_seconds, lock.conditional, message))
+            report.info("BLOCKED_QUERIES", message)
+        return out
 
     def _advice(self, report: LockReport, ctx: ScriptContext) -> None:
         strong = [t for t in report.tables if t.level >= int(LockMode.SHARE)]

@@ -23,6 +23,38 @@ import re
 STATS_SCHEMA = "preflight_stats"
 STATS_FUNCTION = f"{STATS_SCHEMA}.pg_stats()"
 SCHEMAS_FUNCTION = f"{STATS_SCHEMA}.visible_schemas()"
+STATEMENTS_FUNCTION = f"{STATS_SCHEMA}.statements()"
+_STATEMENTS_SQL = r'''
+-- pg_stat_statements'tan yalnızca DML girdileri (--workload). Sorgu metinleri araç tarafından
+-- yalnızca bellekte, tablo adlarını bulmak için ayrıştırılır; snapshot'a yazılmaz. Sahibinin
+-- diğer kullanıcıların sorgularını görebilmesi için superuser ya da pg_read_all_stats üyesi
+-- olması gerekir.
+CREATE OR REPLACE FUNCTION preflight_stats.statements()
+    RETURNS TABLE (query text, calls bigint, total_exec_time double precision, age double precision)
+    LANGUAGE plpgsql STABLE SECURITY DEFINER
+    SET search_path = pg_catalog, pg_temp
+    AS $fn$
+DECLARE
+    ext_schema name;
+BEGIN
+    SELECT n.nspname INTO ext_schema
+    FROM pg_extension e JOIN pg_namespace n ON n.oid = e.extnamespace
+    WHERE e.extname = 'pg_stat_statements';
+    IF ext_schema IS NULL THEN
+        RETURN;
+    END IF;
+    RETURN QUERY EXECUTE format($q$
+        SELECT s.query, s.calls, s.total_exec_time,
+               extract(epoch FROM now() - s.stats_since)::float8
+        FROM %I.pg_stat_statements s
+        WHERE s.toplevel AND s.calls > 0
+          AND s.dbid = (SELECT oid FROM pg_database WHERE datname = current_database())
+          AND s.query ~* '^\s*(/\*.*?\*/\s*)*(select|insert|update|delete|merge|with|values|table)\M'
+    $q$, ext_schema);
+END
+$fn$;
+REVOKE ALL ON FUNCTION preflight_stats.statements() FROM PUBLIC;
+'''
 _NAME = re.compile(r"^[a-z_][a-z0-9_]{0,62}$")
 
 
@@ -36,12 +68,19 @@ def _check(name: str, what: str) -> str:
     return name
 
 
-def setup_role_sql(role: str = "preflight_ro", schemas: list[str] | None = None) -> str:
-    """The script an administrator runs once in the production database."""
+def setup_role_sql(role: str = "preflight_ro", schemas: list[str] | None = None,
+                   workload: bool = False) -> str:
+    """The script an administrator runs once in the production database.
+
+    ``workload``: also expose pg_stat_statements' DML entries (for lock impact estimates)
+    through a SECURITY DEFINER function, instead of granting pg_read_all_stats, which would
+    reveal every running query of every user (pg_stat_activity)."""
     role = _check(role, "rol")
     schemas = [_check(s, "şema") for s in schemas or []]
     allowed = "NULL::text[]" if not schemas else "ARRAY[" + ", ".join(f"'{s}'" for s in schemas) + "]::text[]"
     scope = "tüm şemalar" if not schemas else ", ".join(schemas)
+    statements_sql = _STATEMENTS_SQL if workload else ""
+    statements_grant = f", {STATEMENTS_FUNCTION}" if workload else ""
     return f"""\
 -- SQL PreFlight: en az yetkili snapshot rolü ({role}; istatistik kapsamı: {scope}).
 --
@@ -78,7 +117,7 @@ CREATE OR REPLACE FUNCTION {STATS_FUNCTION} RETURNS SETOF pg_catalog.pg_stats
     $fn$;
 
 REVOKE ALL ON FUNCTION {STATS_FUNCTION}, {SCHEMAS_FUNCTION} FROM PUBLIC;
-
+{statements_sql}
 DO $do$
 BEGIN
     IF NOT EXISTS (SELECT 1 FROM pg_catalog.pg_roles WHERE rolname = '{role}') THEN
@@ -90,7 +129,7 @@ $do$;
 
 ALTER ROLE {role} SET default_transaction_read_only = on;
 GRANT USAGE ON SCHEMA {STATS_SCHEMA} TO {role};
-GRANT EXECUTE ON FUNCTION {STATS_FUNCTION}, {SCHEMAS_FUNCTION} TO {role};
+GRANT EXECUTE ON FUNCTION {STATS_FUNCTION}, {SCHEMAS_FUNCTION}{statements_grant} TO {role};
 
 COMMIT;
 """

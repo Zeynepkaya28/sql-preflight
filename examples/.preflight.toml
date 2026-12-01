@@ -16,6 +16,8 @@ rows_yellow = 10000
 rows_red = 1000000
 lock_seconds_yellow = 1
 lock_seconds_red = 10
+blocked_queries_yellow = 500     # kilit süresince bekleyecek sorgu (pg_stat_statements)
+blocked_queries_red = 10000
 
 # Kilit süresi tahminlerinde kullanılan canlı sunucu hızları. Varsayılanlar bilerek temkinlidir
 # (tarama 150 MB/sn, indeks 50, yeniden yazım 40, DML 20.000 satır/sn). Kendi donanımınız için

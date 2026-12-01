@@ -44,6 +44,8 @@ class RiskThresholds:
     lock_seconds_yellow: float = 1.0
     lock_seconds_red: float = 10.0
     plan_cost_ratio_red: float = 10.0
+    blocked_queries_yellow: float = 500       # queries that wait behind a lock (pg_stat_statements)
+    blocked_queries_red: float = 10_000
 
 
 @dataclass
@@ -176,6 +178,13 @@ def assess_statement(sa: Any, thresholds: RiskThresholds = RiskThresholds()) -> 
         elif seconds is not None and seconds >= t.lock_seconds_red and locks.row_locks:
             risk.add(RiskLevel.YELLOW, "LONG_ROW_LOCKS",
                      f"Satır kilitleri tahminen ~{seconds:,.0f} sn tutulur; aynı satırlara yazan işlemler bekler.", "locks")
+        for w in locks.workload:
+            if w.blocked_queries is None or w.conditional:
+                continue
+            level = (RiskLevel.RED if w.blocked_queries >= t.blocked_queries_red else
+                     RiskLevel.YELLOW if w.blocked_queries >= t.blocked_queries_yellow else None)
+            if level is not None:
+                risk.add(level, "BLOCKED_QUERIES", w.message, "locks")
         if not locks.complete:
             risk.add(RiskLevel.YELLOW, "LOCKS_INCOMPLETE", "Alınacak kilitler tam analiz edilemedi.", "analysis")
 
