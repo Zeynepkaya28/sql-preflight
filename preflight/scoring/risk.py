@@ -46,6 +46,7 @@ class RiskThresholds:
     plan_cost_ratio_red: float = 10.0
     blocked_queries_yellow: float = 500       # queries that wait behind a lock (pg_stat_statements)
     blocked_queries_red: float = 10_000
+    disk_gb_yellow: float = 10.0               # extra disk a statement needs until COMMIT
 
 
 @dataclass
@@ -101,6 +102,8 @@ _NOTE_LEVELS = {
     "DROP_REFERENCED": RiskLevel.RED,
     "RULE_REWRITES": RiskLevel.YELLOW,
     "SHADOW_DDL_FAILED": RiskLevel.RED,
+    "ESTIMATE_MAY_BE_LOW": RiskLevel.YELLOW,
+    "EXT_STATS_NOT_IN_SHADOW": RiskLevel.YELLOW,
 }
 
 
@@ -178,6 +181,11 @@ def assess_statement(sa: Any, thresholds: RiskThresholds = RiskThresholds()) -> 
         elif seconds is not None and seconds >= t.lock_seconds_red and locks.row_locks:
             risk.add(RiskLevel.YELLOW, "LONG_ROW_LOCKS",
                      f"Satır kilitleri tahminen ~{seconds:,.0f} sn tutulur; aynı satırlara yazan işlemler bekler.", "locks")
+        if locks.resources is not None and locks.resources.disk_bytes \
+                and locks.resources.disk_bytes >= t.disk_gb_yellow * 1024 ** 3:
+            risk.add(RiskLevel.YELLOW, "LARGE_DISK_USAGE",
+                     f"İfade çalışırken ~{locks.resources.disk_bytes / 1024 ** 3:,.1f} GB ek disk gerekir "
+                     f"({locks.resources.basis}); boş alanı kontrol edin.", "locks")
         for w in locks.workload:
             if w.blocked_queries is None or w.conditional:
                 continue

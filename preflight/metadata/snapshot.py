@@ -78,6 +78,9 @@ _EXTRA_SETTINGS = [
     "deadlock_timeout",
     "max_locks_per_transaction",
     "search_path",
+    # not planner inputs: disk / WAL estimates (resources.py)
+    "wal_level",
+    "max_wal_size",
 ]
 
 _SYSTEM_SCHEMA_FILTER = """

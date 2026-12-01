@@ -15,6 +15,8 @@ from preflight.analyzers.impact import ImpactAnalyzer, ImpactReport
 from preflight.analyzers.lock_catalog import LockMode, Throughput
 from preflight.analyzers.locks import LockAnalyzer, LockReport, ScriptContext, TableLock, fmt_seconds
 from preflight.analyzers.migration import MigrationAnalyzer, MigrationReport, measured_work
+from preflight.analyzers.batching import batched_alternative
+from preflight.analyzers.correlation import correlation_notes
 from preflight.analyzers.plan_compare import (
     baseline_plans,
     detect_stats_lost,
@@ -178,6 +180,7 @@ def analyze_script(
             ctx.lock_timeout_set = False
 
         sa.impact = impact_analyzer.analyze(stmt)
+        _correlation(sa, resolver, thresholds, result.estimate_source)
         if sa.impact is not None and schema_changed and any(n.code == "ESTIMATE_FAILED" for n in sa.impact.notes):
             earlier = ", #".join(map(str, schema_changed))
             sa.impact.info(
@@ -205,6 +208,7 @@ def analyze_script(
 
         sa.locks = lock_analyzer.analyze(stmt, sa.impact, ctx, measured_work(stmt, effects, resolver))
         sa.migration = migration_analyzer.analyze(stmt, sa.locks, effects, lock_timeout_set=ctx.lock_timeout_set)
+        _batch_suggestion(sa, resolver, thresholds, ctx)
         _score(sa, thresholds, accepted)
         if block is not None and sa.locks is not None:
             block.statements.append(stmt.index)
@@ -271,6 +275,44 @@ def _finish_block(block: TransactionBlock, result: ScriptAnalysis) -> None:
                 Severity.WARNING,
             ))
     result.transactions.append(block)
+
+
+def _correlation(sa: StatementAnalysis, resolver: Resolver, thresholds: RiskThresholds,
+                 source: str | None) -> None:
+    if sa.impact is None or resolver.snapshot is None:
+        return
+    top = [m for m in sa.impact.modifications if not m.nested]
+    if len(top) != 1 or top[0].operation not in {"UPDATE", "DELETE"}:
+        return
+    table = resolver.table(top[0].table)
+    if table is None:
+        return
+    for note in correlation_notes(sa.statement, table, resolver.snapshot, top[0].estimate.rows,
+                                  source, thresholds.rows_red):
+        sa.impact.notes.append(note)
+
+
+def _batch_suggestion(sa: StatementAnalysis, resolver: Resolver, thresholds: RiskThresholds,
+                      ctx: ScriptContext) -> None:
+    """A large UPDATE / DELETE gets a batched alternative (batching.py)."""
+    stmt = sa.statement
+    if stmt.statement_type not in {"UPDATE", "DELETE"} or sa.impact is None or ctx.in_transaction:
+        return
+    top = [m for m in sa.impact.modifications if not m.nested]
+    if len(top) != 1 or top[0].estimate.rows is None or top[0].estimate.rows < thresholds.rows_yellow:
+        return
+    table = resolver.table(top[0].table)
+    if table is None:
+        return
+    alternative = batched_alternative(stmt.sql, table, top[0].estimate.rows)
+    if alternative is None:
+        return
+    if sa.migration is None:
+        sa.migration = MigrationReport(work="rows", work_source="rules")
+    sa.migration.add("BATCH_ALTERNATIVE", Severity.INFO,
+                     f"{stmt.statement_type} {top[0].table}: ~{top[0].estimate.rows:,.0f} satır tek transaction'da "
+                     "değişir; satır kilitleri ve WAL ifade bitene kadar birikir. Toplu çalıştırma önerilir.",
+                     alternative)
 
 
 def _score(sa: StatementAnalysis, thresholds: RiskThresholds, accepted: dict[str, str] | None) -> None:
