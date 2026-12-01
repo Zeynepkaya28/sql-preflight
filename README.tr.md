@@ -1,0 +1,771 @@
+# SQL PreFlight
+
+**Türkçe** · [English](README.md)
+
+Bir SQL ifadesi canlı (production) PostgreSQL veritabanına ulaşmadan **önce**, canlıdaki
+etkisini canlı veriye dokunmadan simüle eden araç.
+
+- **IDE modu:** Geliştirici canlıya elle sorgu çalıştırmadan önce etki raporu alır.
+- **CI modu:** Pull request'teki yeni sorgular ve migration'lar analiz edilir, riskli
+  değişiklikler engellenir.
+
+> **Durum: 7 / 7 aşama tamamlandı.** Ayrıştırma, metadata snapshot'ı, etki ve kilit analizi, gölge
+> veritabanı, plan karşılaştırma, migration analizi, 🟢 / 🟡 / 🔴 risk skoru, CI entegrasyonu, VS Code
+> eklentisi, geri alma betiği ve **değerlendirme benchmark'ı** ([benchmarks/RESULTS.md](benchmarks/RESULTS.md)).
+
+**Değerlendirme özeti** (TPC-H biçimli veri, SF 1, 6 milyon satır):
+
+- Gölge veritabanı 9/9 sorguda canlıyla aynı planı üretti.
+- Satır tahmini q-error medyanı 1,05, en kötü değeri 4,5; en kötü sonuç, planlayıcının da yanıldığı ilişkili
+  kolonlarda çıktı.
+- DDL'in yapacağı iş gölgeyle 13/13 doğru belirlendi (kurallarla 10/13); kilit seviyeleri de 13/13 doğru.
+- Süre tahminleri varsayılan değerlerle güvenli yönde ama 3–15 kat fazla; `[throughput]` ile kendi donanımınıza göre ayarlanır.
+
+Yalnızca **PostgreSQL 18** desteklenir.
+
+## Dil
+
+Mesajlar, raporlar ve üretilen SQL yorumları varsayılan olarak Türkçedir; İngilizce de seçilebilir:
+
+```bash
+preflight --lang en check migration.sql        # tek komut için
+export PREFLIGHT_LANG=en                       # ortam değişkeni (--help metinleri de bununla değişir)
+```
+
+ya da `.preflight.toml` içinde `lang = "en"`; GitHub Action'da `lang` girdisi. Öncelik: `--lang` >
+`PREFLIGHT_LANG` > `lang` > Türkçe. Not kodları (ör. `LONG_BLOCKING_LOCK`), JSON alan adları ve rapor yapısı
+iki dilde de aynıdır.
+
+## Kurulum
+
+Python 3.12+ gerekir.
+
+```bash
+pip install sql-preflight          # PyPI
+```
+
+ya da container imajı (linux/amd64, linux/arm64):
+
+```bash
+docker run --rm -v "$PWD:/work" ghcr.io/zeynepkaya28/sql-preflight check migration.sql --snapshot snapshot.json
+```
+
+Gölge veritabanı (`--shadow`) için imaj, ana makinenin Docker'ı üzerinden kardeş container başlatır.
+Bunun için Docker soketini bağlayın ve soketin grubunu ekleyin. İmaj root olmayan bir kullanıcıyla
+çalışır.
+
+```bash
+docker run --rm -v "$PWD:/work"   -v /var/run/docker.sock:/var/run/docker.sock --group-add "$(stat -c %g /var/run/docker.sock)"   ghcr.io/zeynepkaya28/sql-preflight check migration.sql --snapshot snapshot.json --shadow
+```
+
+İmaj bir container içinde çalıştığını algılar ve gölgeye container IP'si üzerinden bağlanır (ana makinenin
+`127.0.0.1`'i container'dan görünmez). Uzak bir Docker'da (`DOCKER_HOST=tcp://docker:2375`) o adres
+kullanılır.
+
+**Doğrulama:** PyPI paketi ve imaj, sürüm etiketinden GitHub Actions'ta derlenir ve Sigstore ile imzalı
+derleme kaydı taşır:
+
+```bash
+gh attestation verify sql_preflight-0.3.0-py3-none-any.whl --repo Zeynepkaya28/sql-preflight
+gh attestation verify oci://ghcr.io/zeynepkaya28/sql-preflight:0.3.0 --repo Zeynepkaya28/sql-preflight
+```
+
+Geliştirme için: `pip install -e ".[dev]"`.
+
+> **Windows notu:** `psycopg-binary` DLL'leri uzun yollarda yüklenemiyor
+> (`DLL load failed ... çok uzun`). Sanal ortamı kısa bir yola kurun
+> (ör. `C:\venvs\preflight`) ya da Windows'ta uzun yol desteğini açın.
+
+## Kullanım
+
+### `preflight check` — SQL dosyasını analiz et
+
+```bash
+preflight check sorgu.sql                                   # yalnızca ayrıştırma
+preflight check sorgu.sql --snapshot snapshot.json          # + etki ve kilit analizi (canlıya bağlanmaz)
+preflight check sorgu.sql --dsn "postgresql://preflight_ro@db/prod"   # + EXPLAIN satır tahminleri
+preflight check sorgu.sql --snapshot snapshot.json --search-path app,public --json
+cat sorgu.sql | preflight check -                           # standart girdiden
+```
+
+| Girdi | Ne yapılır |
+|---|---|
+| yalnızca dosya | Ayrıştırma |
+| `--snapshot` | + FK cascade ağacı, trigger'lar, kilitler, DDL süre tahmini. WHERE'li DML için satır sayısı **bilinmiyor** olarak raporlanır |
+| `--dsn` | + canlıda düz `EXPLAIN` ile satır tahmini (snapshot verilmezse canlıdan alınır) |
+| `--snapshot` + `--shadow` | + satır tahmini **gölge veritabanında** (canlıya hiç bağlanmaz; Docker gerekir). Script'teki DDL'ler sırayla gölgeye uygulanır, **gerçekte ne yaptıkları ölçülür** ve sonraki ifadeler yeni şemaya göre tahmin edilir |
+| `--shadow --queries kritik.sql` | + verilen sorguların planları script öncesi / sonrası karşılaştırılır; gerilemeler risk skoruna katılır |
+
+Önerilen CI / migration kontrolü:
+
+```bash
+preflight check migration.sql --snapshot snapshot.json --shadow --queries kritik_sorgular.sql
+```
+
+Her ifade için raporlanan alanlar:
+
+| Alan | Açıklama |
+|---|---|
+| `statement_type`, `category` | `UPDATE` / `dml`, `ALTER TABLE` / `ddl`, `SELECT` / `query` … |
+| `tables_read`, `tables_written` | Alt sorgular, JOIN'ler, CTE'ler ve CTE içindeki yazma işlemleri dahil |
+| `where`, `has_where` | WHERE koşulu, en üst seviyedeki `AND` parçalarına bölünmüş, kullanılan kolonlarla |
+| `ddl` | İşlem türü, hedef tablo, `ALTER TABLE` alt komutları (tip, default, `NOT VALID`, FK aksiyonu …), indeks seçenekleri (`CONCURRENTLY`, partial …) |
+| `row_locking` | `FOR UPDATE SKIP LOCKED` gibi satır kilidi ifadeleri |
+| `notes` | Aracın **tam analiz edemediği** veya dikkat gerektiren durumlar |
+
+`notes` içindeki her kayıt makine tarafından okunabilir bir `code` ve seçili dilde bir `message`
+içerir. Örnekler:
+
+| Kod | Ne zaman |
+|---|---|
+| `NO_WHERE_CLAUSE` | `UPDATE`/`DELETE` (CTE içinde olsa bile) WHERE içermiyor |
+| `DATA_MODIFYING_CTE` | Ana ifadenin yanında `WITH` içinde başka yazma işlemleri var |
+| `DYNAMIC_CODE` | `DO` bloğu — statik analiz mümkün değil |
+| `FUNCTION_BODIES_NOT_ANALYZED` | Kullanıcı tanımlı fonksiyon çağrısı — içeriği analiz edilmedi |
+| `EXPLAIN_ANALYZE_EXECUTES` | `EXPLAIN ANALYZE` ifadeyi gerçekten çalıştırır |
+| `PARAMETERS_PRESENT` | `$1` gibi parametreler: seçicilik genel varsayımlarla tahmin edilecek |
+| `UNCLASSIFIED_STATEMENT` | Bu sürümün ayrıntılı tanımadığı ifade türü |
+
+### Etki analizi (`impact`)
+
+- **Etkilenecek satırlar:** Planlayıcının tahmini (`EXPLAIN`, parametreli sorgularda
+  `GENERIC_PLAN`), tablo büyüklüğüne oranı, erişim yolu (Seq Scan / Index Scan) ve bir
+  **güven seviyesi** (`high` / `medium` / `low` / `unknown`) gerekçeleriyle birlikte verilir.
+  Gerekçe örnekleri: istatistikler eski (son ANALYZE'dan beri %20'den fazla satır değişmiş),
+  tablo hiç ANALYZE edilmemiş, WHERE kolonu için istatistik yok, parametre değerleri bilinmiyor.
+- **FK cascade ağacı:** `ON DELETE/UPDATE CASCADE / SET NULL / SET DEFAULT` zincirleri özyinelemeli
+  izlenir. Alt satır sayısı `pg_stats.n_distinct` ile, üniform dağılım varsayılarak tahmin
+  edilir. `NO ACTION/RESTRICT` referansları **hata riski** olarak raporlanır (`FK_RESTRICT`).
+  FK kolonunda indeks yoksa her silinen satır için alt tablonun tamamen tarandığı belirtilir
+  (`FK_NOT_INDEXED`). PG18 `NOT ENFORCED` FK'ler etkisiz olarak gösterilir.
+- **Trigger'lar:** Olay ve `UPDATE OF` kolonlarına göre eşleştirilir. `WHEN` koşulu olanlar
+  "koşullu" işaretlenir. PL/pgSQL gövdeleri PostgreSQL'in PL/pgSQL parser'ıyla çözülür ve
+  trigger'ın yazdığı tablolar bulunur; zincir 3 seviyeye kadar izlenir. Dinamik SQL
+  (`EXECUTE`), C/plpython gibi diller ve `RAISE EXCEPTION` ayrıca belirtilir.
+- **İlişkili kolonlar:** `WHERE` birden fazla kolonu `AND` ile koşulluyorsa planlayıcı bunları bağımsız
+  sayar; kolonlar ilişkiliyse gerçek satır sayısı çok daha yüksek olabilir (benchmark'ta 4,5 kat).
+  `CORRELATED_PREDICATES` notu bunu söyler ve `CREATE STATISTICS ... (dependencies)` önerir. Tahmin
+  5 katına çıktığında yüksek risk eşiğini aşacaksa `ESTIMATE_MAY_BE_LOW` 🟡 verilir. Öneride `mcv`
+  yoktur; bunu PostgreSQL 18'de ölçtük. `dependencies` her kombinasyonu doğru tahmin ediyor. `mcv`
+  eklenince sonuç `ANALYZE` örneklemine bağlı kalıyor: MCV listesine giren kombinasyonlar doğru, girmeyenler
+  istatistik hiç yokmuş gibi tahmin ediliyor (gerçek ~286 satır için 3). Canlıda zaten
+  genişletilmiş istatistik varsa gölge onu kullanamaz (PostgreSQL 18 aktaramıyor); bu
+  `EXT_STATS_NOT_IN_SHADOW` 🟡 olarak belirtilir.
+- **Asla sessizce "güvenli" denmez:** Tam analiz edilemeyen her durum `notes` içinde
+  belirtilir ve `complete: false` olur.
+
+### Kilit analizi (`locks`)
+
+- Her tablo için alınacak kilit seviyesi ve nedeni, cascade/trigger/FK kontrolü kaynaklı
+  dolaylı kilitler dahil. Dolaylı kilitler yalnızca satır etkilenirse alınacağı için
+  `conditional` olarak işaretlenir.
+- Bu kilit tutulurken bekleyecek işlemler (PG dokümantasyonundaki çakışma matrisi), satır
+  kilitleri (`FOR UPDATE` / `FOR NO KEY UPDATE`) ve tahmini süre.
+- **Kilit seviyeleri ölçülerek doğrulandı.** 66 farklı ifade PostgreSQL 18'de bir transaction
+  içinde çalıştırılıp `pg_locks` ile karşılaştırılıyor (`tests/test_lock_catalog.py`). Her
+  kuralın kaynağı raporda yer alır: `pg_locks` (ölçüldü), `docs` (transaction içinde
+  çalışamayan `CONCURRENTLY` / `VACUUM` gibi ifadeler için dokümantasyon) veya `default`
+  (ölçülmemiş `ALTER TABLE` alt komutları için belgelenmiş ACCESS EXCLUSIVE varsayımı).
+- Ölçümle bulunan ve göz ardı edilmesi kolay bazı davranışlar:
+  - Bir FK'yi kaldırmak (`DROP CONSTRAINT`, `DROP TABLE`) **referans verilen** tabloda da
+    ACCESS EXCLUSIVE alır.
+  - `ADD CONSTRAINT ... NOT VALID` tarama yapmaz ama yine ACCESS EXCLUSIVE alır (kısa süreli).
+  - `CREATE TABLE ... PARTITION OF` ve `DETACH PARTITION` üst tabloda ACCESS EXCLUSIVE alır.
+- **Script bağlamı:** `BEGIN … COMMIT` blokları izlenir; kilitler transaction sonuna kadar
+  tutulduğu için blok bazında birleştirilir. `SET lock_timeout` yoksa ACCESS EXCLUSIVE
+  kilitleri için kilit kuyruğu uyarısı verilir. `CREATE INDEX CONCURRENTLY` transaction
+  içindeyse, `LOCK TABLE` dışındaysa hata olarak raporlanır.
+- **Süre tahmini kabadır** (`confidence: low`). DDL için tablo boyutu bir throughput değerine bölünür,
+  DML için satır sayısı bir satır/sn değerine bölünür. Varsayılanlar bilerek temkinlidir: tarama
+  150 MB/sn, indeks 50 MB/sn, yeniden yazım 40 MB/sn, DML 20.000 satır/sn. Benchmark'ta
+  ([benchmarks/RESULTS.md](benchmarks/RESULTS.md)) gerçek süreler bu varsayımlara göre 3–15 kat daha kısa
+  çıktı; ölçüm sıcak önbellekte ve eşzamanlı yük olmadan yapıldı. Kendi donanımınız için
+  `.preflight.toml` içinde ayarlayın:
+
+  ```toml
+  [throughput]
+  scan_mb_per_s = 800
+  index_build_mb_per_s = 300
+  rewrite_mb_per_s = 100
+  dml_rows_per_s = 45000
+  ```
+
+  `python benchmarks/run_benchmark.py --sf 1` bu bölümü, ölçülen hızların yarısı olarak hazır üretir.
+  Canlının kendi geçmişinden kalibre etmek için `preflight calibrate` kullanın (aşağıda).
+  Raporlarda her süre tahminin hangi değere dayandığı yazar: `(varsayılan)` ya da
+  `(.preflight.toml [throughput])`. `check`, `ci` ve VS Code eklentisi aynı dosyayı okur.
+
+### Kilit kaç sorguyu bekletir? (`pg_stat_statements`)
+
+Canlıda [`pg_stat_statements`](https://www.postgresql.org/docs/18/pgstatstatements.html) kuruluysa
+snapshot, her tablo için saniyedeki okuma ve yazma sayısını da alır. Kilit analizi bunu kilit süresiyle
+çarpar:
+
+```
+shop.users: ACCESS EXCLUSIVE kilidi ~40 sn boyunca saniyede ortalama 350 okuma ve yazma sorgusunu
+bekletir: yaklaşık 14.000 sorgu (pg_stat_statements ortalaması, son 3 gün; yoğun saatlerde daha fazla).
+```
+
+- Hangi sorguların bekleyeceği kilit seviyesine göre belirlenir. `ACCESS EXCLUSIVE` okumaları ve
+  yazmaları, `SHARE` (ör. `CREATE INDEX`) yalnızca yazmaları bekletir. `SHARE UPDATE EXCLUSIVE`
+  (ör. `CREATE INDEX CONCURRENTLY`) ikisini de bekletmez.
+- Bekleyecek sorgu sayısı riski etkiler: varsayılan olarak 500 ve üstü 🟡, 10.000 ve üstü 🔴.
+  `.preflight.toml` içinde `[thresholds]` altında `blocked_queries_yellow` / `blocked_queries_red`
+  ile ayarlanır. Kısa bir kilit bile çok yoğun bir tabloda 🔴 olabilir.
+- **Sorgu metinleri saklanmaz.** Metinler yalnızca bellekte, hangi tablolara dokunduklarını bulmak için
+  ayrıştırılır; snapshot'a yalnızca tablo başına sayılar yazılır. Testler, metindeki bir yorumun
+  snapshot'a girmediğini doğrular.
+- Hızlar `stats_since`'ten bu yana ortalamadır; yoğun saatlerde daha yüksektir. Sayaçlar yakın zamanda
+  sıfırlandıysa `WORKLOAD_SHORT_WINDOW` notu eklenir. Kilit *alınmadan önce* uzun bir transaction'ın
+  arkasında beklenen süre (kilit kuyruğu) istatistikten tahmin edilemez ve bu sayıya dahil değildir.
+- `pg_stat_statements` yoksa `WORKLOAD_UNAVAILABLE` notu eklenir. Rol diğer kullanıcıların sorgularını
+  göremiyorsa bu açıkça `WORKLOAD_HIDDEN` uyarısıyla belirtilir ve yük olduğundan düşük görünür.
+  En az yetkili rol için `preflight setup-role --workload` kullanın (`preflight gate` için
+  `--activity`). Bu seçenek yalnızca DML
+  girdilerini döndüren bir fonksiyon ekler; `pg_read_all_stats` vermez, böylece rol çalışan diğer
+  sorguları (`pg_stat_activity`) göremez.
+
+### Disk ve WAL
+
+Her ifade için kaba bir ek disk ve WAL hacmi verilir (`RESOURCES` notu):
+
+- **Tablo yeniden yazımı:** tablo ve indeksleri yeni dosyalara baştan yazılır; eski kopya COMMIT'e kadar
+  silinmez. Ek disk ≈ tablonun toplam boyutu, WAL da aynı kadar (`wal_level` replica/logical ise).
+- **İndeks oluşturma:** yeni indeksin boyutu (satır sayısı × indekslenen kolonların ortalama genişliği).
+- **UPDATE:** her satırın yeni bir sürümü yazılır; eski sürümler VACUUM'a kadar yer kaplar.
+  **DELETE:** yalnızca WAL.
+
+WAL `max_wal_size`'ı aşacaksa `WAL_EXCEEDS_MAX_WAL_SIZE` uyarısı verilir: ek checkpoint'ler G/Ç yükünü
+artırır ve replikalar geride kalır. Ek disk `[thresholds] disk_gb_yellow` (varsayılan 10 GB) değerini
+aşarsa 🟡 verilir; boş alanı araç göremez, kontrol etmeniz gerekir. Tahminler testlerde gerçek WAL
+ölçümünün (`pg_current_wal_insert_lsn` farkı) 4 katlık aralığında kaldı.
+
+### `--dsn` ile EXPLAIN: canlıda ne olur?
+
+`EXPLAIN` (ANALYZE **olmadan**) ifadeyi çalıştırmaz ve read-only transaction'da izin
+verilir. Yine de canlı sunucuda şu yan etkileri vardır (PG18'de ölçüldü):
+
+- Planlama sırasında ifadenin tablo kilitlerini alır; örneğin `EXPLAIN UPDATE` hedef tabloda
+  ve indekslerinde ROW EXCLUSIVE alır. Her EXPLAIN ayrı ve kısa bir transaction'da,
+  `lock_timeout=1s` ile çalışır, kilitler hemen bırakılır.
+- Planlayıcı, sabit argümanlı IMMUTABLE fonksiyonları değerlendirebilir ve tahmini iyileştirmek
+  için indeks uç değerlerini okuyabilir. Hiçbir satır istemciye dönmez.
+- Yalnızca tek bir `SELECT/INSERT/UPDATE/DELETE/MERGE` ifadesi gönderilir; diğer her şey
+  (çoklu ifade, DDL, `EXPLAIN ANALYZE`, `SELECT INTO`) reddedilir.
+
+Bu yan etkileri istemiyorsanız `--dsn` yerine `--snapshot` kullanın. Aşama 3'teki gölge
+veritabanı, satır tahminlerini canlıya hiç bağlanmadan yapacak.
+
+### Migration analizi (`migration`)
+
+Her DDL ifadesi için tabloda ne kadar iş yapıldığı (`metadata` / `scan` / `index_build` / `rewrite`)
+belirlenir:
+
+- **`--shadow` ile ölçülür.** İfade gölgede bir transaction içinde çalıştırılır. Yeni `relfilenode`
+  oluşmuşsa tablo yeniden yazılmıştır, `pg_stat_xact_user_tables` sayaçları artmışsa tablo taranmıştır.
+  Bu yöntemle PostgreSQL'in bu şemadaki **gerçek** davranışı görülür. Örneğin `varchar(50)→varchar(100)`,
+  `varchar→text` ve `numeric(10,2)→numeric(12,2)` yeniden yazmaz; `int→bigint` ve ölçek değişimi yazar.
+  Basit SQL fonksiyonları inline edildiği için VOLATILE işaretli olsalar bile DEFAULT'ta yeniden yazıma yol
+  açmayabilir. Uygun bir `CHECK (x IS NOT NULL)` varsa `SET NOT NULL` taramayı atlar.
+- **`--shadow` yoksa kurallarla tahmin edilir** ve rapor bunu `kurallarla tahmin` olarak belirtir.
+- Kilit süresi tahmini ölçülen işe göre hesaplanır.
+
+Bulgular ve **güvenli alternatifler**. Alternatif SQL'ler, ifadenin parse ağacı dönüştürülüp PostgreSQL'in
+deparser'ıyla yeniden yazılarak üretilir; testlerde alternatiflerin kendileri de gölgede çalıştırılıp
+gerçekten daha hafif oldukları doğrulanır:
+
+| Kod | Sorun | Güvenli alternatif |
+|---|---|---|
+| `INDEX_NOT_CONCURRENT` | `CREATE INDEX` yazmaları bloklar | `CREATE INDEX CONCURRENTLY` |
+| `DROP_INDEX_NOT_CONCURRENT` | `DROP INDEX` ACCESS EXCLUSIVE alır | `DROP INDEX CONCURRENTLY` |
+| `FK_VALIDATION_SCAN`, `CHECK_VALIDATION_SCAN` | Kısıt eklerken tam tarama | `... NOT VALID` + `VALIDATE CONSTRAINT` (SHARE UPDATE EXCLUSIVE) |
+| `NOT_NULL_SCAN` | `SET NOT NULL` tam tarama | PostgreSQL 18: `ADD CONSTRAINT ... NOT NULL col NOT VALID` + `VALIDATE CONSTRAINT` |
+| `UNIQUE_INDEX_BUILD` | `ADD UNIQUE/PRIMARY KEY` indeksi kilit altında kurar | `CREATE UNIQUE INDEX CONCURRENTLY` + `... USING INDEX` |
+| `TYPE_CHANGE_REWRITE` | Tip değişikliği tabloyu yeniden yazar | Expand/contract: yeni kolon, parça parça doldurma, kısa yeniden adlandırma |
+| `ADD_COLUMN_REWRITE` | Volatile default / STORED generated kolon | Varsayılansız ekle + `SET DEFAULT` + parça parça doldur; veya PG18 `VIRTUAL` generated kolon |
+| `TABLE_REWRITE` | `VACUUM FULL`, `CLUSTER`, `SET LOGGED/TABLESPACE` | pg_repack / pg_squeeze veya bakım penceresi |
+| `REFRESH_BLOCKS_READS`, `DETACH_BLOCKS`, `ATTACH_SCAN` | Materialized view / partition işlemleri | `CONCURRENTLY` varyantları, eşleşen CHECK kısıtı |
+| `LOCK_TIMEOUT_MISSING` | `lock_timeout` olmadan ACCESS EXCLUSIVE | `SET lock_timeout = '5s'` + yeniden deneme |
+| `BREAKING_CHANGE`, `DATA_LOSS` | Yeniden adlandırma, `DROP COLUMN/TABLE` | Expand/contract dağıtım sırası |
+
+**Veriye bağlı hatalar.** Gölge tabloları boş olduğu için bu hatalar gölgede görünmez; bu yüzden
+istatistiklerden tahmin edilir:
+
+- `WILL_FAIL_NULLS`: `null_frac > 0` olan kolonda `SET NOT NULL` veya `PRIMARY KEY`.
+- `WILL_FAIL_NOT_NULL`: Dolu tabloya varsayılansız `NOT NULL` kolon eklemek.
+- `MAY_FAIL_DUPLICATES`: `n_distinct` değerine göre tekrar eden değerler varken `UNIQUE` eklemek.
+
+### Büyük UPDATE / DELETE: toplu çalıştırma
+
+Etkilenecek satır sayısı `rows_yellow` eşiğini aşan bir `UPDATE` veya `DELETE` için, aynı işi
+birincil anahtar sırasıyla 10.000 satırlık turlarla, her turu ayrı bir transaction'da yapan bir `DO`
+bloğu önerilir (`BATCH_ALTERNATIVE`, VS Code'da hızlı düzeltme). Satır kilitleri yalnızca bir tur boyunca
+tutulur, WAL parça parça üretilir ve yarıda kesilirse işlenen turlar kalıcıdır.
+
+- Satırlar anahtar sırasıyla **tam bir kez** ziyaret edilir. Bu, `SET v = v + 1` gibi satırın koşulu
+  sağlamaya devam ettiği durumlarda da geçerlidir; döngü sonsuz olmaz. İlk tur ve sonraki turlar ayrı
+  sorgulardır, böylece her tur indeks aralığıyla başlar ve büyük tablolarda karesel yavaşlama olmaz.
+- Yalnızca anlamı değişmeyecek ifadeler dönüştürülür. Hedef tek bir tablo olmalı; `FROM`, `USING`,
+  `WITH`, `RETURNING` ya da `WHERE CURRENT OF` içermemeli; anahtarı değiştirmemeli. Tabloda tek kolonlu,
+  NOT NULL bir benzersiz anahtar olmalı. Bunlardan biri sağlanmazsa öneri yapılmaz.
+- Testler, toplu sürümün orijinal ifadeyle **birebir aynı sonucu** verdiğini gerçek PostgreSQL 18'de
+  doğrular. Kapsanan durumlar: alias ve `OR` içeren koşul, `WHERE` içermeyen ifade, `v = v + 1` ve DELETE.
+- Fark: toplu çalıştırma atomik değildir; turlar arasında diğer işlemler kısmi sonucu görebilir.
+  Bir transaction bloğu içinde çalışmaz (PostgreSQL hata verir).
+
+### Risk skoru (`risk`)
+
+Her ifade ve script'in tamamı 🟢 **Düşük risk**, 🟡 **Dikkat** veya 🔴 **Yüksek risk** olarak
+puanlanır. Her seviyenin yanında onu belirleyen gerekçeler yazılır. Kurallar:
+
+- 🔴: ifade hata verecek (gölgede başarısız oldu, istatistiklere göre NULL veya tekrar var, transaction
+  içinde `CONCURRENTLY`), `DROP TABLE` / `TRUNCATE`, 1 milyon üzeri satır (ya da en az 10 bin satırlık
+  bir tablonun %50'sinden fazlası), güçlü kilidin 10 sn'den uzun sürmesi, sorgunun migration sonrası
+  bozulması veya maliyetinin 10 kattan fazla artması.
+- 🟡: 10 bin üzeri satır, 1 sn'den uzun güçlü kilit, `lock_timeout` eksikliği, güvenli alternatifi olan
+  her migration bulgusu, FK riskleri, plan gerilemeleri.
+- **Eksik analiz asla 🟢 değildir.** Bilinmeyen satır sayısı, analiz edilemeyen trigger, snapshot ya da
+  tahmin kaynağı eksikliği en az 🟡 yapar.
+- 🟢 sonucu da kapsamıyla birlikte verilir: "Yapılan analizlerde (parse, impact, locks, ...) belirgin bir
+  risk bulunmadı."
+- Eşikler `RiskThresholds` ile ayarlanabilir; CI'da yapılandırma Aşama 5'te eklenecek.
+
+## IDE modu
+
+### VS Code eklentisi
+
+[vscode-extension/](vscode-extension/README.md): Her ifadenin üstünde risk / satır / kilit özeti (CodeLens)
+gösterir. 🔴/🟡 ifadeler Sorunlar panelinde görünür. Güvenli alternatifler tek tıkla uygulanır (hızlı
+düzeltme), ayrıntılar bir panelde açılır ve geri alma betiği editörden üretilir. Analizin tamamını
+`preflight` CLI'si yapar.
+
+### `preflight gate` — dağıtımdan hemen önce: şimdi çalıştırmak güvenli mi?
+
+Migration kesintilerinin en sık nedeni migration'ın kendi işi değil, **kilit kuyruğudur**. Bir
+`ALTER TABLE`, çakışan kilidi tutan uzun bir transaction'ı bekler ve tabloya gelen her yeni sorgu
+`ALTER`'ın arkasında sıraya girer. Bu, istatistikten tahmin edilemez; ancak dağıtım anında canlıya
+bakılarak görülebilir:
+
+```bash
+preflight gate migrations/V42__add_column.sql --dsn-env PREFLIGHT_DSN && psql -f migrations/V42__add_column.sql
+```
+
+```
+✖ BEKLEYİN  (1 tablo, 2 sn örneklendi)
+  • pid 4711: shop.users üzerinde ACCESS SHARE; migration ACCESS EXCLUSIVE istiyor
+    (report / report-job / idle in transaction, transaction 1.840 sn)
+→ Migration'ı 'SET lock_timeout = '2s';' ile ve hata durumunda birkaç kez yeniden deneyerek çalıştırın …
+```
+
+- `pg_locks` birkaç kez örneklenir. Migration'ın alacağı kilitlerle çakışan bir kilidi her örnekte tutan
+  oturumlar ve kuyrukta zaten bekleyenler engel sayılır. `pg_locks` her rol tarafından okunabilir.
+- `CREATE INDEX CONCURRENTLY` gibi işlemler veritabanındaki **tüm** eski transaction'ları bekler. Bunlar da
+  listelenir.
+- Transaction yaşı, durum ve uygulama adı `setup-role --activity` fonksiyonundan alınır. Bu fonksiyon sorgu
+  metni döndürmez. Yetkili bir rolde `pg_stat_activity` kullanılır. İkisi de yoksa `ACTIVITY_HIDDEN`
+  notu eklenir.
+- Çıkış kodu: `0` şimdi çalıştırılabilir, `1` bekleyin. Salt-okunurdur; hiçbir oturuma dokunmaz.
+
+### `preflight rollback` — geri alma betiği
+
+```bash
+preflight rollback sorgu.sql --dsn-env PREFLIGHT_DSN -o .preflight-rollback/
+```
+
+Bu, aracın **canlıdan satır verisi okuduğu tek komuttur** (IDE modu istisnası). Güvenlik önlemleri:
+
+- **Onay ve sınır.** Okumadan önce onay istenir (`--yes` ile atlanır). Bağlantı salt-okunurdur. Tüm yedek
+  tek bir `REPEATABLE READ READ ONLY` transaction'ında alınır, böylece ana ve alt tablo satırları aynı
+  anlık görüntüden gelir. İfade başına satır sınırı `--max-rows` ile belirlenir (varsayılan 10.000).
+- **Çıktı.** `rollback.sql` (geri alma betiği) ve `backup.json` (yedeklenen satırlar) üretilir. Çıktı
+  dizinine `.gitignore` eklenir ve dosyalar yalnızca sahibine okunabilir yapılır. **Betik
+  çalıştırılmaz**; kullanıcı inceleyip çalıştırır.
+- **DELETE.** Silinecek satırlar ve FK ile cascade silinecek tüm alt tablo satırları yedeklenir.
+  `ON DELETE SET NULL / SET DEFAULT` ile değişecek alt satırların eski değerleri de saklanır. Geri yükleme
+  sırası önce ana tablo, sonra alt tablolardır. `GENERATED ALWAYS` kimlik kolonları için
+  `OVERRIDING SYSTEM VALUE`, generated kolonlar için atlama otomatik yapılır.
+- **UPDATE.** Değişen kolonların eski değerleri yedeklenir. **Koruma:** SET ifadeleri deterministikse yeni
+  değerler de hesaplanır. Geri alma yalnızca hâlâ bu değerde duran satırlara uygulanır; araya giren başka
+  bir değişiklik ezilmez.
+- **Değer biçimi.** Değerler PostgreSQL'in metin biçiminde (`'değer'::tip`) saklanır; bu, COPY'nin
+  kullandığı gidiş-dönüş biçimidir ve her tipte çalışır.
+- **Desteklenmeyenler** (nedeniyle raporlanır): INSERT (anahtarlar önceden bilinemez; `RETURNING` ile
+  silin), MERGE, TRUNCATE, DDL, parametreli ifadeler, anahtar kolonu güncellemeleri ve anahtarsız tablolar
+  (birebir aynı satırlar güvenle eşleştirilemez). Trigger yan etkileri geri alınmaz; bu da raporda
+  belirtilir.
+
+Testler gerçek PostgreSQL 18'de gidiş-dönüş yapar: yedek alınır → ifade çalıştırılır → betik çalıştırılır
+→ cascade ile silinen alt tablolar dahil tüm satırların öncekiyle birebir aynı olduğu doğrulanır.
+
+`check` ve `rollback` komutları `--dsn-env DEĞİŞKEN` seçeneğini de alır. Bu seçenek bağlantı dizesini
+ortam değişkeninden okur, böylece parola komut satırında (işlem listesinde) görünmez.
+
+## CI entegrasyonu
+
+### `preflight ci`
+
+```bash
+preflight ci --base-ref origin/main --snapshot snapshot.json     # değişen SQL dosyaları
+preflight ci migrations/V7__x.sql migrations/V8__y.sql --snapshot snapshot.json
+preflight ci --base-ref origin/main --snapshot snapshot.json --json-out r.json --markdown-out r.md
+```
+
+- Dosyalar komut satırından alınır; verilmezse `git diff <base>...HEAD` ile değişenler bulunur ve
+  yapılandırmadaki `include` / `exclude` glob'larıyla süzülür.
+- Dosyalar sıralı (V1, V2, …) ve **aynı gölge veritabanında** analiz edilir. Böylece sonraki migration,
+  öncekilerin oluşturduğu tabloları ve indeksleri görür.
+- `queries` verilmişse kritik sorgular ilk dosyadan önce ve son dosyadan sonra planlanır; gerilemeler risk
+  skoruna katılır.
+- Snapshot `max_snapshot_age_days`'ten eskiyse 🟡 uyarı verilir.
+- Çıkış kodu: genel risk `fail_on` eşiğine ulaşırsa `1`, aksi halde `0`. `check` komutu da
+  `--fail-on red|yellow|never` alır (varsayılan `never`).
+- `--github`: Job özeti (`GITHUB_STEP_SUMMARY`) ve step çıktıları (`risk-level`, `failed`) yazılır. PR'a
+  rapor yorumu eklenir; sonraki her push'ta **aynı yorum güncellenir**. Yorum yazılamazsa (ör. fork'tan
+  gelen PR'larda salt-okunur token) kontrol yine çalışır; sonuç job özetinde ve çıkış kodunda görünür.
+
+### Yapılandırma: `.preflight.toml`
+
+Örnek: [examples/.preflight.toml](examples/.preflight.toml). Ayarlar: `fail_on`, `lang`, `include`, `exclude`,
+`queries`, `search_path`, `shadow`, `shadow_image`, `max_snapshot_age_days`, `[ignore]`, `[thresholds]`,
+`[throughput]`, `[[generate]]`. `ci` dosyayı depo kökünden, `check` çalışılan dizinden okur (veya `--config` ile verilir);
+`check` komutunun `--fail-on` değeri yapılandırmadan bağımsızdır.
+Bilinmeyen ayarlar hata verir; böylece yazım hataları sessizce yok sayılmaz.
+
+### Migration araçları: SQL olmayan migration dosyaları (`[[generate]]`)
+
+Migration'ları SQL dosyası olmayan araçlar için `ci`, değişen dosyadan SQL'i bir komutla üretir.
+Komut kabuksuz ve depo kökünde çalışır; standart çıktısındaki SQL analiz edilir. Komut hata verirse
+dosya 🔴 olarak raporlanır, atlanmaz. Satır numaraları üretilen SQL'e aittir (`GENERATED_SQL` notu).
+
+```toml
+# Django: app/migrations/0042_xxx.py -> python manage.py sqlmigrate app 0042_xxx
+[[generate]]
+preset = "django"
+
+# Kendi aracınız: 'match' depo-göreli yol için bir düzenli ifade; adlandırılmış grupları ve
+# {path} / {stem} / {parent} 'command' argümanlarını doldurur.
+[[generate]]
+name = "alembic"
+match = 'alembic/versions/(?P<rev>[0-9a-f]+)_\w+\.py$'
+command = ["sh", "scripts/alembic-sql.sh", "{rev}"]   # ör. 'alembic upgrade <önceki>:<rev> --sql'
+```
+
+| Araç | Yöntem |
+|---|---|
+| Flyway, Liquibase (SQL), Prisma (`migrations/*/migration.sql`), sqitch, dbmate, golang-migrate | Zaten SQL: ek ayar gerekmez |
+| Django | `preset = "django"` (`manage.py sqlmigrate`) |
+| Alembic | `alembic upgrade A:B --sql` çıktısını veren bir betikle `[[generate]]` |
+| Rails, Laravel, Knex vb. | SQL üretmeyen araçlar: SQL'i bir betikle üretip `[[generate]]` ya da `preflight check -` |
+
+`check` de standart girdiden okur: `python manage.py sqlmigrate shop 0042 | preflight check -`.
+
+> Komutlar depodaki `.preflight.toml`'dan gelir. Fork'tan gelen bir PR bu dosyayı da değiştirebilir, ama
+> `pull_request` tetikleyicisinde bu, PR'ın kendi kodunu sır görmeyen bir runner'da çalıştırmakla aynıdır.
+
+### Riskleri kabul etmek (gerekçe zorunlu)
+
+```sql
+-- preflight-ignore: INDEX_NOT_CONCURRENT -- tablo boş; gece bakım penceresinde çalışıyor
+CREATE INDEX ...;
+```
+
+Ya da proje genelinde `.preflight.toml` içinde `[ignore] KOD = "gerekçe"`. Kabul edilen risk seviyeyi artık
+etkilemez ama raporda **gerekçesiyle birlikte görünmeye devam eder**. Gerekçesiz bir `preflight-ignore`
+reddedilir ve uyarı olarak raporlanır. Yorum, ifadenin hemen üstündeki satırlarda olmalıdır.
+
+### GitHub Action
+
+```yaml
+- uses: Zeynepkaya28/sql-preflight@v0   # en sıkı güvenlik için bir commit SHA'sına sabitleyin
+  with:
+    snapshot: .preflight/snapshot.json
+    queries: db/critical_queries.sql
+    fail-on: red
+```
+
+Tam örnekler:
+
+- [examples/github-actions/sql-preflight.yml](examples/github-actions/sql-preflight.yml) — PR kontrolü
+- [examples/github-actions/preflight-snapshot.yml](examples/github-actions/preflight-snapshot.yml) —
+  zamanlanmış snapshot
+
+Girdiler: `snapshot`, `files`, `base-ref`, `config`, `queries`, `fail-on`, `shadow`, `comment`, `dsn`,
+`github-token`, `python-version`, `working-directory`, `lang`. Çıktılar: `risk-level`, `failed`, `report-json`,
+`sarif` (dosya yalnızca rapor üretildiyse dolu; araç hatasında — çıkış kodu 2 ve üstü — boştur).
+
+**Bulgular PR diff'inde:** `sarif` çıktısı `github/codeql-action/upload-sarif` ile yüklenince her bulgu
+ilgili satırda ve deponun *Code scanning* sekmesinde görünür. Kabul edilen riskler gerekçesiyle
+"suppressed" olarak kalır (örnek iş akışında hazır). `check --sarif` ve `ci --sarif-out` aynı çıktıyı
+üretir.
+
+### GitLab CI
+
+[examples/gitlab/.gitlab-ci.yml](examples/gitlab/.gitlab-ci.yml): zamanlanmış snapshot işi ve merge request
+kontrolü. Bulgular MR'daki **Code Quality** bölümünde görünür (`ci --codequality-out`). Markdown rapor
+artifact olarak eklenir. Gölge veritabanı `docker:dind` servisinde çalışır: `DOCKER_HOST=tcp://docker:2375`
+verildiğinde araç container'a `docker` adresinden bağlanır.
+
+**Sürümler:** `@v0` en son 0.x sürümünü izler; belirli bir sürüm için `@v0.3.0`, en sıkı güvenlik için
+bir commit SHA'sı kullanın.
+
+**Güvenlik tasarımı**
+
+- **`pull_request` kullanın, asla `pull_request_target` değil.** Action, PR'daki DDL'i ölçmek için gölge
+  veritabanında çalıştırır. Bu SQL yetkisiz bir rolle ve kısıtlı bir container'da çalışır (bkz.
+  [Güvenlik modeli](#güvenlik-modeli)), ama yine de güvenilmez koddur. `pull_request` tetikleyicisinde
+  sır görmeyen, geçici bir runner'da kalır. `pull_request_target` ise fork'tan gelen kodu sırlara ve
+  yazma yetkili token'a erişen bir ortamda çalıştırır.
+- **PR iş akışları canlıya bağlanmaz.** Canlı bağlantı bilgisi yalnızca zamanlanmış snapshot iş akışında,
+  korumalı bir `environment` içinde tutulur. PR'daki (fork'tan gelenler dahil) kod bu sırra erişemez.
+  Snapshot artifact olarak aktarılır; PR iş akışı onu `actions: read` izniyle indirir.
+- **Tedarik zinciri sabitlenmiştir.** Action'daki üçüncü taraf action'lar commit SHA'sına, Python
+  bağımlılıkları (build aracı dahil) hash'lerine sabitlenmiştir (`requirements/`). Çalışma anında PyPI'dan
+  sürüm çözümlenmez. Dependabot sürümleri günceller, CodeQL kodu tarar, sürümlere Sigstore ile imzalı
+  derleme kaydı eklenir. Ayrıntılar ve açık bildirme: [SECURITY.md](SECURITY.md).
+- **Bağlantı dizesi komut satırına yazılmaz.** `dsn` girdisi CLI'ye ortam değişkeniyle
+  (`--dsn-env`) aktarılır, işlem listesinde görünmez.
+- **Script enjeksiyonu yok.** Action içinde girdiler betiğe `${{ }}` ile gömülmez, yalnızca ortam
+  değişkenleriyle aktarılır. Testler bunu hem statik olarak hem de zararlı bir girdiyle betiği çalıştırarak
+  doğrular.
+- **PR yorumu temizlenir.** SQL ve tablo adları PR'dan geldiği için güvenilmeyen girdi sayılır. `@`
+  etiketlemeleri kırılır, HTML kaçışlanır, tablo hücreleri ve kod blokları dışarı taşamaz. Yorum GitHub
+  sınırına göre kısaltılır, tam rapor JSON'dadır.
+- **Snapshot gerçek veri örnekleri içerebilir.** `pg_stats`'taki `most_common_vals` ve `histogram_bounds`
+  tablodan örneklenmiş değerlerdir (ör. e-posta adresleri). Snapshot canlı ağın dışına çıkacaksa hassas
+  kolonları ayıklayın:
+
+  ```bash
+  preflight snapshot -o snapshot.json --redact '*.users.email' --redact '*.*.phone'
+  ```
+
+  Ayıklanan kolonlarda `null_frac`, `n_distinct` ve `correlation` korunur. Bu kolonlardaki eşitlik koşulları
+  `n_distinct` ile, aralık koşulları planlayıcının varsayılanlarıyla tahmin edilir, bu yüzden planlar
+  canlıdan farklı olabilir. Snapshot ayrıca fonksiyon ve view tanımlarını içerir; bunlarda gizli bilgi
+  varsa artifact erişimini ve saklama süresini kısıtlayın.
+
+## Gölge veritabanı
+
+Canlıya bağlanmadan, canlıyla **aynı planları** üreten boş bir PostgreSQL 18 veritabanı.
+Docker'da geçici bir `postgres:18` container'ı içinde kurulur, iş bitince silinir.
+
+1. Şema snapshot'tan yeniden üretilir: şemalar, extension'lar, enum/domain/composite tipler,
+   sequence'lar, fonksiyonlar, tablolar (partition, generated/identity kolon, collation,
+   storage parametreleri), kısıtlar, indeksler, FK'ler, view'lar ve materialized view'lar.
+2. İstatistikler PostgreSQL 18'in `pg_restore_relation_stats` / `pg_restore_attribute_stats`
+   fonksiyonlarıyla aktarılır; canlının planlayıcı ayarları uygulanır. Gölgede autovacuum kapalıdır
+   ve asla ANALYZE çalıştırılmaz (aktarılan istatistiklerin üzerine yazar).
+3. **Tablo ve indeks dosyaları canlıdaki boyuta sparse (seyrek) olarak genişletilir.** Planlayıcı
+   satır sayısını dosyanın o anki blok sayısıyla ölçekler; bu adım olmadan boş tablolar için tahmin
+   0'a düşer. Sparse dosyalar diskte yer kaplamaz (100 GB'lık tablo ≈ 0 KB) ve hiç satır içermez.
+
+**Doğrulama:** Bu yaklaşım önce bir prototiple doğrulandı. Yalnızca istatistik aktarımıyla 13 sorgunun
+2'sinde, dosya genişletmeyle 13'ünde canlıyla aynı plan elde edildi
+([prototypes/RESULTS.md](prototypes/RESULTS.md)). Testler artık 19 sorguda (partition, view,
+materialized view, fonksiyon indeksi, FK join dahil) aynı plan ve satır tahminini her çalıştırmada
+doğruluyor. Kendi veritabanınız için:
+
+```bash
+preflight shadow-verify sorgular.sql --dsn "postgresql://preflight_ro@db/prod" -s app
+```
+
+**Bilinen sınırlar** (raporda açıkça belirtilir):
+
+- Son ANALYZE'dan sonra eklenen, **histogram dışındaki** değerlere denk gelen aralık koşullarında canlı
+  planlayıcı indeksin gerçek uç değerini okur; bu, satır verisi okumadan taklit edilemez.
+- **GIN indeksleri** maliyetlerini kendi metasayfalarındaki istatistiklerle hesaplar; bunlar veri
+  olmadan aktarılamaz (`GIN_COSTS_APPROXIMATE`). Satır tahminleri etkilenmez.
+- **Genişletilmiş istatistikler** (`CREATE STATISTICS`) PostgreSQL 18'de geri yüklenemez.
+- Boş B-tree'nin kök seviyesi farklı olduğu için indeks maliyetlerinde birkaç birimlik farklar olabilir.
+- Foreign table'lar ve C dilindeki fonksiyonlar gölgede oluşturulmaz.
+
+## `preflight plan-diff` — baz plan ile yeni planı karşılaştır
+
+```bash
+# Migration'ın mevcut sorgulara etkisi: planla → migration'ı gölgeye uygula → tekrar planla
+preflight plan-diff sorgular.sql --migration migration.sql --snapshot snapshot.json
+
+# Sorgunun eski ve yeni sürümü
+preflight plan-diff eski.sql --after yeni.sql --snapshot snapshot.json --show-plans --json
+```
+
+Her sorgu için karar (`regression` / `improvement` / `unchanged` / `changed` / `broken`) ve
+gerekçeler raporlanır:
+
+| Kod | Anlamı |
+|---|---|
+| `INDEX_SCAN_LOST` | İndeks kullanımı tam tablo taramasına döndü; indeksi kaldıran migration adımı belirtilir |
+| `INDEX_NOW_USED` | Migration'ın eklediği indeks kullanılmaya başlandı |
+| `COST_REGRESSION` / `COST_IMPROVEMENT` | Tahmini maliyet 1,5 kattan fazla değişti |
+| `SORT_ADDED` | Sıralamayı sağlayan indeks kaybolduğu için Sort adımı eklendi |
+| `JOIN_STRATEGY_CHANGED`, `PARALLELISM_CHANGED`, `ESTIMATE_CHANGED` | Plan yapısı / tahmin değişikliği |
+| `QUERY_BREAKS` | Sorgu migration sonrası hata veriyor (ör. yeniden adlandırılan kolon) |
+| `MIGRATION_STEP_FAILED` | Migration adımı gölgede hata verdi; şema canlıyla aynı olduğu için canlıda da büyük olasılıkla hata verir (ör. view'a bağlı kolonun tipi değişmez) |
+| `STATS_LOST_AFTER_MIGRATION` | Kolon tipi değişince istatistikleri silinir; ANALYZE çalışana kadar planlar bozulabilir |
+
+Maliyetler planlayıcının soyut birimleridir; yalnızca aynı sunucu ve ayarlardaki iki plan arasında
+karşılaştırılabilir.
+
+Çıkış kodları: `0` başarılı, `1` risk eşiği aşıldı (`--fail-on`), `2` dosya okunamadı / sözdizimi hatası / geçersiz snapshot, `3` bağlantı
+hatası, `4` gölge veritabanı başlatılamadı.
+
+### `preflight calibrate` — süre tahminlerini canlının geçmişinden ayarla
+
+```bash
+preflight calibrate --dsn-env PREFLIGHT_DSN
+```
+
+```
+  index_build_mb_per_s: 6 örnek (app.orders, app.events) → önerilen 240 (varsayılan 50)
+  rewrite_mb_per_s: 2 örnek (app.users) → önerilen 85 (varsayılan 40)
+  dml_rows_per_s: 11 örnek (app.events, app.orders) → önerilen 38.000 (varsayılan 20.000)
+  scan_mb_per_s: örnek yok (varsayılan 150 kalır)
+```
+
+`pg_stat_statements` geçmiş DDL'leri de kaydeder (`track_utility`). Bu komut, daha önce çalışmış
+`CREATE INDEX` / `ALTER TABLE` ifadelerinin yaptığı işi kilit analiziyle aynı kurallarla sınıflandırır
+ve MB/sn hesaplar. Büyük `UPDATE` / `DELETE`'lerden satır/sn hesaplar. Öneri, medyan hızın yarısıdır
+(`--safety-factor`).
+
+- DDL için `min_exec_time` kullanılır; ortalama, kilit için beklenen süreyi de içerir.
+- `CONCURRENTLY` ifadeleri ve 10 MB'tan küçük tablolar sayılmaz.
+- Tablo boyutları bugünküdür. Bir tip değişikliği zaten uygulanmışsa kurallar onu artık yeniden yazım
+  olarak görmez; en güvenilir örnekler `CREATE INDEX` ve büyük DML'dir.
+- Sorgu metinleri yalnızca bellekte ayrıştırılır; çıktıya yalnızca tablo adları ve sayılar yazılır.
+  Diğer kullanıcıların metinlerini görmek için superuser ya da `pg_read_all_stats` gerekir; görünmeyenler
+  `WORKLOAD_HIDDEN` ile belirtilir.
+
+### `preflight snapshot` — canlıdan şema + istatistik al
+
+```bash
+preflight snapshot --dsn "postgresql://preflight_ro@db.example.com/prod" -o snapshot.json
+PREFLIGHT_DSN="postgresql://..." preflight snapshot -o snapshot.json --schema public --schema billing
+```
+
+Bağlanan rol için `preflight setup-role` ile oluşturulan en az yetkili rol önerilir (bkz.
+[Güvenlik modeli](#güvenlik-modeli)).
+
+Snapshot (JSON) şunları içerir: sunucu sürümü, planlayıcıyı etkileyen ayarlar
+(`random_page_cost`, `work_mem`, `enable_*` …), tablolar (`reltuples`, `relpages`,
+`relallvisible`, `relallfrozen`, boyut), kolonlar, indeksler, kısıtlar, yabancı anahtarlar
+(`ON DELETE` aksiyonu, PG18 `NOT ENFORCED`), trigger'lar (fonksiyon kaynağıyla), rule'lar,
+`pg_stats` satırları, genişletilmiş istatistik tanımları ve gölge veritabanı için tipler, sequence'lar,
+fonksiyonlar, view'lar ve partition tanımları. Snapshot biçimi sürümlüdür (`format_version: 2`); eski
+bir snapshot yüklenmek istenirse yeniden alınması istenir.
+
+## Güvenlik modeli
+
+**Canlıdan satır verisi okunmaz.** Yalnızca sistem katalogları ve istatistik görünümleri
+sorgulanır (`pg_class`, `pg_attribute`, `pg_index`, `pg_constraint`, `pg_trigger`,
+`pg_stats`, `pg_stat_all_tables`, `pg_settings`). Testlerde bu, snapshot öncesi ve sonrası
+tablo tarama sayaçlarının (`seq_scan`, `idx_scan`) değişmediği doğrulanarak kontrol edilir.
+
+**Bağlantı her zaman salt-okunur.** Her bağlantıda:
+
+1. `default_transaction_read_only=on` başlangıç seçeneği olarak verilir ve
+   `SET SESSION CHARACTERISTICS AS TRANSACTION READ ONLY` ile tekrarlanır;
+2. ardından `transaction_read_only` gerçekten `on` mu diye kontrol edilir, değilse bağlantı
+   reddedilir (bkz. [SET TRANSACTION](https://www.postgresql.org/docs/18/sql-set-transaction.html)).
+
+Bu, araçtaki hatalara karşı bir güvenlik ağıdır, **yetki sınırı değildir**. Gerçek izolasyonu
+veritabanı yetkileri sağlar.
+
+**En az yetkili snapshot rolü (önerilen).** `pg_stats` yalnızca kullanıcının okuma yetkisi olan
+kolonların istatistiklerini gösterir ([dokümantasyon](https://www.postgresql.org/docs/18/view-pg-stats.html)).
+Bu yüzden sıradan bir snapshot rolünün tablolarda `SELECT` yetkisi olması gerekirdi; yani rol isterse
+satır okuyabilirdi. `preflight setup-role` bunun yerine şu SQL'i üretir:
+
+```bash
+preflight setup-role --role preflight_ro --schema app -o preflight-role.sql
+psql -d prod -v ON_ERROR_STOP=1 -f preflight-role.sql      # bir yönetici, inceledikten sonra
+psql -d prod -c "ALTER ROLE preflight_ro PASSWORD '...'"
+```
+
+- `preflight_stats.pg_stats()`: bir `SECURITY DEFINER` fonksiyon. Sahibi script'i çalıştıran
+  yöneticidir (superuser ya da `pg_read_all_data` üyesi; ikisi de test edildi). `pg_stats`
+  satırlarını yalnızca belirtilen şemalar için döndürür. `search_path` sabitlenmiştir
+  ([neden](https://www.postgresql.org/docs/18/sql-createfunction.html#SQL-CREATEFUNCTION-SECURITY)).
+- `preflight_ro` rolü yalnızca bu fonksiyonu çalıştırabilir. **Hiçbir tabloda `SELECT` yetkisi,
+  hatta şemalarda `USAGE` yetkisi yoktur.** Satır okuması veritabanı tarafından reddedilir.
+  Varsayılan olarak salt-okunurdur.
+- Snapshot bu fonksiyonu otomatik bulur ve kullanır (`STATS_VIA_FUNCTION` notu). Elde edilen
+  istatistikler superuser'ın gördükleriyle birebir aynıdır; testler bunu karşılaştırarak doğrular.
+- Araç bu SQL'i **kendisi çalıştırmaz**: canlıya hiçbir koşulda yazmaz.
+
+Fonksiyonun kapsamı dışındaki tablolar snapshot'ta `STATS_NOT_VISIBLE` uyarısıyla açıkça belirtilir.
+
+> `pg_stats`'taki `most_common_vals` ve `histogram_bounds` tablodan örneklenmiş değerlerdir. Bu rol de
+> onları görür; hassas kolonlar için `snapshot --redact` kullanın.
+>
+> Canlıda düz EXPLAIN (`--dsn`) ve geri alma (`rollback`) bu rolle çalışmaz. EXPLAIN, ifadenin
+> kendisiyle aynı tablo yetkilerini ister; geri alma ise satır okur. Önerilen akış
+> snapshot + gölge veritabanıdır; o akış bu rolle tam çalışır.
+
+**Canlıdaki işlemleri bloklamamak için:**
+
+- Her katalog sorgusu ayrı ve kısa bir transaction'dır (autocommit). Böylece alınan
+  `AccessShareLock`'lar snapshot boyunca tutulmaz.
+- `lock_timeout=1s` ve `statement_timeout=30s` kullanılır.
+- Bazı katalog fonksiyonları (`pg_relation_size`, `pg_get_indexdef`, `pg_get_expr`, CHECK
+  için `pg_get_constraintdef`) tabloda kilit alır. Bunu PostgreSQL 18 üzerinde test ederek
+  doğruladık. O an kilitli olan bir tablo (ör. çalışan bir migration) snapshot'ı durdurmaz.
+  Bu tablonun boyutu `relpages × block_size` ile tahmin edilir, tanım metinleri `null`
+  bırakılır, ve rapora `SIZE_ESTIMATED` / `DEFINITIONS_INCOMPLETE` uyarıları eklenir.
+
+**Gölge veritabanı analiz edilen SQL'i güvenilmez kabul eder.** `--shadow` ile script'teki DDL
+ölçülmek için gölgede gerçekten çalıştırılır. CI'da bu SQL bir PR'dan gelir, bu yüzden:
+
+- Analiz edilen her ifade ve her EXPLAIN, superuser olmayan ayrı bir **login rolüyle**
+  (`preflight_runner`) çalışır. Bu rolle `COPY ... PROGRAM`, sunucu dosyası okuma
+  (`pg_read_file`) ve C ya da untrusted dillerde fonksiyon tanımlama mümkün değildir
+  ([önceden tanımlı roller](https://www.postgresql.org/docs/18/predefined-roles.html)).
+  Superuser bağlantısında `SET ROLE` kullanmak yetmezdi, çünkü SQL `RESET ROLE` ile geri
+  dönebilirdi. Gölgedeki nesnelerin sahibi bu roldür; sıradan migration'lar çalışmaya devam eder.
+- Superuser bağlantısı yalnızca gölgeyi kurmak için kullanılır: şema, istatistik aktarma ve
+  dosya boyutları. Bu işlemlerdeki tanımlar canlının kendi kataloğundan gelir.
+- Her ifade **120 sn sonra dışarıdan iptal edilir.** İptal, superuser oturumundan
+  `pg_cancel_backend` ile yapılır. Analiz edilen SQL kendi `statement_timeout` değerini
+  değiştirebilir, ama bu iptali engelleyemez.
+- Container Linux yetkileri olmadan çalışır (`--cap-drop ALL`). Yalnızca resmi imajın
+  açılışta veri dizinini `postgres` kullanıcısına devretmesi için gereken birkaç yetki
+  geri verilir. Ayrıca `no-new-privileges` ve süreç sınırı (`--pids-limit 512`) uygulanır.
+
+Testler bu sınırları gerçek PostgreSQL 18 üzerinde doğrular (`tests/test_shadow.py`).
+
+## Mimari
+
+```
+preflight/
+  parser/      SQL'i PostgreSQL'in kendi parser'ıyla (pglast / libpg_query, PG 18) ayrıştırır
+  metadata/    Salt-okunur bağlantı + şema/istatistik snapshot'ı (JSON)
+  shadow/      server.py (Docker container), ddl.py (snapshot → DDL), database.py (istatistik
+               aktarımı, ayarlar, sparse dosyalar, script DDL'inin uygulanması)
+  analyzers/   impact.py (satır, cascade, trigger), locks.py + lock_catalog.py (kilitler),
+               triggers.py (PL/pgSQL analizi), estimates.py (EXPLAIN), pipeline.py;
+               plan_diff.py + plan_compare.py (plan karşılaştırma);
+               migration.py (ölçülen iş, bulgular, güvenli alternatifler);
+               (Aşama 6) rollback
+prototypes/    İstatistik aktarımı prototipi ve sonuç raporu
+  scoring/     risk.py: 🟢 / 🟡 / 🔴 risk skoru, gerekçeler ve eşikler
+  output.py    JSON ve rich terminal çıktısı
+  ci.py        CI modu (dosya bulma, çok dosyalı analiz, karar)
+  analyzers/rollback.py  IDE modu geri alma: yedek + ters betik
+  report_md.py PR yorumu / job özeti (Markdown)
+  github.py    GitHub API (yapışkan PR yorumu), job özeti, step çıktıları
+  config.py    .preflight.toml
+  i18n.py      mesaj dili (tr / en)
+  cli.py       typer CLI
+action.yml     GitHub Action (composite)
+examples/      Örnek iş akışları ve yapılandırma
+vscode-extension/  VS Code eklentisi (TypeScript; CLI'yi çağırır)
+benchmarks/    TPC-H biçimli benchmark (run_benchmark.py) ve sonuç raporu (RESULTS.md)
+```
+
+## Testler
+
+```bash
+pytest
+```
+
+Veritabanı testleri `testcontainers` ile Docker'da gerçek bir **PostgreSQL 18** başlatır.
+Docker erişilemiyorsa bu testler atlanır (`skip`) ve bu durum açıkça raporlanır.
+Yalnızca DB'siz testler için: `pytest -m "not postgres"`.
