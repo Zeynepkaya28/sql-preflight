@@ -1,0 +1,71 @@
+# SQL PreFlight — GitLab CI
+#
+# * preflight:snapshot  zamanlanmış (Schedule) bir pipeline'da canlıdan salt-okunur snapshot alır.
+#                       PREFLIGHT_DSN yalnızca bu işte, korumalı bir değişken/ortam olarak tanımlanır.
+# * preflight           merge request'lerde değişen SQL dosyalarını analiz eder. Canlıya bağlanmaz.
+#                       Bulgular MR'daki "Code Quality" bölümünde görünür; tam rapor artifact olarak
+#                       eklenir; 🔴 riskte iş başarısız olur.
+#
+# 'merge_request_event' pipeline'ları fork'tan gelen MR'larda varsayılan olarak hedef projenin
+# değişkenlerini görmez; snapshot artifact'ı da bu yüzden ayrı bir işte üretilir.
+
+variables:
+  PREFLIGHT_REF: "v0.3.0"          # sabit sürüm (etiket ya da commit SHA)
+  PIP_DISABLE_PIP_VERSION_CHECK: "1"
+
+.install_preflight: &install_preflight
+  # Bağımlılıklar ve build aracı hash'leriyle kurulur (requirements/*.txt).
+  - git clone --quiet --depth 1 --branch "$PREFLIGHT_REF" https://github.com/Zeynepkaya28/sql-preflight /tmp/sql-preflight
+  - 'pip install --quiet --require-hashes --only-binary :all: -r /tmp/sql-preflight/requirements/build.txt'
+  - 'pip install --quiet --require-hashes --only-binary :all: -r /tmp/sql-preflight/requirements/action.txt'
+  - pip install --quiet --no-deps --no-build-isolation /tmp/sql-preflight
+
+preflight:snapshot:
+  image: python:3.12
+  rules:
+    - if: $CI_PIPELINE_SOURCE == "schedule"
+  environment:
+    name: production-readonly       # PREFLIGHT_DSN bu ortamda, korumalı değişken olarak
+  script:
+    - *install_preflight
+    # --redact: kişisel veri içerebilecek kolonların pg_stats örnek değerlerini çıkarır.
+    - preflight snapshot -o snapshot.json --redact '*.users.email' --redact '*.*.phone'
+  artifacts:
+    paths: [snapshot.json]
+    expire_in: 14 days
+
+preflight:
+  image: python:3.12
+  services:
+    - name: docker:27-dind          # gölge veritabanı için
+      alias: docker
+  variables:
+    DOCKER_HOST: tcp://docker:2375  # SQL PreFlight gölge container'ına bu host üzerinden bağlanır
+    DOCKER_TLS_CERTDIR: ""
+    GIT_DEPTH: "0"                  # base...HEAD karşılaştırması için tam geçmiş
+  rules:
+    - if: $CI_PIPELINE_SOURCE == "merge_request_event"
+      changes:
+        - "**/*.sql"
+        - .preflight.toml
+  before_script:
+    # yalnızca docker istemcisi (sunucu dind servisinde)
+    - curl -fsSL https://download.docker.com/linux/static/stable/x86_64/docker-27.3.1.tgz
+      | tar -xz --strip-components=1 -C /usr/local/bin docker/docker
+    - *install_preflight
+  script:
+    - >
+      curl -fsS -o snapshot.json --header "JOB-TOKEN: $CI_JOB_TOKEN"
+      "$CI_API_V4_URL/projects/$CI_PROJECT_ID/jobs/artifacts/$CI_DEFAULT_BRANCH/raw/snapshot.json?job=preflight:snapshot"
+      || { rm -f snapshot.json; echo "Snapshot bulunamadı; analiz snapshot olmadan, sınırlı yapılacak."; }
+    - SNAPSHOT_ARGS=""; if [ -s snapshot.json ]; then SNAPSHOT_ARGS="--snapshot snapshot.json"; fi
+    - >
+      preflight ci --base-ref "$CI_MERGE_REQUEST_DIFF_BASE_SHA" $SNAPSHOT_ARGS
+      --codequality-out gl-code-quality-report.json
+      --markdown-out preflight-report.md --json-out preflight-report.json
+  artifacts:
+    when: always
+    expose_as: "SQL PreFlight raporu"
+    paths: [preflight-report.md]
+    reports:
+      codequality: gl-code-quality-report.json

@@ -29,6 +29,7 @@ Example::
 from __future__ import annotations
 
 import dataclasses
+import re
 import tomllib
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -45,6 +46,29 @@ class ConfigError(ValueError):
 
 
 @dataclass
+class Generator:
+    """Turns a migration file that is not SQL (e.g. Django's .py) into SQL by running a command.
+
+    ``match`` is a regular expression on the repository-relative path (forward slashes);
+    its named groups, plus {path}, {stem} and {parent}, fill the ``command`` arguments. The
+    command runs without a shell, in the repository root, and must print the SQL."""
+
+    match: str
+    command: list[str]
+    name: str = ""
+
+    def pattern(self) -> "re.Pattern[str]":
+        return re.compile(self.match)
+
+
+PRESETS: dict[str, Generator] = {
+    # https://docs.djangoproject.com/en/stable/ref/django-admin/#sqlmigrate
+    "django": Generator(r"(?:^|/)(?P<app>[^/]+)/migrations/(?P<name>\d{4}_\w+)\.py$",
+                        ["python", "manage.py", "sqlmigrate", "{app}", "{name}"], "django"),
+}
+
+
+@dataclass
 class Config:
     fail_on: str = "red"
     include: list[str] = field(default_factory=lambda: ["**/*.sql"])
@@ -57,6 +81,7 @@ class Config:
     ignore: dict[str, str] = field(default_factory=dict)
     thresholds: RiskThresholds = field(default_factory=RiskThresholds)
     throughput: Throughput = field(default_factory=Throughput)
+    generate: list[Generator] = field(default_factory=list)
     source: str | None = None   # file the configuration was read from
 
 
@@ -64,6 +89,33 @@ _SCALARS = {
     "fail_on": str, "queries": str, "shadow": bool, "shadow_image": str, "max_snapshot_age_days": (int, float),
 }
 _LISTS = {"include", "exclude", "search_path"}
+
+
+def _generator(path: Path, item: object) -> Generator:
+    if not isinstance(item, dict):
+        raise ConfigError(f"{path}: [[generate]] bir tablo olmalı.")
+    unknown = set(item) - {"preset", "match", "command", "name"}
+    if unknown:
+        raise ConfigError(f"{path}: [[generate]] bilinmeyen ayar(lar): {', '.join(sorted(unknown))}")
+    if "preset" in item:
+        preset = PRESETS.get(str(item["preset"]))
+        if preset is None:
+            raise ConfigError(f"{path}: bilinmeyen preset {item['preset']!r} (geçerli: {', '.join(PRESETS)})")
+        gen = Generator(preset.match, list(preset.command), preset.name)
+    else:
+        gen = Generator("", [], "")
+    gen.match = item.get("match", gen.match)
+    gen.command = item.get("command", gen.command)
+    gen.name = item.get("name", gen.name or "generate")
+    if not isinstance(gen.match, str) or not gen.match:
+        raise ConfigError(f"{path}: [[generate]] 'match' (düzenli ifade) gerekli.")
+    if not isinstance(gen.command, list) or not gen.command or not all(isinstance(c, str) for c in gen.command):
+        raise ConfigError(f"{path}: [[generate]] 'command' bir metin listesi olmalı (kabuk kullanılmaz).")
+    try:
+        gen.pattern()
+    except re.error as exc:
+        raise ConfigError(f"{path}: [[generate]] 'match' geçersiz: {exc}") from exc
+    return gen
 
 
 def load_config(path: str | Path | None = None, root: str | Path = ".") -> Config:
@@ -112,6 +164,8 @@ def load_config(path: str | Path | None = None, root: str | Path = ".") -> Confi
                 if isinstance(v, bool) or not isinstance(v, (int, float)) or v <= 0:
                     raise ConfigError(f"{path}: [throughput] {k} pozitif bir sayı olmalı: {v!r}")
             config.throughput = Throughput(**{k: float(v) for k, v in value.items()}, source=f"{path.name} [throughput]")
+        elif key == "generate":
+            config.generate = [_generator(path, item) for item in (value if isinstance(value, list) else [value])]
         else:
             raise ConfigError(f"{path}: bilinmeyen ayar '{key}'.")
     if config.fail_on not in FAIL_ON_VALUES:

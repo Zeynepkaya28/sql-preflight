@@ -42,6 +42,15 @@ class _Fail(Exception):
         self.code = code
 
 
+def _write_exports(findings, sarif: Path | None, codequality: Path | None) -> None:
+    from preflight.export import to_codequality, to_sarif
+
+    if sarif:
+        sarif.write_text(dumps(to_sarif(findings)), encoding="utf-8")
+    if codequality:
+        codequality.write_text(dumps(to_codequality(findings)), encoding="utf-8")
+
+
 def _console() -> Console:
     # A console whose code page cannot encode the risk emoji (e.g. cp1254 on Windows) would
     # otherwise crash with UnicodeEncodeError after the analysis is done; degrade to '?'.
@@ -195,6 +204,12 @@ def check(
         Optional[Path],
         typer.Option("--config", help="Yapılandırma (eşikler, [ignore], [throughput]); varsayılan: ./.preflight.toml"),
     ] = None,
+    sarif: Annotated[
+        Optional[Path], typer.Option("--sarif", help="Bulguları SARIF 2.1.0 olarak bu dosyaya da yaz.")
+    ] = None,
+    codequality: Annotated[
+        Optional[Path], typer.Option("--codequality", help="Bulguları GitLab Code Quality JSON olarak yaz.")
+    ] = None,
 ) -> None:
     """SQL dosyasını analiz eder: etki, kilitler, migration riskleri ve 🟢/🟡/🔴 risk skoru."""
     from preflight.analyzers import LiveExplainSource, analyze_script
@@ -234,6 +249,10 @@ def check(
         _write_stdout(dumps(check_report(result, source)))
     else:
         render_check(console, result, source)
+    if sarif or codequality:
+        from preflight.export import collect
+
+        _write_exports(collect(source if file != "-" else "stdin.sql", result), sarif, codequality)
     if not result.parse.ok:
         raise typer.Exit(EXIT_INPUT_ERROR)
     from preflight.ci import should_fail
@@ -450,6 +469,50 @@ def gate(
 
 
 @app.command()
+def calibrate(
+    dsn: Annotated[Optional[str], typer.Option("--dsn", help="Canlıya salt-okunur bağlantı.")] = None,
+    dsn_env: DsnEnvOpt = None,
+    snapshot_path: SnapshotOpt = None,
+    safety_factor: Annotated[
+        float, typer.Option("--safety-factor", help="Önerilen değer = medyan hız × bu katsayı.")
+    ] = 0.5,
+    json_output: JsonOpt = False,
+) -> None:
+    """[throughput] değerlerini canlının geçmişinden önerir (pg_stat_statements'taki geçmiş DDL ve DML)."""
+    from preflight.calibrate import calibrate as run_calibration
+    from preflight.common import to_jsonable
+    from preflight.metadata import connect_readonly
+
+    console = _console()
+    with _errors(console):
+        dsn = _resolve_dsn(dsn, dsn_env) or os.environ.get("PREFLIGHT_DSN")
+        if not dsn:
+            raise _Fail("Canlıya bağlantı gerekir: --dsn, --dsn-env veya PREFLIGHT_DSN.", EXIT_INPUT_ERROR)
+        if not 0 < safety_factor <= 1:
+            raise _Fail("--safety-factor 0 ile 1 arasında olmalı.", EXIT_INPUT_ERROR)
+        snap = _snapshot(snapshot_path, dsn)
+        with connect_readonly(dsn) as conn:
+            report = run_calibration(conn, snap, safety_factor)
+    if json_output:
+        _write_stdout(dumps(to_jsonable(report) | {"toml": report.toml()}))
+        return
+    for key, default in report.defaults.items():
+        samples = [s for s in report.samples if s.field == key]
+        if not samples:
+            console.print(f"  {key}: örnek yok (varsayılan {default:,.0f} kalır)")
+            continue
+        tables = ", ".join(sorted({s.table for s in samples})[:3])
+        console.print(f"  {key}: {len(samples)} örnek ({tables}) → önerilen {report.suggested[key]:,.0f} "
+                      f"(varsayılan {default:,.0f})")
+    for note in report.notes:
+        style = "yellow" if note.severity.value == "warning" else "dim"
+        console.print(f"[{style}]• {note.message}[/{style}]")
+    if report.suggested:
+        console.print("\n.preflight.toml için:\n")
+        _write_stdout(report.toml())
+
+
+@app.command()
 def rollback(
     file: Annotated[str, typer.Argument(help="Geri alma betiği üretilecek SQL dosyası (UPDATE / DELETE).")],
     dsn: Annotated[Optional[str], typer.Option("--dsn", help="Canlıya salt-okunur bağlantı.")] = None,
@@ -546,6 +609,10 @@ def ci(
     queries: Annotated[Optional[str], typer.Option("--queries", help="Kritik sorgular (.sql).")] = None,
     fail_on: Annotated[Optional[str], typer.Option("--fail-on", help="red | yellow | never")] = None,
     json_out: Annotated[Optional[Path], typer.Option("--json-out", help="JSON raporun yazılacağı dosya.")] = None,
+    sarif_out: Annotated[Optional[Path], typer.Option("--sarif-out", help="SARIF 2.1.0 (GitHub code scanning).")] = None,
+    codequality_out: Annotated[
+        Optional[Path], typer.Option("--codequality-out", help="GitLab Code Quality JSON (merge request).")
+    ] = None,
     markdown_out: Annotated[
         Optional[Path], typer.Option("--markdown-out", help="Markdown raporun yazılacağı dosya.")
     ] = None,
@@ -604,6 +671,11 @@ def ci(
         json_out.write_text(dumps(to_jsonable(report)), encoding="utf-8")
     if markdown_out:
         markdown_out.write_text(markdown, encoding="utf-8")
+    if sarif_out or codequality_out:
+        from preflight.export import collect
+
+        findings = [f for fr in report.files for f in collect(fr.path, fr.analysis, fr.error)]
+        _write_exports(findings, sarif_out, codequality_out)
 
     level = report.risk.level
     console.print(f"{level.emoji} [bold]{level.label}[/bold] — {len(report.files)} dosya, {report.statement_count} ifade"

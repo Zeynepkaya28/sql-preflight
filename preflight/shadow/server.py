@@ -19,11 +19,13 @@ in CI), so that SQL is treated as untrusted:
 
 from __future__ import annotations
 
+import os
 import secrets
 import shutil
 import subprocess
 import time
 import uuid
+from urllib.parse import urlparse
 
 import psycopg
 from psycopg import sql
@@ -54,6 +56,20 @@ class ShadowServerError(RuntimeError):
     pass
 
 
+def docker_endpoint(docker_host: str | None = None) -> tuple[str, str]:
+    """(host to connect to, -p publish spec) for the Docker daemon in use.
+
+    Locally the port is published on loopback only. With a remote daemon
+    (``DOCKER_HOST=tcp://docker:2375``, e.g. GitLab's docker:dind service) the container's
+    port lives on that host, so it is published there and reached by that host name."""
+    docker_host = os.environ.get("DOCKER_HOST", "") if docker_host is None else docker_host
+    if docker_host.startswith("tcp://"):
+        host = urlparse(docker_host).hostname
+        if host and host not in {"localhost", "127.0.0.1", "::1"}:
+            return host, "5432"
+    return "127.0.0.1", "127.0.0.1::5432"
+
+
 def _docker(*args: str, check: bool = True, timeout: float = 120) -> subprocess.CompletedProcess:
     if shutil.which("docker") is None:
         raise ShadowServerError("Docker bulunamadı: gölge veritabanı için Docker gerekir.")
@@ -71,6 +87,7 @@ class ShadowServer:
         self.password = secrets.token_hex(16)
         self.runner_password = secrets.token_hex(16)
         self.port: int | None = None
+        self.host, self._publish = docker_endpoint()
         self.data_directory: str | None = None
 
     # -- lifecycle
@@ -80,7 +97,7 @@ class ShadowServer:
             _docker(
                 "run", "-d", "--rm", "--name", self.name,
                 "-e", f"POSTGRES_PASSWORD={self.password}",
-                "-p", "127.0.0.1::5432",
+                "-p", self._publish,
                 "--label", "sql-preflight=shadow",
                 *_SANDBOX_ARGS,
                 self.image, *self.server_args,
@@ -132,11 +149,11 @@ class ShadowServer:
 
     def dsn(self, dbname: str) -> str:
         """Superuser connection: only for building the shadow database, never for analyzed SQL."""
-        return f"postgresql://postgres:{self.password}@127.0.0.1:{self.port}/{dbname}"
+        return f"postgresql://postgres:{self.password}@{self.host}:{self.port}/{dbname}"
 
     def runner_dsn(self, dbname: str) -> str:
         """Unprivileged connection that runs the analyzed (untrusted) SQL."""
-        return f"postgresql://{RUNNER_ROLE}:{self.runner_password}@127.0.0.1:{self.port}/{dbname}"
+        return f"postgresql://{RUNNER_ROLE}:{self.runner_password}@{self.host}:{self.port}/{dbname}"
 
     def set_file_size(self, relative_path: str, size: int) -> None:
         """Set the size of a relation data file inside the container (sparse when growing)."""
