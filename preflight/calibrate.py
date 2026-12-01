@@ -14,6 +14,8 @@ analysis), and large ``UPDATE`` / ``DELETE`` statements give rows/s (``rows`` co
 
 from __future__ import annotations
 
+from preflight.i18n import msg
+
 import statistics
 from dataclasses import dataclass, field
 
@@ -61,7 +63,7 @@ class CalibrationReport:
         lines = ["[throughput]"]
         for key, value in self.suggested.items():
             n = sum(1 for s in self.samples if s.field == key)
-            lines.append(f"{key} = {value:.0f}   # {n} örnek, medyanın %{self.safety_factor * 100:.0f}'i")
+            lines.append(msg(f"{key} = {value:.0f}   # {n} örnek, medyanın %{self.safety_factor * 100:.0f}'i", f"{key} = {value:.0f}   # {n} samples, {self.safety_factor * 100:.0f}% of the median"))
         return "\n".join(lines)
 
 
@@ -85,11 +87,11 @@ def calibrate(conn: psycopg.Connection, snapshot: Snapshot, safety_factor: float
     try:
         rows = _rows(conn)
     except psycopg.Error as exc:
-        report.notes.append(Note("WORKLOAD_UNAVAILABLE", f"pg_stat_statements okunamadı: {str(exc).splitlines()[0]}",
+        report.notes.append(Note("WORKLOAD_UNAVAILABLE", msg(f"pg_stat_statements okunamadı: {str(exc).splitlines()[0]}", f"Could not read pg_stat_statements: {str(exc).splitlines()[0]}"),
                                  Severity.WARNING))
         return report
     if rows is None:
-        report.notes.append(Note("WORKLOAD_UNAVAILABLE", "pg_stat_statements kurulu değil; kalibrasyon yapılamaz.",
+        report.notes.append(Note("WORKLOAD_UNAVAILABLE", msg("pg_stat_statements kurulu değil; kalibrasyon yapılamaz.", "pg_stat_statements is not installed; calibration is not possible."),
                                  Severity.WARNING))
         return report
     resolver = Resolver(snapshot)
@@ -136,19 +138,23 @@ def calibrate(conn: psycopg.Connection, snapshot: Snapshot, safety_factor: float
             report.suggested[key] = statistics.median(rates) * safety_factor
     if hidden:
         report.notes.append(Note(
-            "WORKLOAD_HIDDEN", f"{hidden} girdinin sorgu metni yetki nedeniyle görünmüyor; superuser ya da "
-            "pg_read_all_stats üyesi bir rolle çalıştırın.", Severity.WARNING))
+            "WORKLOAD_HIDDEN", msg(f"{hidden} girdinin sorgu metni yetki nedeniyle görünmüyor; superuser ya da "
+            "pg_read_all_stats üyesi bir rolle çalıştırın.", f"The query text of {hidden} entries is hidden from this role; run as a superuser or a "
+"member of pg_read_all_stats."), Severity.WARNING))
     if small:
-        report.notes.append(Note("SMALL_TABLES_SKIPPED", f"{small} ifade {min_table_mb:g} MB'tan küçük tablolarda "
-                                 "çalıştığı için sayılmadı (sabit maliyetler hızı bozar).", Severity.INFO))
+        report.notes.append(Note("SMALL_TABLES_SKIPPED", msg(f"{small} ifade {min_table_mb:g} MB'tan küçük tablolarda "
+                                 "çalıştığı için sayılmadı (sabit maliyetler hızı bozar).", f"{small} statements were not counted because they ran on tables smaller than {min_table_mb:g} MB "
+"(fixed costs distort the rate)."), Severity.INFO))
     if concurrent:
-        report.notes.append(Note("CONCURRENTLY_SKIPPED", f"{concurrent} CONCURRENTLY ifadesi sayılmadı: diğer "
-                                 "transaction'ları beklediği için süresi işi yansıtmaz.", Severity.INFO))
+        report.notes.append(Note("CONCURRENTLY_SKIPPED", msg(f"{concurrent} CONCURRENTLY ifadesi sayılmadı: diğer "
+                                 "transaction'ları beklediği için süresi işi yansıtmaz.", f"{concurrent} CONCURRENTLY statements were not counted: they wait for other transactions, so "
+"their duration does not reflect the work."), Severity.INFO))
     report.notes.append(Note(
-        "CURRENT_SIZES", "Hızlar tabloların bugünkü boyutuyla hesaplandı; ifade çalıştığında tablo daha küçük "
-        "idiyse gerçek hız daha düşüktür.", Severity.INFO))
+        "CURRENT_SIZES", msg("Hızlar tabloların bugünkü boyutuyla hesaplandı; ifade çalıştığında tablo daha küçük "
+        "idiyse gerçek hız daha düşüktür.", "Rates were computed with today's table sizes; if a table was smaller when the statement ran, "
+"the real rate is lower."), Severity.INFO))
     missing = [k for k in report.defaults if k not in report.suggested]
     if missing:
-        report.notes.append(Note("NO_SAMPLES", f"Örnek bulunamadı, varsayılan kalır: {', '.join(missing)}.",
+        report.notes.append(Note("NO_SAMPLES", msg(f"Örnek bulunamadı, varsayılan kalır: {', '.join(missing)}.", f"No samples found, the default stays: {', '.join(missing)}."),
                                  Severity.INFO))
     return report

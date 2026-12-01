@@ -10,6 +10,8 @@
 
 from __future__ import annotations
 
+from preflight.i18n import msg
+
 import datetime as dt
 import re
 import subprocess
@@ -109,11 +111,12 @@ def changed_files(base_ref: str, root: Path) -> list[str]:
             cwd=root, capture_output=True, text=True, check=True,
         )
     except FileNotFoundError as exc:
-        raise CiError("git bulunamadı.") from exc
+        raise CiError(msg("git bulunamadı.", "git not found.")) from exc
     except subprocess.CalledProcessError as exc:
         raise CiError(
-            f"'git diff {base_ref}...HEAD' başarısız: {exc.stderr.strip()} "
-            "(CI'da checkout için 'fetch-depth: 0' gerekebilir)") from exc
+            msg(f"'git diff {base_ref}...HEAD' başarısız: {exc.stderr.strip()} "
+            "(CI'da checkout için 'fetch-depth: 0' gerekebilir)", f"'git diff {base_ref}...HEAD' failed: {exc.stderr.strip()} "
+"(in CI the checkout may need 'fetch-depth: 0')")) from exc
     return [line.strip() for line in proc.stdout.splitlines() if line.strip()]
 
 
@@ -155,20 +158,20 @@ def generated_sql(rel: str, root: Path, config: Config) -> tuple[str, str] | Non
         try:
             argv = [arg.format(**values) for arg in gen.command]
         except (KeyError, IndexError, ValueError) as exc:
-            raise CiError(f"[[generate]] {gen.name}: komut doldurulamadı ({exc}).") from exc
+            raise CiError(msg(f"[[generate]] {gen.name}: komut doldurulamadı ({exc}).", f"[[generate]] {gen.name}: could not fill in the command ({exc}).")) from exc
         try:
             proc = subprocess.run(argv, cwd=root, capture_output=True, text=True, encoding="utf-8",
                                   timeout=GENERATE_TIMEOUT_S)
         except FileNotFoundError as exc:
-            raise CiError(f"[[generate]] {gen.name}: '{argv[0]}' bulunamadı.") from exc
+            raise CiError(msg(f"[[generate]] {gen.name}: '{argv[0]}' bulunamadı.", f"[[generate]] {gen.name}: '{argv[0]}' not found.")) from exc
         except subprocess.TimeoutExpired as exc:
-            raise CiError(f"[[generate]] {gen.name}: komut {GENERATE_TIMEOUT_S} sn içinde bitmedi.") from exc
+            raise CiError(msg(f"[[generate]] {gen.name}: komut {GENERATE_TIMEOUT_S} sn içinde bitmedi.", f"[[generate]] {gen.name}: the command did not finish within {GENERATE_TIMEOUT_S} s.")) from exc
         if proc.returncode != 0:
             tail = (proc.stderr or proc.stdout).strip().splitlines()[-3:]
-            raise CiError(f"[[generate]] {gen.name}: '{' '.join(argv)}' hata verdi ({proc.returncode}): "
+            raise CiError(msg(f"[[generate]] {gen.name}: '{' '.join(argv)}' hata verdi ({proc.returncode}): ", f"[[generate]] {gen.name}: '{' '.join(argv)}' failed ({proc.returncode}): ")
                           + " / ".join(tail))
         if not proc.stdout.strip():
-            raise CiError(f"[[generate]] {gen.name}: '{' '.join(argv)}' SQL üretmedi.")
+            raise CiError(msg(f"[[generate]] {gen.name}: '{' '.join(argv)}' SQL üretmedi.", f"[[generate]] {gen.name}: '{' '.join(argv)}' produced no SQL."))
         return proc.stdout, gen.name
     return None
 
@@ -181,12 +184,13 @@ def snapshot_age_note(snapshot: Snapshot, max_days: float, now: dt.datetime | No
     try:
         captured = dt.datetime.fromisoformat(snapshot.captured_at)
     except ValueError:
-        return Note("SNAPSHOT_AGE_UNKNOWN", "Snapshot'ın alınma zamanı okunamadı.", Severity.WARNING)
+        return Note("SNAPSHOT_AGE_UNKNOWN", msg("Snapshot'ın alınma zamanı okunamadı.", "Could not read when the snapshot was taken."), Severity.WARNING)
     age_days = (now - captured).total_seconds() / 86400
     if age_days > max_days:
         return Note("SNAPSHOT_STALE",
-                    f"Snapshot {age_days:.1f} gün önce alınmış (sınır {max_days:g} gün); şema ve istatistikler "
-                    "canlıdan farklı olabilir. Snapshot'ı yenileyin.", Severity.WARNING)
+                    msg(f"Snapshot {age_days:.1f} gün önce alınmış (sınır {max_days:g} gün); şema ve istatistikler "
+                    "canlıdan farklı olabilir. Snapshot'ı yenileyin.", f"The snapshot was taken {age_days:.1f} days ago (limit {max_days:g} days); schema and statistics "
+"may differ from production. Take a new snapshot."), Severity.WARNING)
     return None
 
 
@@ -208,12 +212,14 @@ def run_ci(
             report.notes.append(stale)
     elif files:
         report.notes.append(Note("SNAPSHOT_MISSING",
-                                 "Snapshot verilmedi: yalnızca ayrıştırma yapıldı; etki, kilit ve migration analizi "
-                                 "için --snapshot gerekir.", Severity.WARNING))
+                                 msg("Snapshot verilmedi: yalnızca ayrıştırma yapıldı; etki, kilit ve migration analizi "
+                                 "için --snapshot gerekir.", "No snapshot given: only parsing was done; impact, lock and migration analysis "
+"need --snapshot."), Severity.WARNING))
     if snapshot is not None and files and source is None:
         report.notes.append(Note("NO_ESTIMATE_SOURCE",
-                                 "Satır tahmini kaynağı yok (gölge veritabanı kapalı): WHERE koşullu ifadelerin "
-                                 "etkisi bilinmiyor.", Severity.WARNING))
+                                 msg("Satır tahmini kaynağı yok (gölge veritabanı kapalı): WHERE koşullu ifadelerin "
+                                 "etkisi bilinmiyor.", "No row estimate source (shadow database disabled): the effect of statements with a WHERE "
+"clause is unknown."), Severity.WARNING))
 
     apply_ddl = getattr(source, "apply_ddl", None)
     queries, before, context = [], {}, DiffContext()
@@ -224,7 +230,7 @@ def run_ci(
         before = baseline_plans(source, queries)
     elif queries_sql:
         report.notes.append(Note("QUERIES_NEED_SHADOW",
-                                 "Kritik sorguların plan karşılaştırması için gölge veritabanı gerekir.",
+                                 msg("Kritik sorguların plan karşılaştırması için gölge veritabanı gerekir.", "Comparing the plans of critical queries needs the shadow database."),
                                  Severity.WARNING))
 
     created: set[str] = set()
@@ -241,18 +247,18 @@ def run_ci(
             report.files.append(FileResult(rel, error=str(exc)))
             continue
         except (OSError, UnicodeDecodeError) as exc:
-            report.files.append(FileResult(rel, error=f"Dosya okunamadı: {exc}"))
+            report.files.append(FileResult(rel, error=msg(f"Dosya okunamadı: {exc}", f"Could not read the file: {exc}")))
             continue
         analysis = analyze_script(sql, snapshot, source, config.search_path, None, config.thresholds,
                                   accepted=config.ignore, created_tables=created, throughput=config.throughput)
         if generator is not None:
             analysis.notes.append(Note(
                 "GENERATED_SQL",
-                f"SQL, [[generate]] {generator} komutuyla üretildi; satır numaraları üretilen SQL'e aittir.",
+                msg(f"SQL, [[generate]] {generator} komutuyla üretildi; satır numaraları üretilen SQL'e aittir.", f"The SQL was generated by the [[generate]] {generator} command; line numbers refer to the generated SQL."),
                 Severity.INFO))
         if not analysis.parse.ok:
             err = analysis.parse.errors[0]
-            report.files.append(FileResult(rel, analysis, error=f"{err.message} (satır {err.line})",
+            report.files.append(FileResult(rel, analysis, error=msg(f"{err.message} (satır {err.line})", f"{err.message} (line {err.line})"),
                                            generated_by=generator))
             continue
         if queries:
@@ -314,14 +320,14 @@ def _overall(report: CiReport, config: Config) -> RiskAssessment:
             risk.add(RiskLevel.RED, "QUERY_BREAKS", f"{diff.label}: {diff.changes[0].message}", "plan")
         elif diff.verdict == "regression":
             level = RiskLevel.RED if (diff.cost_ratio or 0) >= t.plan_cost_ratio_red else RiskLevel.YELLOW
-            main = next((c.message for c in diff.changes if c.impact == "regression"), "plan geriledi")
+            main = next((c.message for c in diff.changes if c.impact == "regression"), msg("plan geriledi", "plan regressed"))
             risk.add(level, "PLAN_REGRESSION", f"{diff.label}: {main}", "plan")
     for note in report.plan_notes:
         if note.code == "STATS_LOST_AFTER_MIGRATION":
             risk.add(RiskLevel.YELLOW, note.code, note.message, "plan")
     apply_acceptance(risk, config.ignore, origin="config")
     if not report.files:
-        risk.add(RiskLevel.GREEN, "NO_FILES", "Analiz edilecek değişmiş SQL dosyası yok.", "ci")
+        risk.add(RiskLevel.GREEN, "NO_FILES", msg("Analiz edilecek değişmiş SQL dosyası yok.", "No changed SQL files to analyze."), "ci")
     elif risk.level is RiskLevel.GREEN and not risk.reasons:
-        risk.add(RiskLevel.GREEN, "NO_RISK_FOUND", "Yapılan analizlerde belirgin bir risk bulunmadı.", "ci")
+        risk.add(RiskLevel.GREEN, "NO_RISK_FOUND", msg("Yapılan analizlerde belirgin bir risk bulunmadı.", "No significant risk was found by the analyses performed."), "ci")
     return risk.finish()

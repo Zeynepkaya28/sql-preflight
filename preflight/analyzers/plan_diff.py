@@ -12,6 +12,8 @@ that caused a change when it can (dropped/created index, lost column statistics)
 
 from __future__ import annotations
 
+from preflight.i18n import msg
+
 from dataclasses import dataclass, field
 from typing import Any
 
@@ -156,57 +158,57 @@ def diff_plans(label: str, before: dict[str, Any], after: dict[str, Any],
         if b_labels != a_labels:
             if _uses_index(ba) and _only_seq(aa):
                 lost = sorted(before_idx)
-                causes = [f"#{context.dropped_indexes[i]} {i} indeksini kaldırıyor" for i in lost
+                causes = [msg(f"#{context.dropped_indexes[i]} {i} indeksini kaldırıyor", f"#{context.dropped_indexes[i]} drops index {i}") for i in lost
                           if i in context.dropped_indexes]
-                msg = (f"{rel}: {', '.join(b_labels)} yerine tam tablo taraması (Seq Scan) yapılacak"
-                       + (f"; sebep: {'; '.join(causes)}" if causes else "") + ".")
-                changes.append(PlanChange("INDEX_SCAN_LOST", "regression", rel, ", ".join(b_labels), ", ".join(a_labels), msg))
+                note_text = (msg(f"{rel}: {', '.join(b_labels)} yerine tam tablo taraması (Seq Scan) yapılacak", f"{rel}: a full table scan (Seq Scan) replaces {', '.join(b_labels)}")
+                       + (msg(f"; sebep: {'; '.join(causes)}", f"; cause: {'; '.join(causes)}") if causes else "") + ".")
+                changes.append(PlanChange("INDEX_SCAN_LOST", "regression", rel, ", ".join(b_labels), ", ".join(a_labels), note_text))
             elif _only_seq(ba) and _uses_index(aa):
-                made = [f"#{context.created_indexes[i]} ile eklenen {i}" for i in sorted(after_idx)
+                made = [msg(f"#{context.created_indexes[i]} ile eklenen {i}", f"{i} added by #{context.created_indexes[i]}") for i in sorted(after_idx)
                         if i in context.created_indexes]
-                msg = (f"{rel}: tam tablo taraması yerine {', '.join(a_labels)} kullanılacak"
+                note_text = (msg(f"{rel}: tam tablo taraması yerine {', '.join(a_labels)} kullanılacak", f"{rel}: {', '.join(a_labels)} replaces the full table scan")
                        + (f" ({'; '.join(made)})" if made else "") + ".")
-                changes.append(PlanChange("INDEX_NOW_USED", "improvement", rel, ", ".join(b_labels), ", ".join(a_labels), msg))
+                changes.append(PlanChange("INDEX_NOW_USED", "improvement", rel, ", ".join(b_labels), ", ".join(a_labels), note_text))
             else:
                 gone = sorted(before_idx - after_idx)
-                causes = [f"#{context.dropped_indexes[i]} {i} indeksini kaldırıyor" for i in gone
+                causes = [msg(f"#{context.dropped_indexes[i]} {i} indeksini kaldırıyor", f"#{context.dropped_indexes[i]} drops index {i}") for i in gone
                           if i in context.dropped_indexes]
-                msg = (f"{rel}: erişim yolu değişti: {', '.join(b_labels) or '—'} → {', '.join(a_labels) or '—'}"
-                       + (f"; sebep: {'; '.join(causes)}" if causes else "") + ".")
-                changes.append(PlanChange("ACCESS_PATH_CHANGED", "neutral", rel, ", ".join(b_labels), ", ".join(a_labels), msg))
+                note_text = (msg(f"{rel}: erişim yolu değişti: {', '.join(b_labels) or '—'} → {', '.join(a_labels) or '—'}", f"{rel}: access path changed: {', '.join(b_labels) or '—'} → {', '.join(a_labels) or '—'}")
+                       + (msg(f"; sebep: {'; '.join(causes)}", f"; cause: {'; '.join(causes)}") if causes else "") + ".")
+                changes.append(PlanChange("ACCESS_PATH_CHANGED", "neutral", rel, ", ".join(b_labels), ", ".join(a_labels), note_text))
         b_rows, a_rows = sum(x.rows for x in ba), sum(x.rows for x in aa)
         if ba and aa and max(b_rows, a_rows) >= 100:
             ratio = max(b_rows, a_rows) / max(min(b_rows, a_rows), 1.0)
             if ratio >= ESTIMATE_CHANGE_RATIO:
                 lost = context.stats_lost.get(rel)
-                cause = (f"; migration sonrası {', '.join(lost)} kolon(lar)ının istatistiği yok (ANALYZE çalışana kadar)"
+                cause = (msg(f"; migration sonrası {', '.join(lost)} kolon(lar)ının istatistiği yok (ANALYZE çalışana kadar)", f"; after the migration column(s) {', '.join(lost)} have no statistics (until ANALYZE runs)")
                          if lost else "")
                 changes.append(PlanChange(
                     "ESTIMATE_CHANGED", "neutral", rel, f"{b_rows:,.0f}", f"{a_rows:,.0f}",
-                    f"{rel}: satır tahmini {b_rows:,.0f} → {a_rows:,.0f}{cause}."))
+                    msg(f"{rel}: satır tahmini {b_rows:,.0f} → {a_rows:,.0f}{cause}.", f"{rel}: row estimate {b_rows:,.0f} → {a_rows:,.0f}{cause}.")))
 
     if b.joins != a.joins:
         changes.append(PlanChange("JOIN_STRATEGY_CHANGED", "neutral", None, ", ".join(b.joins) or "—",
                                   ", ".join(a.joins) or "—",
-                                  f"Join stratejisi değişti: {', '.join(b.joins) or '—'} → {', '.join(a.joins) or '—'}."))
+                                  msg(f"Join stratejisi değişti: {', '.join(b.joins) or '—'} → {', '.join(a.joins) or '—'}.", f"Join strategy changed: {', '.join(b.joins) or '—'} → {', '.join(a.joins) or '—'}.")))
     if a.sorts > b.sorts:
         changes.append(PlanChange("SORT_ADDED", "regression", None, str(b.sorts), str(a.sorts),
-                                  "Plana ek sıralama (Sort) adımı geldi; sıralamayı sağlayan bir indeks artık kullanılmıyor olabilir."))
+                                  msg("Plana ek sıralama (Sort) adımı geldi; sıralamayı sağlayan bir indeks artık kullanılmıyor olabilir.", "A Sort step was added to the plan; an index that provided the order may no longer be used.")))
     elif a.sorts < b.sorts:
         changes.append(PlanChange("SORT_REMOVED", "improvement", None, str(b.sorts), str(a.sorts),
-                                  "Sıralama adımı kalktı; sıralı veri artık bir indeksten geliyor."))
+                                  msg("Sıralama adımı kalktı; sıralı veri artık bir indeksten geliyor.", "The Sort step is gone; the ordered data now comes from an index.")))
     if a.parallel != b.parallel:
         changes.append(PlanChange("PARALLELISM_CHANGED", "neutral", None, str(b.parallel), str(a.parallel),
-                                  "Paralel plan " + ("kullanılmaya başlandı." if a.parallel else "artık kullanılmıyor.")))
+                                  msg("Paralel plan ", "Parallel plan ") + (msg("kullanılmaya başlandı.", "is now used.") if a.parallel else msg("artık kullanılmıyor.", "is no longer used."))))
 
     ratio = a.total_cost / b.total_cost if b.total_cost > 0 else None
     delta = a.total_cost - b.total_cost
     if ratio is not None and ratio >= COST_REGRESSION_RATIO and delta >= MIN_COST_DELTA:
         changes.append(PlanChange("COST_REGRESSION", "regression", None, f"{b.total_cost:,.0f}", f"{a.total_cost:,.0f}",
-                                  f"Tahmini maliyet {ratio:.1f} kat arttı ({b.total_cost:,.0f} → {a.total_cost:,.0f})."))
+                                  msg(f"Tahmini maliyet {ratio:.1f} kat arttı ({b.total_cost:,.0f} → {a.total_cost:,.0f}).", f"The estimated cost grew {ratio:.1f}x ({b.total_cost:,.0f} → {a.total_cost:,.0f}).")))
     elif ratio is not None and ratio <= COST_IMPROVEMENT_RATIO and -delta >= MIN_COST_DELTA:
         changes.append(PlanChange("COST_IMPROVEMENT", "improvement", None, f"{b.total_cost:,.0f}", f"{a.total_cost:,.0f}",
-                                  f"Tahmini maliyet {1 / ratio:.1f} kat azaldı ({b.total_cost:,.0f} → {a.total_cost:,.0f})."))
+                                  msg(f"Tahmini maliyet {1 / ratio:.1f} kat azaldı ({b.total_cost:,.0f} → {a.total_cost:,.0f}).", f"The estimated cost dropped {1 / ratio:.1f}x ({b.total_cost:,.0f} → {a.total_cost:,.0f}).")))
 
     shape_equal = same_shape(before, after)
     impacts = {c.impact for c in changes}
@@ -230,11 +232,11 @@ def broken_diff(label: str, before: dict[str, Any] | None, error: str, *, before
     diff = PlanDiff(label=label, verdict="broken", before_cost=None, after_cost=None, cost_ratio=None,
                     before_rows=None, after_rows=None, same_shape=False, before_plan=before)
     if before_error:
-        diff.notes.append(Note("QUERY_FAILS_BEFORE", f"Sorgu migration öncesinde de planlanamadı: {before_error}",
+        diff.notes.append(Note("QUERY_FAILS_BEFORE", msg(f"Sorgu migration öncesinde de planlanamadı: {before_error}", f"The query could not be planned before the migration either: {before_error}"),
                                Severity.WARNING))
     else:
         diff.changes.append(PlanChange("QUERY_BREAKS", "regression", None, None, None,
-                                       f"Sorgu migration sonrasında hata veriyor: {error}"))
+                                       msg(f"Sorgu migration sonrasında hata veriyor: {error}", f"The query fails after the migration: {error}")))
     return diff
 
 

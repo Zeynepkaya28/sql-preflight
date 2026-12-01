@@ -28,6 +28,8 @@ Example::
 
 from __future__ import annotations
 
+from preflight.i18n import msg
+
 import dataclasses
 import re
 import tomllib
@@ -82,25 +84,26 @@ class Config:
     thresholds: RiskThresholds = field(default_factory=RiskThresholds)
     throughput: Throughput = field(default_factory=Throughput)
     generate: list[Generator] = field(default_factory=list)
+    lang: str | None = None     # tr | en; --lang and PREFLIGHT_LANG take precedence
     source: str | None = None   # file the configuration was read from
 
 
 _SCALARS = {
-    "fail_on": str, "queries": str, "shadow": bool, "shadow_image": str, "max_snapshot_age_days": (int, float),
+    "fail_on": str, "lang": str, "queries": str, "shadow": bool, "shadow_image": str, "max_snapshot_age_days": (int, float),
 }
 _LISTS = {"include", "exclude", "search_path"}
 
 
 def _generator(path: Path, item: object) -> Generator:
     if not isinstance(item, dict):
-        raise ConfigError(f"{path}: [[generate]] bir tablo olmalı.")
+        raise ConfigError(msg(f"{path}: [[generate]] bir tablo olmalı.", f"{path}: [[generate]] must be a table."))
     unknown = set(item) - {"preset", "match", "command", "name"}
     if unknown:
-        raise ConfigError(f"{path}: [[generate]] bilinmeyen ayar(lar): {', '.join(sorted(unknown))}")
+        raise ConfigError(msg(f"{path}: [[generate]] bilinmeyen ayar(lar): {', '.join(sorted(unknown))}", f"{path}: [[generate]] unknown setting(s): {', '.join(sorted(unknown))}"))
     if "preset" in item:
         preset = PRESETS.get(str(item["preset"]))
         if preset is None:
-            raise ConfigError(f"{path}: bilinmeyen preset {item['preset']!r} (geçerli: {', '.join(PRESETS)})")
+            raise ConfigError(msg(f"{path}: bilinmeyen preset {item['preset']!r} (geçerli: {', '.join(PRESETS)})", f"{path}: unknown preset {item['preset']!r} (valid: {', '.join(PRESETS)})"))
         gen = Generator(preset.match, list(preset.command), preset.name)
     else:
         gen = Generator("", [], "")
@@ -108,13 +111,13 @@ def _generator(path: Path, item: object) -> Generator:
     gen.command = item.get("command", gen.command)
     gen.name = item.get("name", gen.name or "generate")
     if not isinstance(gen.match, str) or not gen.match:
-        raise ConfigError(f"{path}: [[generate]] 'match' (düzenli ifade) gerekli.")
+        raise ConfigError(msg(f"{path}: [[generate]] 'match' (düzenli ifade) gerekli.", f"{path}: [[generate]] needs 'match' (a regular expression)."))
     if not isinstance(gen.command, list) or not gen.command or not all(isinstance(c, str) for c in gen.command):
-        raise ConfigError(f"{path}: [[generate]] 'command' bir metin listesi olmalı (kabuk kullanılmaz).")
+        raise ConfigError(msg(f"{path}: [[generate]] 'command' bir metin listesi olmalı (kabuk kullanılmaz).", f"{path}: [[generate]] 'command' must be a list of strings (no shell is used)."))
     try:
         gen.pattern()
     except re.error as exc:
-        raise ConfigError(f"{path}: [[generate]] 'match' geçersiz: {exc}") from exc
+        raise ConfigError(msg(f"{path}: [[generate]] 'match' geçersiz: {exc}", f"{path}: [[generate]] 'match' is invalid: {exc}")) from exc
     return gen
 
 
@@ -129,45 +132,53 @@ def load_config(path: str | Path | None = None, root: str | Path = ".") -> Confi
     try:
         data = tomllib.loads(path.read_text(encoding="utf-8"))
     except (OSError, tomllib.TOMLDecodeError) as exc:
-        raise ConfigError(f"Yapılandırma okunamadı: {path} ({exc})") from exc
+        raise ConfigError(msg(f"Yapılandırma okunamadı: {path} ({exc})", f"Could not read the configuration: {path} ({exc})")) from exc
 
     config = Config(source=str(path))
     for key, value in data.items():
         if key in _SCALARS:
             if not isinstance(value, _SCALARS[key]) or (key == "max_snapshot_age_days" and isinstance(value, bool)):
-                raise ConfigError(f"{path}: '{key}' değeri geçersiz: {value!r}")
+                raise ConfigError(msg(f"{path}: '{key}' değeri geçersiz: {value!r}", f"{path}: invalid value for '{key}': {value!r}"))
             setattr(config, key, value)
         elif key in _LISTS:
             if not isinstance(value, list) or not all(isinstance(v, str) for v in value):
-                raise ConfigError(f"{path}: '{key}' bir metin listesi olmalı.")
+                raise ConfigError(msg(f"{path}: '{key}' bir metin listesi olmalı.", f"{path}: '{key}' must be a list of strings."))
             setattr(config, key, value)
         elif key == "ignore":
             if not isinstance(value, dict):
-                raise ConfigError(f"{path}: [ignore] tablosu 'KOD = \"gerekçe\"' biçiminde olmalı.")
+                raise ConfigError(msg(f"{path}: [ignore] tablosu 'KOD = \"gerekçe\"' biçiminde olmalı.", f"{path}: the [ignore] table must have the form 'CODE = \"reason\"'."))
             for code, reason in value.items():
                 if not isinstance(reason, str) or not reason.strip():
-                    raise ConfigError(f"{path}: [ignore] {code} için gerekçe yazılmalı (boş olamaz).")
+                    raise ConfigError(msg(f"{path}: [ignore] {code} için gerekçe yazılmalı (boş olamaz).", f"{path}: [ignore] {code} needs a reason (it cannot be empty)."))
             config.ignore = {code.upper(): reason.strip() for code, reason in value.items()}
         elif key == "thresholds":
             known = {f.name for f in dataclasses.fields(RiskThresholds)}
             unknown = set(value) - known
             if unknown:
-                raise ConfigError(f"{path}: bilinmeyen eşik(ler): {', '.join(sorted(unknown))}")
+                raise ConfigError(msg(f"{path}: bilinmeyen eşik(ler): {', '.join(sorted(unknown))}", f"{path}: unknown threshold(s): {', '.join(sorted(unknown))}"))
             config.thresholds = RiskThresholds(**{k: float(v) for k, v in value.items()})
         elif key == "throughput":
             known = {f.name for f in dataclasses.fields(Throughput)} - {"source"}
             unknown = set(value) - known
             if unknown:
-                raise ConfigError(f"{path}: bilinmeyen [throughput] ayar(lar)ı: {', '.join(sorted(unknown))} "
-                                  f"(geçerli: {', '.join(sorted(known))})")
+                raise ConfigError(msg(f"{path}: bilinmeyen [throughput] ayar(lar)ı: {', '.join(sorted(unknown))} "
+                                  f"(geçerli: {', '.join(sorted(known))})", f"{path}: unknown [throughput] setting(s): {', '.join(sorted(unknown))} "
+f"(valid: {', '.join(sorted(known))})"))
             for k, v in value.items():
                 if isinstance(v, bool) or not isinstance(v, (int, float)) or v <= 0:
-                    raise ConfigError(f"{path}: [throughput] {k} pozitif bir sayı olmalı: {v!r}")
+                    raise ConfigError(msg(f"{path}: [throughput] {k} pozitif bir sayı olmalı: {v!r}", f"{path}: [throughput] {k} must be a positive number: {v!r}"))
             config.throughput = Throughput(**{k: float(v) for k, v in value.items()}, source=f"{path.name} [throughput]")
         elif key == "generate":
             config.generate = [_generator(path, item) for item in (value if isinstance(value, list) else [value])]
         else:
-            raise ConfigError(f"{path}: bilinmeyen ayar '{key}'.")
+            raise ConfigError(msg(f"{path}: bilinmeyen ayar '{key}'.", f"{path}: unknown setting '{key}'."))
+    if config.lang is not None:
+        from preflight.i18n import LanguageError, set_configured_language
+
+        try:
+            set_configured_language(config.lang)
+        except LanguageError as exc:
+            raise ConfigError(f"{path}: {exc}") from exc
     if config.fail_on not in FAIL_ON_VALUES:
-        raise ConfigError(f"{path}: fail_on şunlardan biri olmalı: {', '.join(FAIL_ON_VALUES)}")
+        raise ConfigError(msg(f"{path}: fail_on şunlardan biri olmalı: {', '.join(FAIL_ON_VALUES)}", f"{path}: fail_on must be one of: {', '.join(FAIL_ON_VALUES)}"))
     return config

@@ -10,6 +10,8 @@ planner's defaults, so plans on redacted columns may differ from production.
 
 from __future__ import annotations
 
+from preflight.i18n import msg
+
 import fnmatch
 
 from preflight.common import Note, Severity
@@ -48,8 +50,9 @@ def redact_snapshot(snapshot: Snapshot, patterns: list[str]) -> int:
     if count:
         snapshot.notes.append(Note(
             "STATS_REDACTED",
-            f"{count} kolon istatistiğinden örnek değerler çıkarıldı ({', '.join(patterns)}); bu kolonlardaki "
-            "koşullar için tahminler canlıdan farklı olabilir.",
+            msg(f"{count} kolon istatistiğinden örnek değerler çıkarıldı ({', '.join(patterns)}); bu kolonlardaki "
+            "koşullar için tahminler canlıdan farklı olabilir.", f"Sampled values were removed from {count} column statistics ({', '.join(patterns)}); estimates for "
+"conditions on these columns may differ from production."),
             Severity.INFO,
         ))
     return count

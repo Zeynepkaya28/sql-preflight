@@ -10,6 +10,8 @@ Thresholds live in :class:`RiskThresholds` so CI can tune them (phase 5).
 
 from __future__ import annotations
 
+from preflight.i18n import msg
+
 import enum
 from dataclasses import dataclass, field
 from typing import Any
@@ -33,7 +35,7 @@ class RiskLevel(str, enum.Enum):
 
     @property
     def label(self) -> str:
-        return {"green": "Düşük risk", "yellow": "Dikkat", "red": "Yüksek risk"}[self.value]
+        return {"green": msg("Düşük risk", "Low risk"), "yellow": msg("Dikkat", "Caution"), "red": msg("Yüksek risk", "High risk")}[self.value]
 
 
 @dataclass(frozen=True)
@@ -121,7 +123,7 @@ def assess_statement(sa: Any, thresholds: RiskThresholds = RiskThresholds()) -> 
         all_notes += [(n, "locks") for n in sa.locks.notes]
     for note, source in all_notes:
         if note.severity is Severity.ERROR:
-            risk.add(RiskLevel.RED, note.code, f"İfade hata verecek: {note.message}", source)
+            risk.add(RiskLevel.RED, note.code, msg(f"İfade hata verecek: {note.message}", f"The statement will fail: {note.message}"), source)
         elif note.code in _NOTE_LEVELS:
             if note.code == "FK_NOT_INDEXED" and note.severity is not Severity.WARNING:
                 continue  # small child table: informational only
@@ -138,24 +140,24 @@ def assess_statement(sa: Any, thresholds: RiskThresholds = RiskThresholds()) -> 
             no_where = est.source == "no_where" or m.operation == "TRUNCATE"
             if m.operation == "TRUNCATE":
                 level = RiskLevel.RED if rows > 0 else RiskLevel.YELLOW
-                risk.add(level, "DATA_DELETED", f"TRUNCATE {m.table}: {_fmt_rows(rows)} satırın tamamı silinir.", "impact")
+                risk.add(level, "DATA_DELETED", msg(f"TRUNCATE {m.table}: {_fmt_rows(rows)} satırın tamamı silinir.", f"TRUNCATE {m.table}: all {_fmt_rows(rows)} rows are deleted."), "impact")
             elif rows >= t.rows_red or (pct is not None and pct >= t.percent_red and rows >= t.rows_yellow):
-                where = "WHERE koşulu olmadan " if no_where else ""
+                where = msg("WHERE koşulu olmadan ", "without a WHERE clause ") if no_where else ""
                 risk.add(RiskLevel.RED, "MANY_ROWS",
-                         f"{m.operation} {m.table}: {where}{_fmt_rows(rows)} satır etkilenir"
-                         + (f" (tablonun %{pct:.0f}'i)." if pct is not None else "."), "impact")
+                         msg(f"{m.operation} {m.table}: {where}{_fmt_rows(rows)} satır etkilenir", f"{m.operation} {m.table}: {where}{_fmt_rows(rows)} rows affected")
+                         + (msg(f" (tablonun %{pct:.0f}'i).", f" ({pct:.0f}% of the table).") if pct is not None else "."), "impact")
             elif rows >= t.rows_yellow or (no_where and rows > 0):
                 risk.add(RiskLevel.YELLOW, "MANY_ROWS",
-                         f"{m.operation} {m.table}: {_fmt_rows(rows)} satır etkilenir"
-                         + (f" (tablonun %{pct:.0f}'i)." if pct is not None else "."), "impact")
+                         msg(f"{m.operation} {m.table}: {_fmt_rows(rows)} satır etkilenir", f"{m.operation} {m.table}: {_fmt_rows(rows)} rows affected")
+                         + (msg(f" (tablonun %{pct:.0f}'i).", f" ({pct:.0f}% of the table).") if pct is not None else "."), "impact")
         cascade = impact.total_cascade_rows()
         if cascade is not None and cascade >= t.rows_yellow:
             level = RiskLevel.RED if cascade >= t.rows_red else RiskLevel.YELLOW
-            risk.add(level, "CASCADE_ROWS", f"FK cascade ile {_fmt_rows(cascade)} satır daha silinir/güncellenir.", "impact")
+            risk.add(level, "CASCADE_ROWS", msg(f"FK cascade ile {_fmt_rows(cascade)} satır daha silinir/güncellenir.", f"FK cascades delete/update {_fmt_rows(cascade)} more rows."), "impact")
         if not impact.complete:
             missing = [n.message for n in impact.notes if n.severity is Severity.WARNING and n.code not in _NOTE_LEVELS]
             risk.add(RiskLevel.YELLOW, "IMPACT_INCOMPLETE",
-                     "Etki tam analiz edilemedi: " + (missing[0] if missing else "ayrıntılar notlarda."), "analysis")
+                     msg("Etki tam analiz edilemedi: ", "Impact could not be fully analyzed: ") + (missing[0] if missing else msg("ayrıntılar notlarda.", "details in the notes.")), "analysis")
 
     # -- locks: how strong and for how long
     if sa.locks is not None and sa.locks.tables:
@@ -163,29 +165,31 @@ def assess_statement(sa: Any, thresholds: RiskThresholds = RiskThresholds()) -> 
         strongest = locks.tables[0]
         seconds = locks.duration.seconds if locks.duration else None
         if strongest.level >= int(LockMode.SHARE) and not strongest.conditional:
-            what = "tüm sorguları" if strongest.level == int(LockMode.ACCESS_EXCLUSIVE) else "yazmaları"
+            what = msg("tüm sorguları", "all queries") if strongest.level == int(LockMode.ACCESS_EXCLUSIVE) else msg("yazmaları", "writes")
             if seconds is None:
                 risk.add(RiskLevel.YELLOW, "STRONG_LOCK_UNKNOWN_DURATION",
-                         f"{strongest.table}: {strongest.mode} kilidi {what} bloklar; süresi tahmin edilemedi.", "locks")
+                         msg(f"{strongest.table}: {strongest.mode} kilidi {what} bloklar; süresi tahmin edilemedi.", f"{strongest.table}: the {strongest.mode} lock blocks {what}; its duration could not be estimated."), "locks")
             elif seconds >= t.lock_seconds_red:
                 risk.add(RiskLevel.RED, "LONG_BLOCKING_LOCK",
-                         f"{strongest.table}: {strongest.mode} kilidi {what} tahminen ~{seconds:,.0f} sn bloklar.", "locks")
+                         msg(f"{strongest.table}: {strongest.mode} kilidi {what} tahminen ~{seconds:,.0f} sn bloklar.", f"{strongest.table}: the {strongest.mode} lock blocks {what} for ~{seconds:,.0f} s (estimated)."), "locks")
             elif seconds >= t.lock_seconds_yellow:
                 risk.add(RiskLevel.YELLOW, "LONG_BLOCKING_LOCK",
-                         f"{strongest.table}: {strongest.mode} kilidi {what} tahminen ~{seconds:,.1f} sn bloklar.", "locks")
+                         msg(f"{strongest.table}: {strongest.mode} kilidi {what} tahminen ~{seconds:,.1f} sn bloklar.", f"{strongest.table}: the {strongest.mode} lock blocks {what} for ~{seconds:,.1f} s (estimated)."), "locks")
             migration_report = getattr(sa, "migration", None)
             if migration_report is not None and any(f.code == "LOCK_TIMEOUT_MISSING" for f in migration_report.findings):
                 risk.add(RiskLevel.YELLOW, "LOCK_QUEUE",
-                         f"{strongest.table}: lock_timeout olmadan ACCESS EXCLUSIVE; kilit beklenirken tüm sorgular "
-                         "kuyrukta bekler.", "locks")
+                         msg(f"{strongest.table}: lock_timeout olmadan ACCESS EXCLUSIVE; kilit beklenirken tüm sorgular "
+                         "kuyrukta bekler.", f"{strongest.table}: ACCESS EXCLUSIVE without lock_timeout; while the lock is awaited, every query "
+"queues up behind it."), "locks")
         elif seconds is not None and seconds >= t.lock_seconds_red and locks.row_locks:
             risk.add(RiskLevel.YELLOW, "LONG_ROW_LOCKS",
-                     f"Satır kilitleri tahminen ~{seconds:,.0f} sn tutulur; aynı satırlara yazan işlemler bekler.", "locks")
+                     msg(f"Satır kilitleri tahminen ~{seconds:,.0f} sn tutulur; aynı satırlara yazan işlemler bekler.", f"Row locks are held for ~{seconds:,.0f} s (estimated); transactions writing the same rows wait."), "locks")
         if locks.resources is not None and locks.resources.disk_bytes \
                 and locks.resources.disk_bytes >= t.disk_gb_yellow * 1024 ** 3:
             risk.add(RiskLevel.YELLOW, "LARGE_DISK_USAGE",
-                     f"İfade çalışırken ~{locks.resources.disk_bytes / 1024 ** 3:,.1f} GB ek disk gerekir "
-                     f"({locks.resources.basis}); boş alanı kontrol edin.", "locks")
+                     msg(f"İfade çalışırken ~{locks.resources.disk_bytes / 1024 ** 3:,.1f} GB ek disk gerekir "
+                     f"({locks.resources.basis}); boş alanı kontrol edin.", f"The statement needs ~{locks.resources.disk_bytes / 1024 ** 3:,.1f} GB of extra disk while it runs "
+f"({locks.resources.basis}); check the free space."), "locks")
         for w in locks.workload:
             if w.blocked_queries is None or w.conditional:
                 continue
@@ -194,14 +198,14 @@ def assess_statement(sa: Any, thresholds: RiskThresholds = RiskThresholds()) -> 
             if level is not None:
                 risk.add(level, "BLOCKED_QUERIES", w.message, "locks")
         if not locks.complete:
-            risk.add(RiskLevel.YELLOW, "LOCKS_INCOMPLETE", "Alınacak kilitler tam analiz edilemedi.", "analysis")
+            risk.add(RiskLevel.YELLOW, "LOCKS_INCOMPLETE", msg("Alınacak kilitler tam analiz edilemedi.", "The locks to be taken could not be fully analyzed."), "analysis")
 
     # -- migration findings
     migration = getattr(sa, "migration", None)
     if migration is not None:
         for f in migration.findings:
             if f.severity is Severity.ERROR:
-                risk.add(RiskLevel.RED, f.code, f"İfade büyük olasılıkla hata verecek: {f.message}", "migration")
+                risk.add(RiskLevel.RED, f.code, msg(f"İfade büyük olasılıkla hata verecek: {f.message}", f"The statement will very likely fail: {f.message}"), "migration")
             elif f.severity is Severity.WARNING and f.code not in {"LOCK_TIMEOUT_MISSING"}:
                 level = RiskLevel.YELLOW
                 if f.code == "DATA_LOSS" and stmt.ddl is not None and stmt.ddl.operation == "DROP TABLE":
@@ -229,7 +233,7 @@ def assess_script(result: Any, thresholds: RiskThresholds = RiskThresholds()) ->
     for (code, level), items in grouped.items():
         if len(items) >= 3:  # same kind of finding in many statements: report once
             refs = ", ".join(f"#{i}" for i, _ in items)
-            overall.add(level, code, f"{refs}: {items[0][1].message} (ve {len(items) - 1} benzeri)", items[0][1].source)
+            overall.add(level, code, msg(f"{refs}: {items[0][1].message} (ve {len(items) - 1} benzeri)", f"{refs}: {items[0][1].message} (and {len(items) - 1} similar)"), items[0][1].source)
         else:
             for index, r in items:
                 overall.add(level, code, f"#{index}: {r.message}", r.source)
@@ -252,7 +256,7 @@ def assess_script(result: Any, thresholds: RiskThresholds = RiskThresholds()) ->
         elif diff.verdict == "regression":
             ratio = diff.cost_ratio or 0
             level = RiskLevel.RED if ratio >= t.plan_cost_ratio_red else RiskLevel.YELLOW
-            main = next((c.message for c in diff.changes if c.impact == "regression"), "plan geriledi")
+            main = next((c.message for c in diff.changes if c.impact == "regression"), msg("plan geriledi", "plan regressed"))
             overall.add(level, "PLAN_REGRESSION", f"{diff.label}: {main}", "plan")
     for note in result.plan_notes:
         if note.code in {"STATS_LOST_AFTER_MIGRATION"}:
@@ -260,5 +264,5 @@ def assess_script(result: Any, thresholds: RiskThresholds = RiskThresholds()) ->
     if overall.level is RiskLevel.GREEN:
         scope = ", ".join(result.analysis_scope)
         overall.add(RiskLevel.GREEN, "NO_RISK_FOUND",
-                    f"Yapılan analizlerde ({scope}) belirgin bir risk bulunmadı.", "analysis")
+                    msg(f"Yapılan analizlerde ({scope}) belirgin bir risk bulunmadı.", f"No significant risk was found by the analyses performed ({scope})."), "analysis")
     return overall.finish()

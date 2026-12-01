@@ -8,6 +8,8 @@ and CI runs can work without a live production connection.
 
 from __future__ import annotations
 
+from preflight.i18n import msg
+
 import json
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -282,8 +284,9 @@ class Snapshot:
         version = data.get("format_version")
         if version != SNAPSHOT_FORMAT_VERSION:
             raise ValueError(
-                f"Desteklenmeyen snapshot biçimi: {version} (beklenen {SNAPSHOT_FORMAT_VERSION}). "
-                "Snapshot'ı bu sürümle yeniden alın."
+                msg(f"Desteklenmeyen snapshot biçimi: {version} (beklenen {SNAPSHOT_FORMAT_VERSION}). "
+                "Snapshot'ı bu sürümle yeniden alın.", f"Unsupported snapshot format: {version} (expected {SNAPSHOT_FORMAT_VERSION}). "
+"Take the snapshot again with this version.")
             )
         return from_dict(cls, data)
 

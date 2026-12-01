@@ -12,6 +12,8 @@
 
 from __future__ import annotations
 
+from preflight.i18n import msg
+
 import hashlib
 from dataclasses import dataclass
 from typing import Any
@@ -38,10 +40,10 @@ class Finding:
 def collect(path: str, analysis: ScriptAnalysis | None, error: str | None = None) -> list[Finding]:
     """Findings of one analyzed file (statement-level reasons at the statement's line)."""
     if error is not None or analysis is None:
-        return [Finding(path, 1, RiskLevel.RED, "FILE_ERROR", error or "Dosya analiz edilemedi.")]
+        return [Finding(path, 1, RiskLevel.RED, "FILE_ERROR", error or msg("Dosya analiz edilemedi.", "The file could not be analyzed."))]
     out: list[Finding] = []
     for err in analysis.parse.errors:
-        out.append(Finding(path, err.line or 1, RiskLevel.RED, "PARSE_ERROR", f"Sözdizimi hatası: {err.message}"))
+        out.append(Finding(path, err.line or 1, RiskLevel.RED, "PARSE_ERROR", msg(f"Sözdizimi hatası: {err.message}", f"Syntax error: {err.message}")))
     for sa in analysis.statements:
         if sa.risk is None:
             continue

@@ -18,6 +18,8 @@ administrator reviews and runs it.
 
 from __future__ import annotations
 
+from preflight.i18n import msg
+
 import re
 
 STATS_SCHEMA = "preflight_stats"
@@ -26,10 +28,6 @@ SCHEMAS_FUNCTION = f"{STATS_SCHEMA}.visible_schemas()"
 STATEMENTS_FUNCTION = f"{STATS_SCHEMA}.statements()"
 ACTIVITY_FUNCTION = f"{STATS_SCHEMA}.activity()"
 _STATEMENTS_SQL = r'''
--- pg_stat_statements'tan yalnızca DML girdileri (--workload). Sorgu metinleri araç tarafından
--- yalnızca bellekte, tablo adlarını bulmak için ayrıştırılır; snapshot'a yazılmaz. Sahibinin
--- diğer kullanıcıların sorgularını görebilmesi için superuser ya da pg_read_all_stats üyesi
--- olması gerekir.
 CREATE OR REPLACE FUNCTION preflight_stats.statements()
     RETURNS TABLE (query text, calls bigint, total_exec_time double precision, age double precision)
     LANGUAGE plpgsql STABLE SECURITY DEFINER
@@ -57,8 +55,6 @@ $fn$;
 REVOKE ALL ON FUNCTION preflight_stats.statements() FROM PUBLIC;
 '''
 _ACTIVITY_SQL = r'''
--- Oturumların transaction yaşı ve durumu (--activity, 'preflight gate' için). Sorgu metni
--- döndürülmez. Sahibinin superuser ya da pg_read_all_stats üyesi olması gerekir.
 CREATE OR REPLACE FUNCTION preflight_stats.activity()
     RETURNS TABLE (pid integer, usename name, application_name text, state text, backend_type text,
                    xact_age double precision)
@@ -81,8 +77,29 @@ class RoleSqlError(ValueError):
 
 def _check(name: str, what: str) -> str:
     if not _NAME.match(name):
-        raise RoleSqlError(f"Geçersiz {what} adı: {name!r} (küçük harf, rakam ve '_' kullanın).")
+        raise RoleSqlError(msg(f"Geçersiz {what} adı: {name!r} (küçük harf, rakam ve '_' kullanın).", f"Invalid {what} name: {name!r} (use lower-case letters, digits and '_')."))
     return name
+
+
+def _statements_sql() -> str:
+    return msg(
+        "-- pg_stat_statements'tan yalnızca DML girdileri (--workload). Sorgu metinleri araç tarafından\n"
+        "-- yalnızca bellekte, tablo adlarını bulmak için ayrıştırılır; snapshot'a yazılmaz. Sahibinin\n"
+        "-- diğer kullanıcıların sorgularını görebilmesi için superuser ya da pg_read_all_stats üyesi\n"
+        "-- olması gerekir.\n",
+        "-- Only the DML entries of pg_stat_statements (--workload). The tool parses query texts in\n"
+        "-- memory only, to find table names; they are never written to the snapshot. The owner must be\n"
+        "-- a superuser or a member of pg_read_all_stats to see other users' queries.\n",
+    ) + _STATEMENTS_SQL.lstrip("\n")
+
+
+def _activity_sql() -> str:
+    return msg(
+        "-- Oturumların transaction yaşı ve durumu (--activity, 'preflight gate' için). Sorgu metni\n"
+        "-- döndürülmez. Sahibinin superuser ya da pg_read_all_stats üyesi olması gerekir.\n",
+        "-- Transaction age and state of sessions (--activity, for 'preflight gate'). No query texts\n"
+        "-- are returned. The owner must be a superuser or a member of pg_read_all_stats.\n",
+    ) + _ACTIVITY_SQL.lstrip("\n")
 
 
 def setup_role_sql(role: str = "preflight_ro", schemas: list[str] | None = None,
@@ -92,13 +109,14 @@ def setup_role_sql(role: str = "preflight_ro", schemas: list[str] | None = None,
     ``workload``: also expose pg_stat_statements' DML entries (for lock impact estimates)
     through a SECURITY DEFINER function, instead of granting pg_read_all_stats, which would
     reveal every running query of every user (pg_stat_activity)."""
-    role = _check(role, "rol")
-    schemas = [_check(s, "şema") for s in schemas or []]
+    role = _check(role, msg("rol", "role"))
+    schemas = [_check(s, msg("şema", "schema")) for s in schemas or []]
     allowed = "NULL::text[]" if not schemas else "ARRAY[" + ", ".join(f"'{s}'" for s in schemas) + "]::text[]"
-    scope = "tüm şemalar" if not schemas else ", ".join(schemas)
-    statements_sql = (_STATEMENTS_SQL if workload else "") + (_ACTIVITY_SQL if activity else "")
+    scope = msg("tüm şemalar", "all schemas") if not schemas else ", ".join(schemas)
+    statements_sql = ("\n" + _statements_sql() if workload else "") + ("\n" + _activity_sql() if activity else "")
     statements_grant = (f", {STATEMENTS_FUNCTION}" if workload else "") + (f", {ACTIVITY_FUNCTION}" if activity else "")
-    return f"""\
+    header = msg(
+        f"""\
 -- SQL PreFlight: en az yetkili snapshot rolü ({role}; istatistik kapsamı: {scope}).
 --
 -- Canlı veritabanında bir kez, superuser (veya pg_read_all_data üyesi) bir rolle çalıştırın:
@@ -109,13 +127,29 @@ def setup_role_sql(role: str = "preflight_ro", schemas: list[str] | None = None,
 -- yalnızca aşağıdaki SECURITY DEFINER fonksiyonu üzerinden görür. Not: pg_stats'taki
 -- most_common_vals / histogram_bounds tablodan örneklenmiş değerlerdir; hassas kolonlar
 -- için 'preflight snapshot --redact' kullanın.
-
+""",
+        f"""\
+-- SQL PreFlight: least-privilege snapshot role ({role}; statistics scope: {scope}).
+--
+-- Run once in the production database, as a superuser (or a member of pg_read_all_data):
+--   psql -d <database> -v ON_ERROR_STOP=1 -f preflight-role.sql
+-- Then set the password separately:  ALTER ROLE {role} PASSWORD '...';
+--
+-- {role} gets no SELECT privilege on any table; it cannot read row data. It sees pg_stats rows
+-- only through the SECURITY DEFINER function below. Note: most_common_vals / histogram_bounds in
+-- pg_stats are values sampled from the tables; use 'preflight snapshot --redact' for sensitive
+-- columns.
+""")
+    schemas_comment = msg("Hangi şemaların istatistikleri verilir (NULL = tümü).",
+                          "Which schemas' statistics are exposed (NULL = all).")
+    return f"""\
+{header}
 BEGIN;
 
 CREATE SCHEMA IF NOT EXISTS {STATS_SCHEMA};
 REVOKE ALL ON SCHEMA {STATS_SCHEMA} FROM PUBLIC;
 
--- Hangi şemaların istatistikleri verilir (NULL = tümü).
+-- {schemas_comment}
 CREATE OR REPLACE FUNCTION {SCHEMAS_FUNCTION} RETURNS text[]
     LANGUAGE sql IMMUTABLE
     SET search_path = pg_catalog, pg_temp

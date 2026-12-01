@@ -17,6 +17,8 @@ it, so the suggested SQL is syntactically valid PostgreSQL.
 
 from __future__ import annotations
 
+from preflight.i18n import msg
+
 import re
 from dataclasses import dataclass, field
 from typing import Any
@@ -136,33 +138,38 @@ class MigrationAnalyzer:
             self._alter_table(report, stmt, node, table)
         elif ddl.operation in {"VACUUM", "CLUSTER"} and (ddl.operation == "CLUSTER" or ddl.options.get("full")):
             report.add("TABLE_REWRITE", Severity.WARNING,
-                       f"{ddl.operation}{' FULL' if ddl.operation == 'VACUUM' else ''} tabloyu ACCESS EXCLUSIVE "
-                       "kilit altında baştan yazar.", _online_rewrite_alternative())
+                       msg(f"{ddl.operation}{' FULL' if ddl.operation == 'VACUUM' else ''} tabloyu ACCESS EXCLUSIVE "
+                       "kilit altında baştan yazar.", f"{ddl.operation}{' FULL' if ddl.operation == 'VACUUM' else ''} rewrites the table under an ACCESS EXCLUSIVE "
+"lock."), _online_rewrite_alternative())
         if ddl.operation.endswith("RENAME"):
             report.add("BREAKING_CHANGE", Severity.WARNING,
-                       "Yeniden adlandırma, eski adı kullanan uygulama kodunu ve sorguları anında bozar.",
+                       msg("Yeniden adlandırma, eski adı kullanan uygulama kodunu ve sorguları anında bozar.", "Renaming breaks application code and queries that use the old name immediately."),
                        SafeAlternative(
                            "Expand / contract",
                            [],
-                           "Önce uygulamayı iki adı da destekleyecek şekilde yayınlayın (ör. geçici bir view veya "
-                           "yeni kolon + çift yazma), sonra yeniden adlandırın, en son eski adı kaldırın."))
+                           msg("Önce uygulamayı iki adı da destekleyecek şekilde yayınlayın (ör. geçici bir view veya "
+                           "yeni kolon + çift yazma), sonra yeniden adlandırın, en son eski adı kaldırın.", "First deploy the application so it supports both names (e.g. a temporary view, or a "
+"new column + dual writes), then rename, and remove the old name last.")))
         if ddl.operation == "DROP TABLE" or any(s.raw_type == "AT_DropColumn" for s in ddl.subcommands):
-            what = "Tablo" if ddl.operation == "DROP TABLE" else "Kolon"
+            what = msg("Tablo", "Table") if ddl.operation == "DROP TABLE" else msg("Kolon", "Column")
             report.add("DATA_LOSS", Severity.WARNING,
-                       f"{what} ve içindeki veri kalıcı olarak silinir; geri almak için yedekten dönmek gerekir. "
-                       "Uygulama kodu hâlâ kullanıyorsa deploy sırasında hata alır.")
+                       msg(f"{what} ve içindeki veri kalıcı olarak silinir; geri almak için yedekten dönmek gerekir. "
+                       "Uygulama kodu hâlâ kullanıyorsa deploy sırasında hata alır.", f"{what} and its data are deleted permanently; undoing it means restoring from a backup. "
+"If application code still uses it, it fails during the deploy."))
 
         strongest = locks.tables[0] if locks and locks.tables else None
         if (strongest is not None and strongest.level == int(LockMode.ACCESS_EXCLUSIVE)
                 and not lock_timeout_set and not new_table):
             report.add("LOCK_TIMEOUT_MISSING", Severity.WARNING,
-                       "ACCESS EXCLUSIVE kilit öncesinde lock_timeout ayarlanmamış: kilit beklenirken tablodaki "
-                       "tüm sorgular kuyrukta bekler.",
+                       msg("ACCESS EXCLUSIVE kilit öncesinde lock_timeout ayarlanmamış: kilit beklenirken tablodaki "
+                       "tüm sorgular kuyrukta bekler.", "No lock_timeout before an ACCESS EXCLUSIVE lock: while the lock is awaited, every query on the "
+"table queues up behind it."),
                        SafeAlternative(
-                           "Kısa lock_timeout ile dene, başarısız olursa tekrar dene",
+                           msg("Kısa lock_timeout ile dene, başarısız olursa tekrar dene", "Try with a short lock_timeout, retry on failure"),
                            ["SET lock_timeout = '5s';", stmt.sql.rstrip(";") + ";"],
-                           "Kilit 5 sn içinde alınamazsa ifade iptal olur ve diğer sorgular etkilenmez; "
-                           "migration aracınızda yeniden deneme (retry) kullanın."))
+                           msg("Kilit 5 sn içinde alınamazsa ifade iptal olur ve diğer sorgular etkilenmez; "
+                           "migration aracınızda yeniden deneme (retry) kullanın.", "If the lock cannot be taken within 5 s the statement is cancelled and other queries are unaffected; "
+"use retries in your migration tool.")))
         return report
 
     # ----------------------------------------------------------------- statement kinds
@@ -174,11 +181,12 @@ class MigrationAnalyzer:
             steps = [_deparse(node)]
         size = f" (~{table.size_bytes / 1024 / 1024:,.0f} MB)" if table and table.size_bytes else ""
         report.add("INDEX_NOT_CONCURRENT", Severity.WARNING,
-                   f"CREATE INDEX, tablo{size} indekslenirken SHARE kilidiyle tüm INSERT/UPDATE/DELETE'leri bloklar.",
+                   msg(f"CREATE INDEX, tablo{size} indekslenirken SHARE kilidiyle tüm INSERT/UPDATE/DELETE'leri bloklar.", f"CREATE INDEX blocks every INSERT/UPDATE/DELETE with a SHARE lock while the table{size} is indexed."),
                    SafeAlternative(
                        "CREATE INDEX CONCURRENTLY", steps,
-                       "Yazmaları bloklamaz (SHARE UPDATE EXCLUSIVE). Transaction dışında çalıştırılmalıdır; "
-                       "başarısız olursa geride INVALID bir indeks kalır ve DROP INDEX CONCURRENTLY ile silinmelidir."))
+                       msg("Yazmaları bloklamaz (SHARE UPDATE EXCLUSIVE). Transaction dışında çalıştırılmalıdır; "
+                       "başarısız olursa geride INVALID bir indeks kalır ve DROP INDEX CONCURRENTLY ile silinmelidir.", "Does not block writes (SHARE UPDATE EXCLUSIVE). Must run outside a transaction; "
+"if it fails, an INVALID index is left behind and must be removed with DROP INDEX CONCURRENTLY.")))
 
     def _drop_index(self, report: MigrationReport, node: Any, options: dict[str, Any]) -> None:
         steps = []
@@ -186,10 +194,11 @@ class MigrationAnalyzer:
             node.concurrent = True
             steps = [_deparse(node)]
         report.add("DROP_INDEX_NOT_CONCURRENT", Severity.WARNING,
-                   "DROP INDEX, indeksin tablosunda ACCESS EXCLUSIVE alır; kısa sürer ama kilit kuyruğu oluşturabilir.",
+                   msg("DROP INDEX, indeksin tablosunda ACCESS EXCLUSIVE alır; kısa sürer ama kilit kuyruğu oluşturabilir.", "DROP INDEX takes ACCESS EXCLUSIVE on the index's table; it is short but can build a lock queue."),
                    SafeAlternative("DROP INDEX CONCURRENTLY", steps,
-                                   "Yalnızca SHARE UPDATE EXCLUSIVE alır. Transaction dışında, tek indeks için ve "
-                                   "CASCADE olmadan kullanılabilir."))
+                                   msg("Yalnızca SHARE UPDATE EXCLUSIVE alır. Transaction dışında, tek indeks için ve "
+                                   "CASCADE olmadan kullanılabilir.", "Takes only SHARE UPDATE EXCLUSIVE. Usable outside a transaction, for a single index and "
+"without CASCADE.")))
 
     def _refresh(self, report: MigrationReport, node: Any, table: Table | None) -> None:
         has_unique = bool(table and any(i.is_unique and not i.is_partial for i in table.indexes))
@@ -198,10 +207,10 @@ class MigrationAnalyzer:
             node.concurrent = True
             steps = [_deparse(node)]
         report.add("REFRESH_BLOCKS_READS", Severity.WARNING,
-                   "REFRESH MATERIALIZED VIEW, yenileme bitene kadar view'dan okumayı da bloklar (ACCESS EXCLUSIVE).",
+                   msg("REFRESH MATERIALIZED VIEW, yenileme bitene kadar view'dan okumayı da bloklar (ACCESS EXCLUSIVE).", "REFRESH MATERIALIZED VIEW also blocks reads of the view until the refresh ends (ACCESS EXCLUSIVE)."),
                    SafeAlternative("REFRESH ... CONCURRENTLY", steps,
-                                   "Okumaları bloklamaz (EXCLUSIVE)." + ("" if has_unique else
-                                   " Bunun için materialized view üzerinde koşulsuz bir UNIQUE indeks gerekir.")))
+                                   msg("Okumaları bloklamaz (EXCLUSIVE).", "Does not block reads (EXCLUSIVE).") + ("" if has_unique else
+                                   msg(" Bunun için materialized view üzerinde koşulsuz bir UNIQUE indeks gerekir.", " It needs an unconditional UNIQUE index on the materialized view."))))
 
     def _alter_table(self, report: MigrationReport, stmt: ParsedStatement, node: Any, table: Table | None) -> None:
         ddl = stmt.ddl
@@ -227,33 +236,38 @@ class MigrationAnalyzer:
                 self._add_column_rewrite(report, sub, table, tname)
             elif raw in {"AT_SetLogged", "AT_SetUnLogged", "AT_SetTableSpace", "AT_SetAccessMethod"}:
                 report.add("TABLE_REWRITE", Severity.WARNING,
-                           f"{sub.action} tabloyu ACCESS EXCLUSIVE kilit altında baştan yazar.",
+                           msg(f"{sub.action} tabloyu ACCESS EXCLUSIVE kilit altında baştan yazar.", f"{sub.action} rewrites the table under an ACCESS EXCLUSIVE lock."),
                            _online_rewrite_alternative())
             elif raw == "AT_AttachPartition" and (not measured or report.scanned):
                 report.add("ATTACH_SCAN", Severity.WARNING,
-                           f"ATTACH PARTITION {sub.target}: eklenen bölüm, bölüm sınırını sağlıyor mu diye taranır "
-                           "(bölümde ACCESS EXCLUSIVE).",
-                           SafeAlternative("Önce eşleşen CHECK kısıtı", [],
-                                           "Bölüme, bölüm sınırıyla aynı koşulda bir CHECK kısıtını NOT VALID ekleyip "
-                                           "VALIDATE edin; ATTACH bu kısıtı görünce taramayı atlar, sonra kısıt silinebilir."))
+                           msg(f"ATTACH PARTITION {sub.target}: eklenen bölüm, bölüm sınırını sağlıyor mu diye taranır "
+                           "(bölümde ACCESS EXCLUSIVE).", f"ATTACH PARTITION {sub.target}: the attached partition is scanned to check that it satisfies the "
+"partition bound (ACCESS EXCLUSIVE on the partition)."),
+                           SafeAlternative(msg("Önce eşleşen CHECK kısıtı", "A matching CHECK constraint first"), [],
+                                           msg("Bölüme, bölüm sınırıyla aynı koşulda bir CHECK kısıtını NOT VALID ekleyip "
+                                           "VALIDATE edin; ATTACH bu kısıtı görünce taramayı atlar, sonra kısıt silinebilir.", "Add a CHECK constraint with the same condition as the partition bound to the partition as NOT VALID "
+"and VALIDATE it; ATTACH skips the scan when it sees this constraint, which can be dropped afterwards.")))
             elif raw == "AT_DetachPartition" and not sub.details.get("concurrent"):
                 steps = []
                 if cmd is not None and isinstance(cmd.def_, ast.PartitionCmd):
                     cmd.def_.concurrent = True
                     steps = [_deparse(ast.AlterTableStmt(relation=node.relation, cmds=(cmd,), objtype=node.objtype))]
                 report.add("DETACH_BLOCKS", Severity.WARNING,
-                           "DETACH PARTITION üst tabloda ACCESS EXCLUSIVE alır.",
+                           msg("DETACH PARTITION üst tabloda ACCESS EXCLUSIVE alır.", "DETACH PARTITION takes ACCESS EXCLUSIVE on the parent table."),
                            SafeAlternative("DETACH PARTITION ... CONCURRENTLY", steps,
-                                           "Üst tabloda SHARE UPDATE EXCLUSIVE alır; transaction dışında çalışır ve "
-                                           "varsayılan (DEFAULT) bölüm varsa kullanılamaz."))
+                                           msg("Üst tabloda SHARE UPDATE EXCLUSIVE alır; transaction dışında çalışır ve "
+                                           "varsayılan (DEFAULT) bölüm varsa kullanılamaz.", "Takes SHARE UPDATE EXCLUSIVE on the parent table; runs outside a transaction and "
+"cannot be used when a DEFAULT partition exists.")))
         if measured and rewrite and not any(f.code in {"TABLE_REWRITE"} for f in report.findings):
             report.add("TABLE_REWRITE", Severity.WARNING,
-                       f"{tname} tablosu ve tüm indeksleri ACCESS EXCLUSIVE kilit altında yeniden yazılıyor "
-                       "(gölge veritabanında ölçüldü).")
+                       msg(f"{tname} tablosu ve tüm indeksleri ACCESS EXCLUSIVE kilit altında yeniden yazılıyor "
+                       "(gölge veritabanında ölçüldü).", f"Table {tname} and all its indexes are being rewritten under an ACCESS EXCLUSIVE lock "
+"(measured in the shadow database)."))
         if len(ddl.subcommands) > 1 and any(f.alternative and f.alternative.steps for f in report.findings):
             report.add("SPLIT_STATEMENT", Severity.INFO,
-                       "Bu ALTER TABLE birden fazla alt komut içeriyor; önerilen alternatifler yalnızca ilgili alt "
-                       "komutu kapsar, diğerlerini ayrı ifadeler olarak çalıştırın.")
+                       msg("Bu ALTER TABLE birden fazla alt komut içeriyor; önerilen alternatifler yalnızca ilgili alt "
+                       "komutu kapsar, diğerlerini ayrı ifadeler olarak çalıştırın.", "This ALTER TABLE has several subcommands; the suggested alternatives cover only the relevant "
+"subcommand, run the others as separate statements."))
 
     # ----------------------------------------------------------------- ALTER TABLE parts
 
@@ -271,12 +285,13 @@ class MigrationAnalyzer:
                 _deparse(ast.AlterTableStmt(relation=node.relation, cmds=(cmd,), objtype=node.objtype)),
                 f"ALTER TABLE {RawStream()(node.relation)} VALIDATE CONSTRAINT {ident(con.conname)};",
             ]
-        scope = "her iki tabloda SHARE ROW EXCLUSIVE" if kind == "FOREIGN KEY" else "ACCESS EXCLUSIVE"
+        scope = msg("her iki tabloda SHARE ROW EXCLUSIVE", "SHARE ROW EXCLUSIVE on both tables") if kind == "FOREIGN KEY" else "ACCESS EXCLUSIVE"
         report.add(f"{'FK' if kind == 'FOREIGN KEY' else 'CHECK'}_VALIDATION_SCAN", Severity.WARNING,
-                   f"{kind} eklenirken tüm satırlar doğrulanır; tarama boyunca {scope} kilidi tutulur.",
+                   msg(f"{kind} eklenirken tüm satırlar doğrulanır; tarama boyunca {scope} kilidi tutulur.", f"Adding a {kind} validates every row; the {scope} lock is held during the scan."),
                    SafeAlternative("NOT VALID + VALIDATE CONSTRAINT", steps,
-                                   "İlk adım taramasızdır ve yeni satırlar için kuralı hemen uygular; VALIDATE ise "
-                                   "mevcut satırları SHARE UPDATE EXCLUSIVE ile doğrular (yazmalar devam eder)."))
+                                   msg("İlk adım taramasızdır ve yeni satırlar için kuralı hemen uygular; VALIDATE ise "
+                                   "mevcut satırları SHARE UPDATE EXCLUSIVE ile doğrular (yazmalar devam eder).", "The first step needs no scan and enforces the rule for new rows at once; VALIDATE then checks "
+"the existing rows with SHARE UPDATE EXCLUSIVE (writes continue).")))
 
     def _unique_using_index(self, report: MigrationReport, sub: DdlSubcommand, tname: str) -> None:
         kind = "PRIMARY KEY" if sub.details["constraint_type"] == "PRIMARY" else "UNIQUE"
@@ -290,12 +305,12 @@ class MigrationAnalyzer:
                 f"({', '.join(ident(c) for c in cols)});",
                 f"ALTER TABLE {ident(schema)}.{ident(table)} ADD CONSTRAINT {ident(name)} {kind} USING INDEX {ident(name)};",
             ]
-        extra = (" PRIMARY KEY için kolonlar önceden NOT NULL olmalıdır; değilse ikinci adım tarama yapar."
+        extra = (msg(" PRIMARY KEY için kolonlar önceden NOT NULL olmalıdır; değilse ikinci adım tarama yapar.", " For a PRIMARY KEY the columns must already be NOT NULL; otherwise the second step scans.")
                  if kind == "PRIMARY KEY" else "")
         report.add("UNIQUE_INDEX_BUILD", Severity.WARNING,
-                   f"{kind} eklemek indeksi ACCESS EXCLUSIVE kilit altında oluşturur.",
+                   msg(f"{kind} eklemek indeksi ACCESS EXCLUSIVE kilit altında oluşturur.", f"Adding a {kind} builds the index under an ACCESS EXCLUSIVE lock."),
                    SafeAlternative(f"CREATE UNIQUE INDEX CONCURRENTLY + {kind} USING INDEX", steps,
-                                   "İndeks yazmaları bloklamadan oluşturulur; kısıt ekleme anlık bir katalog işlemidir." + extra))
+                                   msg("İndeks yazmaları bloklamadan oluşturulur; kısıt ekleme anlık bir katalog işlemidir.", "The index is built without blocking writes; adding the constraint is an instant catalog operation.") + extra))
 
     def _set_not_null(self, report: MigrationReport, sub: DdlSubcommand, tname: str) -> None:
         col = sub.target or "col"
@@ -303,13 +318,14 @@ class MigrationAnalyzer:
         name = f"{table}_{col}_not_null"
         qt = f"{ident(schema)}.{ident(table)}"
         report.add("NOT_NULL_SCAN", Severity.WARNING,
-                   f"SET NOT NULL ({col}) tüm tabloyu ACCESS EXCLUSIVE kilit altında tarar.",
+                   msg(f"SET NOT NULL ({col}) tüm tabloyu ACCESS EXCLUSIVE kilit altında tarar.", f"SET NOT NULL ({col}) scans the whole table under an ACCESS EXCLUSIVE lock."),
                    SafeAlternative(
                        "PostgreSQL 18: NOT NULL ... NOT VALID + VALIDATE CONSTRAINT",
                        [f"ALTER TABLE {qt} ADD CONSTRAINT {ident(name)} NOT NULL {ident(col)} NOT VALID;",
                         f"ALTER TABLE {qt} VALIDATE CONSTRAINT {ident(name)};"],
-                       "İlk adım taramasızdır ve yeni satırlarda NULL'ı hemen engeller; VALIDATE mevcut satırları "
-                       "SHARE UPDATE EXCLUSIVE ile doğrular. (PostgreSQL 18'de ölçüldü: VALIDATE sonrası kolon NOT NULL olur.)"))
+                       msg("İlk adım taramasızdır ve yeni satırlarda NULL'ı hemen engeller; VALIDATE mevcut satırları "
+                       "SHARE UPDATE EXCLUSIVE ile doğrular. (PostgreSQL 18'de ölçüldü: VALIDATE sonrası kolon NOT NULL olur.)", "The first step needs no scan and blocks NULLs in new rows at once; VALIDATE checks the existing rows "
+"with SHARE UPDATE EXCLUSIVE. (Measured on PostgreSQL 18: after VALIDATE the column is NOT NULL.)")))
 
     def _type_change(self, report: MigrationReport, sub: DdlSubcommand, table: Table | None, tname: str,
                      measured: bool) -> None:
@@ -322,23 +338,25 @@ class MigrationAnalyzer:
         tmp = f"{col}_new"
         steps = [
             f"ALTER TABLE {qt} ADD COLUMN {ident(tmp)} {new_type};",
-            f"-- uygulama (veya bir trigger) {ident(col)} yazarken {ident(tmp)} kolonuna da yazmalı",
-            f"UPDATE {qt} SET {ident(tmp)} = {using} WHERE {ident(pk)} BETWEEN :baslangic AND :bitis;  -- küçük partiler halinde",
+            msg(f"-- uygulama (veya bir trigger) {ident(col)} yazarken {ident(tmp)} kolonuna da yazmalı", f"-- the application (or a trigger) must also write {ident(tmp)} whenever it writes {ident(col)}"),
+            msg(f"UPDATE {qt} SET {ident(tmp)} = {using} WHERE {ident(pk)} BETWEEN :baslangic AND :bitis;  -- küçük partiler halinde", f"UPDATE {qt} SET {ident(tmp)} = {using} WHERE {ident(pk)} BETWEEN :start AND :end;  -- in small batches"),
             f"BEGIN; ALTER TABLE {qt} RENAME COLUMN {ident(col)} TO {ident(col + '_old')}; "
             f"ALTER TABLE {qt} RENAME COLUMN {ident(tmp)} TO {ident(col)}; COMMIT;",
-            f"ALTER TABLE {qt} DROP COLUMN {ident(col + '_old')};  -- uygulama eski kolonu kullanmayı bıraktıktan sonra",
+            msg(f"ALTER TABLE {qt} DROP COLUMN {ident(col + '_old')};  -- uygulama eski kolonu kullanmayı bıraktıktan sonra", f"ALTER TABLE {qt} DROP COLUMN {ident(col + '_old')};  -- once the application no longer uses the old column"),
         ]
         if measured:
-            msg = f"{col} kolonunun tipini {new_type} yapmak tabloyu ve indekslerini yeniden yazıyor (gölgede ölçüldü)."
+            note_text = msg(f"{col} kolonunun tipini {new_type} yapmak tabloyu ve indekslerini yeniden yazıyor (gölgede ölçüldü).", f"Changing the type of column {col} to {new_type} rewrites the table and its indexes (measured in the shadow).")
         else:
-            why = ("ifade gölgede hata verdiği için ölçülemedi" if self._shadow_error
-                   else "kesin sonuç için --shadow kullanın")
-            msg = (f"{col} kolonunun tipini {new_type} yapmak büyük olasılıkla tabloyu ve indekslerini yeniden yazar "
-                   f"(bazı genişletmeler, ör. varchar(n) büyütme, yazmaz; {why}).")
-        report.add("TYPE_CHANGE_REWRITE", Severity.WARNING, msg,
-                   SafeAlternative("Expand / contract (yeni kolon + parça parça doldurma)", steps,
-                                   "Uzun ACCESS EXCLUSIVE kilit yerine yalnızca kısa yeniden adlandırma kilitleri alınır. "
-                                   "Kolonu kullanan indeks, kısıt ve view'ları yeni kolon için yeniden oluşturmayı unutmayın."))
+            why = (msg("ifade gölgede hata verdiği için ölçülemedi", "could not be measured because the statement failed in the shadow") if self._shadow_error
+                   else msg("kesin sonuç için --shadow kullanın", "use --shadow for a definite answer"))
+            note_text = (msg(f"{col} kolonunun tipini {new_type} yapmak büyük olasılıkla tabloyu ve indekslerini yeniden yazar "
+                   f"(bazı genişletmeler, ör. varchar(n) büyütme, yazmaz; {why}).", f"Changing the type of column {col} to {new_type} very likely rewrites the table and its indexes "
+f"(some widenings, e.g. growing varchar(n), do not; {why})."))
+        report.add("TYPE_CHANGE_REWRITE", Severity.WARNING, note_text,
+                   SafeAlternative(msg("Expand / contract (yeni kolon + parça parça doldurma)", "Expand / contract (new column + backfill in batches)"), steps,
+                                   msg("Uzun ACCESS EXCLUSIVE kilit yerine yalnızca kısa yeniden adlandırma kilitleri alınır. "
+                                   "Kolonu kullanan indeks, kısıt ve view'ları yeni kolon için yeniden oluşturmayı unutmayın.", "Only short rename locks are taken instead of a long ACCESS EXCLUSIVE lock. "
+"Remember to recreate indexes, constraints and views that use the column for the new column.")))
 
     @staticmethod
     def _static_add_column_rewrite(sub: DdlSubcommand) -> bool:
@@ -355,21 +373,24 @@ class MigrationAnalyzer:
         ctype = sub.details.get("type") or "tip"
         if sub.details.get("generated_kind") == "STORED":
             alt = SafeAlternative(
-                "PostgreSQL 18: VIRTUAL generated kolon",
+                msg("PostgreSQL 18: VIRTUAL generated kolon", "PostgreSQL 18: VIRTUAL generated column"),
                 [f"ALTER TABLE {qt} ADD COLUMN {ident(col)} {ctype} GENERATED ALWAYS AS ({sub.details.get('generated')}) VIRTUAL;"],
-                "VIRTUAL kolon değeri okuma sırasında hesaplanır; tablo yeniden yazılmaz (gölgede ölçüldü). "
-                "İndekslenmesi gerekiyorsa STORED + parça parça doldurma gerekir.")
+                msg("VIRTUAL kolon değeri okuma sırasında hesaplanır; tablo yeniden yazılmaz (gölgede ölçüldü). "
+                "İndekslenmesi gerekiyorsa STORED + parça parça doldurma gerekir.", "The value of a VIRTUAL column is computed when read; the table is not rewritten (measured in the shadow). "
+"If it must be indexed, STORED + a backfill in batches is needed."))
         else:
             steps = [f"ALTER TABLE {qt} ADD COLUMN {ident(col)} {ctype};"]
             if default:
                 steps += [f"ALTER TABLE {qt} ALTER COLUMN {ident(col)} SET DEFAULT {default};",
-                          f"UPDATE {qt} SET {ident(col)} = {default} WHERE {ident(col)} IS NULL "
-                          f"AND {ident(pk)} BETWEEN :baslangic AND :bitis;  -- küçük partiler halinde"]
-            alt = SafeAlternative("Kolonu varsayılansız ekle, sonra parça parça doldur", steps,
-                                  "Kolon ekleme ve SET DEFAULT anlık katalog işlemleridir; doldurma kısa transaction'larla "
-                                  "yapılır, tablo kilitlenmez.")
+                          msg(f"UPDATE {qt} SET {ident(col)} = {default} WHERE {ident(col)} IS NULL "
+                          f"AND {ident(pk)} BETWEEN :baslangic AND :bitis;  -- küçük partiler halinde", f"UPDATE {qt} SET {ident(col)} = {default} WHERE {ident(col)} IS NULL "
+f"AND {ident(pk)} BETWEEN :start AND :end;  -- in small batches")]
+            alt = SafeAlternative(msg("Kolonu varsayılansız ekle, sonra parça parça doldur", "Add the column without a default, then backfill in batches"), steps,
+                                  msg("Kolon ekleme ve SET DEFAULT anlık katalog işlemleridir; doldurma kısa transaction'larla "
+                                  "yapılır, tablo kilitlenmez.", "Adding the column and SET DEFAULT are instant catalog operations; the backfill runs in short "
+"transactions, the table is not locked."))
         report.add("ADD_COLUMN_REWRITE", Severity.WARNING,
-                   f"{col} kolonu eklenirken her satıra değer yazılması gerektiği için tablo yeniden yazılıyor.", alt)
+                   msg(f"{col} kolonu eklenirken her satıra değer yazılması gerektiği için tablo yeniden yazılıyor.", f"Adding column {col} rewrites the table because a value must be written to every row."), alt)
 
     # ----------------------------------------------------------------- data-dependent failures
 
@@ -377,31 +398,34 @@ class MigrationAnalyzer:
         if table is None or table.reltuples == 0:
             return
         stats = {s.attname: s for s in table.stats if not s.inherited}
-        rows = f"~{table.reltuples:,.0f}" if table.reltuples > 0 else "bilinmeyen sayıda"
+        rows = f"~{table.reltuples:,.0f}" if table.reltuples > 0 else msg("bilinmeyen sayıda", "an unknown number of")
         if sub.raw_type == "AT_SetNotNull" and sub.target in stats and (stats[sub.target].null_frac or 0) > 0:
             pct = stats[sub.target].null_frac * 100
             report.add("WILL_FAIL_NULLS", Severity.ERROR,
-                       f"İstatistiklere göre {tname}.{sub.target} değerlerinin ~%{pct:.2g}'i NULL; SET NOT NULL "
-                       "büyük olasılıkla hata verir. Önce NULL'ları doldurun.")
+                       msg(f"İstatistiklere göre {tname}.{sub.target} değerlerinin ~%{pct:.2g}'i NULL; SET NOT NULL "
+                       "büyük olasılıkla hata verir. Önce NULL'ları doldurun.", f"According to the statistics ~{pct:.2g}% of {tname}.{sub.target} is NULL; SET NOT NULL "
+"will very likely fail. Fill in the NULLs first."))
         if sub.raw_type == "AT_AddColumn" and sub.details.get("not_null") and not sub.details.get("default") \
                 and not sub.details.get("identity") and not sub.details.get("generated"):
             report.add("WILL_FAIL_NOT_NULL", Severity.ERROR,
-                       f"{tname} tablosunda {rows} satır var; varsayılan değeri olmayan NOT NULL kolon eklemek hata verir.")
+                       msg(f"{tname} tablosunda {rows} satır var; varsayılan değeri olmayan NOT NULL kolon eklemek hata verir.", f"{tname} has {rows} rows; adding a NOT NULL column without a default value fails."))
         if sub.raw_type == "AT_AddConstraint" and sub.details.get("constraint_type") in {"PRIMARY", "UNIQUE"}:
             cols = sub.details.get("columns") or []
             if sub.details["constraint_type"] == "PRIMARY":
                 nullable = [c for c in cols if c in stats and (stats[c].null_frac or 0) > 0]
                 if nullable:
                     report.add("WILL_FAIL_NULLS", Severity.ERROR,
-                               f"İstatistiklere göre {', '.join(nullable)} kolonunda NULL değer var; PRIMARY KEY hata verir.")
+                               msg(f"İstatistiklere göre {', '.join(nullable)} kolonunda NULL değer var; PRIMARY KEY hata verir.", f"According to the statistics column(s) {', '.join(nullable)} contain NULLs; the PRIMARY KEY will fail."))
             if len(cols) == 1 and cols[0] in stats and table.reltuples > 0:
                 nd = stats[cols[0]].n_distinct
                 distinct = nd if nd is not None and nd > 0 else (-nd * table.reltuples if nd else None)
                 if distinct is not None and distinct < table.reltuples * 0.99:
                     report.add("MAY_FAIL_DUPLICATES", Severity.WARNING,
-                               f"İstatistiklere göre {tname}.{cols[0]} kolonunda ~{distinct:,.0f} farklı değer var "
+                               msg(f"İstatistiklere göre {tname}.{cols[0]} kolonunda ~{distinct:,.0f} farklı değer var "
                                f"({rows} satır); tekrar eden değerler varsa {sub.details['constraint_type']} hata verir. "
-                               "(İstatistikler örneklemeye dayanır.)")
+                               "(İstatistikler örneklemeye dayanır.)", f"According to the statistics {tname}.{cols[0]} has ~{distinct:,.0f} distinct values "
+f"({rows} rows); if there are duplicates, the {sub.details['constraint_type']} fails. "
+"(Statistics are based on sampling.)"))
 
 
 def _primary_key(table: Table | None) -> str | None:
@@ -415,10 +439,11 @@ def _primary_key(table: Table | None) -> str | None:
 
 def _online_rewrite_alternative() -> SafeAlternative:
     return SafeAlternative(
-        "Çevrimiçi yeniden düzenleme aracı veya bakım penceresi",
+        msg("Çevrimiçi yeniden düzenleme aracı veya bakım penceresi", "Online reorganization tool or a maintenance window"),
         [],
-        "pg_repack / pg_squeeze gibi eklentiler tabloyu kısa kilitlerle yeniden yazabilir; bunlar yoksa işlemi "
-        "trafiğin en düşük olduğu bir bakım penceresinde çalıştırın.")
+        msg("pg_repack / pg_squeeze gibi eklentiler tabloyu kısa kilitlerle yeniden yazabilir; bunlar yoksa işlemi "
+        "trafiğin en düşük olduğu bir bakım penceresinde çalıştırın.", "Extensions such as pg_repack / pg_squeeze can rewrite the table with short locks; without them, run "
+"the operation in a maintenance window when traffic is lowest."))
 
 
 __all__ = ["MigrationAnalyzer", "MigrationFinding", "MigrationReport", "SafeAlternative", "measured_work"]

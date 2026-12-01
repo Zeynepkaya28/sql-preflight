@@ -7,6 +7,8 @@ resolved against a metadata snapshot in later phases.
 
 from __future__ import annotations
 
+from preflight.i18n import msg
+
 import dataclasses
 import re
 from typing import Any, Iterable
@@ -611,8 +613,9 @@ def _describe(stmt: ast.Node) -> tuple[str, StatementCategory, DdlInfo | None, l
             notes.append(
                 Note(
                     "TABLE_UNRESOLVED",
-                    f"DROP {objtype} ifadesinin ait olduğu tablo SQL metninden çıkarılamıyor; "
-                    "metadata snapshot'ı ile çözülecek.",
+                    msg(f"DROP {objtype} ifadesinin ait olduğu tablo SQL metninden çıkarılamıyor; "
+                    "metadata snapshot'ı ile çözülecek.", f"The table of the DROP {objtype} statement cannot be derived from the SQL text; "
+"it will be resolved with the metadata snapshot."),
                 )
             )
         return ddl.operation, StatementCategory.DDL, ddl, notes
@@ -659,7 +662,7 @@ def _describe(stmt: ast.Node) -> tuple[str, StatementCategory, DdlInfo | None, l
         notes.append(
             Note(
                 "FUNCTION_BODY_NOT_ANALYZED",
-                f"{kind} gövdesi analiz edilmedi; çağrıldığı yerde yapacağı etki bilinmiyor.",
+                msg(f"{kind} gövdesi analiz edilmedi; çağrıldığı yerde yapacağı etki bilinmiyor.", f"The {kind} body was not analyzed; its effect where it is called is unknown."),
                 Severity.WARNING,
             )
         )
@@ -792,7 +795,7 @@ def _describe(stmt: ast.Node) -> tuple[str, StatementCategory, DdlInfo | None, l
             notes.append(
                 Note(
                     "EXPLAIN_ANALYZE_EXECUTES",
-                    "EXPLAIN ANALYZE sorguyu gerçekten çalıştırır; içindeki yazma işlemleri uygulanır.",
+                    msg("EXPLAIN ANALYZE sorguyu gerçekten çalıştırır; içindeki yazma işlemleri uygulanır.", "EXPLAIN ANALYZE really runs the query; the writes inside it are applied."),
                     Severity.WARNING,
                 )
             )
@@ -804,7 +807,7 @@ def _describe(stmt: ast.Node) -> tuple[str, StatementCategory, DdlInfo | None, l
             notes.append(
                 Note(
                     "DYNAMIC_CODE",
-                    "DO bloğu prosedürel kod içerir; içindeki işlemler statik olarak analiz edilemez.",
+                    msg("DO bloğu prosedürel kod içerir; içindeki işlemler statik olarak analiz edilemez.", "A DO block contains procedural code; what it does cannot be analyzed statically."),
                     Severity.WARNING,
                 )
             )
@@ -812,7 +815,7 @@ def _describe(stmt: ast.Node) -> tuple[str, StatementCategory, DdlInfo | None, l
             notes.append(
                 Note(
                     "OPAQUE_CALL",
-                    f"{stype} ile çalıştırılan kodun içeriği analiz edilmedi.",
+                    msg(f"{stype} ile çalıştırılan kodun içeriği analiz edilmedi.", f"The code run by {stype} was not analyzed."),
                     Severity.WARNING,
                 )
             )
@@ -828,7 +831,7 @@ def _describe(stmt: ast.Node) -> tuple[str, StatementCategory, DdlInfo | None, l
     notes.append(
         Note(
             "UNCLASSIFIED_STATEMENT",
-            f"'{node_type}' ifade türü bu sürümde ayrıntılı analiz edilmiyor.",
+            msg(f"'{node_type}' ifade türü bu sürümde ayrıntılı analiz edilmiyor.", f"Statement type '{node_type}' is not analyzed in detail in this version."),
             Severity.WARNING,
         )
     )
@@ -854,7 +857,7 @@ def _analyze_statement(stmt: ast.Node, index: int, text: str, line: int) -> Pars
         notes.append(
             Note(
                 "NO_WHERE_CLAUSE",
-                f"{stype} ifadesinde WHERE koşulu yok: tablodaki tüm satırlar etkilenir.",
+                msg(f"{stype} ifadesinde WHERE koşulu yok: tablodaki tüm satırlar etkilenir.", f"The {stype} statement has no WHERE clause: every row of the table is affected."),
                 Severity.WARNING,
             )
         )
@@ -876,8 +879,9 @@ def _analyze_statement(stmt: ast.Node, index: int, text: str, line: int) -> Pars
                 notes.append(
                     Note(
                         "NO_WHERE_CLAUSE",
-                        f"İç içe {kind} ({_range_var(n.relation).qualified}) WHERE koşulu "
-                        "içermiyor: tablodaki tüm satırlar etkilenir.",
+                        msg(f"İç içe {kind} ({_range_var(n.relation).qualified}) WHERE koşulu "
+                        "içermiyor: tablodaki tüm satırlar etkilenir.", f"The nested {kind} ({_range_var(n.relation).qualified}) has no WHERE clause: "
+"every row of the table is affected."),
                         Severity.WARNING,
                     )
                 )
@@ -886,20 +890,21 @@ def _analyze_statement(stmt: ast.Node, index: int, text: str, line: int) -> Pars
         notes.append(
             Note(
                 "DATA_MODIFYING_CTE",
-                "İfade, WITH içinde ek yazma işlemleri içeriyor: " + ", ".join(kinds) + ".",
+                msg("İfade, WITH içinde ek yazma işlemleri içeriyor: ", "The statement contains additional writes inside WITH: ") + ", ".join(kinds) + ".",
                 Severity.WARNING,
             )
         )
     if isinstance(stmt, ast.TruncateStmt):
         notes.append(
-            Note("TRUNCATE_ALL_ROWS", "TRUNCATE tablodaki tüm satırları siler.", Severity.WARNING)
+            Note("TRUNCATE_ALL_ROWS", msg("TRUNCATE tablodaki tüm satırları siler.", "TRUNCATE deletes every row of the table."), Severity.WARNING)
         )
     if collector.has_params:
         notes.append(
             Note(
                 "PARAMETERS_PRESENT",
-                "Sorguda parametre ($1, $2, ...) var; değerler bilinmediği için seçicilik "
-                "tahminleri genel varsayımlara dayanacak.",
+                msg("Sorguda parametre ($1, $2, ...) var; değerler bilinmediği için seçicilik "
+                "tahminleri genel varsayımlara dayanacak.", "The query has parameters ($1, $2, ...); their values are unknown, so selectivity "
+"estimates rest on generic assumptions."),
             )
         )
     opaque = [
@@ -910,8 +915,9 @@ def _analyze_statement(stmt: ast.Node, index: int, text: str, line: int) -> Pars
         notes.append(
             Note(
                 "FUNCTION_BODIES_NOT_ANALYZED",
-                "Çağrılan fonksiyonların (" + ", ".join(opaque) + ") içinde yapılan tablo "
-                "erişimleri ve yan etkiler analiz edilmedi.",
+                msg("Çağrılan fonksiyonların (", "The table accesses and side effects inside the called functions (") + ", ".join(opaque) + msg(") içinde yapılan tablo "
+                "erişimleri ve yan etkiler analiz edilmedi.", ") were not "
+"analyzed."),
                 Severity.WARNING,
             )
         )
@@ -953,7 +959,7 @@ def parse(sql: str) -> ParseResult:
         if location is not None:
             line, col = _line_col(sql, location)
         return ParseResult(
-            errors=[ParseErrorInfo(message=f"Sözdizimi hatası: {message}", line=line, column=col)],
+            errors=[ParseErrorInfo(message=msg(f"Sözdizimi hatası: {message}", f"Syntax error: {message}"), line=line, column=col)],
             parser_postgres_version=version,
         )
 

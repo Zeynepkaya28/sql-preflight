@@ -12,6 +12,8 @@
 
 from __future__ import annotations
 
+from preflight.i18n import msg
+
 from dataclasses import dataclass, field
 
 from preflight.analyzers.estimates import EstimateError, EstimateSource, PlanSummary, summarize_plan
@@ -135,17 +137,18 @@ def table_confidence(table: Table, where_columns: list[str] | None = None) -> tu
     level, reasons = "high", []
     if not table.can_read_stats:
         level = "low"
-        reasons.append(f"{table.qualified}: istatistikler görünmüyor (SELECT yetkisi yok).")
+        reasons.append(msg(f"{table.qualified}: istatistikler görünmüyor (SELECT yetkisi yok).", f"{table.qualified}: statistics are not visible (no SELECT privilege)."))
     if table.reltuples < 0:
         level = "low"
-        reasons.append(f"{table.qualified}: tablo hiç ANALYZE edilmemiş.")
+        reasons.append(msg(f"{table.qualified}: tablo hiç ANALYZE edilmemiş.", f"{table.qualified}: the table was never ANALYZEd."))
     elif table.n_mod_since_analyze is not None and table.reltuples >= 0:
         ratio = table.n_mod_since_analyze / max(table.reltuples, 1.0)
         if ratio > STALE_STATS_RATIO:
             level = _min_conf(level, "medium")
             reasons.append(
-                f"{table.qualified}: istatistikler eski; son ANALYZE'dan beri ~%{ratio * 100:.0f} "
-                "satır değişmiş."
+                msg(f"{table.qualified}: istatistikler eski; son ANALYZE'dan beri ~%{ratio * 100:.0f} "
+                "satır değişmiş.", f"{table.qualified}: statistics are stale; ~{ratio * 100:.0f}% of the rows changed since the "
+"last ANALYZE.")
             )
     if where_columns:
         have = {s.attname for s in table.stats}
@@ -155,7 +158,7 @@ def table_confidence(table: Table, where_columns: list[str] | None = None) -> tu
         )
         if missing and table.can_read_stats and table.reltuples >= 0:
             level = _min_conf(level, "medium")
-            reasons.append(f"{table.qualified}: {', '.join(missing)} kolon(lar)ı için istatistik yok.")
+            reasons.append(msg(f"{table.qualified}: {', '.join(missing)} kolon(lar)ı için istatistik yok.", f"{table.qualified}: no statistics for column(s) {', '.join(missing)}."))
     return level, reasons
 
 
@@ -203,7 +206,7 @@ class ImpactAnalyzer:
                                   truncated={self.resolver.qualified(m.table) for m in stmt.modifications})
                 )
             self._rules(table, mod, report)
-            self._triggers(table, mod.events, rows, mod.columns, "ifadenin kendisi", 0, report, set())
+            self._triggers(table, mod.events, rows, mod.columns, msg("ifadenin kendisi", "the statement itself"), 0, report, set())
 
         def follow(nodes: list[CascadeNode]) -> None:
             for node in nodes:
@@ -235,7 +238,7 @@ class ImpactAnalyzer:
         try:
             return summarize_plan(self.source.explain(stmt.sql, generic=generic)), generic
         except EstimateError as exc:
-            report.warn("ESTIMATE_FAILED", f"Planlayıcı tahmini alınamadı: {exc}")
+            report.warn("ESTIMATE_FAILED", msg(f"Planlayıcı tahmini alınamadı: {exc}", f"Could not get a planner estimate: {exc}"))
             return None, generic
 
     def _read_estimate(
@@ -243,7 +246,7 @@ class ImpactAnalyzer:
     ) -> RowEstimate:
         if plan is None:
             return RowEstimate(None, None, None, "none", "unknown",
-                               ["Planlayıcı tahmini yok (--dsn verilmedi)."])
+                               [msg("Planlayıcı tahmini yok (--dsn verilmedi).", "No planner estimate (--dsn not given).")])
         level, reasons = "high", []
         for ref in stmt.tables_read:
             t = self.resolver.table(ref)
@@ -253,7 +256,7 @@ class ImpactAnalyzer:
                 reasons += rs
         if generic:
             level = _min_conf(level, "medium")
-            reasons.append("Parametre değerleri bilinmiyor; genel (generic) plan kullanıldı.")
+            reasons.append(msg("Parametre değerleri bilinmiyor; genel (generic) plan kullanıldı.", "Parameter values are unknown; a generic plan was used."))
         return RowEstimate(plan.top_rows, None, None, "explain_generic" if generic else "explain", level, reasons)
 
     def _modification(
@@ -270,10 +273,10 @@ class ImpactAnalyzer:
         qualified = self.resolver.qualified(mod.table)
         if table is None:
             if self.resolver.is_created_in_script(mod.table):
-                report.info("TABLE_CREATED_IN_SCRIPT", f"{qualified} bu script içinde oluşturuluyor; istatistiği yok.")
+                report.info("TABLE_CREATED_IN_SCRIPT", msg(f"{qualified} bu script içinde oluşturuluyor; istatistiği yok.", f"{qualified} is created in this script; it has no statistics."))
             else:
-                report.warn("TABLE_NOT_IN_SNAPSHOT", f"{qualified} snapshot'ta bulunamadı; etkisi analiz edilemedi.")
-            estimate = RowEstimate(None, None, None, "none", "unknown", ["Tablo snapshot'ta yok."])
+                report.warn("TABLE_NOT_IN_SNAPSHOT", msg(f"{qualified} snapshot'ta bulunamadı; etkisi analiz edilemedi.", f"{qualified} was not found in the snapshot; its effect could not be analyzed."))
+            estimate = RowEstimate(None, None, None, "none", "unknown", [msg("Tablo snapshot'ta yok.", "The table is not in the snapshot.")])
             return ModificationImpact(qualified, mod.operation, mod.events, mod.columns, mod.nested, False, estimate)
 
         table_rows = table.reltuples if table.reltuples >= 0 else None
@@ -298,29 +301,30 @@ class ImpactAnalyzer:
                 source = "explain_generic" if generic else "explain"
                 if generic:
                     level = _min_conf(level, "medium")
-                    reasons.append("Parametre değerleri bilinmiyor; genel (generic) plan kullanıldı.")
+                    reasons.append(msg("Parametre değerleri bilinmiyor; genel (generic) plan kullanıldı.", "Parameter values are unknown; a generic plan was used."))
                 if mod.operation == "MERGE":
                     level = _min_conf(level, "medium")
-                    reasons.append("MERGE için tahmin, eşleşen + eşleşmeyen satırların üst sınırıdır.")
+                    reasons.append(msg("MERGE için tahmin, eşleşen + eşleşmeyen satırların üst sınırıdır.", "For MERGE the estimate is an upper bound: matched + unmatched rows."))
             access = [
                 f"{s.node_type}" + (f" ({s.index})" if s.index else "")
                 for s in plan.scans
                 if s.relation == qualified or s.relation.rsplit(".", 1)[-1] == table.name
             ]
             if "Seq Scan" in access and mod.has_where and table_rows and table_rows > FK_SCAN_WARNING_ROWS:
-                report.info("TARGET_SEQ_SCAN", f"{qualified}: hedef satırlar tam tablo taramasıyla bulunacak.")
+                report.info("TARGET_SEQ_SCAN", msg(f"{qualified}: hedef satırlar tam tablo taramasıyla bulunacak.", f"{qualified}: the target rows will be found with a full table scan."))
         if rows is None and mod.has_where is False:
             rows, source = table_rows, "no_where"
         if rows is None and source == "none":
             level = "unknown"
             if mod.operation == "INSERT":
-                reasons.append("Eklenecek satır sayısı için planlayıcı tahmini yok.")
+                reasons.append(msg("Eklenecek satır sayısı için planlayıcı tahmini yok.", "No planner estimate for the number of rows to insert."))
             else:
-                reasons.append("WHERE koşulu var ama planlayıcı tahmini yok (--dsn verilmedi).")
+                reasons.append(msg("WHERE koşulu var ama planlayıcı tahmini yok (--dsn verilmedi).", "There is a WHERE clause but no planner estimate (--dsn not given)."))
             report.warn(
                 "ESTIMATE_UNAVAILABLE",
-                f"{qualified}: etkilenecek satır sayısı tahmin edilemedi. Canlıya salt-okunur "
-                "bağlantı (--dsn) ile EXPLAIN tahmini alınabilir.",
+                msg(f"{qualified}: etkilenecek satır sayısı tahmin edilemedi. Canlıya salt-okunur "
+                "bağlantı (--dsn) ile EXPLAIN tahmini alınabilir.", f"{qualified}: the number of affected rows could not be estimated. A read-only production "
+"connection (--dsn) provides an EXPLAIN estimate."),
             )
         if table.reltuples < 0 and rows is not None and source in {"no_where", "truncate"}:
             rows, level = None, "unknown"
@@ -347,11 +351,11 @@ class ImpactAnalyzer:
         self, parent: Table, child: Table | None, fk: ForeignKey, parent_rows: float | None
     ) -> tuple[float | None, str, list[str]]:
         if child is None:
-            return None, "unknown", ["Alt tablo snapshot'ta yok."]
+            return None, "unknown", [msg("Alt tablo snapshot'ta yok.", "The child table is not in the snapshot.")]
         if parent_rows is None:
-            return None, "unknown", ["Üst tablodaki etkilenen satır sayısı bilinmiyor."]
+            return None, "unknown", [msg("Üst tablodaki etkilenen satır sayısı bilinmiyor.", "The number of affected rows in the parent table is unknown.")]
         if child.reltuples < 0:
-            return None, "unknown", [f"{child.qualified} hiç ANALYZE edilmemiş."]
+            return None, "unknown", [msg(f"{child.qualified} hiç ANALYZE edilmemiş.", f"{child.qualified} was never ANALYZEd.")]
         if child.reltuples == 0 or parent_rows == 0:
             return 0.0, "medium", []
         stats = [s for s in child.stats if s.attname == fk.columns[0]]
@@ -363,16 +367,17 @@ class ImpactAnalyzer:
             per_key = non_null / max(distinct, 1.0)
             level = "medium"
             reasons = [
-                f"Her üst satıra ortalama {per_key:.1f} alt satır düştüğü varsayıldı "
-                f"({child.qualified}.{fk.columns[0]} n_distinct, üniform dağılım)."
+                msg(f"Her üst satıra ortalama {per_key:.1f} alt satır düştüğü varsayıldı "
+                f"({child.qualified}.{fk.columns[0]} n_distinct, üniform dağılım).", f"Assumed an average of {per_key:.1f} child rows per parent row "
+f"({child.qualified}.{fk.columns[0]} n_distinct, uniform distribution).")
             ]
         else:
             per_key = child.reltuples / max(parent.reltuples, 1.0)
             level = "low"
-            reasons = [f"{child.qualified}.{fk.columns[0]} için istatistik yok; satır oranı kullanıldı."]
+            reasons = [msg(f"{child.qualified}.{fk.columns[0]} için istatistik yok; satır oranı kullanıldı.", f"No statistics for {child.qualified}.{fk.columns[0]}; the row ratio was used.")]
         if len(fk.columns) > 1:
             level = "low"
-            reasons.append("Çok kolonlu FK: yalnızca ilk kolonun istatistiği kullanıldı.")
+            reasons.append(msg("Çok kolonlu FK: yalnızca ilk kolonun istatistiği kullanıldı.", "Multi-column FK: only the first column's statistics were used."))
         lv, rs = table_confidence(child)
         level = _min_conf(level, lv)
         return min(parent_rows * per_key, child.reltuples), level, reasons + rs
@@ -425,8 +430,9 @@ class ImpactAnalyzer:
                                              None, "high", may_fail=True))
                     report.warn(
                         "TRUNCATE_REFERENCED",
-                        f"{parent.qualified} tablosuna {child_name} FK ile referans veriyor; CASCADE "
-                        "olmadan TRUNCATE hata verir.",
+                        msg(f"{parent.qualified} tablosuna {child_name} FK ile referans veriyor; CASCADE "
+                        "olmadan TRUNCATE hata verir.", f"{child_name} references {parent.qualified} via an FK; without CASCADE "
+"TRUNCATE fails."),
                         incomplete=False,
                     )
                 continue
@@ -437,7 +443,7 @@ class ImpactAnalyzer:
             rule = f"ON {event} {action}"
             if not fk.enforced:
                 nodes.append(CascadeNode(child_name, "NONE", fk.name, fk.columns, rule + " (NOT ENFORCED)",
-                                         0.0, "high", ["NOT ENFORCED: kontrol veya cascade yapılmaz."]))
+                                         0.0, "high", [msg("NOT ENFORCED: kontrol veya cascade yapılmaz.", "NOT ENFORCED: no checks or cascades happen.")]))
                 continue
 
             rows, level, reasons = self._child_rows(parent, child, fk, parent_rows)
@@ -453,36 +459,38 @@ class ImpactAnalyzer:
                 node.fk_indexed = self._fk_indexed(child, fk.columns)
                 if not node.fk_indexed:
                     big = child.reltuples > FK_SCAN_WARNING_ROWS
-                    msg = (
-                        f"{child_name}.({', '.join(fk.columns)}) üzerinde indeks yok: {parent.qualified} "
-                        f"tablosunda {event} edilen her satır için {child_name} tablosu baştan sona taranır."
+                    note_text = (
+                        msg(f"{child_name}.({', '.join(fk.columns)}) üzerinde indeks yok: {parent.qualified} "
+                        f"tablosunda {event} edilen her satır için {child_name} tablosu baştan sona taranır.", f"No index on {child_name}.({', '.join(fk.columns)}): for every row affected by {event} on "
+f"{parent.qualified}, the whole {child_name} table is scanned.")
                     )
                     if big:
-                        report.warn("FK_NOT_INDEXED", msg, incomplete=False)
+                        report.warn("FK_NOT_INDEXED", note_text, incomplete=False)
                     else:
-                        report.info("FK_NOT_INDEXED", msg)
+                        report.info("FK_NOT_INDEXED", note_text)
 
             if child_action == "CHECK":
                 node.may_fail = rows is None or rows > 0
                 if node.may_fail:
-                    when = " (commit anında)" if fk.initially_deferred else ""
+                    when = msg(" (commit anında)", " (at commit)") if fk.initially_deferred else ""
                     report.warn(
                         "FK_RESTRICT",
-                        f"{child_name} tablosu {fk.name} ile referans veriyor ({rule}): etkilenen "
-                        f"satırlara referans varsa ifade hata verir{when}.",
+                        msg(f"{child_name} tablosu {fk.name} ile referans veriyor ({rule}): etkilenen "
+                        f"satırlara referans varsa ifade hata verir{when}.", f"{child_name} references this table via {fk.name} ({rule}): the statement fails if "
+f"affected rows are referenced{when}."),
                         incomplete=False,
                     )
             elif fk.name in path:
                 node.estimated_rows, node.confidence = None, "unknown"
-                node.reasons.append("Özyinelemeli FK: cascade derinliği verilere bağlı, tahmin edilemez.")
+                node.reasons.append(msg("Özyinelemeli FK: cascade derinliği verilere bağlı, tahmin edilemez.", "Recursive FK: the cascade depth depends on the data and cannot be estimated."))
                 report.warn("RECURSIVE_CASCADE",
-                            f"{fk.name} kendine/döngüsel referans veren bir FK; cascade derinliği bilinmiyor.")
+                            msg(f"{fk.name} kendine/döngüsel referans veren bir FK; cascade derinliği bilinmiyor.", f"{fk.name} is a self-referencing/cyclic FK; the cascade depth is unknown."))
             elif child is not None and depth < MAX_CASCADE_DEPTH:
                 next_cols = fk.columns if child_action == "UPDATE" else None
                 node.children = self._cascade(child, child_action, rows, next_cols, path | {fk.name},
                                               depth + 1, report)
             elif depth >= MAX_CASCADE_DEPTH:
-                report.warn("CASCADE_TOO_DEEP", f"Cascade {MAX_CASCADE_DEPTH} seviyeden derin; geri kalanı analiz edilmedi.")
+                report.warn("CASCADE_TOO_DEEP", msg(f"Cascade {MAX_CASCADE_DEPTH} seviyeden derin; geri kalanı analiz edilmedi.", f"The cascade is deeper than {MAX_CASCADE_DEPTH} levels; the rest was not analyzed."))
             nodes.append(node)
         return nodes
 
@@ -493,8 +501,9 @@ class ImpactAnalyzer:
         if hits:
             report.warn(
                 "RULE_REWRITES",
-                f"{table.qualified} üzerindeki RULE ({', '.join(hits)}) ifadeyi yeniden yazabilir; "
-                "gerçek etki farklı olabilir.",
+                msg(f"{table.qualified} üzerindeki RULE ({', '.join(hits)}) ifadeyi yeniden yazabilir; "
+                "gerçek etki farklı olabilir.", f"A RULE on {table.qualified} ({', '.join(hits)}) may rewrite the statement; "
+"the real effect may differ."),
             )
 
     def _triggers(
@@ -514,13 +523,13 @@ class ImpactAnalyzer:
                 continue
             key = (table.qualified, trig.name)
             if key in visited:
-                report.warn("RECURSIVE_TRIGGER", f"{table.qualified}.{trig.name} kendini dolaylı olarak tetikliyor.")
+                report.warn("RECURSIVE_TRIGGER", msg(f"{table.qualified}.{trig.name} kendini dolaylı olarak tetikliyor.", f"{table.qualified}.{trig.name} fires itself indirectly."))
                 continue
             if trig.enabled == "D":
                 continue
             if trig.enabled == "R":
                 report.info("REPLICA_TRIGGER",
-                            f"{table.qualified}.{trig.name} yalnızca session_replication_role=replica iken çalışır.")
+                            msg(f"{table.qualified}.{trig.name} yalnızca session_replication_role=replica iken çalışır.", f"{table.qualified}.{trig.name} only fires when session_replication_role=replica."))
                 continue
             spec = trigger_spec(trig.definition)
             conditional = spec.when is not None
@@ -543,23 +552,23 @@ class ImpactAnalyzer:
             if not body.analyzable:
                 report.warn(
                     "TRIGGER_NOT_ANALYZABLE",
-                    f"{table.qualified}.{trig.name} ({trig.function}) tam analiz edilemedi: "
+                    msg(f"{table.qualified}.{trig.name} ({trig.function}) tam analiz edilemedi: ", f"{table.qualified}.{trig.name} ({trig.function}) could not be fully analyzed: ")
                     + " ".join(body.problems),
                 )
             elif body.problems:
                 report.warn("TRIGGER_PARTIALLY_ANALYZED", f"{table.qualified}.{trig.name}: " + " ".join(body.problems))
             if body.may_raise:
                 report.info("TRIGGER_MAY_RAISE",
-                            f"{table.qualified}.{trig.name} belirli koşullarda hata fırlatıp ifadeyi iptal edebilir.")
+                            msg(f"{table.qualified}.{trig.name} belirli koşullarda hata fırlatıp ifadeyi iptal edebilir.", f"{table.qualified}.{trig.name} can raise an error under certain conditions and abort the statement."))
             for write in body.writes:
                 target = self.resolver.table(write.table)
                 if target is None:
                     report.warn("TRIGGER_TARGET_UNKNOWN",
-                                f"{trig.name} trigger'ının yazdığı {write.table} snapshot'ta bulunamadı.")
+                                msg(f"{trig.name} trigger'ının yazdığı {write.table} snapshot'ta bulunamadı.", f"{write.table}, written by trigger {trig.name}, was not found in the snapshot."))
                     continue
                 if depth + 1 > MAX_TRIGGER_DEPTH:
                     report.warn("TRIGGER_CHAIN_TOO_DEEP",
-                                f"Trigger zinciri {MAX_TRIGGER_DEPTH} seviyeden derin; devamı analiz edilmedi.")
+                                msg(f"Trigger zinciri {MAX_TRIGGER_DEPTH} seviyeden derin; devamı analiz edilmedi.", f"The trigger chain is deeper than {MAX_TRIGGER_DEPTH} levels; the rest was not analyzed."))
                     continue
                 self._triggers(target, [write.operation], fires, None, f"trigger {trig.name}",
                                depth + 1, report, visited | {key})
@@ -573,11 +582,11 @@ class ImpactAnalyzer:
             table = self.resolver.table(ref)
             if table is None:
                 if not stmt.ddl.options.get("if_exists"):
-                    report.warn("TABLE_NOT_IN_SNAPSHOT", f"{ref.qualified} snapshot'ta bulunamadı.")
+                    report.warn("TABLE_NOT_IN_SNAPSHOT", msg(f"{ref.qualified} snapshot'ta bulunamadı.", f"{ref.qualified} was not found in the snapshot."))
                 continue
             report.info(
                 "DROP_TABLE_ROWS",
-                f"{table.qualified}: ~{max(table.reltuples, 0):,.0f} satır kalıcı olarak silinir.",
+                msg(f"{table.qualified}: ~{max(table.reltuples, 0):,.0f} satır kalıcı olarak silinir.", f"{table.qualified}: ~{max(table.reltuples, 0):,.0f} rows are deleted permanently."),
             )
             for fk in self.resolver.foreign_keys_referencing(table):
                 child = f"{fk.schema}.{fk.table}"
@@ -586,18 +595,19 @@ class ImpactAnalyzer:
                 if cascade:
                     report.cascade.append(
                         CascadeNode(child, "DROP CONSTRAINT", fk.name, fk.columns, "DROP ... CASCADE",
-                                    0.0, "high", ["FK kısıtı düşürülür; satırlar silinmez."])
+                                    0.0, "high", [msg("FK kısıtı düşürülür; satırlar silinmez.", "The FK constraint is dropped; no rows are deleted.")])
                     )
                 else:
                     report.cascade.append(
                         CascadeNode(child, "CHECK", fk.name, fk.columns, "DROP TABLE", None, "high", may_fail=True)
                     )
                     report.warn("DROP_REFERENCED",
-                                f"{child} tablosu {fk.name} ile referans veriyor; CASCADE olmadan DROP TABLE hata verir.",
+                                msg(f"{child} tablosu {fk.name} ile referans veriyor; CASCADE olmadan DROP TABLE hata verir.", f"{child} references this table via {fk.name}; without CASCADE, DROP TABLE fails."),
                                 incomplete=False)
             report.warn(
                 "DEPENDENTS_UNKNOWN",
-                "Tabloya bağlı view, fonksiyon ve diğer nesneler snapshot'ta yok; CASCADE ile neyin "
-                "düşeceği tam analiz edilmedi." if cascade else
-                "Tabloya bağlı view vb. nesneler snapshot'ta yok; varsa DROP hata verir.",
+                msg("Tabloya bağlı view, fonksiyon ve diğer nesneler snapshot'ta yok; CASCADE ile neyin "
+                "düşeceği tam analiz edilmedi.", "Views, functions and other objects that depend on the table are not in the snapshot; what CASCADE "
+"would drop was not fully analyzed.") if cascade else
+                msg("Tabloya bağlı view vb. nesneler snapshot'ta yok; varsa DROP hata verir.", "Views and other objects that depend on the table are not in the snapshot; if there are any, DROP fails."),
             )

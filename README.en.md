@@ -1,0 +1,748 @@
+# SQL PreFlight
+
+[Türkçe](README.md) · **English**
+
+A tool that simulates the production impact of an SQL statement **before** it reaches the production
+PostgreSQL database, without touching production data.
+
+- **IDE mode:** developers get an impact report before running a query against production by hand.
+- **CI mode:** new queries and migrations in a pull request are analyzed and risky changes are blocked.
+
+**Evaluation summary** (TPC-H-shaped data, SF 1, 6 million rows; [benchmarks/RESULTS.md](benchmarks/RESULTS.md),
+in Turkish):
+
+- The shadow database produced the same plan as production for 9/9 queries.
+- Row estimates: median q-error 1.05, worst 4.5; the worst case was correlated columns, where the planner
+  itself is wrong.
+- The work a DDL statement does was identified correctly 13/13 with the shadow (10/13 with rules only);
+  lock levels 13/13.
+- Duration estimates with the defaults are on the safe side but 3–15× too high; tune them to your hardware
+  with `[throughput]` or `preflight calibrate`.
+
+Only **PostgreSQL 18** is supported.
+
+## Language
+
+Messages, reports and generated SQL comments are in Turkish by default and available in English:
+
+```bash
+preflight --lang en check migration.sql        # one command
+export PREFLIGHT_LANG=en                       # environment (also the language of --help texts)
+```
+
+or `lang = "en"` in `.preflight.toml`; the GitHub Action takes a `lang` input. Precedence: `--lang` >
+`PREFLIGHT_LANG` > `lang` > Turkish. Note codes (e.g. `LONG_BLOCKING_LOCK`), JSON field names and the report
+structure are the same in both languages.
+
+## Installation
+
+Python 3.12+ is required.
+
+```bash
+pip install sql-preflight          # PyPI
+```
+
+or the container image (linux/amd64, linux/arm64):
+
+```bash
+docker run --rm -v "$PWD:/work" ghcr.io/zeynepkaya28/sql-preflight check migration.sql --snapshot snapshot.json
+```
+
+For the shadow database (`--shadow`) the image starts sibling containers through the host's Docker. Mount the
+Docker socket and add the socket's group; the image runs as a non-root user.
+
+```bash
+docker run --rm -v "$PWD:/work" \
+  -v /var/run/docker.sock:/var/run/docker.sock --group-add "$(stat -c %g /var/run/docker.sock)" \
+  ghcr.io/zeynepkaya28/sql-preflight check migration.sql --snapshot snapshot.json --shadow
+```
+
+The image detects that it runs inside a container and reaches the shadow by container IP (the host's
+`127.0.0.1` is not visible from inside a container). With a remote Docker (`DOCKER_HOST=tcp://docker:2375`)
+that address is used.
+
+**Verification:** the PyPI package and the image are built from the release tag in GitHub Actions and carry a
+Sigstore-signed build provenance attestation:
+
+```bash
+gh attestation verify sql_preflight-0.3.0-py3-none-any.whl --repo Zeynepkaya28/sql-preflight
+gh attestation verify oci://ghcr.io/zeynepkaya28/sql-preflight:0.3.0 --repo Zeynepkaya28/sql-preflight
+```
+
+For development: `pip install -e ".[dev]"`.
+
+> **Windows note:** the `psycopg-binary` DLLs fail to load from long paths (`DLL load failed ...`). Create the
+> virtual environment in a short path (e.g. `C:\venvs\preflight`) or enable long path support in Windows.
+
+## Usage
+
+### `preflight check` — analyze an SQL file
+
+```bash
+preflight check query.sql                                   # parsing only
+preflight check query.sql --snapshot snapshot.json          # + impact and lock analysis (no production connection)
+preflight check query.sql --dsn "postgresql://preflight_ro@db/prod"   # + EXPLAIN row estimates
+preflight check query.sql --snapshot snapshot.json --search-path app,public --json
+cat query.sql | preflight check -                           # from standard input
+```
+
+| Input | What is done |
+|---|---|
+| file only | Parsing |
+| `--snapshot` | + FK cascade tree, triggers, locks, DDL duration estimate. For DML with a WHERE clause the row count is reported as **unknown** |
+| `--dsn` | + row estimates with plain `EXPLAIN` in production (the snapshot is taken from production if not given) |
+| `--snapshot` + `--shadow` | + row estimates **in the shadow database** (never connects to production; needs Docker). The script's DDL is applied to the shadow in order, **what it really does is measured**, and later statements are estimated against the new schema |
+| `--shadow --queries critical.sql` | + the plans of the given queries are compared before / after the script; regressions count towards the risk score |
+
+Recommended CI / migration check:
+
+```bash
+preflight check migration.sql --snapshot snapshot.json --shadow --queries critical_queries.sql
+```
+
+Fields reported for every statement:
+
+| Field | Description |
+|---|---|
+| `statement_type`, `category` | `UPDATE` / `dml`, `ALTER TABLE` / `ddl`, `SELECT` / `query` … |
+| `tables_read`, `tables_written` | Including subqueries, JOINs, CTEs and writes inside CTEs |
+| `where`, `has_where` | The WHERE clause, split into top-level `AND` conjuncts, with the columns used |
+| `ddl` | Operation, target table, `ALTER TABLE` subcommands (type, default, `NOT VALID`, FK action …), index options (`CONCURRENTLY`, partial …) |
+| `row_locking` | Row locking clauses such as `FOR UPDATE SKIP LOCKED` |
+| `notes` | Situations the tool **could not fully analyze**, or that need attention |
+
+Every entry in `notes` has a machine-readable `code` and a `message` in the selected language. Examples:
+
+| Code | When |
+|---|---|
+| `NO_WHERE_CLAUSE` | `UPDATE`/`DELETE` (even inside a CTE) without WHERE |
+| `DATA_MODIFYING_CTE` | Other writes inside `WITH` next to the main statement |
+| `DYNAMIC_CODE` | A `DO` block — static analysis is not possible |
+| `FUNCTION_BODIES_NOT_ANALYZED` | A call to a user-defined function — its body was not analyzed |
+| `EXPLAIN_ANALYZE_EXECUTES` | `EXPLAIN ANALYZE` really runs the statement |
+| `PARAMETERS_PRESENT` | Parameters such as `$1`: selectivity is estimated with generic assumptions |
+| `UNCLASSIFIED_STATEMENT` | A statement type this version does not analyze in detail |
+
+### Impact analysis (`impact`)
+
+- **Affected rows:** the planner's estimate (`EXPLAIN`, `GENERIC_PLAN` for parameterized queries), its share
+  of the table, the access path (Seq Scan / Index Scan) and a **confidence level** (`high` / `medium` / `low` /
+  `unknown`) with reasons. Example reasons: stale statistics (more than 20% of rows changed since the last
+  ANALYZE), the table was never analyzed, no statistics for a WHERE column, unknown parameter values.
+- **FK cascade tree:** `ON DELETE/UPDATE CASCADE / SET NULL / SET DEFAULT` chains are followed recursively.
+  Child row counts are estimated from `pg_stats.n_distinct`, assuming a uniform distribution. `NO ACTION/RESTRICT`
+  references are reported as an **error risk** (`FK_RESTRICT`). Without an index on the FK column the report
+  says the child table is scanned completely for every deleted row (`FK_NOT_INDEXED`). PG18 `NOT ENFORCED`
+  FKs are shown as inactive.
+- **Triggers:** matched by event and `UPDATE OF` columns; those with a `WHEN` condition are marked
+  "conditional". PL/pgSQL bodies are parsed with PostgreSQL's own PL/pgSQL parser to find the tables a trigger
+  writes; chains are followed up to 3 levels. Dynamic SQL (`EXECUTE`), languages such as C/plpython and
+  `RAISE EXCEPTION` are reported separately.
+- **Correlated columns:** when `WHERE` combines conditions on several columns with `AND`, the planner treats them
+  as independent; if the columns are correlated the real row count can be far higher (4.5× in the benchmark).
+  The `CORRELATED_PREDICATES` note says so and suggests `CREATE STATISTICS ... (dependencies)`. If 5× the
+  estimate would exceed the high-risk threshold, `ESTIMATE_MAY_BE_LOW` gives 🟡. The suggestion leaves out
+  `mcv` on purpose; we measured it on PostgreSQL 18. `dependencies` estimates every combination well. With `mcv`
+  added the result depends on the `ANALYZE` sample: combinations in the MCV list are estimated well, the others
+  as if there were no statistics (3 rows for a real ~286). If production already has extended statistics, the
+  shadow cannot use them (PostgreSQL 18 cannot import them); this is reported as `EXT_STATS_NOT_IN_SHADOW` 🟡.
+- **Never silently "safe":** every situation that could not be fully analyzed is listed in `notes` and sets
+  `complete: false`.
+
+### Lock analysis (`locks`)
+
+- The lock level taken on each table and why, including indirect locks from cascades, triggers and FK checks.
+  Indirect locks are marked `conditional`, since they are only taken if rows are affected.
+- What waits while the lock is held (the conflict matrix of the PostgreSQL docs), row locks (`FOR UPDATE` /
+  `FOR NO KEY UPDATE`) and the estimated duration.
+- **Lock levels are verified by measurement.** 66 different statements run inside a transaction on
+  PostgreSQL 18 and are compared with `pg_locks` (`tests/test_lock_catalog.py`). The report names the source of
+  each rule: `pg_locks` (measured), `docs` (documentation, for statements that cannot run in a transaction such
+  as `CONCURRENTLY` / `VACUUM`) or `default` (the documented ACCESS EXCLUSIVE assumption for unmeasured
+  `ALTER TABLE` subcommands).
+- Behaviours found by measuring that are easy to miss:
+  - Dropping an FK (`DROP CONSTRAINT`, `DROP TABLE`) also takes ACCESS EXCLUSIVE on the **referenced** table.
+  - `ADD CONSTRAINT ... NOT VALID` does not scan but still takes ACCESS EXCLUSIVE (briefly).
+  - `CREATE TABLE ... PARTITION OF` and `DETACH PARTITION` take ACCESS EXCLUSIVE on the parent.
+- **Script context:** `BEGIN … COMMIT` blocks are tracked; since locks are held until the end of the
+  transaction, they are merged per block. Without `SET lock_timeout`, a lock queue warning is given for ACCESS
+  EXCLUSIVE locks. `CREATE INDEX CONCURRENTLY` inside a transaction and `LOCK TABLE` outside one are reported as
+  errors.
+- **Duration estimates are rough** (`confidence: low`). For DDL the table size is divided by a throughput value,
+  for DML the row count by a rows/s value. The defaults are deliberately conservative: scan 150 MB/s, index
+  50 MB/s, rewrite 40 MB/s, DML 20,000 rows/s. In the benchmark real durations were 3–15× shorter (measured
+  with a warm cache and no concurrent load). Tune them for your hardware in `.preflight.toml`:
+
+  ```toml
+  [throughput]
+  scan_mb_per_s = 800
+  index_build_mb_per_s = 300
+  rewrite_mb_per_s = 100
+  dml_rows_per_s = 45000
+  ```
+
+  `python benchmarks/run_benchmark.py --sf 1` produces this section as half of the measured rates. To calibrate
+  from production's own history, use `preflight calibrate` (below). Reports state which value each duration
+  estimate rests on: `(default)` or `(.preflight.toml [throughput])`. `check`, `ci` and the VS Code extension
+  read the same file.
+
+### How many queries does a lock hold up? (`pg_stat_statements`)
+
+When [`pg_stat_statements`](https://www.postgresql.org/docs/18/pgstatstatements.html) is installed in
+production, the snapshot also records reads and writes per second for every table. The lock analysis multiplies
+that by the lock duration:
+
+```
+shop.users: the ACCESS EXCLUSIVE lock holds up 350.0 read and write queries per second on average for
+~40 s: about 14,000 queries (pg_stat_statements average, last 3 days; more at peak hours).
+```
+
+- Which queries wait depends on the lock level: `ACCESS EXCLUSIVE` holds up reads and writes, `SHARE`
+  (e.g. `CREATE INDEX`) only writes, `SHARE UPDATE EXCLUSIVE` (e.g. `CREATE INDEX CONCURRENTLY`) neither.
+- The number of waiting queries affects the risk: by default 500 and more is 🟡, 10,000 and more 🔴. Tune it in
+  `.preflight.toml` under `[thresholds]` with `blocked_queries_yellow` / `blocked_queries_red`. Even a short lock
+  can be 🔴 on a very busy table.
+- **Query texts are never stored.** They are parsed in memory only, to find the tables they touch; only
+  per-table numbers go into the snapshot. Tests check that a comment in a query text does not reach the
+  snapshot.
+- Rates are averages since `stats_since`; they are higher at peak hours. If the counters were reset recently,
+  the `WORKLOAD_SHORT_WINDOW` note is added. Time spent waiting *before* the lock is acquired (the lock queue
+  behind a long transaction) cannot be estimated from statistics and is not included.
+- Without `pg_stat_statements` the `WORKLOAD_UNAVAILABLE` note is added. If the role cannot see other users'
+  queries, the `WORKLOAD_HIDDEN` warning says so explicitly and the load looks lower than it is. For the
+  least-privilege role use `preflight setup-role --workload` (and `--activity` for `preflight gate`). It adds a
+  function that returns only DML entries; it does not grant `pg_read_all_stats`, so the role cannot see other
+  running queries (`pg_stat_activity`).
+
+### Disk and WAL
+
+A rough extra disk and WAL volume is given for every statement (`RESOURCES` note):
+
+- **Table rewrite:** the table and its indexes are written to new files from scratch; the old copy is not
+  removed until COMMIT. Extra disk ≈ the table's total size, WAL the same (with `wal_level` replica/logical).
+- **Index build:** the size of the new index (rows × average width of the indexed columns).
+- **UPDATE:** a new version of every row is written; old versions take space until VACUUM. **DELETE:** WAL only.
+
+If the WAL exceeds `max_wal_size`, the `WAL_EXCEEDS_MAX_WAL_SIZE` warning is given: extra checkpoints add I/O
+and replicas fall behind. If the extra disk exceeds `[thresholds] disk_gb_yellow` (10 GB by default) it is 🟡;
+the tool cannot see the free space, so check it yourself. In tests the estimates stayed within 4× of the measured
+WAL (`pg_current_wal_insert_lsn` difference).
+
+### EXPLAIN with `--dsn`: what happens in production?
+
+`EXPLAIN` (**without** ANALYZE) does not run the statement and is allowed in a read-only transaction. It still
+has these side effects on the production server (measured on PG18):
+
+- During planning it takes the statement's table locks; e.g. `EXPLAIN UPDATE` takes ROW EXCLUSIVE on the target
+  table and its indexes. Every EXPLAIN runs in its own short transaction with `lock_timeout=1s`; the locks are
+  released at once.
+- The planner may evaluate IMMUTABLE functions with constant arguments and may read index boundary values to
+  improve estimates. No rows are returned to the client.
+- Only a single `SELECT/INSERT/UPDATE/DELETE/MERGE` statement is sent; everything else (multiple statements,
+  DDL, `EXPLAIN ANALYZE`, `SELECT INTO`) is rejected.
+
+If you do not want these side effects, use `--snapshot` with `--shadow` instead of `--dsn`.
+
+### Migration analysis (`migration`)
+
+For every DDL statement the amount of work on the table (`metadata` / `scan` / `index_build` / `rewrite`) is
+determined:
+
+- **Measured with `--shadow`.** The statement runs in the shadow inside a transaction. A new `relfilenode` means
+  the table was rewritten; increased `pg_stat_xact_user_tables` counters mean it was scanned. This shows
+  PostgreSQL's **real** behaviour for this schema. For example `varchar(50)→varchar(100)`, `varchar→text` and
+  `numeric(10,2)→numeric(12,2)` do not rewrite; `int→bigint` and a scale change do. Simple SQL functions are
+  inlined, so a DEFAULT may not cause a rewrite even when marked VOLATILE. With a suitable `CHECK (x IS NOT
+  NULL)`, `SET NOT NULL` skips the scan.
+- **Without `--shadow` it is estimated by rules**, and the report says `estimated by rules`.
+- The lock duration estimate uses the measured work.
+
+Findings and **safe alternatives**. Alternative SQL is produced by transforming the statement's parse tree and
+deparsing it with PostgreSQL's deparser; tests also run the alternatives in the shadow and check that they are
+really lighter:
+
+| Code | Problem | Safe alternative |
+|---|---|---|
+| `INDEX_NOT_CONCURRENT` | `CREATE INDEX` blocks writes | `CREATE INDEX CONCURRENTLY` |
+| `DROP_INDEX_NOT_CONCURRENT` | `DROP INDEX` takes ACCESS EXCLUSIVE | `DROP INDEX CONCURRENTLY` |
+| `FK_VALIDATION_SCAN`, `CHECK_VALIDATION_SCAN` | Full scan while adding a constraint | `... NOT VALID` + `VALIDATE CONSTRAINT` (SHARE UPDATE EXCLUSIVE) |
+| `NOT_NULL_SCAN` | `SET NOT NULL` full scan | PostgreSQL 18: `ADD CONSTRAINT ... NOT NULL col NOT VALID` + `VALIDATE CONSTRAINT` |
+| `UNIQUE_INDEX_BUILD` | `ADD UNIQUE/PRIMARY KEY` builds the index under a lock | `CREATE UNIQUE INDEX CONCURRENTLY` + `... USING INDEX` |
+| `TYPE_CHANGE_REWRITE` | A type change rewrites the table | Expand/contract: new column, backfill in batches, short rename |
+| `ADD_COLUMN_REWRITE` | Volatile default / STORED generated column | Add without default + `SET DEFAULT` + backfill in batches; or a PG18 `VIRTUAL` generated column |
+| `TABLE_REWRITE` | `VACUUM FULL`, `CLUSTER`, `SET LOGGED/TABLESPACE` | pg_repack / pg_squeeze or a maintenance window |
+| `REFRESH_BLOCKS_READS`, `DETACH_BLOCKS`, `ATTACH_SCAN` | Materialized view / partition operations | `CONCURRENTLY` variants, a matching CHECK constraint |
+| `LOCK_TIMEOUT_MISSING` | ACCESS EXCLUSIVE without `lock_timeout` | `SET lock_timeout = '5s'` + retry |
+| `BREAKING_CHANGE`, `DATA_LOSS` | Rename, `DROP COLUMN/TABLE` | Expand/contract deployment order |
+
+**Data-dependent failures.** Shadow tables are empty, so these failures do not show up in the shadow; they are
+estimated from statistics instead:
+
+- `WILL_FAIL_NULLS`: `SET NOT NULL` or `PRIMARY KEY` on a column with `null_frac > 0`.
+- `WILL_FAIL_NOT_NULL`: adding a `NOT NULL` column without a default to a non-empty table.
+- `MAY_FAIL_DUPLICATES`: adding `UNIQUE` when `n_distinct` indicates duplicate values.
+
+### Large UPDATE / DELETE: running in batches
+
+For an `UPDATE` or `DELETE` whose affected row count exceeds `rows_yellow`, a `DO` block is suggested that does
+the same work in primary-key order, 10,000 rows per turn, each turn in its own transaction (`BATCH_ALTERNATIVE`,
+a quick fix in VS Code). Row locks are held for one turn only, WAL is produced in pieces, and if interrupted,
+completed turns are kept.
+
+- Rows are visited **exactly once** in key order, also when the row keeps matching the condition, as in
+  `SET v = v + 1`; the loop never runs forever. The first turn and the following turns are separate queries, so
+  every turn starts with an index range and large tables do not slow down quadratically.
+- Only statements whose meaning cannot change are rewritten: a single target table; no `FROM`, `USING`, `WITH`,
+  `RETURNING` or `WHERE CURRENT OF`; the key is not changed; the table has a single-column NOT NULL unique key.
+  Otherwise no alternative is offered.
+- Tests check on real PostgreSQL 18 that the batched version gives **exactly the same result** as the original
+  statement: a condition with an alias and `OR`, a statement without `WHERE`, `v = v + 1`, and DELETE.
+- Difference: batched execution is not atomic; other transactions can see the partial result between turns. It
+  does not run inside a transaction block (PostgreSQL raises an error).
+
+### Risk score (`risk`)
+
+Every statement and the whole script get 🟢 **Low risk**, 🟡 **Caution** or 🔴 **High risk**, always with the
+reasons that produced the level. Rules:
+
+- 🔴: the statement will fail (it failed in the shadow, statistics show NULLs or duplicates, `CONCURRENTLY` in a
+  transaction), `DROP TABLE` / `TRUNCATE`, more than 1 million rows (or more than 50% of a table with at least
+  10 thousand rows), a strong lock held longer than 10 s, a query breaking after the migration or its cost
+  growing more than 10×.
+- 🟡: more than 10 thousand rows, a strong lock longer than 1 s, missing `lock_timeout`, every migration finding
+  with a safe alternative, FK risks, plan regressions.
+- **An incomplete analysis is never 🟢.** An unknown row count, a trigger that cannot be analyzed, a missing
+  snapshot or estimate source make it at least 🟡.
+- 🟢 also comes with its scope: "No significant risk was found by the analyses performed (parse, impact, locks,
+  ...)."
+- Thresholds can be tuned in `.preflight.toml` under `[thresholds]`.
+
+## IDE mode
+
+### VS Code extension
+
+[vscode-extension/](vscode-extension/README.md): shows a risk / rows / lock summary above every statement
+(CodeLens). 🔴/🟡 statements appear in the Problems panel. Safe alternatives are applied with one click (quick
+fix), details open in a panel and rollback scripts are generated from the editor. The `preflight` CLI does all
+the analysis.
+
+### `preflight gate` — right before the deploy: is it safe to run now?
+
+The most common cause of migration outages is not the migration's own work but the **lock queue**. An
+`ALTER TABLE` waits for a long transaction that holds a conflicting lock, and every new query on the table
+queues up behind the `ALTER`. Statistics cannot predict this; only a look at production at deploy time can:
+
+```bash
+preflight gate migrations/V42__add_column.sql --dsn-env PREFLIGHT_DSN && psql -f migrations/V42__add_column.sql
+```
+
+```
+✖ WAIT  (1 tables, sampled for 2 s)
+  • pid 4711: ACCESS SHARE on shop.users; the migration needs ACCESS EXCLUSIVE
+    (report / report-job / idle in transaction, transaction 1,840 s)
+→ Run the migration with 'SET lock_timeout = '2s';' and retry a few times on failure …
+```
+
+- `pg_locks` is sampled several times. Sessions that hold a lock conflicting with the migration's locks in every
+  sample, and sessions already waiting in the queue, count as blockers. `pg_locks` is readable by every role.
+- Operations such as `CREATE INDEX CONCURRENTLY` wait for **every** older transaction in the database; those are
+  listed too.
+- Transaction age, state and application name come from the `setup-role --activity` function, which returns no
+  query texts. A privileged role uses `pg_stat_activity`. Without either, the `ACTIVITY_HIDDEN` note is added.
+- Exit code: `0` safe to run now, `1` wait. Read-only; it never touches any session.
+
+### `preflight rollback` — rollback script
+
+```bash
+preflight rollback query.sql --dsn-env PREFLIGHT_DSN -o .preflight-rollback/
+```
+
+This is the **only command that reads row data from production** (the IDE mode exception). Safeguards:
+
+- **Confirmation and limit.** It asks before reading (`--yes` skips this). The connection is read-only. The
+  whole backup is taken in a single `REPEATABLE READ READ ONLY` transaction, so parent and child rows come from
+  the same snapshot. The row limit per statement is set with `--max-rows` (default 10,000).
+- **Output.** `rollback.sql` (the rollback script) and `backup.json` (the backed-up rows). A `.gitignore` is
+  added to the output directory and the files are readable by their owner only. **The script is not run**; the
+  user reviews and runs it.
+- **DELETE.** The rows to be deleted and all child rows deleted by FK cascades are backed up. Old values of child
+  rows changed by `ON DELETE SET NULL / SET DEFAULT` are kept too. Restore order: parent first, then children.
+  `OVERRIDING SYSTEM VALUE` for `GENERATED ALWAYS` identity columns and skipping generated columns are handled
+  automatically.
+- **UPDATE.** The old values of the changed columns are backed up. **Guard:** if the SET expressions are
+  deterministic, the new values are computed too, and the rollback only applies to rows still holding them; a
+  change made in between by someone else is not overwritten.
+- **Value format.** Values are stored in PostgreSQL's text form (`'value'::type`), the round-trip format COPY
+  uses, which works for every type.
+- **Not supported** (reported with the reason): INSERT (keys cannot be known in advance; delete with
+  `RETURNING`), MERGE, TRUNCATE, DDL, parameterized statements, key column updates and tables without a key
+  (identical rows cannot be matched reliably). Trigger side effects are not rolled back; the report says so.
+
+Tests do a round trip on real PostgreSQL 18: back up → run the statement → run the script → check that every row,
+including cascade-deleted child rows, is exactly as before.
+
+`check` and `rollback` also take `--dsn-env VARIABLE`, which reads the connection string from an environment
+variable so the password does not appear on the command line (process list).
+
+## CI integration
+
+### `preflight ci`
+
+```bash
+preflight ci --base-ref origin/main --snapshot snapshot.json     # changed SQL files
+preflight ci migrations/V7__x.sql migrations/V8__y.sql --snapshot snapshot.json
+preflight ci --base-ref origin/main --snapshot snapshot.json --json-out r.json --markdown-out r.md
+```
+
+- Files come from the command line; otherwise the files changed in `git diff <base>...HEAD` are used, filtered by
+  the `include` / `exclude` globs of the configuration.
+- Files are analyzed in order (V1, V2, …) in **the same shadow database**, so a later migration sees the tables
+  and indexes created by earlier ones.
+- With `queries`, the critical queries are planned before the first file and after the last; regressions count
+  towards the risk score.
+- A snapshot older than `max_snapshot_age_days` gives a 🟡 warning.
+- Exit code: `1` if the overall risk reaches the `fail_on` threshold, otherwise `0`. `check` also takes
+  `--fail-on red|yellow|never` (default `never`).
+- `--github`: writes the job summary (`GITHUB_STEP_SUMMARY`) and step outputs (`risk-level`, `failed`) and adds a
+  report comment to the PR; every later push **updates the same comment**. If the comment cannot be written
+  (e.g. the read-only token of a fork PR) the check still works; the result is in the job summary and the exit
+  code.
+
+### Configuration: `.preflight.toml`
+
+Example: [examples/.preflight.toml](examples/.preflight.toml). Settings: `fail_on`, `lang`, `include`,
+`exclude`, `queries`, `search_path`, `shadow`, `shadow_image`, `max_snapshot_age_days`, `[ignore]`,
+`[thresholds]`, `[throughput]`, `[[generate]]`. `ci` reads the file from the repository root, `check` from the
+working directory (or `--config`); the `--fail-on` value of `check` is independent of the configuration.
+Unknown settings are an error, so typos are never silently ignored.
+
+### Migration tools: migration files that are not SQL (`[[generate]]`)
+
+For tools whose migrations are not SQL files, `ci` generates the SQL from the changed file with a command. The
+command runs without a shell in the repository root; the SQL on its standard output is analyzed. If the command
+fails, the file is reported as 🔴, never skipped. Line numbers refer to the generated SQL (`GENERATED_SQL` note).
+
+```toml
+# Django: app/migrations/0042_xxx.py -> python manage.py sqlmigrate app 0042_xxx
+[[generate]]
+preset = "django"
+
+# Your own tool: 'match' is a regular expression on the repository-relative path; its named groups and
+# {path} / {stem} / {parent} fill in the 'command' arguments.
+[[generate]]
+name = "alembic"
+match = 'alembic/versions/(?P<rev>[0-9a-f]+)_\w+\.py$'
+command = ["sh", "scripts/alembic-sql.sh", "{rev}"]   # e.g. 'alembic upgrade <previous>:<rev> --sql'
+```
+
+| Tool | How |
+|---|---|
+| Flyway, Liquibase (SQL), Prisma (`migrations/*/migration.sql`), sqitch, dbmate, golang-migrate | Already SQL: nothing to configure |
+| Django | `preset = "django"` (`manage.py sqlmigrate`) |
+| Alembic | `[[generate]]` with a script that prints `alembic upgrade A:B --sql` |
+| Rails, Laravel, Knex etc. | Tools that do not produce SQL: generate it with a script for `[[generate]]`, or `preflight check -` |
+
+`check` also reads standard input: `python manage.py sqlmigrate shop 0042 | preflight check -`.
+
+> The commands come from `.preflight.toml` in the repository. A pull request from a fork can change that file too,
+> but with the `pull_request` trigger that is the same as running the PR's own code on a runner without secrets.
+
+### Accepting risks (a reason is required)
+
+```sql
+-- preflight-ignore: INDEX_NOT_CONCURRENT -- the table is empty; runs in the nightly maintenance window
+CREATE INDEX ...;
+```
+
+Or project-wide in `.preflight.toml`: `[ignore] CODE = "reason"`. An accepted risk no longer affects the level
+but **stays visible in the report, with its reason**. A `preflight-ignore` without a reason is rejected and
+reported as a warning. The comment must be on the lines right above the statement.
+
+### GitHub Action
+
+```yaml
+- uses: Zeynepkaya28/sql-preflight@v0   # pin to a commit SHA for the strictest security
+  with:
+    snapshot: .preflight/snapshot.json
+    queries: db/critical_queries.sql
+    fail-on: red
+    lang: en
+```
+
+Complete examples:
+
+- [examples/github-actions/sql-preflight.yml](examples/github-actions/sql-preflight.yml) — PR check
+- [examples/github-actions/preflight-snapshot.yml](examples/github-actions/preflight-snapshot.yml) —
+  scheduled snapshot
+
+Inputs: `snapshot`, `files`, `base-ref`, `config`, `queries`, `fail-on`, `shadow`, `comment`, `dsn`,
+`github-token`, `python-version`, `working-directory`, `lang`. Outputs: `risk-level`, `failed`, `report-json`,
+`sarif` (files are set only when a report was produced; empty on a tool error — exit code 2 and above).
+
+**Findings on the PR diff:** when the `sarif` output is uploaded with `github/codeql-action/upload-sarif`, every
+finding appears on its line and in the repository's *Code scanning* tab. Accepted risks stay as "suppressed",
+with their reason (ready in the example workflow). `check --sarif` and `ci --sarif-out` produce the same output.
+
+### GitLab CI
+
+[examples/gitlab/.gitlab-ci.yml](examples/gitlab/.gitlab-ci.yml): a scheduled snapshot job and the merge request
+check. Findings appear in the MR's **Code Quality** section (`ci --codequality-out`); the Markdown report is
+attached as an artifact. The shadow database runs in the `docker:dind` service: with
+`DOCKER_HOST=tcp://docker:2375` the tool reaches the container at the `docker` address.
+
+**Versions:** `@v0` follows the latest 0.x release; use `@v0.3.0` for a specific release, or a commit SHA for the
+strictest security.
+
+**Security design**
+
+- **Use `pull_request`, never `pull_request_target`.** The Action runs the PR's DDL in the shadow database to
+  measure it. That SQL runs as an unprivileged role in a restricted container (see
+  [Security model](#security-model)), but it is still untrusted code. With `pull_request` it stays on a
+  temporary runner without secrets; `pull_request_target` runs code from forks where secrets and a token with
+  write access are available.
+- **PR workflows never connect to production.** The production connection string lives only in the scheduled
+  snapshot workflow, in a protected `environment`. Code in a PR (forks included) cannot reach it. The snapshot is
+  passed on as an artifact; the PR workflow downloads it with `actions: read`.
+- **The supply chain is pinned.** Third-party actions are pinned to commit SHAs, Python dependencies (build tool
+  included) to their hashes (`requirements/`). No versions are resolved from PyPI at run time. Dependabot updates
+  the pins, CodeQL scans the code, and releases carry a Sigstore-signed build attestation. Details and
+  vulnerability reporting: [SECURITY.md](SECURITY.md).
+- **The connection string never reaches the command line.** The `dsn` input is passed to the CLI through an
+  environment variable (`--dsn-env`), so it does not appear in the process list.
+- **No script injection.** Inputs are never embedded in scripts with `${{ }}`; they are passed only through
+  environment variables. Tests check this both statically and by running the script with a malicious input.
+- **The PR comment is sanitized.** SQL and table names come from the PR and are treated as untrusted input:
+  `@` mentions are broken, HTML is escaped, table cells and code blocks cannot break out. The comment is shortened
+  to GitHub's limit; the full report is in the JSON.
+- **The snapshot may contain real data samples.** `most_common_vals` and `histogram_bounds` in `pg_stats` are
+  values sampled from the tables (e.g. email addresses). If the snapshot leaves the production network, strip
+  sensitive columns:
+
+  ```bash
+  preflight snapshot -o snapshot.json --redact '*.users.email' --redact '*.*.phone'
+  ```
+
+  For stripped columns `null_frac`, `n_distinct` and `correlation` are kept. Equality conditions on them are
+  estimated with `n_distinct`, range conditions with the planner's defaults, so plans may differ from production.
+  The snapshot also contains function and view definitions; if they hold secrets, restrict access to the
+  artifact and its retention.
+
+## Shadow database
+
+An empty PostgreSQL 18 database that produces **the same plans** as production without connecting to it. It is
+built in a temporary `postgres:18` Docker container and removed afterwards.
+
+1. The schema is recreated from the snapshot: schemas, extensions, enum/domain/composite types, sequences,
+   functions, tables (partitions, generated/identity columns, collations, storage parameters), constraints,
+   indexes, FKs, views and materialized views.
+2. Statistics are transferred with PostgreSQL 18's `pg_restore_relation_stats` / `pg_restore_attribute_stats`;
+   production's planner settings are applied. Autovacuum is off in the shadow and ANALYZE never runs (it would
+   overwrite the transferred statistics).
+3. **Table and index files are extended to their production size as sparse files.** The planner scales row
+   counts by the file's current number of blocks; without this step estimates for empty tables drop to 0. Sparse
+   files take no disk space (a 100 GB table ≈ 0 KB) and contain no rows.
+
+**Verification:** the approach was first validated with a prototype: statistics alone gave the same plan as
+production for 2 of 13 queries, file extension for all 13 ([prototypes/RESULTS.md](prototypes/RESULTS.md)).
+Tests now check the same plan and row estimate for 19 queries (partitions, views, materialized views, function
+indexes, FK joins) on every run. For your own database:
+
+```bash
+preflight shadow-verify queries.sql --dsn "postgresql://preflight_ro@db/prod" -s app
+```
+
+**Known limits** (stated explicitly in the report):
+
+- For range conditions on values **outside the histogram** that were added after the last ANALYZE, the
+  production planner reads the index's real boundary value; this cannot be imitated without reading row data.
+- **GIN indexes** compute their costs from statistics in their own metapage, which cannot be transferred
+  without data (`GIN_COSTS_APPROXIMATE`). Row estimates are not affected.
+- **Extended statistics** (`CREATE STATISTICS`) cannot be restored in PostgreSQL 18.
+- Index costs may differ by a few units because an empty B-tree has a different root level.
+- Foreign tables and C-language functions are not created in the shadow.
+
+## `preflight plan-diff` — compare the baseline plan with the new plan
+
+```bash
+# Effect of a migration on existing queries: plan → apply the migration to the shadow → plan again
+preflight plan-diff queries.sql --migration migration.sql --snapshot snapshot.json
+
+# Old and new version of a query
+preflight plan-diff old.sql --after new.sql --snapshot snapshot.json --show-plans --json
+```
+
+For every query a verdict (`regression` / `improvement` / `unchanged` / `changed` / `broken`) is reported with
+reasons:
+
+| Code | Meaning |
+|---|---|
+| `INDEX_SCAN_LOST` | Index use turned into a full table scan; the migration step that dropped the index is named |
+| `INDEX_NOW_USED` | An index added by the migration is now used |
+| `COST_REGRESSION` / `COST_IMPROVEMENT` | The estimated cost changed more than 1.5× |
+| `SORT_ADDED` | A Sort step was added because the index providing the order is gone |
+| `JOIN_STRATEGY_CHANGED`, `PARALLELISM_CHANGED`, `ESTIMATE_CHANGED` | Plan structure / estimate changed |
+| `QUERY_BREAKS` | The query fails after the migration (e.g. a renamed column) |
+| `MIGRATION_STEP_FAILED` | A migration step failed in the shadow; since the schema matches production, it will very likely fail there too (e.g. the type of a column used by a view cannot change) |
+| `STATS_LOST_AFTER_MIGRATION` | A column's statistics are deleted when its type changes; plans can go wrong until ANALYZE runs |
+
+Costs are the planner's abstract units; only two plans on the same server with the same settings can be compared.
+
+Exit codes: `0` success, `1` risk threshold exceeded (`--fail-on`), `2` unreadable file / syntax error / invalid
+snapshot, `3` connection error, `4` the shadow database could not be started.
+
+### `preflight calibrate` — tune duration estimates from production's history
+
+```bash
+preflight calibrate --dsn-env PREFLIGHT_DSN
+```
+
+```
+  index_build_mb_per_s: 6 samples (app.orders, app.events) → suggested 240 (default 50)
+  rewrite_mb_per_s: 2 samples (app.users) → suggested 85 (default 40)
+  dml_rows_per_s: 11 samples (app.events, app.orders) → suggested 38,000 (default 20,000)
+  scan_mb_per_s: no samples (the default 150 stays)
+```
+
+`pg_stat_statements` also records past DDL (`track_utility`). This command classifies the work of earlier
+`CREATE INDEX` / `ALTER TABLE` statements with the same rules as the lock analysis and computes MB/s; it computes
+rows/s from large `UPDATE` / `DELETE` statements. The suggestion is half the median rate (`--safety-factor`).
+
+- `min_exec_time` is used for DDL; the mean includes time spent waiting for the lock.
+- `CONCURRENTLY` statements and tables smaller than 10 MB are not counted.
+- Table sizes are today's. Once a type change has been applied, the rules no longer see it as a rewrite; the most
+  reliable samples are `CREATE INDEX` and large DML.
+- Query texts are parsed in memory only; the output contains only table names and numbers. Seeing other users'
+  texts needs a superuser or `pg_read_all_stats`; hidden ones are reported with `WORKLOAD_HIDDEN`.
+
+### `preflight snapshot` — take schema + statistics from production
+
+```bash
+preflight snapshot --dsn "postgresql://preflight_ro@db.example.com/prod" -o snapshot.json
+PREFLIGHT_DSN="postgresql://..." preflight snapshot -o snapshot.json --schema public --schema billing
+```
+
+For the connecting role, the least-privilege role created with `preflight setup-role` is recommended (see
+[Security model](#security-model)).
+
+The snapshot (JSON) contains: the server version, settings that affect the planner (`random_page_cost`,
+`work_mem`, `enable_*` …), tables (`reltuples`, `relpages`, `relallvisible`, `relallfrozen`, size), columns,
+indexes, constraints, foreign keys (`ON DELETE` action, PG18 `NOT ENFORCED`), triggers (with the function
+source), rules, `pg_stats` rows, extended statistics definitions, and for the shadow database types, sequences,
+functions, views and partition definitions. The format is versioned (`format_version: 2`); loading an older
+snapshot asks you to take it again.
+
+## Security model
+
+**No row data is read from production.** Only system catalogs and statistics views are queried (`pg_class`,
+`pg_attribute`, `pg_index`, `pg_constraint`, `pg_trigger`, `pg_stats`, `pg_stat_all_tables`, `pg_settings`).
+Tests check this by verifying that table scan counters (`seq_scan`, `idx_scan`) do not change across a snapshot.
+
+**The connection is always read-only.** On every connection:
+
+1. `default_transaction_read_only=on` is passed as a startup option and repeated with
+   `SET SESSION CHARACTERISTICS AS TRANSACTION READ ONLY`;
+2. then `transaction_read_only` is checked to really be `on`, otherwise the connection is refused (see
+   [SET TRANSACTION](https://www.postgresql.org/docs/18/sql-set-transaction.html)).
+
+This is a safety net against bugs in the tool, **not a privilege boundary**. Real isolation comes from database
+privileges.
+
+**Least-privilege snapshot role (recommended).** `pg_stats` only shows statistics for columns the user may read
+([documentation](https://www.postgresql.org/docs/18/view-pg-stats.html)). A plain snapshot role would therefore
+need `SELECT` on the tables, so it could read rows if it wanted to. Instead, `preflight setup-role` generates this
+SQL:
+
+```bash
+preflight setup-role --role preflight_ro --schema app -o preflight-role.sql
+psql -d prod -v ON_ERROR_STOP=1 -f preflight-role.sql      # an administrator, after reviewing it
+psql -d prod -c "ALTER ROLE preflight_ro PASSWORD '...'"
+```
+
+- `preflight_stats.pg_stats()`: a `SECURITY DEFINER` function owned by the administrator who runs the script (a
+  superuser or a member of `pg_read_all_data`; both are tested). It returns `pg_stats` rows only for the given
+  schemas. Its `search_path` is pinned
+  ([why](https://www.postgresql.org/docs/18/sql-createfunction.html#SQL-CREATEFUNCTION-SECURITY)).
+- The `preflight_ro` role can only run this function. **It has no `SELECT` on any table, not even `USAGE` on
+  the schemas.** The database refuses any row read. It is read-only by default.
+- The snapshot finds and uses this function automatically (`STATS_VIA_FUNCTION` note). The statistics it gets
+  are identical to what a superuser sees; tests compare them.
+- The tool **never runs this SQL itself**: it never writes to production under any circumstances.
+
+Tables outside the function's scope are reported explicitly in the snapshot with the `STATS_NOT_VISIBLE` warning.
+
+> `most_common_vals` and `histogram_bounds` in `pg_stats` are values sampled from the tables. This role sees them
+> too; use `snapshot --redact` for sensitive columns.
+>
+> Plain EXPLAIN in production (`--dsn`) and `rollback` do not work with this role: EXPLAIN needs the same table
+> privileges as the statement itself, and rollback reads rows. The recommended flow is snapshot + shadow
+> database, which works fully with this role.
+
+**Not blocking production:**
+
+- Every catalog query is its own short transaction (autocommit), so the `AccessShareLock`s taken are not held for
+  the whole snapshot.
+- `lock_timeout=1s` and `statement_timeout=30s` are used.
+- Some catalog functions (`pg_relation_size`, `pg_get_indexdef`, `pg_get_expr`, `pg_get_constraintdef` for CHECK)
+  take a lock on the table; we verified this by testing on PostgreSQL 18. A table locked at that moment (e.g. by a
+  running migration) does not stop the snapshot: its size is estimated as `relpages × block_size`, definition
+  texts are left `null`, and `SIZE_ESTIMATED` / `DEFINITIONS_INCOMPLETE` warnings are added to the report.
+
+**The shadow database treats the analyzed SQL as untrusted.** With `--shadow` the script's DDL really runs in the
+shadow to be measured. In CI that SQL comes from a PR, so:
+
+- Every analyzed statement and every EXPLAIN runs as a separate non-superuser **login role**
+  (`preflight_runner`). With it, `COPY ... PROGRAM`, reading server files (`pg_read_file`) and defining functions
+  in C or untrusted languages are not possible
+  ([predefined roles](https://www.postgresql.org/docs/18/predefined-roles.html)). `SET ROLE` on a superuser
+  connection would not have been enough, because the SQL could `RESET ROLE`. The shadow's objects are owned by
+  this role, so ordinary migrations keep working.
+- The superuser connection is used only to build the shadow: schema, statistics transfer and file sizes. The
+  definitions used there come from production's own catalog.
+- Every statement is **cancelled from outside after 120 s**, with `pg_cancel_backend` from a superuser session.
+  The analyzed SQL can change its own `statement_timeout`, but it cannot prevent this cancellation.
+- The container runs without Linux capabilities (`--cap-drop ALL`); only the few the official image needs at
+  startup to hand the data directory to the `postgres` user are added back. `no-new-privileges` and a process
+  limit (`--pids-limit 512`) also apply.
+
+Tests verify these limits on real PostgreSQL 18 (`tests/test_shadow.py`).
+
+## Architecture
+
+```
+preflight/
+  parser/      parses SQL with PostgreSQL's own parser (pglast / libpg_query, PG 18)
+  metadata/    read-only connection + schema/statistics snapshot (JSON), setup-role SQL, workload
+  shadow/      server.py (Docker container, sandbox), ddl.py (snapshot → DDL), database.py (statistics
+               transfer, settings, sparse files, applying the script's DDL)
+  analyzers/   impact.py (rows, cascades, triggers), locks.py + lock_catalog.py (locks),
+               triggers.py (PL/pgSQL analysis), estimates.py (EXPLAIN), pipeline.py;
+               plan_diff.py + plan_compare.py (plan comparison);
+               migration.py (measured work, findings, safe alternatives); batching.py; resources.py;
+               correlation.py; rollback.py (IDE-mode rollback: backup + reverse script)
+  scoring/     risk.py: 🟢 / 🟡 / 🔴 risk score, reasons and thresholds
+  i18n.py      message language (tr / en)
+  output.py    JSON and rich terminal output
+  ci.py        CI mode (file discovery, multi-file analysis, verdict)
+  gate.py      deploy-time check
+  calibrate.py [throughput] from pg_stat_statements history
+  export.py    SARIF / GitLab Code Quality
+  report_md.py PR comment / job summary (Markdown)
+  github.py    GitHub API (sticky PR comment), job summary, step outputs
+  config.py    .preflight.toml
+  cli.py       typer CLI
+action.yml     GitHub Action (composite)
+Dockerfile     container image
+examples/      example workflows and configuration
+vscode-extension/  VS Code extension (TypeScript; calls the CLI)
+benchmarks/    TPC-H-shaped benchmark (run_benchmark.py) and results (RESULTS.md)
+prototypes/    statistics transfer prototype and its results
+```
+
+## Tests
+
+```bash
+pytest
+```
+
+Database tests start a real **PostgreSQL 18** in Docker with `testcontainers`. If Docker is not reachable these
+tests are skipped, and the skip is reported explicitly. Tests without a database only: `pytest -m "not postgres"`.

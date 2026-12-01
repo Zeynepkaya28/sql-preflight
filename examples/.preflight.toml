@@ -1,5 +1,6 @@
 # SQL PreFlight proje yapılandırması (depo köküne .preflight.toml olarak koyun)
 fail_on = "red"                       # red | yellow | never
+# lang = "en"                        # mesaj dili: tr (varsayılan) | en
 include = ["migrations/**/*.sql"]
 exclude = ["migrations/archive/**"]
 queries = "db/critical_queries.sql"   # planları migration öncesi/sonrası karşılaştırılır

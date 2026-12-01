@@ -54,6 +54,10 @@ inputs:
     description: "Depo kök dizini."
     required: false
     default: "."
+  lang:
+    description: "Rapor ve mesaj dili: tr | en (boşsa .preflight.toml 'lang', o da yoksa tr). / Report language."
+    required: false
+    default: ""
 
 outputs:
   risk-level:
@@ -106,6 +110,7 @@ runs:
         INPUT_COMMENT: ${{ inputs.comment }}
         PREFLIGHT_DSN: ${{ inputs.dsn }}
         GITHUB_TOKEN: ${{ inputs.github-token }}
+        PREFLIGHT_LANG: ${{ inputs.lang }}
       run: |
         set -euo pipefail
         report_dir="${RUNNER_TEMP:-/tmp}"

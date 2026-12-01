@@ -7,6 +7,8 @@ off indirectly - FK checks, FK cascades, trigger writes - are included and marke
 
 from __future__ import annotations
 
+from preflight.i18n import msg
+
 from dataclasses import dataclass, field
 
 from preflight.analyzers.impact import CascadeNode, ImpactReport
@@ -29,10 +31,12 @@ from preflight.metadata.models import Table
 from preflight.parser.models import ParsedStatement, StatementCategory, TableRef
 
 LONG_LOCK_SECONDS = 1.0
-_WORK_TR = {
-    Work.NONE: "tabloda iş yok", Work.METADATA: "yalnızca katalog değişikliği", Work.ROWS: "satır işleme",
-    Work.SCAN: "tam tablo taraması", Work.INDEX_BUILD: "indeks oluşturma", Work.REWRITE: "tablo yeniden yazımı",
-    Work.UNKNOWN: "bilinmiyor",
+def _WORK_TR() -> dict:
+    # a function, not a constant: messages follow the current language
+    return {
+    Work.NONE: msg("tabloda iş yok", "no work on the table"), Work.METADATA: msg("yalnızca katalog değişikliği", "catalog change only"), Work.ROWS: msg("satır işleme", "row processing"),
+    Work.SCAN: msg("tam tablo taraması", "full table scan"), Work.INDEX_BUILD: msg("indeks oluşturma", "index build"), Work.REWRITE: msg("tablo yeniden yazımı", "table rewrite"),
+    Work.UNKNOWN: msg("bilinmiyor", "unknown"),
 }
 _WORK_ORDER = [Work.NONE, Work.METADATA, Work.ROWS, Work.SCAN, Work.INDEX_BUILD, Work.REWRITE]
 
@@ -155,7 +159,7 @@ class LockAnalyzer:
             if work_table is None and stmt.ddl is not None and stmt.ddl.target_table is not None:
                 work_table = self.resolver.table(stmt.ddl.target_table)
             work, work_notes = measured, []
-            report.info("WORK_MEASURED", f"Yapılacak iş gölge veritabanında ölçüldü: {_WORK_TR[measured]}.")
+            report.info("WORK_MEASURED", msg(f"Yapılacak iş gölge veritabanında ölçüldü: {_WORK_TR()[measured]}.", f"The work was measured in the shadow database: {_WORK_TR()[measured]}."))
         for note in work_notes:
             report.info("WORK_CAVEAT", note)
         report.duration = self._duration(work, work_table, impact)
@@ -179,7 +183,7 @@ class LockAnalyzer:
                 locks.add(q(m.table), STATEMENT_LOCKS["TRUNCATE"], "TRUNCATE")
             if impact:
                 self._cascade_locks(impact.cascade, locks)
-            report.info("TRUNCATE_FAST", "TRUNCATE dosyaları değiştirir; süre tablo boyutundan bağımsızdır ama kilit ACCESS EXCLUSIVE'dir.")
+            report.info("TRUNCATE_FAST", msg("TRUNCATE dosyaları değiştirir; süre tablo boyutundan bağımsızdır ama kilit ACCESS EXCLUSIVE'dir.", "TRUNCATE swaps the files; its duration does not depend on the table size, but the lock is ACCESS EXCLUSIVE."))
             return Work.METADATA, None, []
 
         if op == "CREATE INDEX":
@@ -189,9 +193,11 @@ class LockAnalyzer:
                 self._not_in_tx(ctx, report, "CREATE INDEX CONCURRENTLY")
                 report.info(
                     "CONCURRENT_WAITS",
-                    "CONCURRENTLY: yazmaları bloklamaz ama tabloyu iki kez tarar ve başlamadan önce "
+                    msg("CONCURRENTLY: yazmaları bloklamaz ama tabloyu iki kez tarar ve başlamadan önce "
                     "o an açık olan tüm transaction'ların bitmesini bekler. Başarısız olursa geride "
-                    "INVALID bir indeks kalır.",
+                    "INVALID bir indeks kalır.", "CONCURRENTLY: does not block writes, but scans the table twice and, before starting, waits for "
+"every transaction open at that moment to finish. If it fails, an INVALID index is left "
+"behind."),
                 )
             return Work.INDEX_BUILD, self.resolver.table(ddl.target_table), []
 
@@ -200,7 +206,7 @@ class LockAnalyzer:
             for name in ddl.options.get("objects", []):
                 found = self.resolver.index(name)
                 if found is None:
-                    report.warn("INDEX_NOT_IN_SNAPSHOT", f"{name} indeksi snapshot'ta yok; kilitlenecek tablo bilinmiyor.",
+                    report.warn("INDEX_NOT_IN_SNAPSHOT", msg(f"{name} indeksi snapshot'ta yok; kilitlenecek tablo bilinmiyor.", f"Index {name} is not in the snapshot; the table to be locked is unknown."),
                                 incomplete=True)
                     continue
                 locks.add(found[0].qualified, STATEMENT_LOCKS[key], f"{key} {name}")
@@ -220,7 +226,7 @@ class LockAnalyzer:
                     table = found[0]
                     locks.add(table.qualified, STATEMENT_LOCKS[key], f"{key} INDEX")
             if table is None:
-                report.warn("LOCKS_UNKNOWN", f"REINDEX {ddl.object_type}: etkilenen tablolar belirlenemedi.", incomplete=True)
+                report.warn("LOCKS_UNKNOWN", msg(f"REINDEX {ddl.object_type}: etkilenen tablolar belirlenemedi.", f"REINDEX {ddl.object_type}: could not determine the affected tables."), incomplete=True)
             if ddl.options.get("concurrent"):
                 self._not_in_tx(ctx, report, "REINDEX CONCURRENTLY")
             return Work.INDEX_BUILD, table, []
@@ -232,19 +238,19 @@ class LockAnalyzer:
             for ref in refs:
                 locks.add(q(ref), STATEMENT_LOCKS[key], key)
             if not refs:
-                report.warn("ALL_TABLES", f"{key} tablo belirtilmeden tüm tablolara uygulanır.", incomplete=True)
+                report.warn("ALL_TABLES", msg(f"{key} tablo belirtilmeden tüm tablolara uygulanır.", f"{key} without a table applies to every table."), incomplete=True)
             if op == "VACUUM":
                 self._not_in_tx(ctx, report, "VACUUM")
             table = self.resolver.table(refs[0]) if len(refs) == 1 else None
             if full:
                 return Work.REWRITE, table, []
             return (Work.SCAN if op == "VACUUM" else Work.NONE), table, (
-                [] if op == "VACUUM" else ["ANALYZE tablonun yalnızca bir örneğini okur; genellikle kısa sürer."]
+                [] if op == "VACUUM" else [msg("ANALYZE tablonun yalnızca bir örneğini okur; genellikle kısa sürer.", "ANALYZE reads only a sample of the table; it is usually short.")]
             )
 
         if op == "CLUSTER":
             if ddl.target_table is None:
-                report.warn("ALL_TABLES", "Tablo belirtilmeyen CLUSTER, daha önce kümelenmiş tüm tablolara uygulanır.", incomplete=True)
+                report.warn("ALL_TABLES", msg("Tablo belirtilmeyen CLUSTER, daha önce kümelenmiş tüm tablolara uygulanır.", "CLUSTER without a table applies to every previously clustered table."), incomplete=True)
                 return Work.REWRITE, None, []
             locks.add(q(ddl.target_table), STATEMENT_LOCKS["CLUSTER"], "CLUSTER")
             return Work.REWRITE, self.resolver.table(ddl.target_table), []
@@ -253,7 +259,7 @@ class LockAnalyzer:
             key = op + (" CONCURRENTLY" if ddl.options.get("concurrent") else "")
             locks.add(q(ddl.target_table), STATEMENT_LOCKS[key], key)
             return Work.REWRITE, self.resolver.table(ddl.target_table), [
-                "Materialized view sorgusu baştan çalıştırılır; süre sorgunun maliyetine bağlıdır."
+                msg("Materialized view sorgusu baştan çalıştırılır; süre sorgunun maliyetine bağlıdır.", "The materialized view query runs again from scratch; the duration depends on the query's cost.")
             ]
 
         if op == "CREATE TRIGGER":
@@ -275,7 +281,7 @@ class LockAnalyzer:
             for ref in stmt.tables_read:
                 locks.add(q(ref), _rule(mode, "pg_locks"), "LOCK TABLE")
             if not ctx.in_transaction:
-                report.error("LOCK_OUTSIDE_TRANSACTION", "LOCK TABLE yalnızca bir transaction bloğu içinde kullanılabilir; aksi halde hata verir.")
+                report.error("LOCK_OUTSIDE_TRANSACTION", msg("LOCK TABLE yalnızca bir transaction bloğu içinde kullanılabilir; aksi halde hata verir.", "LOCK TABLE can only be used inside a transaction block; otherwise it fails."))
             return Work.NONE, None, []
 
         if op == "DROP TABLE":
@@ -307,7 +313,7 @@ class LockAnalyzer:
             if ddl.target_table is not None:
                 locks.add(q(ddl.target_table), STATEMENT_LOCKS[key], ddl.operation)
             else:
-                report.warn("LOCKS_APPROXIMATE", f"{ddl.operation}: kilitlenecek tablo belirlenemedi.", incomplete=True)
+                report.warn("LOCKS_APPROXIMATE", msg(f"{ddl.operation}: kilitlenecek tablo belirlenemedi.", f"{ddl.operation}: could not determine the table to be locked."), incomplete=True)
             return Work.METADATA, None, []
 
         if stmt.statement_type.startswith("COPY"):
@@ -318,7 +324,7 @@ class LockAnalyzer:
 
         report.warn(
             "LOCKS_UNKNOWN",
-            f"{stmt.statement_type} ifadesinin alacağı kilitler bu sürümde analiz edilmiyor.",
+            msg(f"{stmt.statement_type} ifadesinin alacağı kilitler bu sürümde analiz edilmiyor.", f"The locks taken by {stmt.statement_type} are not analyzed in this version."),
             incomplete=True,
         )
         return Work.UNKNOWN, None, []
@@ -345,7 +351,7 @@ class LockAnalyzer:
                     touched = "INSERT" in m.events or m.columns is None or set(fk.columns) & set(m.columns)
                     if touched:
                         locks.add(f"{fk.ref_schema}.{fk.ref_table}", STATEMENT_LOCKS["FK_PARENT_CHECK"],
-                                  f"FK kontrolü ({fk.name})", conditional=True)
+                                  msg(f"FK kontrolü ({fk.name})", f"FK check ({fk.name})"), conditional=True)
 
         if impact is not None:
             self._cascade_locks(impact.cascade, locks)
@@ -359,7 +365,7 @@ class LockAnalyzer:
             report.row_locks = self._row_locks(stmt, impact)
             if any(not t.body.analyzable for t in impact.triggers):
                 report.warn("TRIGGER_LOCKS_UNKNOWN",
-                            "Statik analiz edilemeyen trigger'ların alacağı ek kilitler bilinmiyor.",
+                            msg("Statik analiz edilemeyen trigger'ların alacağı ek kilitler bilinmiyor.", "Additional locks taken by triggers that cannot be analyzed statically are unknown."),
                             incomplete=True)
         work = Work.ROWS if stmt.modifications else Work.NONE
         return work, None, []
@@ -422,12 +428,12 @@ class LockAnalyzer:
                 parent = f"{fk.ref_schema}.{fk.ref_table}"
                 if parent not in dropped:
                     locks.add(parent, STATEMENT_LOCKS["FK_DROP_REFERENCED"],
-                              f"{fk.name} FK'si kaldırılırken referans verilen tablo")
+                              msg(f"{fk.name} FK'si kaldırılırken referans verilen tablo", f"referenced table while dropping FK {fk.name}"))
             if cascade:
                 for fk in self.resolver.foreign_keys_referencing(table):
                     child = f"{fk.schema}.{fk.table}"
                     if child not in dropped:
-                        locks.add(child, STATEMENT_LOCKS["DROP TABLE"], f"CASCADE: {fk.name} düşürülür")
+                        locks.add(child, STATEMENT_LOCKS["DROP TABLE"], msg(f"CASCADE: {fk.name} düşürülür", f"CASCADE: {fk.name} is dropped"))
         return Work.METADATA, None, []
 
     def _alter_table(self, stmt: ParsedStatement, locks: _LockSet, report: LockReport):
@@ -435,7 +441,7 @@ class LockAnalyzer:
         target = self.resolver.qualified(ddl.target_table)
         table = self.resolver.table(ddl.target_table)
         if table is None and not self.resolver.is_created_in_script(ddl.target_table):
-            report.warn("TABLE_NOT_IN_SNAPSHOT", f"{target} snapshot'ta yok; süre tahmini yapılamaz.", incomplete=True)
+            report.warn("TABLE_NOT_IN_SNAPSHOT", msg(f"{target} snapshot'ta yok; süre tahmini yapılamaz.", f"{target} is not in the snapshot; no duration estimate is possible."), incomplete=True)
         work = Work.NONE
         notes: list[str] = []
         for sub in ddl.subcommands:
@@ -443,29 +449,30 @@ class LockAnalyzer:
             locks.add(target, rule, sub.action + (f" {sub.target}" if sub.target else ""))
             if rule.provenance == "default":
                 report.info("LOCK_FROM_DEFAULT",
-                            f"{sub.action}: kilit seviyesi ölçülmedi; ALTER TABLE'ın belgelenmiş varsayılanı "
-                            "(ACCESS EXCLUSIVE) kabul edildi.")
+                            msg(f"{sub.action}: kilit seviyesi ölçülmedi; ALTER TABLE'ın belgelenmiş varsayılanı "
+                            "(ACCESS EXCLUSIVE) kabul edildi.", f"{sub.action}: lock level not measured; ALTER TABLE's documented default "
+"(ACCESS EXCLUSIVE) was assumed."))
             references = sub.details.get("references")
             if references:
                 locks.add(self.resolver.qualified(TableRef.parse(references)),
-                          STATEMENT_LOCKS["ADD FOREIGN KEY"], f"{sub.action}: referans verilen tablo")
+                          STATEMENT_LOCKS["ADD FOREIGN KEY"], msg(f"{sub.action}: referans verilen tablo", f"{sub.action}: referenced table"))
             if sub.raw_type == "AT_DropConstraint" and table is not None:
                 for fk in self.resolver.foreign_keys_from(table):
                     if fk.name == sub.target:
                         locks.add(f"{fk.ref_schema}.{fk.ref_table}", STATEMENT_LOCKS["FK_DROP_REFERENCED"],
-                                  f"{fk.name} FK'si kaldırılırken referans verilen tablo")
+                                  msg(f"{fk.name} FK'si kaldırılırken referans verilen tablo", f"referenced table while dropping FK {fk.name}"))
             if sub.raw_type == "AT_AttachPartition" and sub.target:
-                locks.add(sub.target, STATEMENT_LOCKS["ATTACH PARTITION (partition)"], "ATTACH PARTITION (eklenen bölüm)")
+                locks.add(sub.target, STATEMENT_LOCKS["ATTACH PARTITION (partition)"], msg("ATTACH PARTITION (eklenen bölüm)", "ATTACH PARTITION (attached partition)"))
             if sub.raw_type == "AT_DetachPartition" and sub.target:
                 if sub.details.get("concurrent"):
                     locks.add(sub.target, STATEMENT_LOCKS["DETACH PARTITION CONCURRENTLY"], "DETACH PARTITION CONCURRENTLY")
                 else:
-                    locks.add(sub.target, STATEMENT_LOCKS["DETACH PARTITION"], "DETACH PARTITION (ayrılan bölüm)")
+                    locks.add(sub.target, STATEMENT_LOCKS["DETACH PARTITION"], msg("DETACH PARTITION (ayrılan bölüm)", "DETACH PARTITION (detached partition)"))
             w, caveat = alter_subcommand_work(sub.raw_type, sub.details)
             if caveat:
                 notes.append(f"{sub.action}" + (f" {sub.target}" if sub.target else "") + f": {caveat}")
             if w is Work.UNKNOWN:
-                report.warn("WORK_UNKNOWN", f"{sub.action}: tabloyu yeniden yazıp yazmayacağı belirlenemedi.", incomplete=True)
+                report.warn("WORK_UNKNOWN", msg(f"{sub.action}: tabloyu yeniden yazıp yazmayacağı belirlenemedi.", f"{sub.action}: could not determine whether it rewrites the table."), incomplete=True)
             elif _WORK_ORDER.index(w) > _WORK_ORDER.index(work):
                 work = w
         return work, table, notes
@@ -474,32 +481,32 @@ class LockAnalyzer:
 
     def _duration(self, work: Work, table: Table | None, impact: ImpactReport | None) -> DurationEstimate:
         if work in (Work.NONE, Work.METADATA):
-            return DurationEstimate(0.0, work.value, "Yalnızca katalog değişikliği: kilit alındıktan sonra anlık.", "medium")
+            return DurationEstimate(0.0, work.value, msg("Yalnızca katalog değişikliği: kilit alındıktan sonra anlık.", "Catalog change only: instant once the lock is acquired."), "medium")
         if work is Work.ROWS:
             if impact is None:
-                return DurationEstimate(None, work.value, "Etkilenen satır sayısı bilinmiyor.", "unknown")
+                return DurationEstimate(None, work.value, msg("Etkilenen satır sayısı bilinmiyor.", "The number of affected rows is unknown."), "unknown")
             rows = [m.estimate.rows for m in impact.modifications if m.operation != "TRUNCATE"]
             cascade = impact.total_cascade_rows()
             if any(r is None for r in rows) or cascade is None:
-                return DurationEstimate(None, work.value, "Etkilenen satır sayısı bilinmiyor.", "unknown")
+                return DurationEstimate(None, work.value, msg("Etkilenen satır sayısı bilinmiyor.", "The number of affected rows is unknown."), "unknown")
             total = sum(rows) + cascade
             row_triggers = sum(1 for t in impact.triggers if t.level == "ROW")
             rate = self.throughput.dml_rows_per_s
             seconds = total / rate * (1 + 0.5 * row_triggers)
-            basis = (f"~{total:,.0f} satır / {rate:,.0f} satır/sn ({self.throughput.source})"
-                     + (f", {row_triggers} satır seviyesi trigger" if row_triggers else ""))
+            basis = (msg(f"~{total:,.0f} satır / {rate:,.0f} satır/sn ({self.throughput.label})", f"~{total:,.0f} rows / {rate:,.0f} rows/s ({self.throughput.label})")
+                     + (msg(f", {row_triggers} satır seviyesi trigger", f", {row_triggers} row-level triggers") if row_triggers else ""))
             return DurationEstimate(seconds, work.value, basis, "low")
         if work is Work.UNKNOWN or table is None:
-            return DurationEstimate(None, work.value, "Tablo boyutu veya yapılacak iş bilinmiyor.", "unknown")
+            return DurationEstimate(None, work.value, msg("Tablo boyutu veya yapılacak iş bilinmiyor.", "The table size or the work to be done is unknown."), "unknown")
         size = table.total_size_bytes if work is Work.REWRITE and table.total_size_bytes else table.size_bytes
         if size is None:
-            return DurationEstimate(None, work.value, "Tablo boyutu bilinmiyor.", "unknown")
+            return DurationEstimate(None, work.value, msg("Tablo boyutu bilinmiyor.", "Table size unknown."), "unknown")
         mbps = self.throughput.mb_per_s(work)
         seconds = size / 1024 / 1024 / mbps
-        label = {Work.SCAN: "tam tarama", Work.INDEX_BUILD: "indeks oluşturma", Work.REWRITE: "tablo yeniden yazımı"}[work]
+        label = {Work.SCAN: msg("tam tarama", "full scan"), Work.INDEX_BUILD: msg("indeks oluşturma", "index build"), Work.REWRITE: msg("tablo yeniden yazımı", "table rewrite")}[work]
         return DurationEstimate(
             seconds, work.value,
-            f"{label}: {size / 1024 / 1024:,.1f} MB / {mbps:,.0f} MB/sn ({self.throughput.source})",
+            msg(f"{label}: {size / 1024 / 1024:,.1f} MB / {mbps:,.0f} MB/sn ({self.throughput.label})", f"{label}: {size / 1024 / 1024:,.1f} MB / {mbps:,.0f} MB/s ({self.throughput.label})"),
             "low",
         )
 
@@ -517,15 +524,17 @@ class LockAnalyzer:
             return est
         parts = []
         if est.disk_bytes:
-            parts.append(f"ek disk ~{fmt_bytes(est.disk_bytes)}")
+            parts.append(msg(f"ek disk ~{fmt_bytes(est.disk_bytes)}", f"extra disk ~{fmt_bytes(est.disk_bytes)}"))
         if est.wal_bytes:
             parts.append(f"WAL ~{fmt_bytes(est.wal_bytes)}")
-        report.info("RESOURCES", f"{', '.join(parts)} ({est.basis}; kaba tahmin).")
+        report.info("RESOURCES", msg(f"{', '.join(parts)} ({est.basis}; kaba tahmin).", f"{', '.join(parts)} ({est.basis}; rough estimate)."))
         if est.wal_bytes and est.max_wal_size_bytes and est.wal_bytes > est.max_wal_size_bytes:
             report.warn("WAL_EXCEEDS_MAX_WAL_SIZE",
-                        f"Üretilecek WAL (~{fmt_bytes(est.wal_bytes)}) max_wal_size değerini "
+                        msg(f"Üretilecek WAL (~{fmt_bytes(est.wal_bytes)}) max_wal_size değerini "
                         f"({fmt_bytes(est.max_wal_size_bytes)}) aşıyor: ek checkpoint'ler G/Ç yükünü artırır, "
-                        "replikalar bu WAL'ı yeniden oynatana kadar geride kalır.")
+                        "replikalar bu WAL'ı yeniden oynatana kadar geride kalır.", f"The WAL to be generated (~{fmt_bytes(est.wal_bytes)}) exceeds max_wal_size "
+f"({fmt_bytes(est.max_wal_size_bytes)}): extra checkpoints add I/O load, and replicas fall behind "
+"until they have replayed this WAL."))
         return est
 
     def _blocked_workload(self, report: LockReport) -> list[BlockedWorkload]:
@@ -547,17 +556,19 @@ class LockAnalyzer:
             if w is None:
                 continue
             qps = w.writes_per_s + (w.reads_per_s if blocks_reads else 0.0)
-            what = "okuma ve yazma" if blocks_reads else "yazma"
-            window = fmt_seconds(w.observed_seconds) if w.observed_seconds >= 1 else "kısa bir süre"
-            source = f"pg_stat_statements ortalaması, son {window}; yoğun saatlerde daha fazla"
+            what = msg("okuma ve yazma", "read and write") if blocks_reads else "yazma"
+            window = fmt_seconds(w.observed_seconds) if w.observed_seconds >= 1 else msg("kısa bir süre", "a short while")
+            source = msg(f"pg_stat_statements ortalaması, son {window}; yoğun saatlerde daha fazla", f"pg_stat_statements average, last {window}; more at peak hours")
             if seconds is None:
                 blocked = None
-                message = (f"{lock.table}: tabloya saniyede ortalama {qps:,.1f} {what} sorgusu geliyor; kilit süresi "
-                           f"bilinmediği için kaç sorgunun bekleyeceği hesaplanamadı ({source}).")
+                message = (msg(f"{lock.table}: tabloya saniyede ortalama {qps:,.1f} {what} sorgusu geliyor; kilit süresi "
+                           f"bilinmediği için kaç sorgunun bekleyeceği hesaplanamadı ({source}).", f"{lock.table}: the table receives {qps:,.1f} {what} queries per second on average; the lock "
+f"duration is unknown, so how many queries would wait could not be computed ({source})."))
             else:
                 blocked = qps * seconds
-                message = (f"{lock.table}: {lock.mode} kilidi ~{fmt_seconds(seconds)} boyunca saniyede ortalama "
-                           f"{qps:,.1f} {what} sorgusunu bekletir: yaklaşık {blocked:,.0f} sorgu ({source}).")
+                message = (msg(f"{lock.table}: {lock.mode} kilidi ~{fmt_seconds(seconds)} boyunca saniyede ortalama "
+                           f"{qps:,.1f} {what} sorgusunu bekletir: yaklaşık {blocked:,.0f} sorgu ({source}).", f"{lock.table}: the {lock.mode} lock holds up {qps:,.1f} {what} queries per second on average for "
+f"~{fmt_seconds(seconds)}: about {blocked:,.0f} queries ({source})."))
             if qps <= 0:
                 continue
             out.append(BlockedWorkload(lock.table, "all" if blocks_reads else "writes", qps, seconds, blocked,
@@ -570,33 +581,33 @@ class LockAnalyzer:
         seconds = report.duration.seconds if report.duration else None
         for t in strong:
             if t.level == int(LockMode.ACCESS_EXCLUSIVE):
-                report.warn("BLOCKS_ALL", f"{t.table}: kilit tutulduğu sürece SELECT dahil tüm sorgular bekler.")
+                report.warn("BLOCKS_ALL", msg(f"{t.table}: kilit tutulduğu sürece SELECT dahil tüm sorgular bekler.", f"{t.table}: while the lock is held, every query waits, SELECT included."))
             else:
                 report.warn("BLOCKS_WRITES",
-                            f"{t.table}: {t.mode} kilidi tutulduğu sürece INSERT/UPDATE/DELETE bekler (okumalar devam eder).")
+                            msg(f"{t.table}: {t.mode} kilidi tutulduğu sürece INSERT/UPDATE/DELETE bekler (okumalar devam eder).", f"{t.table}: while the {t.mode} lock is held, INSERT/UPDATE/DELETE wait (reads continue)."))
         # The missing-lock_timeout / lock-queue risk is reported by the migration analyzer
         # (LOCK_TIMEOUT_MISSING), together with the safe alternative.
         if strong and seconds is not None and seconds >= LONG_LOCK_SECONDS:
             report.warn(
                 "LONG_LOCK",
-                f"Güçlü kilit tahminen ~{fmt_seconds(seconds)} tutulacak ({report.duration.basis}).",
+                msg(f"Güçlü kilit tahminen ~{fmt_seconds(seconds)} tutulacak ({report.duration.basis}).", f"The strong lock will be held for ~{fmt_seconds(seconds)} (estimated; {report.duration.basis})."),
             )
         if report.held_until == "transaction":
-            report.info("HELD_UNTIL_COMMIT", "Kilitler transaction COMMIT/ROLLBACK edilene kadar tutulur.")
+            report.info("HELD_UNTIL_COMMIT", msg("Kilitler transaction COMMIT/ROLLBACK edilene kadar tutulur.", "Locks are held until the transaction COMMITs/ROLLs BACK."))
         if any(t.conditional for t in report.tables):
-            report.info("CONDITIONAL_LOCKS", "Koşullu kilitler (cascade/trigger) yalnızca ilgili satırlar etkilenirse alınır.")
+            report.info("CONDITIONAL_LOCKS", msg("Koşullu kilitler (cascade/trigger) yalnızca ilgili satırlar etkilenirse alınır.", "Conditional locks (cascade/trigger) are only taken if the related rows are affected."))
 
     @staticmethod
     def _not_in_tx(ctx: ScriptContext, report: LockReport, what: str) -> None:
         if ctx.in_transaction:
-            report.error("NOT_ALLOWED_IN_TRANSACTION", f"{what} bir transaction bloğu içinde çalıştırılamaz; hata verir.")
+            report.error("NOT_ALLOWED_IN_TRANSACTION", msg(f"{what} bir transaction bloğu içinde çalıştırılamaz; hata verir.", f"{what} cannot run inside a transaction block; it fails."))
 
 
 def fmt_seconds(seconds: float) -> str:
     if seconds < 1:
-        return "1 sn'den az"
+        return msg("1 sn'den az", "under 1 s")
     if seconds < 120:
-        return f"{seconds:.0f} sn"
+        return msg(f"{seconds:.0f} sn", f"{seconds:.0f} s")
     if seconds < 7200:
         return f"{seconds / 60:.0f} dk"
-    return f"{seconds / 3600:.1f} saat"
+    return msg(f"{seconds / 3600:.1f} saat", f"{seconds / 3600:.1f} h")

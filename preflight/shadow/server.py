@@ -19,6 +19,8 @@ in CI), so that SQL is treated as untrusted:
 
 from __future__ import annotations
 
+from preflight.i18n import msg
+
 import os
 import secrets
 import shutil
@@ -96,7 +98,7 @@ def _own_network() -> list[str]:
 
 def _docker(*args: str, check: bool = True, timeout: float = 120) -> subprocess.CompletedProcess:
     if shutil.which("docker") is None:
-        raise ShadowServerError("Docker bulunamadı: gölge veritabanı için Docker gerekir.")
+        raise ShadowServerError(msg("Docker bulunamadı: gölge veritabanı için Docker gerekir.", "Docker not found: the shadow database needs Docker."))
     return subprocess.run(["docker", *args], capture_output=True, text=True, check=check, timeout=timeout)
 
 
@@ -136,11 +138,11 @@ class ShadowServer:
                 self.port = 5432
         except subprocess.CalledProcessError as exc:
             self.stop()
-            raise ShadowServerError(f"Gölge container başlatılamadı: {exc.stderr.strip()}") from exc
+            raise ShadowServerError(msg(f"Gölge container başlatılamadı: {exc.stderr.strip()}", f"Could not start the shadow container: {exc.stderr.strip()}")) from exc
         except subprocess.TimeoutExpired as exc:
             self.stop()  # the container may have been created even though the CLI timed out
             raise ShadowServerError(
-                f"Docker {exc.timeout:.0f} sn içinde yanıt vermedi; Docker Desktop çalışıyor mu?") from exc
+                msg(f"Docker {exc.timeout:.0f} sn içinde yanıt vermedi; Docker Desktop çalışıyor mu?", f"Docker did not respond within {exc.timeout:.0f} s; is Docker Desktop running?")) from exc
         deadline = time.monotonic() + timeout
         last_error: Exception | None = None
         while time.monotonic() < deadline:
@@ -157,7 +159,7 @@ class ShadowServer:
                 last_error = exc
                 time.sleep(0.5)
         self.stop()
-        raise ShadowServerError(f"Gölge sunucu {timeout:.0f} sn içinde hazır olmadı: {last_error}")
+        raise ShadowServerError(msg(f"Gölge sunucu {timeout:.0f} sn içinde hazır olmadı: {last_error}", f"The shadow server was not ready within {timeout:.0f} s: {last_error}"))
 
     def _create_runner_role(self, conn: psycopg.Connection) -> None:
         conn.execute(sql.SQL(
@@ -191,7 +193,7 @@ class ShadowServer:
         try:
             _docker("exec", "-u", "postgres", self.name, "truncate", "-s", str(size), path)
         except subprocess.CalledProcessError as exc:
-            raise ShadowServerError(f"{path} boyutlandırılamadı: {exc.stderr.strip()}") from exc
+            raise ShadowServerError(msg(f"{path} boyutlandırılamadı: {exc.stderr.strip()}", f"Could not resize {path}: {exc.stderr.strip()}")) from exc
 
     def shrink_relation(self, relative_path: str) -> None:
         """Empty a heap file and all its segment files (``path``, ``path.1``, ...)."""

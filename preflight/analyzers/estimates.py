@@ -18,6 +18,8 @@ https://www.postgresql.org/docs/18/sql-explain.html
 
 from __future__ import annotations
 
+from preflight.i18n import msg
+
 from dataclasses import dataclass, field
 from typing import Any, Protocol
 
@@ -45,14 +47,14 @@ def check_explainable(sql: str) -> None:
     try:
         stmts = parse_sql(sql)
     except Exception as exc:  # noqa: BLE001 - any parse failure means "do not send"
-        raise EstimateError(f"ifade ayrıştırılamadı: {exc}") from exc
+        raise EstimateError(msg(f"ifade ayrıştırılamadı: {exc}", f"could not parse the statement: {exc}")) from exc
     if len(stmts) != 1:
-        raise EstimateError("EXPLAIN'e yalnızca tek bir ifade gönderilir.")
+        raise EstimateError(msg("EXPLAIN'e yalnızca tek bir ifade gönderilir.", "Only a single statement is sent to EXPLAIN."))
     stmt = stmts[0].stmt
     if not isinstance(stmt, _EXPLAINABLE):
-        raise EstimateError(f"{type(stmt).__name__} için EXPLAIN tahmini yapılmaz.")
+        raise EstimateError(msg(f"{type(stmt).__name__} için EXPLAIN tahmini yapılmaz.", f"No EXPLAIN estimate for {type(stmt).__name__}."))
     if isinstance(stmt, ast.SelectStmt) and stmt.intoClause is not None:
-        raise EstimateError("SELECT INTO için EXPLAIN tahmini yapılmaz.")
+        raise EstimateError(msg("SELECT INTO için EXPLAIN tahmini yapılmaz.", "No EXPLAIN estimate for SELECT INTO."))
 
 
 class LiveExplainSource:

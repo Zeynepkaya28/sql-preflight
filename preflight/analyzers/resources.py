@@ -15,6 +15,8 @@ modelled); the report says so.
 
 from __future__ import annotations
 
+from preflight.i18n import msg
+
 from dataclasses import dataclass
 
 from pglast import ast, parse_sql
@@ -85,7 +87,7 @@ def estimate_resources(snapshot: Snapshot | None, table: Table | None, work: Wor
         if not size:
             return None
         return ResourceEstimate(size, size if logged else 0.0,
-                                "tablo ve indeksleri yeni dosyalara baştan yazılır; eski kopya COMMIT'e kadar durur",
+                                msg("tablo ve indeksleri yeni dosyalara baştan yazılır; eski kopya COMMIT'e kadar durur", "the table and its indexes are written to new files from scratch; the old copy stays until COMMIT"),
                                 max_wal)
     if work is Work.INDEX_BUILD:
         cols = _index_columns(sql)
@@ -95,17 +97,18 @@ def estimate_resources(snapshot: Snapshot | None, table: Table | None, work: Wor
         entry = _INDEX_ENTRY_OVERHEAD + sum(widths.get(c, 8) for c in cols)
         size = table.reltuples * entry / _BTREE_FILL
         return ResourceEstimate(size, size if logged else 0.0,
-                                f"~{table.reltuples:,.0f} giriş × ~{entry} bayt (B-tree, %90 doluluk)", max_wal)
+                                msg(f"~{table.reltuples:,.0f} giriş × ~{entry} bayt (B-tree, %90 doluluk)", f"~{table.reltuples:,.0f} entries × ~{entry} bytes (B-tree, 90% fill)"), max_wal)
     if work is Work.ROWS and rows and operation in {"UPDATE", "DELETE"}:
         width = _row_width(table)
         if width is None:
             return None
         if operation == "UPDATE":
             return ResourceEstimate(rows * width, rows * (width + _WAL_RECORD_OVERHEAD) if logged else 0.0,
-                                    f"{rows:,.0f} satırın her biri için yeni sürüm (~{width:.0f} bayt); eski "
-                                    "sürümler VACUUM'a kadar yer kaplar", max_wal)
+                                    msg(f"{rows:,.0f} satırın her biri için yeni sürüm (~{width:.0f} bayt); eski "
+                                    "sürümler VACUUM'a kadar yer kaplar", f"a new version of each of the {rows:,.0f} rows (~{width:.0f} bytes); old versions "
+"take up space until VACUUM"), max_wal)
         return ResourceEstimate(0.0, rows * _WAL_RECORD_OVERHEAD if logged else 0.0,
-                                f"{rows:,.0f} satır silinir; yer VACUUM sonrası yeniden kullanılır", max_wal)
+                                msg(f"{rows:,.0f} satır silinir; yer VACUUM sonrası yeniden kullanılır", f"{rows:,.0f} rows are deleted; the space is reused after VACUUM"), max_wal)
     return None
 
 

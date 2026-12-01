@@ -18,6 +18,8 @@ Every rule carries a provenance:
 
 from __future__ import annotations
 
+from preflight.i18n import msg
+
 import enum
 import re
 from dataclasses import dataclass
@@ -64,13 +66,15 @@ CONFLICTS: dict[LockMode, frozenset[LockMode]] = {
 }
 
 # Everyday operations that need each mode (Table 13.2 / section 13.3.1 examples).
-TYPICAL_OPERATIONS: dict[LockMode, str] = {
+def TYPICAL_OPERATIONS() -> dict[LockMode, str]:
+    # a function, not a constant: messages follow the current language
+    return {
     M.ACCESS_SHARE: "SELECT",
     M.ROW_SHARE: "SELECT ... FOR UPDATE/SHARE",
     M.ROW_EXCLUSIVE: "INSERT / UPDATE / DELETE / MERGE",
     M.SHARE_UPDATE_EXCLUSIVE: "VACUUM, ANALYZE, CREATE INDEX CONCURRENTLY",
     M.SHARE: "CREATE INDEX",
-    M.SHARE_ROW_EXCLUSIVE: "CREATE TRIGGER, FOREIGN KEY ekleme",
+    M.SHARE_ROW_EXCLUSIVE: msg("CREATE TRIGGER, FOREIGN KEY ekleme", "CREATE TRIGGER, adding a FOREIGN KEY"),
     M.EXCLUSIVE: "REFRESH MATERIALIZED VIEW CONCURRENTLY",
     M.ACCESS_EXCLUSIVE: "ALTER TABLE / DROP / TRUNCATE / VACUUM FULL",
 }
@@ -82,7 +86,7 @@ def conflicts(a: LockMode, b: LockMode) -> bool:
 
 def blocked_operations(mode: LockMode) -> list[str]:
     """Typical operations that must wait while ``mode`` is held on a table."""
-    return [TYPICAL_OPERATIONS[m] for m in LockMode if m in CONFLICTS[mode]]
+    return [TYPICAL_OPERATIONS()[m] for m in LockMode if m in CONFLICTS[mode]]
 
 
 class Work(str, enum.Enum):
@@ -214,7 +218,7 @@ def alter_subcommand_work(raw_type: str, details: dict[str, Any]) -> tuple[Work,
     if raw_type == "AT_AddColumn":
         ctype = (details.get("type") or "").lower()
         if details.get("generated_kind") == "STORED" or details.get("identity") or ctype in _SERIAL_TYPES:
-            return Work.REWRITE, "Stored generated / identity / serial kolon tüm satırları yazar."
+            return Work.REWRITE, msg("Stored generated / identity / serial kolon tüm satırları yazar.", "A stored generated / identity / serial column writes every row.")
         constraints = details.get("constraints") or []
         if {"PRIMARY", "UNIQUE"} & set(constraints):
             return Work.INDEX_BUILD, None
@@ -223,25 +227,27 @@ def alter_subcommand_work(raw_type: str, details: dict[str, Any]) -> tuple[Work,
             calls = {c.lower() for c in re.findall(r"([A-Za-z_][\w.]*)\s*\(", default)}
             calls = {c.split(".")[-1] for c in calls}
             if calls & _VOLATILE_DEFAULT_FUNCS:
-                return Work.REWRITE, "Volatile DEFAULT ifadesi her satıra ayrı değer yazar (tablo yeniden yazılır)."
+                return Work.REWRITE, msg("Volatile DEFAULT ifadesi her satıra ayrı değer yazar (tablo yeniden yazılır).", "A volatile DEFAULT expression writes a separate value to each row (the table is rewritten).")
             unknown = calls - _KNOWN_NONVOLATILE_FUNCS
             if unknown:
                 return Work.UNKNOWN, (
-                    f"DEFAULT içindeki fonksiyonların ({', '.join(sorted(unknown))}) volatility'si "
-                    "bilinmiyor; VOLATILE ise tablo yeniden yazılır."
+                    msg(f"DEFAULT içindeki fonksiyonların ({', '.join(sorted(unknown))}) volatility'si "
+                    "bilinmiyor; VOLATILE ise tablo yeniden yazılır.", f"The volatility of the functions in DEFAULT ({', '.join(sorted(unknown))}) is unknown; "
+"if VOLATILE, the table is rewritten.")
                 )
         if "CHECK" in constraints or "FOREIGN" in constraints:
             return Work.SCAN, None
         if details.get("not_null") and not default:
-            return Work.SCAN, "DEFAULT olmadan NOT NULL kolon, tablo boş değilse hata verir."
+            return Work.SCAN, msg("DEFAULT olmadan NOT NULL kolon, tablo boş değilse hata verir.", "A NOT NULL column without DEFAULT fails if the table is not empty.")
         return Work.METADATA, None
     if raw_type == "AT_AlterColumnType":
         return Work.REWRITE, (
-            "Tip değişikliği genellikle tabloyu ve indeksleri yeniden yazar; bazı değişiklikler "
-            "(ör. varchar(n) büyütme, varchar → text) yazmaz. Kesin sonuç için --shadow ile ölçün."
+            msg("Tip değişikliği genellikle tabloyu ve indeksleri yeniden yazar; bazı değişiklikler "
+            "(ör. varchar(n) büyütme, varchar → text) yazmaz. Kesin sonuç için --shadow ile ölçün.", "A type change usually rewrites the table and its indexes; some changes do not "
+"(e.g. growing varchar(n), varchar → text). Measure with --shadow for a definite answer.")
         )
     if raw_type == "AT_SetNotNull":
-        return Work.SCAN, "Geçerli bir CHECK (kolon IS NOT NULL) kısıtı varsa tarama atlanır."
+        return Work.SCAN, msg("Geçerli bir CHECK (kolon IS NOT NULL) kısıtı varsa tarama atlanır.", "The scan is skipped if a valid CHECK (column IS NOT NULL) constraint exists.")
     if raw_type == "AT_AddConstraint":
         ctype = details.get("constraint_type")
         if ctype in {"FOREIGN", "CHECK", "NOTNULL"}:
@@ -256,7 +262,7 @@ def alter_subcommand_work(raw_type: str, details: dict[str, Any]) -> tuple[Work,
     if raw_type in {"AT_SetLogged", "AT_SetUnLogged", "AT_SetTableSpace", "AT_SetAccessMethod"}:
         return Work.REWRITE, None
     if raw_type == "AT_AttachPartition":
-        return Work.SCAN, "Bölümleme kısıtını doğrulayan uygun bir CHECK yoksa eklenen bölüm taranır."
+        return Work.SCAN, msg("Bölümleme kısıtını doğrulayan uygun bir CHECK yoksa eklenen bölüm taranır.", "The attached partition is scanned unless a suitable CHECK constraint proves the partition constraint.")
     return Work.METADATA, None
 
 
@@ -277,7 +283,12 @@ class Throughput:
     index_build_mb_per_s: float = 50.0
     rewrite_mb_per_s: float = 40.0
     dml_rows_per_s: float = 20_000.0
-    source: str = "varsayılan"   # where the values came from, shown in reports
+    source: str = "varsayılan"   # where the values came from, shown in reports ("varsayılan" = built-in)
+
+    @property
+    def label(self) -> str:
+        """``source`` for display, in the current language."""
+        return msg("varsayılan", "default") if self.source == "varsayılan" else self.source
 
     def mb_per_s(self, work: Work) -> float:
         return {Work.SCAN: self.scan_mb_per_s, Work.INDEX_BUILD: self.index_build_mb_per_s,

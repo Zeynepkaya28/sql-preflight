@@ -8,6 +8,8 @@
 
 from __future__ import annotations
 
+from preflight.i18n import msg
+
 from dataclasses import dataclass, field
 from typing import Any
 
@@ -58,14 +60,14 @@ def _queries(sql: str, report: PlanComparisonReport, label: str) -> list[ParsedS
     parsed = parse(sql)
     if not parsed.ok:
         err = parsed.errors[0]
-        raise ValueError(f"{label}: {err.message} (satır {err.line})")
+        raise ValueError(msg(f"{label}: {err.message} (satır {err.line})", f"{label}: {err.message} (line {err.line})"))
     out = []
     for stmt in parsed.statements:
         try:
             check_explainable(stmt.sql)
             out.append(stmt)
         except EstimateError as exc:
-            report.notes.append(Note("QUERY_SKIPPED", f"{label} #{stmt.index} planlanmadı: {exc}"))
+            report.notes.append(Note("QUERY_SKIPPED", msg(f"{label} #{stmt.index} planlanmadı: {exc}", f"{label} #{stmt.index} was not planned: {exc}")))
     return out
 
 
@@ -106,11 +108,11 @@ def compare_migration(shadow, queries_sql: str, migration_sql: str,
     report = PlanComparisonReport(mode="migration")
     source = ShadowExplainSource(shadow)
     resolver = Resolver(shadow.snapshot, search_path)
-    queries = _queries(queries_sql, report, "Sorgu")
+    queries = _queries(queries_sql, report, msg("Sorgu", "Query"))
     migration = parse(migration_sql)
     if not migration.ok:
         err = migration.errors[0]
-        raise ValueError(f"Migration: {err.message} (satır {err.line})")
+        raise ValueError(msg(f"Migration: {err.message} (satır {err.line})", f"Migration: {err.message} (line {err.line})"))
 
     before = {q.index: _explain(source, q) for q in queries}
 
@@ -119,11 +121,11 @@ def compare_migration(shadow, queries_sql: str, migration_sql: str,
     for stmt in migration.statements:
         if stmt.category is StatementCategory.TRANSACTION:
             report.migration_steps.append(MigrationStep(stmt.index, stmt.statement_type, False,
-                                                        "Gölgede her ifade ayrı uygulanır."))
+                                                        msg("Gölgede her ifade ayrı uygulanır.", "Each statement is applied to the shadow separately.")))
             continue
         if stmt.category in (StatementCategory.DML, StatementCategory.QUERY):
             report.migration_steps.append(MigrationStep(stmt.index, stmt.statement_type, False,
-                                                        "Veri değiştiren ifadeler gölgede uygulanmaz."))
+                                                        msg("Veri değiştiren ifadeler gölgede uygulanmaz.", "Data-modifying statements are not applied to the shadow.")))
             continue
         update_diff_context(context, stmt)
         touched = touched_tables(stmt, resolver)
@@ -134,8 +136,9 @@ def compare_migration(shadow, queries_sql: str, migration_sql: str,
         if note is not None:
             report.notes.append(Note(
                 "MIGRATION_STEP_FAILED",
-                f"Migration #{stmt.index} ({stmt.statement_type}) gölgede hata verdi; gölge şeması canlıyla "
-                f"aynı olduğu için canlıda da büyük olasılıkla hata verir. {note.message}",
+                msg(f"Migration #{stmt.index} ({stmt.statement_type}) gölgede hata verdi; gölge şeması canlıyla "
+                f"aynı olduğu için canlıda da büyük olasılıkla hata verir. {note.message}", f"Migration #{stmt.index} ({stmt.statement_type}) failed in the shadow; since the shadow schema matches "
+f"production, it will very likely fail in production too. {note.message}"),
                 Severity.WARNING))
 
     report.notes.extend(detect_stats_lost(shadow, touched_all, context))
@@ -175,9 +178,11 @@ def detect_stats_lost(shadow, tables: set[str], context: DiffContext) -> list[No
             context.stats_lost[table] = lost
             notes.append(Note(
                 "STATS_LOST_AFTER_MIGRATION",
-                f"{table}: migration sonrası {', '.join(lost)} kolon(lar)ının istatistiği silinir; canlıda "
+                msg(f"{table}: migration sonrası {', '.join(lost)} kolon(lar)ının istatistiği silinir; canlıda "
                 "ANALYZE çalışana kadar planlayıcı varsayılan seçicilik kullanır. Migration'dan hemen sonra "
-                f"ANALYZE {table} çalıştırmayı düşünün.",
+                f"ANALYZE {table} çalıştırmayı düşünün.", f"{table}: after the migration the statistics of column(s) {', '.join(lost)} are gone; until ANALYZE "
+"runs in production the planner uses default selectivities. Consider running "
+f"ANALYZE {table} right after the migration."),
                 Severity.WARNING))
     return notes
 
@@ -197,14 +202,14 @@ def diff_after(source: EstimateSource, queries: list[ParsedStatement], before: d
         elif a_err:
             diffs.append(broken_diff(_label(q), b_plan, a_err, before_error=b_err))
         else:
-            notes.append(Note("QUERY_FAILS_BEFORE", f"{_label(q)} migration öncesinde planlanamadı: {b_err}",
+            notes.append(Note("QUERY_FAILS_BEFORE", msg(f"{_label(q)} migration öncesinde planlanamadı: {b_err}", f"{_label(q)} could not be planned before the migration: {b_err}"),
                               Severity.WARNING))
     return diffs, notes
 
 
 def parse_queries(sql: str) -> tuple[list[ParsedStatement], list[Note]]:
     report = PlanComparisonReport(mode="migration")
-    return _queries(sql, report, "Sorgu"), report.notes
+    return _queries(sql, report, msg("Sorgu", "Query")), report.notes
 
 
 def compare_rewrite(shadow, before_sql: str, after_sql: str) -> PlanComparisonReport:
@@ -212,12 +217,12 @@ def compare_rewrite(shadow, before_sql: str, after_sql: str) -> PlanComparisonRe
 
     report = PlanComparisonReport(mode="rewrite")
     source = ShadowExplainSource(shadow)
-    old = _queries(before_sql, report, "Eski")
-    new = _queries(after_sql, report, "Yeni")
+    old = _queries(before_sql, report, msg("Eski", "Old"))
+    new = _queries(after_sql, report, msg("Yeni", "New"))
     if len(old) != len(new):
         report.notes.append(Note(
             "QUERY_COUNT_MISMATCH",
-            f"Eski dosyada {len(old)}, yeni dosyada {len(new)} planlanabilir ifade var; sırayla eşleştirildi.",
+            msg(f"Eski dosyada {len(old)}, yeni dosyada {len(new)} planlanabilir ifade var; sırayla eşleştirildi.", f"The old file has {len(old)} and the new file {len(new)} plannable statements; they were matched in order."),
             Severity.WARNING))
     for o, n in zip(old, new):
         o_plan, o_err = _explain(source, o)
@@ -237,7 +242,7 @@ def verify_shadow(shadow, production: EstimateSource, queries_sql: str) -> PlanC
 
     report = PlanComparisonReport(mode="verify")
     source = ShadowExplainSource(shadow)
-    for q in _queries(queries_sql, report, "Sorgu"):
+    for q in _queries(queries_sql, report, msg("Sorgu", "Query")):
         p_plan, p_err = _explain(production, q)
         s_plan, s_err = _explain(source, q)
         if p_plan is None or s_plan is None:
@@ -250,7 +255,7 @@ def verify_shadow(shadow, production: EstimateSource, queries_sql: str) -> PlanC
     if report.diffs:
         level = Severity.INFO if same == len(report.diffs) else Severity.WARNING
         report.notes.append(Note("SHADOW_FIDELITY",
-                                 f"Gölge veritabanı {len(report.diffs)} sorgunun {same} tanesinde canlıyla aynı planı üretti.",
+                                 msg(f"Gölge veritabanı {len(report.diffs)} sorgunun {same} tanesinde canlıyla aynı planı üretti.", f"The shadow database produced the same plan as production for {same} of {len(report.diffs)} queries."),
                                  level))
     report.shadow = shadow_summary(shadow)
     return report

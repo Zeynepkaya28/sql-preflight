@@ -16,6 +16,8 @@ https://www.postgresql.org/docs/18/pgstatstatements.html
 
 from __future__ import annotations
 
+from preflight.i18n import msg
+
 from dataclasses import dataclass
 
 import psycopg
@@ -75,14 +77,15 @@ def _fetch(conn: psycopg.Connection) -> tuple[list[tuple], str | None, Note | No
         if schema is None:
             return [], None, Note(
                 "WORKLOAD_UNAVAILABLE",
-                "pg_stat_statements kurulu değil; kilitlerin kaç sorguyu bekleteceği hesaplanamaz.", Severity.INFO)
+                msg("pg_stat_statements kurulu değil; kilitlerin kaç sorguyu bekleteceği hesaplanamaz.", "pg_stat_statements is not installed; how many queries the locks would block cannot be computed."), Severity.INFO)
         quoted = '"' + schema.replace('"', '""') + '"'
         return conn.execute(_VIEW_SQL.format(schema=quoted)).fetchall(), f"{schema}.pg_stat_statements", None
     except psycopg.Error as exc:
         return [], None, Note(
             "WORKLOAD_UNAVAILABLE",
-            f"pg_stat_statements okunamadı ({str(exc).splitlines()[0]}); kilitlerin kaç sorguyu "
-            "bekleteceği hesaplanamaz.", Severity.INFO)
+            msg(f"pg_stat_statements okunamadı ({str(exc).splitlines()[0]}); kilitlerin kaç sorguyu "
+            "bekleteceği hesaplanamaz.", f"Could not read pg_stat_statements ({str(exc).splitlines()[0]}); how many queries the locks would "
+"block cannot be computed."), Severity.INFO)
 
 
 def _resolver(tables: list[Table]):
@@ -171,22 +174,25 @@ def capture_workload(conn: psycopg.Connection, tables: list[Table]) -> list[Note
                                        min((r[3] for r in rows if r[3]), default=0.0), 0)
 
     notes = [Note("WORKLOAD_CAPTURED",
-                  f"Tablo başına sorgu hızları {source} üzerinden alındı ({len(rows)} girdi). Sorgu metinleri "
-                  "saklanmadı.", Severity.INFO)]
+                  msg(f"Tablo başına sorgu hızları {source} üzerinden alındı ({len(rows)} girdi). Sorgu metinleri "
+                  "saklanmadı.", f"Per-table query rates were taken from {source} ({len(rows)} entries). Query texts were "
+"not stored."), Severity.INFO)]
     if hidden:
         notes.append(Note(
             "WORKLOAD_HIDDEN",
-            f"{hidden} pg_stat_statements girdisinin sorgu metni yetki nedeniyle görünmüyor; bu sorgular "
-            "sayılmadı, yük az tahmin edilir. 'preflight setup-role --workload' ile çözülür.", Severity.WARNING))
+            msg(f"{hidden} pg_stat_statements girdisinin sorgu metni yetki nedeniyle görünmüyor; bu sorgular "
+            "sayılmadı, yük az tahmin edilir. 'preflight setup-role --workload' ile çözülür.", f"The query text of {hidden} pg_stat_statements entries is hidden from this role; those queries "
+"were not counted, so the load is underestimated. 'preflight setup-role --workload' fixes this."), Severity.WARNING))
     if unparsable or ambiguous:
         notes.append(Note(
             "WORKLOAD_PARTIAL",
-            f"{unparsable} sorgu ayrıştırılamadı, {ambiguous} tablo adı birden fazla şemada var; bunlar "
-            "hiçbir tabloya sayılmadı.", Severity.INFO))
+            msg(f"{unparsable} sorgu ayrıştırılamadı, {ambiguous} tablo adı birden fazla şemada var; bunlar "
+            "hiçbir tabloya sayılmadı.", f"{unparsable} queries could not be parsed, {ambiguous} table names exist in more than one schema; these "
+"were not counted for any table."), Severity.INFO))
     windows = [a.window for a in acc.values() if a.window]
     if windows and min(windows) < _SHORT_WINDOW_S:
         notes.append(Note(
             "WORKLOAD_SHORT_WINDOW",
-            "pg_stat_statements kısa süre önce sıfırlanmış; sorgu hızları kısa bir döneme dayanıyor.",
+            msg("pg_stat_statements kısa süre önce sıfırlanmış; sorgu hızları kısa bir döneme dayanıyor.", "pg_stat_statements was reset recently; the query rates rest on a short period."),
             Severity.INFO))
     return notes

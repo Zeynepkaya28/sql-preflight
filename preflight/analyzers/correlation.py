@@ -19,6 +19,8 @@ dependency is no longer applied to them. So the suggestion is ``dependencies`` o
 
 from __future__ import annotations
 
+from preflight.i18n import msg
+
 from preflight.common import Note, Severity
 from preflight.metadata.models import Snapshot, Table
 from preflight.parser.models import ParsedStatement
@@ -62,22 +64,29 @@ def correlation_notes(stmt: ParsedStatement, table: Table, snapshot: Snapshot, r
         if estimate_source == "shadow":
             return [Note(
                 "EXT_STATS_NOT_IN_SHADOW",
-                f"{table.qualified} için genişletilmiş istatistik var ({', '.join(covered)}; kolonlar {cols}), ama "
+                msg(f"{table.qualified} için genişletilmiş istatistik var ({', '.join(covered)}; kolonlar {cols}), ama "
                 "PostgreSQL 18 bunları gölge veritabanına aktaramaz: gölge tahmini koşulları bağımsız sayar ve "
-                "canlı planlayıcının tahmininden farklı olabilir.", Severity.WARNING)]
+                "canlı planlayıcının tahmininden farklı olabilir.", f"{table.qualified} has extended statistics ({', '.join(covered)}; columns {cols}), but "
+"PostgreSQL 18 cannot import them into the shadow database: the shadow estimate treats the conditions as "
+"independent and may differ from the production planner's estimate."), Severity.WARNING)]
         return []
     note = Note(
         "CORRELATED_PREDICATES",
-        f"{table.qualified}: WHERE birden fazla kolonu ({cols}) birlikte koşullar; planlayıcı bunları bağımsız "
+        msg(f"{table.qualified}: WHERE birden fazla kolonu ({cols}) birlikte koşullar; planlayıcı bunları bağımsız "
         "varsayar. Kolonlar ilişkiliyse gerçek satır sayısı tahminden çok daha yüksek olabilir (benchmark'ta 4,5 "
         f"kat). İlişkiliyse: CREATE STATISTICS ... (dependencies) ON {cols} FROM {table.qualified}; ANALYZE "
         f"{table.qualified}; ('mcv' eklemeyin: tüm kombinasyonlar MCV listesine sığmazsa listede olmayan "
-        "değerlerin tahmini düzelmez).",
+        "değerlerin tahmini düzelmez).", f"{table.qualified}: the WHERE clause combines conditions on several columns ({cols}); the planner assumes "
+"they are independent. If the columns are correlated, the real row count can be far higher than estimated "
+f"(4.5x in the benchmark). If they are: CREATE STATISTICS ... (dependencies) ON {cols} FROM {table.qualified}; "
+f"ANALYZE {table.qualified}; (do not add 'mcv': unless every combination fits in the MCV list, values "
+"outside it are not estimated any better)."),
         Severity.INFO)
     if rows < rows_red <= rows * UNDERESTIMATE_FACTOR:
         return [note, Note(
             "ESTIMATE_MAY_BE_LOW",
-            f"Tahmin ~{rows:,.0f} satır, ama ilişkili kolonlarda {UNDERESTIMATE_FACTOR:g} kat düşük olabilir; bu "
-            f"durumda ~{rows * UNDERESTIMATE_FACTOR:,.0f} satır yüksek risk eşiğini ({rows_red:,.0f}) aşar.",
+            msg(f"Tahmin ~{rows:,.0f} satır, ama ilişkili kolonlarda {UNDERESTIMATE_FACTOR:g} kat düşük olabilir; bu "
+            f"durumda ~{rows * UNDERESTIMATE_FACTOR:,.0f} satır yüksek risk eşiğini ({rows_red:,.0f}) aşar.", f"The estimate is ~{rows:,.0f} rows, but with correlated columns it can be {UNDERESTIMATE_FACTOR:g}x too low; "
+f"then ~{rows * UNDERESTIMATE_FACTOR:,.0f} rows would exceed the high-risk threshold ({rows_red:,.0f})."),
             Severity.WARNING)]
     return [note]

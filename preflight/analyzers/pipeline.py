@@ -7,6 +7,8 @@ optional plan comparison of ``queries_sql`` before/after the script, overall ris
 
 from __future__ import annotations
 
+from preflight.i18n import msg
+
 from dataclasses import dataclass, field
 from typing import Any
 
@@ -107,8 +109,9 @@ def analyze_script(
     if snapshot is None:
         result.notes.append(Note(
             "SNAPSHOT_MISSING",
-            "Snapshot verilmedi: yalnızca ayrıştırma yapıldı. Etki, kilit ve migration analizi için "
-            "--snapshot veya --dsn kullanın.",
+            msg("Snapshot verilmedi: yalnızca ayrıştırma yapıldı. Etki, kilit ve migration analizi için "
+            "--snapshot veya --dsn kullanın.", "No snapshot given: only parsing was done. Use --snapshot or --dsn for impact, lock and "
+"migration analysis."),
             Severity.WARNING,
         ))
         result.analysis_scope = ["parse", "risk"]
@@ -131,8 +134,9 @@ def analyze_script(
     if source is None:
         result.notes.append(Note(
             "NO_ESTIMATE_SOURCE",
-            "Planlayıcı tahmini kaynağı yok: WHERE koşullu ifadelerin satır sayısı tahmin edilemez. "
-            "Canlıya salt-okunur bağlantı (--dsn) veya gölge veritabanı (--shadow) kullanın.",
+            msg("Planlayıcı tahmini kaynağı yok: WHERE koşullu ifadelerin satır sayısı tahmin edilemez. "
+            "Canlıya salt-okunur bağlantı (--dsn) veya gölge veritabanı (--shadow) kullanın.", "No planner estimate source: the row count of statements with a WHERE clause cannot be estimated. "
+"Use a read-only production connection (--dsn) or the shadow database (--shadow)."),
             Severity.WARNING,
         ))
 
@@ -144,7 +148,7 @@ def analyze_script(
         if apply_ddl is None:
             result.notes.append(Note(
                 "QUERIES_NEED_SHADOW",
-                "--queries ile plan karşılaştırması yalnızca gölge veritabanıyla (--shadow) yapılır.",
+                msg("--queries ile plan karşılaştırması yalnızca gölge veritabanıyla (--shadow) yapılır.", "Plan comparison with --queries only works with the shadow database (--shadow)."),
                 Severity.WARNING,
             ))
         else:
@@ -185,9 +189,11 @@ def analyze_script(
             earlier = ", #".join(map(str, schema_changed))
             sa.impact.info(
                 "DEPENDS_ON_EARLIER_DDL",
-                f"Bu ifade, script'te daha önce yapılan şema değişikliklerine (#{earlier}) bağlı olabilir; "
+                msg(f"Bu ifade, script'te daha önce yapılan şema değişikliklerine (#{earlier}) bağlı olabilir; "
                 "canlıda henüz olmayan nesneler için tahmin alınamaz. Gölge veritabanı (--shadow) önceki "
-                "değişiklikleri uygulayarak bu ifadeyi de tahmin edebilir.",
+                "değişiklikleri uygulayarak bu ifadeyi de tahmin edebilir.", f"This statement may depend on schema changes made earlier in the script (#{earlier}); "
+"no estimate is possible for objects that do not exist in production yet. The shadow database (--shadow) "
+"applies the earlier changes and can estimate this statement too."),
             )
 
         effects = None
@@ -201,8 +207,9 @@ def analyze_script(
                 if effects.error:
                     sa.notes.append(Note(
                         "SHADOW_DDL_FAILED",
-                        f"İfade gölge veritabanında hata verdi: {effects.error}. Gölge şeması canlıyla aynı "
-                        "olduğu için bu ifade canlıda da büyük olasılıkla hata verir.",
+                        msg(f"İfade gölge veritabanında hata verdi: {effects.error}. Gölge şeması canlıyla aynı "
+                        "olduğu için bu ifade canlıda da büyük olasılıkla hata verir.", f"The statement failed in the shadow database: {effects.error}. Since the shadow schema matches "
+"production, it will very likely fail in production too."),
                         Severity.WARNING,
                     ))
 
@@ -217,8 +224,9 @@ def analyze_script(
     if block is not None:
         block.notes.append(Note(
             "UNCLOSED_TRANSACTION",
-            f"#{block.begin_statement}'de açılan transaction script sonunda kapanmıyor; kilitler "
-            "COMMIT/ROLLBACK edilene kadar tutulur.",
+            msg(f"#{block.begin_statement}'de açılan transaction script sonunda kapanmıyor; kilitler "
+            "COMMIT/ROLLBACK edilene kadar tutulur.", f"The transaction opened at #{block.begin_statement} is not closed by the end of the script; locks "
+"are held until COMMIT/ROLLBACK."),
             Severity.WARNING,
         ))
         _finish_block(block, result)
@@ -267,11 +275,12 @@ def _finish_block(block: TransactionBlock, result: ScriptAnalysis) -> None:
         first_idx = int(first.split()[0].lstrip("#"))
         later = [i for i in block.statements if i > first_idx]
         if later:
-            span = f"~{fmt_seconds(seconds)}" if seconds is not None else "süresi bilinmiyor"
+            span = f"~{fmt_seconds(seconds)}" if seconds is not None else msg("süresi bilinmiyor", "duration unknown")
             block.notes.append(Note(
                 "LOCK_HELD_ACROSS_STATEMENTS",
-                f"{lock.table}: {lock.mode} kilidi {first}'de alınıp transaction sonuna kadar "
-                f"({len(later)} ifade daha) tutulur; toplam {span}.",
+                msg(f"{lock.table}: {lock.mode} kilidi {first}'de alınıp transaction sonuna kadar "
+                f"({len(later)} ifade daha) tutulur; toplam {span}.", f"{lock.table}: the {lock.mode} lock taken at {first} is held until the end of the transaction "
+f"({len(later)} more statements); {span} in total."),
                 Severity.WARNING,
             ))
     result.transactions.append(block)
@@ -310,8 +319,9 @@ def _batch_suggestion(sa: StatementAnalysis, resolver: Resolver, thresholds: Ris
     if sa.migration is None:
         sa.migration = MigrationReport(work="rows", work_source="rules")
     sa.migration.add("BATCH_ALTERNATIVE", Severity.INFO,
-                     f"{stmt.statement_type} {top[0].table}: ~{top[0].estimate.rows:,.0f} satır tek transaction'da "
-                     "değişir; satır kilitleri ve WAL ifade bitene kadar birikir. Toplu çalıştırma önerilir.",
+                     msg(f"{stmt.statement_type} {top[0].table}: ~{top[0].estimate.rows:,.0f} satır tek transaction'da "
+                     "değişir; satır kilitleri ve WAL ifade bitene kadar birikir. Toplu çalıştırma önerilir.", f"{stmt.statement_type} {top[0].table}: ~{top[0].estimate.rows:,.0f} rows change in one transaction; "
+"row locks and WAL accumulate until the statement ends. Running in batches is recommended."),
                      alternative)
 
 
@@ -327,5 +337,5 @@ def _overall(result: ScriptAnalysis, thresholds: RiskThresholds, accepted: dict[
     risk = apply_acceptance(assess_script(result, thresholds), accepted or {}, origin="config")
     if risk.level is RiskLevel.GREEN and not risk.reasons:
         risk.add(RiskLevel.GREEN, "NO_RISK_FOUND",
-                 "Kabul edilen riskler dışında belirgin bir risk bulunmadı.", "analysis")
+                 msg("Kabul edilen riskler dışında belirgin bir risk bulunmadı.", "No significant risk was found apart from the accepted ones."), "analysis")
     return risk

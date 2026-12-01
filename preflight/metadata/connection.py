@@ -21,6 +21,8 @@ privileges for real isolation (see README).
 
 from __future__ import annotations
 
+from preflight.i18n import msg
+
 import psycopg
 from psycopg import conninfo as pg_conninfo
 
@@ -70,8 +72,9 @@ def connect_readonly(
             default_ro, tx_ro = cur.fetchone()
         if default_ro != "on" or tx_ro != "on":
             raise ReadOnlyViolation(
-                "Bağlantı salt-okunur hale getirilemedi "
-                f"(default_transaction_read_only={default_ro}, transaction_read_only={tx_ro})."
+                msg("Bağlantı salt-okunur hale getirilemedi "
+                f"(default_transaction_read_only={default_ro}, transaction_read_only={tx_ro}).", "Could not make the connection read-only "
+f"(default_transaction_read_only={default_ro}, transaction_read_only={tx_ro}).")
             )
     except BaseException:
         conn.close()

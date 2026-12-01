@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+from preflight.i18n import msg
+
 import contextlib
 import os
 import sys
@@ -23,7 +25,7 @@ from preflight.output import (
 
 app = typer.Typer(
     name="preflight",
-    help="SQL PreFlight: SQL ifadelerinin canlı veritabanındaki etkisini canlı veriye dokunmadan simüle eder.",
+    help=msg("SQL PreFlight: SQL ifadelerinin canlı veritabanındaki etkisini canlı veriye dokunmadan simüle eder.", "SQL PreFlight: simulates the production impact of SQL statements without touching production data."),
     no_args_is_help=True,
     add_completion=False,
 )
@@ -78,7 +80,7 @@ def _read_sql(file: str) -> tuple[str, str]:
     try:
         return path.read_text(encoding="utf-8-sig"), str(path)
     except (OSError, UnicodeDecodeError) as exc:
-        raise _Fail(f"Dosya okunamadı: {path} ({exc})", EXIT_INPUT_ERROR) from exc
+        raise _Fail(msg(f"Dosya okunamadı: {path} ({exc})", f"Could not read the file: {path} ({exc})"), EXIT_INPUT_ERROR) from exc
 
 
 def _search_path(value: str | None) -> list[str] | None:
@@ -91,13 +93,13 @@ def _resolve_dsn(dsn: str | None, dsn_env: str | None) -> str | None:
     if dsn_env:
         value = os.environ.get(dsn_env)
         if not value:
-            raise _Fail(f"{dsn_env} ortam değişkeni tanımlı değil.", EXIT_INPUT_ERROR)
+            raise _Fail(msg(f"{dsn_env} ortam değişkeni tanımlı değil.", f"The environment variable {dsn_env} is not set."), EXIT_INPUT_ERROR)
         return value
     return dsn
 
 
 DsnEnvOpt = Annotated[
-    Optional[str], typer.Option("--dsn-env", help="Bağlantı dizesini bu ortam değişkeninden oku (komut satırında görünmez).")
+    Optional[str], typer.Option("--dsn-env", help=msg("Bağlantı dizesini bu ortam değişkeninden oku (komut satırında görünmez).", "Read the connection string from this environment variable (not visible on the command line)."))
 ]
 
 
@@ -108,7 +110,7 @@ def _snapshot(snapshot_path: Path | None, dsn: str | None, schemas: list[str] | 
         try:
             return Snapshot.load(snapshot_path)
         except (OSError, ValueError, KeyError) as exc:
-            raise _Fail(f"Snapshot okunamadı: {snapshot_path} ({exc})", EXIT_INPUT_ERROR) from exc
+            raise _Fail(msg(f"Snapshot okunamadı: {snapshot_path} ({exc})", f"Could not read the snapshot: {snapshot_path} ({exc})"), EXIT_INPUT_ERROR) from exc
     if dsn:
         return take_snapshot(dsn, schemas=schemas)
     return None
@@ -144,7 +146,7 @@ def _errors(console: Console) -> Iterator[None]:
         console.print(f"[red]✖ {exc}[/red]")
         raise typer.Exit(EXIT_CONNECTION_ERROR)
     except psycopg.Error as exc:
-        console.print(f"[red]✖ Veritabanı hatası: {exc}[/red]")
+        console.print(msg(f"[red]✖ Veritabanı hatası: {exc}[/red]", f"[red]✖ Database error: {exc}[/red]"))
         raise typer.Exit(EXIT_CONNECTION_ERROR)
     except ValueError as exc:
         console.print(f"[red]✖ {exc}[/red]")
@@ -157,58 +159,74 @@ def _version_callback(value: bool) -> None:
         raise typer.Exit()
 
 
+def _lang_callback(value: Optional[str]) -> Optional[str]:
+    from preflight.i18n import LanguageError, set_language
+
+    if value:
+        try:
+            set_language(value)
+        except LanguageError as exc:
+            raise typer.BadParameter(str(exc)) from exc
+    return value
+
+
 @app.callback()
 def main(
     version: Annotated[
         Optional[bool],
-        typer.Option("--version", callback=_version_callback, is_eager=True, help="Sürümü göster."),
+        typer.Option("--version", callback=_version_callback, is_eager=True, help=msg("Sürümü göster.", "Show the version.")),
+    ] = None,
+    lang: Annotated[
+        Optional[str],
+        typer.Option("--lang", callback=_lang_callback, is_eager=True, envvar=None,
+                     help=msg("Mesaj dili: tr | en (ya da PREFLIGHT_LANG, .preflight.toml 'lang').", "Message language: tr | en (or PREFLIGHT_LANG, .preflight.toml 'lang').")),
     ] = None,
 ) -> None:
     pass
 
 
 SnapshotOpt = Annotated[
-    Optional[Path], typer.Option("--snapshot", help="'preflight snapshot' ile alınmış JSON snapshot.")
+    Optional[Path], typer.Option("--snapshot", help=msg("'preflight snapshot' ile alınmış JSON snapshot.", "JSON snapshot taken with 'preflight snapshot'."))
 ]
 SearchPathOpt = Annotated[
-    Optional[str], typer.Option("--search-path", help="Nitelenmemiş tablo adları için şema sırası, ör. 'app,public'.")
+    Optional[str], typer.Option("--search-path", help=msg("Nitelenmemiş tablo adları için şema sırası, ör. 'app,public'.", "Schema order for unqualified table names, e.g. 'app,public'."))
 ]
-ImageOpt = Annotated[str, typer.Option("--shadow-image", help="Gölge veritabanı için Docker imajı.")]
-JsonOpt = Annotated[bool, typer.Option("--json", help="Sonucu JSON olarak yazdır.")]
+ImageOpt = Annotated[str, typer.Option("--shadow-image", help=msg("Gölge veritabanı için Docker imajı.", "Docker image for the shadow database."))]
+JsonOpt = Annotated[bool, typer.Option("--json", help=msg("Sonucu JSON olarak yazdır.", "Print the result as JSON."))]
 
 
 @app.command()
 def check(
-    file: Annotated[str, typer.Argument(help="Analiz edilecek .sql dosyası ('-' = standart girdi).")],
+    file: Annotated[str, typer.Argument(help=msg("Analiz edilecek .sql dosyası ('-' = standart girdi).", "The .sql file to analyze ('-' = standard input)."))],
     json_output: JsonOpt = False,
     snapshot_path: SnapshotOpt = None,
     dsn: Annotated[
         Optional[str],
-        typer.Option("--dsn", help="Canlıya salt-okunur bağlantı: EXPLAIN tahminleri (ve --snapshot yoksa snapshot) için."),
+        typer.Option("--dsn", help=msg("Canlıya salt-okunur bağlantı: EXPLAIN tahminleri (ve --snapshot yoksa snapshot) için.", "Read-only production connection: for EXPLAIN estimates (and the snapshot, without --snapshot).")),
     ] = None,
     shadow: Annotated[
         bool,
-        typer.Option("--shadow", help="Satır tahminlerini canlı yerine gölge veritabanında (Docker) yap."),
+        typer.Option("--shadow", help=msg("Satır tahminlerini canlı yerine gölge veritabanında (Docker) yap.", "Estimate rows in the shadow database (Docker) instead of production.")),
     ] = False,
     search_path: SearchPathOpt = None,
     dsn_env: DsnEnvOpt = None,
     queries: Annotated[
         Optional[str],
-        typer.Option("--queries", help="Script öncesi/sonrası planları karşılaştırılacak sorgular (.sql, --shadow ile)."),
+        typer.Option("--queries", help=msg("Script öncesi/sonrası planları karşılaştırılacak sorgular (.sql, --shadow ile).", "Queries whose plans are compared before/after the script (.sql, with --shadow).")),
     ] = None,
     shadow_image: ImageOpt = "postgres:18",
     fail_on: Annotated[
-        str, typer.Option("--fail-on", help="Bu risk seviyesinde çıkış kodu 1: red | yellow | never.")
+        str, typer.Option("--fail-on", help=msg("Bu risk seviyesinde çıkış kodu 1: red | yellow | never.", "Exit code 1 at this risk level: red | yellow | never."))
     ] = "never",
     config_path: Annotated[
         Optional[Path],
-        typer.Option("--config", help="Yapılandırma (eşikler, [ignore], [throughput]); varsayılan: ./.preflight.toml"),
+        typer.Option("--config", help=msg("Yapılandırma (eşikler, [ignore], [throughput]); varsayılan: ./.preflight.toml", "Configuration (thresholds, [ignore], [throughput]); default: ./.preflight.toml")),
     ] = None,
     sarif: Annotated[
-        Optional[Path], typer.Option("--sarif", help="Bulguları SARIF 2.1.0 olarak bu dosyaya da yaz.")
+        Optional[Path], typer.Option("--sarif", help=msg("Bulguları SARIF 2.1.0 olarak bu dosyaya da yaz.", "Also write the findings to this file as SARIF 2.1.0."))
     ] = None,
     codequality: Annotated[
-        Optional[Path], typer.Option("--codequality", help="Bulguları GitLab Code Quality JSON olarak yaz.")
+        Optional[Path], typer.Option("--codequality", help=msg("Bulguları GitLab Code Quality JSON olarak yaz.", "Write the findings as GitLab Code Quality JSON."))
     ] = None,
 ) -> None:
     """SQL dosyasını analiz eder: etki, kilitler, migration riskleri ve 🟢/🟡/🔴 risk skoru."""
@@ -219,7 +237,7 @@ def check(
     console = _console()
     with _errors(console):
         if fail_on not in ("red", "yellow", "never"):
-            raise _Fail("--fail-on şunlardan biri olmalı: red, yellow, never", EXIT_INPUT_ERROR)
+            raise _Fail(msg("--fail-on şunlardan biri olmalı: red, yellow, never", "--fail-on must be one of: red, yellow, never"), EXIT_INPUT_ERROR)
         try:
             config = load_config(config_path, Path("."))
         except ConfigError as exc:
@@ -228,13 +246,13 @@ def check(
         sql, source = _read_sql(file)
         queries_sql = _read_sql(queries)[0] if queries else None
         if queries_sql and not shadow:
-            raise _Fail("--queries yalnızca --shadow ile kullanılabilir.", EXIT_INPUT_ERROR)
+            raise _Fail(msg("--queries yalnızca --shadow ile kullanılabilir.", "--queries can only be used with --shadow."), EXIT_INPUT_ERROR)
         snap = _snapshot(snapshot_path, dsn)
         schemas = _search_path(search_path) or config.search_path
         options = {"thresholds": config.thresholds, "accepted": config.ignore, "throughput": config.throughput}
         if shadow:
             if snap is None:
-                raise _Fail("--shadow için --snapshot veya --dsn gerekir.", EXIT_INPUT_ERROR)
+                raise _Fail(msg("--shadow için --snapshot veya --dsn gerekir.", "--shadow needs --snapshot or --dsn."), EXIT_INPUT_ERROR)
             from preflight.shadow import ShadowExplainSource
 
             with _shadow(snap, shadow_image) as db:
@@ -263,17 +281,17 @@ def check(
 
 @app.command("plan-diff")
 def plan_diff(
-    queries: Annotated[str, typer.Argument(help="Planları karşılaştırılacak sorgular (.sql).")],
+    queries: Annotated[str, typer.Argument(help=msg("Planları karşılaştırılacak sorgular (.sql).", "Queries whose plans are compared (.sql)."))],
     migration: Annotated[
-        Optional[str], typer.Option("--migration", help="Uygulanacak migration (.sql): önce/sonra karşılaştırılır.")
+        Optional[str], typer.Option("--migration", help=msg("Uygulanacak migration (.sql): önce/sonra karşılaştırılır.", "Migration to apply (.sql): before/after are compared."))
     ] = None,
     after: Annotated[
-        Optional[str], typer.Option("--after", help="Sorguların yeni sürümü (.sql): eski/yeni karşılaştırılır.")
+        Optional[str], typer.Option("--after", help=msg("Sorguların yeni sürümü (.sql): eski/yeni karşılaştırılır.", "New version of the queries (.sql): old/new are compared."))
     ] = None,
     snapshot_path: SnapshotOpt = None,
-    dsn: Annotated[Optional[str], typer.Option("--dsn", help="--snapshot yoksa snapshot'ın alınacağı canlı DB.")] = None,
+    dsn: Annotated[Optional[str], typer.Option("--dsn", help=msg("--snapshot yoksa snapshot'ın alınacağı canlı DB.", "Production DB to take the snapshot from, without --snapshot."))] = None,
     search_path: SearchPathOpt = None,
-    show_plans: Annotated[bool, typer.Option("--show-plans", help="Tüm planları göster.")] = False,
+    show_plans: Annotated[bool, typer.Option("--show-plans", help=msg("Tüm planları göster.", "Show all plans."))] = False,
     json_output: JsonOpt = False,
     shadow_image: ImageOpt = "postgres:18",
 ) -> None:
@@ -283,12 +301,12 @@ def plan_diff(
     console = _console()
     with _errors(console):
         if (migration is None) == (after is None):
-            raise _Fail("--migration veya --after seçeneklerinden tam olarak biri verilmeli.", EXIT_INPUT_ERROR)
+            raise _Fail(msg("--migration veya --after seçeneklerinden tam olarak biri verilmeli.", "Give exactly one of --migration and --after."), EXIT_INPUT_ERROR)
         queries_sql, source = _read_sql(queries)
         other_sql, _ = _read_sql(migration or after)
         snap = _snapshot(snapshot_path, dsn)
         if snap is None:
-            raise _Fail("Gölge veritabanı için --snapshot veya --dsn gerekir.", EXIT_INPUT_ERROR)
+            raise _Fail(msg("Gölge veritabanı için --snapshot veya --dsn gerekir.", "The shadow database needs --snapshot or --dsn."), EXIT_INPUT_ERROR)
         with _shadow(snap, shadow_image) as db:
             if migration is not None:
                 report = compare_migration(db, queries_sql, other_sql, _search_path(search_path))
@@ -302,13 +320,13 @@ def plan_diff(
 
 @app.command("shadow-verify")
 def shadow_verify(
-    queries: Annotated[str, typer.Argument(help="Doğrulamada kullanılacak sorgular (.sql).")],
-    dsn: Annotated[str, typer.Option("--dsn", help="Canlıya salt-okunur bağlantı (yalnızca EXPLAIN).")],
+    queries: Annotated[str, typer.Argument(help=msg("Doğrulamada kullanılacak sorgular (.sql).", "Queries used for the verification (.sql)."))],
+    dsn: Annotated[str, typer.Option("--dsn", help=msg("Canlıya salt-okunur bağlantı (yalnızca EXPLAIN).", "Read-only production connection (EXPLAIN only)."))],
     snapshot_path: SnapshotOpt = None,
     schema: Annotated[
-        Optional[list[str]], typer.Option("--schema", "-s", help="Snapshot için şema(lar) (tekrarlanabilir).")
+        Optional[list[str]], typer.Option("--schema", "-s", help=msg("Snapshot için şema(lar) (tekrarlanabilir).", "Schema(s) for the snapshot (repeatable)."))
     ] = None,
-    show_plans: Annotated[bool, typer.Option("--show-plans", help="Tüm planları göster.")] = False,
+    show_plans: Annotated[bool, typer.Option("--show-plans", help=msg("Tüm planları göster.", "Show all plans."))] = False,
     json_output: JsonOpt = False,
     shadow_image: ImageOpt = "postgres:18",
 ) -> None:
@@ -331,21 +349,21 @@ def shadow_verify(
 
 @app.command("setup-role")
 def setup_role(
-    role: Annotated[str, typer.Option("--role", help="Oluşturulacak snapshot rolünün adı.")] = "preflight_ro",
+    role: Annotated[str, typer.Option("--role", help=msg("Oluşturulacak snapshot rolünün adı.", "Name of the snapshot role to create."))] = "preflight_ro",
     schema: Annotated[
         Optional[list[str]],
-        typer.Option("--schema", "-s", help="İstatistikleri verilecek şema(lar) (tekrarlanabilir; boşsa tümü)."),
+        typer.Option("--schema", "-s", help=msg("İstatistikleri verilecek şema(lar) (tekrarlanabilir; boşsa tümü).", "Schema(s) whose statistics are exposed (repeatable; all when empty).")),
     ] = None,
     output: Annotated[
-        Optional[Path], typer.Option("--output", "-o", help="SQL'in yazılacağı dosya (boşsa standart çıktı).")
+        Optional[Path], typer.Option("--output", "-o", help=msg("SQL'in yazılacağı dosya (boşsa standart çıktı).", "File to write the SQL to (standard output when empty)."))
     ] = None,
     workload: Annotated[
         bool,
-        typer.Option("--workload", help="pg_stat_statements'ın DML girdilerini de ver (kilit etkisi tahmini için)."),
+        typer.Option("--workload", help=msg("pg_stat_statements'ın DML girdilerini de ver (kilit etkisi tahmini için).", "Also expose the DML entries of pg_stat_statements (for lock impact estimates).")),
     ] = False,
     activity: Annotated[
         bool,
-        typer.Option("--activity", help="Oturumların transaction yaşını da ver ('preflight gate' için; sorgu metni yok)."),
+        typer.Option("--activity", help=msg("Oturumların transaction yaşını da ver ('preflight gate' için; sorgu metni yok).", "Also expose the transaction age of sessions (for 'preflight gate'; no query texts).")),
     ] = False,
 ) -> None:
     """En az yetkili snapshot rolü için SQL üretir: tablolarda SELECT yetkisi olmadan istatistik okur.
@@ -363,27 +381,28 @@ def setup_role(
         _write_stdout(script.rstrip("\n"))
         return
     output.write_text(script, encoding="utf-8", newline="\n")
-    console.print(f"SQL yazıldı: [bold]{output}[/bold]. İnceleyip canlıda bir yönetici rolüyle çalıştırın.")
+    console.print(msg(f"SQL yazıldı: [bold]{output}[/bold]. İnceleyip canlıda bir yönetici rolüyle çalıştırın.", f"SQL written: [bold]{output}[/bold]. Review it and run it in production with an administrator role."))
 
 
 @app.command()
 def snapshot(
-    output: Annotated[Path, typer.Option("--output", "-o", help="Snapshot'ın yazılacağı JSON dosyası.")],
+    output: Annotated[Path, typer.Option("--output", "-o", help=msg("Snapshot'ın yazılacağı JSON dosyası.", "JSON file to write the snapshot to."))],
     dsn: Annotated[
         Optional[str],
-        typer.Option("--dsn", help="PostgreSQL bağlantı dizesi. Verilmezse PREFLIGHT_DSN ortam değişkeni kullanılır."),
+        typer.Option("--dsn", help=msg("PostgreSQL bağlantı dizesi. Verilmezse PREFLIGHT_DSN ortam değişkeni kullanılır.", "PostgreSQL connection string. Defaults to the PREFLIGHT_DSN environment variable.")),
     ] = None,
     schema: Annotated[
         Optional[list[str]],
-        typer.Option("--schema", "-s", help="Yalnızca bu şema(lar)ı al (tekrarlanabilir)."),
+        typer.Option("--schema", "-s", help=msg("Yalnızca bu şema(lar)ı al (tekrarlanabilir).", "Only take these schema(s) (repeatable).")),
     ] = None,
-    json_output: Annotated[bool, typer.Option("--json", help="Snapshot'ı standart çıktıya da yazdır.")] = False,
+    json_output: Annotated[bool, typer.Option("--json", help=msg("Snapshot'ı standart çıktıya da yazdır.", "Also print the snapshot to standard output."))] = False,
     redact: Annotated[
         Optional[list[str]],
         typer.Option(
             "--redact",
-            help="Bu kolonların istatistiklerindeki örnek değerleri çıkar: 'şema.tablo.kolon' glob'u "
-                 "(ör. '*.users.email', tümü için '*'). Snapshot CI'da paylaşılacaksa önerilir.",
+            help=msg("Bu kolonların istatistiklerindeki örnek değerleri çıkar: 'şema.tablo.kolon' glob'u "
+                 "(ör. '*.users.email', tümü için '*'). Snapshot CI'da paylaşılacaksa önerilir.", "Remove the sampled values from the statistics of these columns: a 'schema.table.column' glob "
+"(e.g. '*.users.email', '*' for all). Recommended when the snapshot is shared in CI."),
         ),
     ] = None,
 ) -> None:
@@ -394,7 +413,7 @@ def snapshot(
     dsn = dsn or os.environ.get("PREFLIGHT_DSN")
     console = _console()
     if not dsn:
-        console.print("[red]✖ Bağlantı bilgisi yok: --dsn verin veya PREFLIGHT_DSN tanımlayın.[/red]")
+        console.print(msg("[red]✖ Bağlantı bilgisi yok: --dsn verin veya PREFLIGHT_DSN tanımlayın.[/red]", "[red]✖ No connection: give --dsn or set PREFLIGHT_DSN.[/red]"))
         raise typer.Exit(EXIT_INPUT_ERROR)
     with _errors(console):
         snap = take_snapshot(dsn, schemas=schema or None)
@@ -407,23 +426,25 @@ def snapshot(
         render_snapshot_summary(console, snap, str(output))
         if not redact:
             console.print(
-                "[yellow]⚠ Snapshot, pg_stats'tan örneklenmiş gerçek değerler içerir (most_common_vals, "
+                msg("[yellow]⚠ Snapshot, pg_stats'tan örneklenmiş gerçek değerler içerir (most_common_vals, "
                 "histogram_bounds). Canlı ağın dışına çıkacaksa hassas kolonları --redact ile ayıklayın; "
-                "--redact '*' tüm örnek değerleri çıkarır.[/yellow]")
+                "--redact '*' tüm örnek değerleri çıkarır.[/yellow]", "[yellow]⚠ The snapshot contains real values sampled by pg_stats (most_common_vals, "
+"histogram_bounds). If it leaves the production network, strip sensitive columns with --redact; "
+"--redact '*' removes all sampled values.[/yellow]"))
 
 
 @app.command()
 def gate(
-    file: Annotated[str, typer.Argument(help="Çalıştırılacak migration (.sql).")],
-    dsn: Annotated[Optional[str], typer.Option("--dsn", help="Canlıya salt-okunur bağlantı.")] = None,
+    file: Annotated[str, typer.Argument(help=msg("Çalıştırılacak migration (.sql).", "Migration to run (.sql)."))],
+    dsn: Annotated[Optional[str], typer.Option("--dsn", help=msg("Canlıya salt-okunur bağlantı.", "Read-only production connection."))] = None,
     dsn_env: DsnEnvOpt = None,
     snapshot_path: SnapshotOpt = None,
     search_path: SearchPathOpt = None,
     lock_timeout: Annotated[
-        float, typer.Option("--lock-timeout", help="Migration'da kullanılacak lock_timeout (sn).")
+        float, typer.Option("--lock-timeout", help=msg("Migration'da kullanılacak lock_timeout (sn).", "lock_timeout the migration will use (s)."))
     ] = 2.0,
-    samples: Annotated[int, typer.Option("--samples", help="pg_locks kaç kez örneklensin.")] = 3,
-    interval: Annotated[float, typer.Option("--interval", help="Örnekler arası süre (sn).")] = 1.0,
+    samples: Annotated[int, typer.Option("--samples", help=msg("pg_locks kaç kez örneklensin.", "How many times pg_locks is sampled."))] = 3,
+    interval: Annotated[float, typer.Option("--interval", help=msg("Örnekler arası süre (sn).", "Time between samples (s)."))] = 1.0,
     json_output: JsonOpt = False,
 ) -> None:
     """Dağıtım anı kontrolü: migration'ın kilitlerini şu an tutan uzun transaction'lar var mı?
@@ -438,7 +459,7 @@ def gate(
     with _errors(console):
         dsn = _resolve_dsn(dsn, dsn_env) or os.environ.get("PREFLIGHT_DSN")
         if not dsn:
-            raise _Fail("Canlıya bağlantı gerekir: --dsn, --dsn-env veya PREFLIGHT_DSN.", EXIT_INPUT_ERROR)
+            raise _Fail(msg("Canlıya bağlantı gerekir: --dsn, --dsn-env veya PREFLIGHT_DSN.", "A production connection is needed: --dsn, --dsn-env or PREFLIGHT_DSN."), EXIT_INPUT_ERROR)
         sql, _ = _read_sql(file)
         snap = _snapshot(snapshot_path, dsn)
         analysis = analyze_script(sql, snap, search_path=_search_path(search_path))
@@ -448,18 +469,20 @@ def gate(
         _write_stdout(dumps(to_jsonable(report)))
     else:
         ok = report.verdict == "go"
-        console.print(("[green]✔ ŞİMDİ ÇALIŞTIRILABİLİR[/green]" if ok else "[red]✖ BEKLEYİN[/red]")
-                      + f"  ({len(report.needed)} tablo, {report.sampled_seconds:.0f} sn örneklendi)")
+        console.print((msg("[green]✔ ŞİMDİ ÇALIŞTIRILABİLİR[/green]", "[green]✔ SAFE TO RUN NOW[/green]") if ok else msg("[red]✖ BEKLEYİN[/red]", "[red]✖ WAIT[/red]"))
+                      + msg(f"  ({len(report.needed)} tablo, {report.sampled_seconds:.0f} sn örneklendi)", f"  ({len(report.needed)} tables, sampled for {report.sampled_seconds:.0f} s)"))
         for b in report.blockers:
             s = b.session
-            who = f"{s.usename or '?'} / {s.application_name or '-'} / {s.state or '?'}" if s else "oturum bilgisi gizli"
-            age = f", transaction {s.xact_age:,.0f} sn" if s and s.xact_age is not None else ""
-            queue = " (kuyrukta bekliyor)" if not b.granted else ""
-            console.print(f"  • pid {b.pid}: {b.table} üzerinde {b.held_mode}{queue}; migration {b.needed_mode} "
-                          f"istiyor ({who}{age})")
+            who = f"{s.usename or '?'} / {s.application_name or '-'} / {s.state or '?'}" if s else msg("oturum bilgisi gizli", "session details hidden")
+            age = msg(f", transaction {s.xact_age:,.0f} sn", f", transaction {s.xact_age:,.0f} s") if s and s.xact_age is not None else ""
+            queue = msg(" (kuyrukta bekliyor)", " (waiting in the queue)") if not b.granted else ""
+            console.print(msg(f"  • pid {b.pid}: {b.table} üzerinde {b.held_mode}{queue}; migration {b.needed_mode} "
+                          f"istiyor ({who}{age})", f"  • pid {b.pid}: {b.held_mode} on {b.table}{queue}; the migration needs {b.needed_mode} "
+f"({who}{age})"))
         for s in report.old_transactions:
-            console.print(f"  • pid {s.pid}: {s.xact_age:,.0f} sn'dir açık transaction ({s.usename or '?'} / "
-                          f"{s.state or '?'}); CONCURRENTLY bunu bekler")
+            console.print(msg(f"  • pid {s.pid}: {s.xact_age:,.0f} sn'dir açık transaction ({s.usename or '?'} / "
+                          f"{s.state or '?'}); CONCURRENTLY bunu bekler", f"  • pid {s.pid}: transaction open for {s.xact_age:,.0f} s ({s.usename or '?'} / "
+f"{s.state or '?'}); CONCURRENTLY waits for it"))
         for note in report.notes:
             console.print(f"[yellow]⚠ {note.message}[/yellow]")
         for line in report.advice:
@@ -470,11 +493,11 @@ def gate(
 
 @app.command()
 def calibrate(
-    dsn: Annotated[Optional[str], typer.Option("--dsn", help="Canlıya salt-okunur bağlantı.")] = None,
+    dsn: Annotated[Optional[str], typer.Option("--dsn", help=msg("Canlıya salt-okunur bağlantı.", "Read-only production connection."))] = None,
     dsn_env: DsnEnvOpt = None,
     snapshot_path: SnapshotOpt = None,
     safety_factor: Annotated[
-        float, typer.Option("--safety-factor", help="Önerilen değer = medyan hız × bu katsayı.")
+        float, typer.Option("--safety-factor", help=msg("Önerilen değer = medyan hız × bu katsayı.", "Suggested value = median rate × this factor."))
     ] = 0.5,
     json_output: JsonOpt = False,
 ) -> None:
@@ -487,9 +510,9 @@ def calibrate(
     with _errors(console):
         dsn = _resolve_dsn(dsn, dsn_env) or os.environ.get("PREFLIGHT_DSN")
         if not dsn:
-            raise _Fail("Canlıya bağlantı gerekir: --dsn, --dsn-env veya PREFLIGHT_DSN.", EXIT_INPUT_ERROR)
+            raise _Fail(msg("Canlıya bağlantı gerekir: --dsn, --dsn-env veya PREFLIGHT_DSN.", "A production connection is needed: --dsn, --dsn-env or PREFLIGHT_DSN."), EXIT_INPUT_ERROR)
         if not 0 < safety_factor <= 1:
-            raise _Fail("--safety-factor 0 ile 1 arasında olmalı.", EXIT_INPUT_ERROR)
+            raise _Fail(msg("--safety-factor 0 ile 1 arasında olmalı.", "--safety-factor must be between 0 and 1."), EXIT_INPUT_ERROR)
         snap = _snapshot(snapshot_path, dsn)
         with connect_readonly(dsn) as conn:
             report = run_calibration(conn, snap, safety_factor)
@@ -499,31 +522,32 @@ def calibrate(
     for key, default in report.defaults.items():
         samples = [s for s in report.samples if s.field == key]
         if not samples:
-            console.print(f"  {key}: örnek yok (varsayılan {default:,.0f} kalır)")
+            console.print(msg(f"  {key}: örnek yok (varsayılan {default:,.0f} kalır)", f"  {key}: no samples (the default {default:,.0f} stays)"))
             continue
         tables = ", ".join(sorted({s.table for s in samples})[:3])
-        console.print(f"  {key}: {len(samples)} örnek ({tables}) → önerilen {report.suggested[key]:,.0f} "
-                      f"(varsayılan {default:,.0f})")
+        console.print(msg(f"  {key}: {len(samples)} örnek ({tables}) → önerilen {report.suggested[key]:,.0f} "
+                      f"(varsayılan {default:,.0f})", f"  {key}: {len(samples)} samples ({tables}) → suggested {report.suggested[key]:,.0f} "
+f"(default {default:,.0f})"))
     for note in report.notes:
         style = "yellow" if note.severity.value == "warning" else "dim"
         console.print(f"[{style}]• {note.message}[/{style}]")
     if report.suggested:
-        console.print("\n.preflight.toml için:\n")
+        console.print(msg("\n.preflight.toml için:\n", "\nFor .preflight.toml:\n"))
         _write_stdout(report.toml())
 
 
 @app.command()
 def rollback(
-    file: Annotated[str, typer.Argument(help="Geri alma betiği üretilecek SQL dosyası (UPDATE / DELETE).")],
-    dsn: Annotated[Optional[str], typer.Option("--dsn", help="Canlıya salt-okunur bağlantı.")] = None,
+    file: Annotated[str, typer.Argument(help=msg("Geri alma betiği üretilecek SQL dosyası (UPDATE / DELETE).", "SQL file to generate a rollback script for (UPDATE / DELETE)."))],
+    dsn: Annotated[Optional[str], typer.Option("--dsn", help=msg("Canlıya salt-okunur bağlantı.", "Read-only production connection."))] = None,
     dsn_env: DsnEnvOpt = None,
     snapshot_path: SnapshotOpt = None,
     out: Annotated[
-        Path, typer.Option("--out", "-o", help="Çıktı dizini (rollback.sql + backup.json).")
+        Path, typer.Option("--out", "-o", help=msg("Çıktı dizini (rollback.sql + backup.json).", "Output directory (rollback.sql + backup.json)."))
     ] = Path(".preflight-rollback"),
-    max_rows: Annotated[int, typer.Option("--max-rows", help="İfade başına en fazla yedeklenecek satır.")] = 10_000,
+    max_rows: Annotated[int, typer.Option("--max-rows", help=msg("İfade başına en fazla yedeklenecek satır.", "Maximum number of rows to back up per statement."))] = 10_000,
     search_path: SearchPathOpt = None,
-    yes: Annotated[bool, typer.Option("--yes", "-y", help="Satır okuma onayını sorma.")] = False,
+    yes: Annotated[bool, typer.Option("--yes", "-y", help=msg("Satır okuma onayını sorma.", "Do not ask for confirmation before reading rows."))] = False,
     json_output: JsonOpt = False,
 ) -> None:
     """IDE modu: ifadenin değiştireceği satırları canlıdan (salt-okunur) yedekler ve geri alma betiği üretir.
@@ -539,15 +563,16 @@ def rollback(
     with _errors(console):
         dsn = _resolve_dsn(dsn, dsn_env)
         if not dsn:
-            raise _Fail("Geri alma için canlıya bağlantı gerekir: --dsn veya --dsn-env verin.", EXIT_INPUT_ERROR)
+            raise _Fail(msg("Geri alma için canlıya bağlantı gerekir: --dsn veya --dsn-env verin.", "A rollback needs a production connection: give --dsn or --dsn-env."), EXIT_INPUT_ERROR)
         sql, source = _read_sql(file)
         parsed = parse(sql)
         if not parsed.ok:
             err = parsed.errors[0]
-            raise _Fail(f"{err.message} (satır {err.line})", EXIT_INPUT_ERROR)
+            raise _Fail(msg(f"{err.message} (satır {err.line})", f"{err.message} (line {err.line})"), EXIT_INPUT_ERROR)
         if not yes and not typer.confirm(
-            "Bu işlem, ifadenin değiştireceği satırları canlı veritabanından OKUR (salt-okunur bağlantı) ve "
-            f"yedeği {out} dizinine yazar. Devam edilsin mi?", default=False):
+            msg("Bu işlem, ifadenin değiştireceği satırları canlı veritabanından OKUR (salt-okunur bağlantı) ve "
+            f"yedeği {out} dizinine yazar. Devam edilsin mi?", "This READS the rows the statement will change from the production database (read-only connection) and "
+f"writes the backup to the {out} directory. Continue?"), default=False):
             raise typer.Exit(EXIT_OK)
         snap = _snapshot(snapshot_path, dsn)
         with connect_readonly(dsn) as conn:
@@ -575,52 +600,52 @@ def rollback(
         return
     for plan in package.plans:
         mark = "✔" if plan.supported else "✖"
-        console.print(f"{mark} #{plan.statement_index} {plan.statement_type} (satır {plan.line}): "
-                      + (f"{plan.row_count} satır yedeklendi" if plan.supported else "geri alınamaz"))
+        console.print(msg(f"{mark} #{plan.statement_index} {plan.statement_type} (satır {plan.line}): ", f"{mark} #{plan.statement_index} {plan.statement_type} (line {plan.line}): ")
+                      + (msg(f"{plan.row_count} satır yedeklendi", f"{plan.row_count} rows backed up") if plan.supported else msg("geri alınamaz", "cannot be rolled back")))
         for note in plan.notes:
             console.print(f"   [yellow]⚠ {note.message}[/yellow]")
     for note in package.notes:
         console.print(f"[yellow]⚠ {note.message}[/yellow]")
-    console.print(f"Geri alma betiği: [bold]{script_path}[/bold]  ·  yedek: {backup_path}")
-    console.print("[dim]Yedek canlı veri içerir; dizine .gitignore eklendi. Betik otomatik çalıştırılmaz.[/dim]")
+    console.print(msg(f"Geri alma betiği: [bold]{script_path}[/bold]  ·  yedek: {backup_path}", f"Rollback script: [bold]{script_path}[/bold]  ·  backup: {backup_path}"))
+    console.print(msg("[dim]Yedek canlı veri içerir; dizine .gitignore eklendi. Betik otomatik çalıştırılmaz.[/dim]", "[dim]The backup contains production data; a .gitignore was added to the directory. The script is not run automatically.[/dim]"))
 
 
 @app.command()
 def ci(
     files: Annotated[
         Optional[list[str]],
-        typer.Argument(help="Analiz edilecek SQL dosyaları. Verilmezse --base-ref'ten bu yana değişenler bulunur."),
+        typer.Argument(help=msg("Analiz edilecek SQL dosyaları. Verilmezse --base-ref'ten bu yana değişenler bulunur.", "SQL files to analyze. Without them, the files changed since --base-ref are used.")),
     ] = None,
     base_ref: Annotated[
-        Optional[str], typer.Option("--base-ref", help="Değişen dosyalar bu referansla karşılaştırılarak bulunur.")
+        Optional[str], typer.Option("--base-ref", help=msg("Değişen dosyalar bu referansla karşılaştırılarak bulunur.", "Changed files are found by comparing with this reference."))
     ] = None,
     config_path: Annotated[
-        Optional[Path], typer.Option("--config", help="Yapılandırma dosyası (varsayılan: .preflight.toml).")
+        Optional[Path], typer.Option("--config", help=msg("Yapılandırma dosyası (varsayılan: .preflight.toml).", "Configuration file (default: .preflight.toml)."))
     ] = None,
-    root: Annotated[Path, typer.Option("--root", help="Depo kök dizini.")] = Path("."),
+    root: Annotated[Path, typer.Option("--root", help=msg("Depo kök dizini.", "Repository root directory."))] = Path("."),
     snapshot_path: SnapshotOpt = None,
     dsn: Annotated[
-        Optional[str], typer.Option("--dsn", help="--snapshot yoksa snapshot için canlı DB (önerilmez; bkz. README).")
+        Optional[str], typer.Option("--dsn", help=msg("--snapshot yoksa snapshot için canlı DB (önerilmez; bkz. README).", "Production DB for the snapshot, without --snapshot (not recommended; see README)."))
     ] = None,
     dsn_env: DsnEnvOpt = None,
     shadow: Annotated[
-        Optional[bool], typer.Option("--shadow/--no-shadow", help="Gölge veritabanı kullan (varsayılan: yapılandırma).")
+        Optional[bool], typer.Option("--shadow/--no-shadow", help=msg("Gölge veritabanı kullan (varsayılan: yapılandırma).", "Use the shadow database (default: configuration)."))
     ] = None,
-    queries: Annotated[Optional[str], typer.Option("--queries", help="Kritik sorgular (.sql).")] = None,
+    queries: Annotated[Optional[str], typer.Option("--queries", help=msg("Kritik sorgular (.sql).", "Critical queries (.sql)."))] = None,
     fail_on: Annotated[Optional[str], typer.Option("--fail-on", help="red | yellow | never")] = None,
-    json_out: Annotated[Optional[Path], typer.Option("--json-out", help="JSON raporun yazılacağı dosya.")] = None,
+    json_out: Annotated[Optional[Path], typer.Option("--json-out", help=msg("JSON raporun yazılacağı dosya.", "File to write the JSON report to."))] = None,
     sarif_out: Annotated[Optional[Path], typer.Option("--sarif-out", help="SARIF 2.1.0 (GitHub code scanning).")] = None,
     codequality_out: Annotated[
         Optional[Path], typer.Option("--codequality-out", help="GitLab Code Quality JSON (merge request).")
     ] = None,
     markdown_out: Annotated[
-        Optional[Path], typer.Option("--markdown-out", help="Markdown raporun yazılacağı dosya.")
+        Optional[Path], typer.Option("--markdown-out", help=msg("Markdown raporun yazılacağı dosya.", "File to write the Markdown report to."))
     ] = None,
     github: Annotated[
-        bool, typer.Option("--github", help="GitHub Actions: job özeti, step çıktıları ve PR yorumu.")
+        bool, typer.Option("--github", help=msg("GitHub Actions: job özeti, step çıktıları ve PR yorumu.", "GitHub Actions: job summary, step outputs and PR comment."))
     ] = False,
     comment: Annotated[
-        bool, typer.Option("--comment/--no-comment", help="--github ile PR'a rapor yorumu yaz/güncelle.")
+        bool, typer.Option("--comment/--no-comment", help=msg("--github ile PR'a rapor yorumu yaz/güncelle.", "With --github, write/update the report comment on the PR."))
     ] = True,
 ) -> None:
     """CI modu: değişen SQL dosyalarını analiz eder, rapor üretir; risk eşiği aşılırsa çıkış kodu 1."""
@@ -641,7 +666,7 @@ def ci(
             raise _Fail(str(exc), EXIT_INPUT_ERROR) from exc
         if fail_on is not None:
             if fail_on not in ("red", "yellow", "never"):
-                raise _Fail("--fail-on şunlardan biri olmalı: red, yellow, never", EXIT_INPUT_ERROR)
+                raise _Fail(msg("--fail-on şunlardan biri olmalı: red, yellow, never", "--fail-on must be one of: red, yellow, never"), EXIT_INPUT_ERROR)
             config.fail_on = fail_on
         if shadow is not None:
             config.shadow = shadow
@@ -678,12 +703,13 @@ def ci(
         _write_exports(findings, sarif_out, codequality_out)
 
     level = report.risk.level
-    console.print(f"{level.emoji} [bold]{level.label}[/bold] — {len(report.files)} dosya, {report.statement_count} ifade"
-                  f" (eşik: {report.fail_on})")
+    console.print(msg(f"{level.emoji} [bold]{level.label}[/bold] — {len(report.files)} dosya, {report.statement_count} ifade"
+                  f" (eşik: {report.fail_on})", f"{level.emoji} [bold]{level.label}[/bold] — {len(report.files)} files, {report.statement_count} statements"
+f" (threshold: {report.fail_on})"))
     for reason in report.risk.reasons[:15]:
         console.print(f"  {reason.level.emoji} {reason.message}")
     if len(report.risk.reasons) > 15:
-        console.print(f"  … ve {len(report.risk.reasons) - 15} gerekçe daha (tamamı raporda)")
+        console.print(msg(f"  … ve {len(report.risk.reasons) - 15} gerekçe daha (tamamı raporda)", f"  … and {len(report.risk.reasons) - 15} more reasons (all of them in the report)"))
 
     if gh is not None:
         write_step_summary(markdown)
@@ -693,15 +719,33 @@ def ci(
                 client = GitHubClient(gh.token, gh.repository, gh.api_url)
                 if report.files or client.find_comment(gh.pr_number, COMMENT_MARKER):
                     action, url = client.upsert_comment(gh.pr_number, markdown, COMMENT_MARKER)
-                    console.print(f"PR yorumu {'güncellendi' if action == 'updated' else 'eklendi'}: {url}")
+                    console.print(msg(f"PR yorumu {'güncellendi' if action == 'updated' else 'eklendi'}: {url}", f"PR comment {'updated' if action == 'updated' else 'added'}: {url}"))
             except GitHubError as exc:
                 # Commenting is best effort: the job summary and the exit code still carry the result.
-                console.print(f"[yellow]⚠ PR yorumu yazılamadı: {exc}[/yellow]")
+                console.print(msg(f"[yellow]⚠ PR yorumu yazılamadı: {exc}[/yellow]", f"[yellow]⚠ Could not write the PR comment: {exc}[/yellow]"))
         elif comment:
-            console.print("[dim]PR yorumu atlandı (token, depo veya PR numarası yok).[/dim]")
+            console.print(msg("[dim]PR yorumu atlandı (token, depo veya PR numarası yok).[/dim]", "[dim]PR comment skipped (no token, repository or PR number).[/dim]"))
     if report.failed:
         raise typer.Exit(EXIT_RISK)
 
 
 if __name__ == "__main__":  # pragma: no cover
     app()
+
+
+# Command help in English (PREFLIGHT_LANG=en; read when the CLI is built).
+check.__doc__ = msg(check.__doc__, "Analyzes an SQL file: impact, locks, migration risks and a 🟢/🟡/🔴 risk score.")
+plan_diff.__doc__ = msg(plan_diff.__doc__, "Compares the baseline plan with the new plan in the shadow database and explains regressions.")
+shadow_verify.__doc__ = msg(shadow_verify.__doc__, "Measures whether the shadow database produces the same plans as production.")
+setup_role.__doc__ = msg(setup_role.__doc__, """Generates SQL for a least-privilege snapshot role: reads statistics without SELECT on any table.
+
+    The tool does not run the SQL; an administrator reviews it and runs it in production.""")
+snapshot.__doc__ = msg(snapshot.__doc__, "Takes a schema + statistics snapshot of the production database over a read-only connection.")
+gate.__doc__ = msg(gate.__doc__, """Deploy-time check: are long transactions holding the migration's locks right now?
+
+    Exit code 0: safe to run now; 1: wait (blocking sessions exist).""")
+calibrate.__doc__ = msg(calibrate.__doc__, "Suggests [throughput] values from production's history (past DDL and DML in pg_stat_statements).")
+rollback.__doc__ = msg(rollback.__doc__, """IDE mode: backs up the rows a statement will change from production (read-only) and generates a rollback script.
+
+    This is the only command that reads row data from production. The generated script is not run.""")
+ci.__doc__ = msg(ci.__doc__, "CI mode: analyzes the changed SQL files and writes reports; exit code 1 when the risk threshold is exceeded.")

@@ -12,6 +12,8 @@ search_path; the shadow applies them with the same search_path.
 
 from __future__ import annotations
 
+from preflight.i18n import msg
+
 from dataclasses import dataclass
 
 from preflight.metadata.models import Snapshot, Table
@@ -108,7 +110,7 @@ def build_ddl(snapshot: Snapshot) -> tuple[list[DdlStep], list[str]]:
                 sql += f" {check}"
             steps.append(DdlStep("type", name, sql))
         else:
-            skipped.append(f"{name}: '{t.kind}' türündeki tipler gölgede oluşturulamıyor")
+            skipped.append(msg(f"{name}: '{t.kind}' türündeki tipler gölgede oluşturulamıyor", f"{name}: types of kind '{t.kind}' cannot be created in the shadow"))
 
     for s in snapshot.sequences:
         name = qn(s.schema, s.name)
@@ -126,12 +128,12 @@ def build_ddl(snapshot: Snapshot) -> tuple[list[DdlStep], list[str]]:
     tables.sort(key=lambda t: _partition_depth(t, by_name))
     for t in snapshot.tables:
         if t.kind == "f":
-            skipped.append(f"{t.qualified}: foreign table (FDW sunucusu gölgede yok)")
+            skipped.append(msg(f"{t.qualified}: foreign table (FDW sunucusu gölgede yok)", f"{t.qualified}: foreign table (the FDW server does not exist in the shadow)"))
     for t in tables:
         if t.definitions_incomplete:
             skipped_defaults = [c.name for c in t.columns if c.has_default and c.default is None]
             if skipped_defaults:
-                skipped.append(f"{t.qualified}: varsayılan değer metni yok ({', '.join(skipped_defaults)})")
+                skipped.append(msg(f"{t.qualified}: varsayılan değer metni yok ({', '.join(skipped_defaults)})", f"{t.qualified}: default value text missing ({', '.join(skipped_defaults)})"))
         steps.append(DdlStep("table", t.qualified, _table_sql(t)))
 
     for t in tables:
@@ -139,7 +141,7 @@ def build_ddl(snapshot: Snapshot) -> tuple[list[DdlStep], list[str]]:
             if con.type in {"n", "f"} or not con.is_local:
                 continue  # NOT NULL is part of the column; FKs come after all tables
             if con.definition is None:
-                skipped.append(f"{t.qualified}.{con.name}: kısıt tanımı yok (snapshot sırasında kilitliydi)")
+                skipped.append(msg(f"{t.qualified}.{con.name}: kısıt tanımı yok (snapshot sırasında kilitliydi)", f"{t.qualified}.{con.name}: constraint definition missing (locked during the snapshot)"))
                 continue
             steps.append(DdlStep("constraint", f"{t.qualified}.{con.name}",
                                  f"ALTER TABLE {qn(t.schema, t.name)} ADD CONSTRAINT {qi(con.name)} {con.definition}"))
@@ -149,10 +151,10 @@ def build_ddl(snapshot: Snapshot) -> tuple[list[DdlStep], list[str]]:
             if idx.constraint or idx.is_inherited:
                 continue
             if not idx.is_valid:
-                skipped.append(f"{t.schema}.{idx.name}: INVALID indeks (planlayıcı canlıda da kullanmıyor)")
+                skipped.append(msg(f"{t.schema}.{idx.name}: INVALID indeks (planlayıcı canlıda da kullanmıyor)", f"{t.schema}.{idx.name}: INVALID index (the planner does not use it in production either)"))
                 continue
             if idx.definition is None:
-                skipped.append(f"{t.schema}.{idx.name}: indeks tanımı yok (snapshot sırasında kilitliydi)")
+                skipped.append(msg(f"{t.schema}.{idx.name}: indeks tanımı yok (snapshot sırasında kilitliydi)", f"{t.schema}.{idx.name}: index definition missing (locked during the snapshot)"))
                 continue
             definition = idx.definition
             if t.kind == "p":
@@ -169,14 +171,14 @@ def build_ddl(snapshot: Snapshot) -> tuple[list[DdlStep], list[str]]:
 
     for v in snapshot.views:
         if v.definition is None:
-            skipped.append(f"{v.schema}.{v.name}: view tanımı yok (snapshot sırasında kilitliydi)")
+            skipped.append(msg(f"{v.schema}.{v.name}: view tanımı yok (snapshot sırasında kilitliydi)", f"{v.schema}.{v.name}: view definition missing (locked during the snapshot)"))
             continue
         steps.append(DdlStep("view", f"{v.schema}.{v.name}", f"CREATE VIEW {qn(v.schema, v.name)} AS {v.definition}"))
     for t in snapshot.tables:
         if t.kind != "m":
             continue
         if t.view_definition is None:
-            skipped.append(f"{t.qualified}: materialized view tanımı yok")
+            skipped.append(msg(f"{t.qualified}: materialized view tanımı yok", f"{t.qualified}: materialized view definition missing"))
             continue
         steps.append(DdlStep("view", t.qualified,
                              f"CREATE MATERIALIZED VIEW {qn(t.schema, t.name)} AS {t.view_definition.rstrip(';')} WITH NO DATA"))
@@ -186,7 +188,8 @@ def build_ddl(snapshot: Snapshot) -> tuple[list[DdlStep], list[str]]:
 
     if snapshot.extended_statistics:
         skipped.append(
-            f"{len(snapshot.extended_statistics)} genişletilmiş istatistik: PostgreSQL 18 değerlerinin "
-            "geri yüklenmesini desteklemiyor (pg_restore_extended_stats yok)"
+            msg(f"{len(snapshot.extended_statistics)} genişletilmiş istatistik: PostgreSQL 18 değerlerinin "
+            "geri yüklenmesini desteklemiyor (pg_restore_extended_stats yok)", f"{len(snapshot.extended_statistics)} extended statistics: PostgreSQL 18 cannot restore their "
+"values (there is no pg_restore_extended_stats)")
         )
     return steps, skipped
