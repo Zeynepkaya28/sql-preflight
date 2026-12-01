@@ -39,8 +39,13 @@ structure are the same in both languages.
 Python 3.12+ is required.
 
 ```bash
-pip install sql-preflight          # PyPI
+pip install "git+https://github.com/Zeynepkaya28/sql-preflight@v0"
 ```
+
+> **Not on PyPI yet.** Until the first PyPI release is published by this repository's release workflow,
+> do not `pip install sql-preflight` from PyPI: the name is not ours yet, and a package someone else
+> registers under it would run on your machine. After the release, `pip install sql-preflight` works and
+> its build provenance can be verified (below).
 
 or the container image (linux/amd64, linux/arm64):
 
@@ -50,6 +55,11 @@ docker run --rm -v "$PWD:/work" ghcr.io/zeynepkaya28/sql-preflight check migrati
 
 For the shadow database (`--shadow`) the image starts sibling containers through the host's Docker. Mount the
 Docker socket and add the socket's group; the image runs as a non-root user.
+
+> ⚠️ **Mounting the Docker socket gives the container root-equivalent access to the host**: anything that can
+> talk to the socket can start a privileged container. Only do this with an image you trust (pin it by digest,
+> verify its attestation) and on a machine or CI runner where that is acceptable. Without `--shadow` the image
+> needs no socket.
 
 ```bash
 docker run --rm -v "$PWD:/work" \

@@ -18,6 +18,13 @@
     "Other"
   ],
   "main": "./out/src/extension.js",
+  "capabilities": {
+    "untrustedWorkspaces": {
+      "supported": false,
+      "description": "SQL PreFlight çalıştırılabilir bir CLI'yi çağırır; güvenilmeyen çalışma alanlarında devre dışıdır. / Runs an executable CLI; disabled in untrusted workspaces."
+    },
+    "virtualWorkspaces": false
+  },
   "activationEvents": [
     "onLanguage:sql"
   ],
@@ -72,7 +79,8 @@
         "sqlPreflight.cliPath": {
           "type": "string",
           "default": "preflight",
-          "description": "preflight komutunun yolu (pip install ile kurulan CLI)."
+          "scope": "machine",
+          "description": "preflight komutunun yolu (pip install ile kurulan CLI). Güvenlik için yalnızca kullanıcı ayarlarından değiştirilebilir; bir deponun .vscode/settings.json dosyası bunu değiştiremez."
         },
         "sqlPreflight.snapshot": {
           "type": "string",

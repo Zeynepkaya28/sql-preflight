@@ -41,8 +41,13 @@ iki dilde de aynıdır.
 Python 3.12+ gerekir.
 
 ```bash
-pip install sql-preflight          # PyPI
+pip install "git+https://github.com/Zeynepkaya28/sql-preflight@v0"
 ```
+
+> **Henüz PyPI'da değil.** Bu deponun sürüm iş akışı ilk PyPI sürümünü yayınlayana kadar PyPI'dan
+> `pip install sql-preflight` yapmayın: ad henüz bize ait değil ve başkasının bu adla kaydedeceği bir paket
+> makinenizde çalışır. Sürümden sonra `pip install sql-preflight` çalışır ve derleme kaydı doğrulanabilir
+> (aşağıda).
 
 ya da container imajı (linux/amd64, linux/arm64):
 
@@ -53,6 +58,11 @@ docker run --rm -v "$PWD:/work" ghcr.io/zeynepkaya28/sql-preflight check migrati
 Gölge veritabanı (`--shadow`) için imaj, ana makinenin Docker'ı üzerinden kardeş container başlatır.
 Bunun için Docker soketini bağlayın ve soketin grubunu ekleyin. İmaj root olmayan bir kullanıcıyla
 çalışır.
+
+> ⚠️ **Docker soketini bağlamak container'a ana makinede root'a eşdeğer yetki verir:** sokete erişebilen her
+> şey ayrıcalıklı bir container başlatabilir. Bunu yalnızca güvendiğiniz bir imajla (digest ile sabitleyin,
+> derleme kaydını doğrulayın) ve bunun kabul edilebilir olduğu bir makinede ya da CI runner'ında yapın.
+> `--shadow` olmadan imajın sokete ihtiyacı yoktur.
 
 ```bash
 docker run --rm -v "$PWD:/work"   -v /var/run/docker.sock:/var/run/docker.sock --group-add "$(stat -c %g /var/run/docker.sock)"   ghcr.io/zeynepkaya28/sql-preflight check migration.sql --snapshot snapshot.json --shadow
