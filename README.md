@@ -332,6 +332,10 @@ bir commit SHA'sı kullanın.
 - **PR iş akışları canlıya bağlanmaz.** Canlı bağlantı bilgisi yalnızca zamanlanmış snapshot iş akışında,
   korumalı bir `environment` içinde tutulur. PR'daki (fork'tan gelenler dahil) kod bu sırra erişemez.
   Snapshot artifact olarak aktarılır; PR iş akışı onu `actions: read` izniyle indirir.
+- **Tedarik zinciri sabitlenmiştir.** Action'daki üçüncü taraf action'lar commit SHA'sına, Python
+  bağımlılıkları (build aracı dahil) hash'lerine sabitlenmiştir (`requirements/`). Çalışma anında PyPI'dan
+  sürüm çözümlenmez. Dependabot sürümleri günceller, CodeQL kodu tarar, sürümlere Sigstore ile imzalı
+  derleme kaydı eklenir. Ayrıntılar ve açık bildirme: [SECURITY.md](SECURITY.md).
 - **Bağlantı dizesi komut satırına yazılmaz.** `dsn` girdisi CLI'ye ortam değişkeniyle
   (`--dsn-env`) aktarılır, işlem listesinde görünmez.
 - **Script enjeksiyonu yok.** Action içinde girdiler betiğe `${{ }}` ile gömülmez, yalnızca ortam

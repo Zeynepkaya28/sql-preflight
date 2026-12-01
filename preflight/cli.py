@@ -378,6 +378,11 @@ def snapshot(
         _write_stdout(dumps(snap.to_dict()))
     else:
         render_snapshot_summary(console, snap, str(output))
+        if not redact:
+            console.print(
+                "[yellow]⚠ Snapshot, pg_stats'tan örneklenmiş gerçek değerler içerir (most_common_vals, "
+                "histogram_bounds). Canlı ağın dışına çıkacaksa hassas kolonları --redact ile ayıklayın; "
+                "--redact '*' tüm örnek değerleri çıkarır.[/yellow]")
 
 
 @app.command()

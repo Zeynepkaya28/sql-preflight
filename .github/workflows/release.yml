@@ -1,0 +1,40 @@
+# On a version tag: build the Python package, attach a signed build-provenance attestation
+# (Sigstore) and open a DRAFT release; a maintainer reviews and publishes it.
+name: Release
+
+on:
+  push:
+    tags: ["v*.*.*"]
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write       # draft release
+      id-token: write       # Sigstore signing
+      attestations: write
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0  # v7.1.0
+        with:
+          python-version: "3.12"
+      - name: Build
+        run: |
+          python -m pip install --disable-pip-version-check --quiet --require-hashes --only-binary :all: \
+            -r requirements/build.txt
+          python -m pip wheel --no-deps --no-build-isolation -w dist .
+      - name: Check version matches tag
+        env:
+          TAG: ${{ github.ref_name }}
+        run: test -f "dist/sql_preflight-${TAG#v}-py3-none-any.whl"
+      - uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8  # v4.2.2
+        with:
+          subject-path: dist/*
+      - name: Draft release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ github.ref_name }}
+        run: gh release create "$TAG" dist/* --draft --verify-tag --generate-notes --title "$TAG"

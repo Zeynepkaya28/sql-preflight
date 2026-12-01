@@ -515,3 +515,33 @@ def test_run_ci_multiple_files_share_the_shadow(tmp_path, app_snapshot, app_shad
     assert any(a.code == "DROP_INDEX_NOT_CONCURRENT" for a in report.risk.accepted)
     md = render(report)
     assert "Kritik sorguların planları" in md and "Kabul edilen riskler" in md
+
+
+# --------------------------------------------------------------------------- supply chain
+
+
+def test_third_party_actions_are_pinned_to_commit_shas():
+    files = [ROOT / "action.yml", *sorted((ROOT / ".github" / "workflows").glob("*.yml")),
+             *sorted((ROOT / "examples" / "github-actions").glob("*.yml"))]
+    unpinned = []
+    for path in files:
+        for line in path.read_text(encoding="utf-8").splitlines():
+            m = re.match(r"\s*(?:-\s*)?uses:\s*(\S+)", line)
+            if not m or m.group(1).startswith("./") or m.group(1).startswith("Zeynepkaya28/sql-preflight@"):
+                continue
+            if not re.fullmatch(r"[\w.-]+/[\w./-]+@[0-9a-f]{40}", m.group(1)):
+                unpinned.append(f"{path.name}: {m.group(1)}")
+    assert not unpinned, unpinned
+
+
+def test_action_installs_only_hashed_requirements():
+    install = next(s for s in _action()["runs"]["steps"] if s.get("name") == "Install sql-preflight")["run"]
+    assert install.count("--require-hashes") == 2 and "--no-deps --no-build-isolation" in install
+    for name in ("build.txt", "action.txt"):
+        text = (ROOT / "requirements" / name).read_text(encoding="utf-8")
+        pins = re.findall(r"^([A-Za-z0-9_.-]+)==", text, re.M)
+        assert pins and len(re.findall(r"--hash=sha256:", text)) >= len(pins), name
+        assert "AppData" not in text and "/tmp/" not in text, f"{name} yerel bir yol içeriyor"
+    action_pins = (ROOT / "requirements" / "action.txt").read_text(encoding="utf-8")
+    for dep in ("pglast", "psycopg", "typer", "rich"):
+        assert re.search(rf"^{dep}==", action_pins, re.M), dep
