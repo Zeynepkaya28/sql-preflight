@@ -159,5 +159,8 @@ def test_gitlab_example_uses_existing_options():
     assert job["variables"]["DOCKER_HOST"] == "tcp://docker:2375"
     install = " ".join(ci[".install_preflight"])
     assert install.count("--require-hashes") == 2
-    help_text = runner.invoke(app, ["ci", "--help"], env={"COLUMNS": "200"}).output
-    assert "--codequality-out" in help_text and "--sarif-out" in help_text
+    import typer
+
+    ci_command = typer.main.get_command(app).commands["ci"]   # help text is colored on CI: read the options
+    options = {o for p in ci_command.params for o in getattr(p, "opts", [])}
+    assert {"--codequality-out", "--sarif-out", "--base-ref", "--markdown-out", "--json-out"} <= options

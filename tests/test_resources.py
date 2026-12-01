@@ -84,20 +84,34 @@ def test_correlated_predicates_are_flagged(admin_dsn, big):
     assert "CORRELATED_PREDICATES" not in {n.code for n in _analyze(admin_dsn, big, "DELETE FROM rs.t WHERE day = 70;").impact.notes}
 
 
-@pytest.mark.parametrize("kinds, helps", [("dependencies", True), ("dependencies, mcv", False)])
-def test_which_extended_statistics_fix_the_estimate(admin_dsn, big, kinds, helps):
-    """Source for the suggestion in correlation.py: an MCV list that cannot hold all 700
-    combinations takes over and the estimate stays as low as without statistics."""
-    with psycopg.connect(admin_dsn, autocommit=True) as conn:
+def _estimates(dsn: str, kinds: str) -> list[float]:
+    """Row estimates for 20 (day, week) combinations; each really matches ~286 rows."""
+    with psycopg.connect(dsn, autocommit=True) as conn:
         conn.execute(f"CREATE STATISTICS rs.t_kind ({kinds}) ON day, week FROM rs.t")
         conn.execute("ANALYZE rs.t")
         try:
-            plan = conn.execute("EXPLAIN (FORMAT JSON) DELETE FROM rs.t WHERE day = 70 AND week = 10").fetchone()[0]
+            out = []
+            for day in range(0, 700, 35):
+                plan = conn.execute("EXPLAIN (FORMAT JSON) DELETE FROM rs.t WHERE day = %s AND week = %s",
+                                    (day, day // 7)).fetchone()[0]
+                out.append(plan[0]["Plan"]["Plans"][0]["Plan Rows"])
+            return out
         finally:
             conn.execute("DROP STATISTICS rs.t_kind")
             conn.execute("ANALYZE rs.t")
-    rows = plan[0]["Plan"]["Plans"][0]["Plan Rows"]
-    assert (rows > 200) is helps, rows
+
+
+def test_which_extended_statistics_fix_the_estimate(admin_dsn, big):
+    """Source for the suggestion in correlation.py (measured on PostgreSQL 18).
+
+    ``dependencies`` fixes every combination. With ``mcv`` added the result depends on the
+    ANALYZE sample: a combination in the MCV list (~100 of 700) is estimated well, any other
+    one as badly as without statistics, because the MCV list takes over the clauses and the
+    dependency is not applied to them. One run happened to hit 333 for (70, 10), another 3."""
+    real = 200_000 / 700
+    assert all(rows > real / 3 for rows in _estimates(admin_dsn, "dependencies"))
+    with_mcv = _estimates(admin_dsn, "dependencies, mcv")
+    assert sum(rows < real / 5 for rows in with_mcv) >= 5, with_mcv
 
 
 def test_extended_statistics_and_the_shadow(admin_dsn, big, shadow_server):

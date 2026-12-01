@@ -10,11 +10,11 @@ Extended statistics (CREATE STATISTICS) fix this in production, but PostgreSQL 1
 import them into the shadow database, so shadow estimates ignore them.
 
 Which kind to suggest was measured on PostgreSQL 18 (tests/test_resources.py; 200k rows,
-day -> week functionally dependent, 700 combinations, real count 285):
-``dependencies`` -> 285 rows; ``mcv`` -> 3; ``dependencies, mcv`` -> 3; ``mcv`` with
-statistics target 1000 -> 286. An MCV list that cannot hold all combinations takes over the
-clauses and the estimate stays as low as without statistics, so the suggestion is
-``dependencies`` only.
+day -> week functionally dependent, 700 combinations, ~286 real rows each): ``dependencies``
+estimates every combination well. With ``mcv`` added, the result depends on the ANALYZE
+sample: combinations in the MCV list (~100 of 700) are estimated well, the others as badly as
+without statistics (e.g. 3 rows), because the MCV list takes over the clauses and the
+dependency is no longer applied to them. So the suggestion is ``dependencies`` only.
 """
 
 from __future__ import annotations
@@ -71,7 +71,8 @@ def correlation_notes(stmt: ParsedStatement, table: Table, snapshot: Snapshot, r
         f"{table.qualified}: WHERE birden fazla kolonu ({cols}) birlikte koşullar; planlayıcı bunları bağımsız "
         "varsayar. Kolonlar ilişkiliyse gerçek satır sayısı tahminden çok daha yüksek olabilir (benchmark'ta 4,5 "
         f"kat). İlişkiliyse: CREATE STATISTICS ... (dependencies) ON {cols} FROM {table.qualified}; ANALYZE "
-        f"{table.qualified}; ('mcv' eklemeyin: kombinasyonlar istatistik hedefine sığmazsa tahmini düzeltmez).",
+        f"{table.qualified}; ('mcv' eklemeyin: tüm kombinasyonlar MCV listesine sığmazsa listede olmayan "
+        "değerlerin tahmini düzelmez).",
         Severity.INFO)
     if rows < rows_red <= rows * UNDERESTIMATE_FACTOR:
         return [note, Note(

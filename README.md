@@ -103,8 +103,9 @@ içerir. Örnekler:
   sayar; kolonlar ilişkiliyse gerçek satır sayısı çok daha yüksek olabilir (benchmark'ta 4,5 kat).
   `CORRELATED_PREDICATES` notu bunu söyler ve `CREATE STATISTICS ... (dependencies)` önerir. Tahmin
   5 katına çıktığında yüksek risk eşiğini aşacaksa `ESTIMATE_MAY_BE_LOW` 🟡 verilir. Öneride `mcv`
-  yoktur: PostgreSQL 18'de ölçtük, kombinasyonların hepsini tutamayan bir MCV listesi tahmini
-  düzeltmiyor (gerçek 285 satır: `dependencies` → 285, `dependencies, mcv` → 3). Canlıda zaten
+  yoktur; bunu PostgreSQL 18'de ölçtük. `dependencies` her kombinasyonu doğru tahmin ediyor. `mcv`
+  eklenince sonuç `ANALYZE` örneklemine bağlı kalıyor: MCV listesine giren kombinasyonlar doğru, girmeyenler
+  istatistik hiç yokmuş gibi tahmin ediliyor (gerçek ~286 satır için 3). Canlıda zaten
   genişletilmiş istatistik varsa gölge onu kullanamaz (PostgreSQL 18 aktaramıyor); bu
   `EXT_STATS_NOT_IN_SHADOW` 🟡 olarak belirtilir.
 - **Asla sessizce "güvenli" denmez:** Tam analiz edilemeyen her durum `notes` içinde
