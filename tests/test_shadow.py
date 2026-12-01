@@ -143,3 +143,49 @@ def test_shadow_never_touches_production(app_dsn, shadow_server, app_snapshot):
     db.drop()
     with psycopg.connect(app_dsn) as conn:
         assert conn.execute("SELECT count(*), sum(amount) FROM app.orders").fetchone() == before
+
+
+# --------------------------------------------------------------------------- sandbox
+
+
+def test_analyzed_sql_runs_without_superuser_rights(app_shadow):
+    """SQL from the analyzed script (a pull request in CI) must not reach the container's OS."""
+    who = app_shadow.conn.execute(
+        "SELECT session_user, rolsuper FROM pg_roles WHERE rolname = session_user").fetchone()
+    assert who == ("preflight_runner", False)
+    attempts = [
+        # RESET ROLE would undo a mere SET ROLE; with a separate login role there is nothing to reset to
+        "DO $$ BEGIN RESET ROLE; EXECUTE 'COPY (SELECT 1) TO PROGRAM ''true'''; END $$",
+        "CREATE TABLE app.leak AS SELECT pg_read_file('/etc/passwd') AS x",
+        "CREATE FUNCTION app.sh() RETURNS void LANGUAGE c AS '/bin/sh', 'main'",
+    ]
+    for sql in attempts:
+        effects = app_shadow.apply_ddl(sql, [])
+        assert effects.error and "permission denied" in effects.error, (sql, effects.error)
+    # the recreated objects belong to the runner, so ordinary migrations still work
+    assert app_shadow.apply_ddl("ALTER TABLE app.orders ADD COLUMN note text", ["app.orders"]).error is None
+
+
+def test_runaway_statement_is_cancelled(app_shadow):
+    """The analyzed SQL can lift its own statement_timeout; the watchdog cannot be lifted."""
+    import time
+
+    app_shadow.statement_timeout_s = 1
+    started = time.monotonic()
+    effects = app_shadow.apply_ddl(
+        "DO $$ BEGIN SET LOCAL statement_timeout = 0; PERFORM pg_sleep(30); END $$", [])
+    assert time.monotonic() - started < 10
+    assert effects.error and "zaman aşımı" in effects.error, effects.error
+    assert app_shadow.conn.execute("SELECT 1").fetchone()[0] == 1   # the session is still usable
+    app_shadow.statement_timeout_s = 120
+
+
+def test_shadow_container_is_restricted(shadow_server):
+    import json
+    import subprocess
+
+    info = json.loads(subprocess.run(["docker", "inspect", shadow_server.name], capture_output=True,
+                                     text=True, check=True).stdout)[0]["HostConfig"]
+    assert [c.upper().removeprefix("CAP_") for c in info["CapDrop"]] == ["ALL"]
+    assert "no-new-privileges" in info["SecurityOpt"]
+    assert info["PidsLimit"] == 512

@@ -17,12 +17,20 @@ Statements of an analyzed script can then be applied (``apply_ddl``): touched he
 files are emptied first so the DDL does not scan gigabytes of zeros, and afterwards
 statistics and file sizes are re-synchronised (CREATE INDEX resets the table's
 relpages/reltuples; table rewrites create new, empty files).
+
+Two connections: ``admin`` (superuser) builds the database, restores statistics and
+sizes files; ``conn`` (the unprivileged runner role, see server.py) owns the recreated
+objects and is the only one that executes analyzed SQL (``apply_ddl``, ``explain``).
+Every such statement is also cancelled from outside after ``statement_timeout_s``.
 """
 
 from __future__ import annotations
 
+import contextlib
 import math
+import threading
 import uuid
+from collections.abc import Iterator
 from dataclasses import dataclass, field
 from typing import Any
 
@@ -31,7 +39,7 @@ import psycopg
 from preflight.common import Note, Severity
 from preflight.metadata.models import ColumnStats, Snapshot, Table
 from preflight.shadow.ddl import DdlStep, build_ddl, qi
-from preflight.shadow.server import ShadowServer
+from preflight.shadow.server import RUNNER_ROLE, ShadowServer
 
 _STAT_TYPES = {
     "null_frac": "real", "avg_width": "integer", "n_distinct": "real",
@@ -45,6 +53,8 @@ _SKIP_SETTINGS = {"search_path", "lock_timeout", "statement_timeout", "block_siz
                   "max_locks_per_transaction", "max_parallel_workers", "max_parallel_maintenance_workers"}
 _MAX_DDL_PASSES = 5
 _BTREE_FILL = 0.9
+# Steps that need superuser rights; their objects stay owned by the superuser.
+_SUPERUSER_STEPS = {"extension"}
 
 
 @dataclass
@@ -91,7 +101,9 @@ class ShadowDatabase:
         self.server = server
         self.snapshot = snapshot
         self.name = name or f"shadow_{uuid.uuid4().hex[:10]}"
-        self.conn: psycopg.Connection | None = None
+        self.admin: psycopg.Connection | None = None   # superuser: build only
+        self.conn: psycopg.Connection | None = None    # runner role: analyzed SQL
+        self.statement_timeout_s = 120.0
         self.report = ShadowBuildReport()
         self._search_path = snapshot.settings.get("search_path", {}).get("setting") or '"$user", public'
         self._new_indexes: dict[str, str] = {}   # index -> table, created by applied script DDL
@@ -100,11 +112,11 @@ class ShadowDatabase:
 
     def build(self) -> "ShadowDatabase":
         with psycopg.connect(self.server.dsn("postgres"), autocommit=True) as admin:
-            admin.execute(f"CREATE DATABASE {qi(self.name)}")
-        self.conn = psycopg.connect(self.server.dsn(self.name), autocommit=True)
+            admin.execute(f"CREATE DATABASE {qi(self.name)} OWNER {qi(RUNNER_ROLE)}")
+        self.admin = psycopg.connect(self.server.dsn(self.name), autocommit=True)
         self._check_block_size()
-        self.conn.execute(f"SET search_path = {self._search_path}")
-        self.conn.execute("SET check_function_bodies = off")
+        self.admin.execute(f"SET search_path = {self._search_path}")
+        self.admin.execute("SET check_function_bodies = off")
         steps, skipped = build_ddl(self.snapshot)
         self.report.skipped.extend(skipped)
         self._apply_steps(steps)
@@ -112,12 +124,18 @@ class ShadowDatabase:
         self._apply_settings()
         self._extend_all()
         self._summarize()
+        # opened last so the session starts with the planner settings set by ALTER DATABASE
+        self.conn = psycopg.connect(self.server.runner_dsn(self.name), autocommit=True)
+        self.conn.execute(f"SET search_path = {self._search_path}")
+        self.conn.execute("SET check_function_bodies = off")
         return self
 
     def close(self) -> None:
-        if self.conn is not None:
-            self.conn.close()
-            self.conn = None
+        for name in ("conn", "admin"):
+            conn = getattr(self, name)
+            if conn is not None:
+                conn.close()
+                setattr(self, name, None)
 
     def drop(self) -> None:
         self.close()
@@ -125,7 +143,7 @@ class ShadowDatabase:
             admin.execute(f"DROP DATABASE IF EXISTS {qi(self.name)} WITH (FORCE)")
 
     def _check_block_size(self) -> None:
-        shadow_bs = int(self.conn.execute("SHOW block_size").fetchone()[0])
+        shadow_bs = int(self.admin.execute("SHOW block_size").fetchone()[0])
         if shadow_bs != self.snapshot.server.block_size:
             self.report.notes.append(Note(
                 "BLOCK_SIZE_MISMATCH",
@@ -139,7 +157,7 @@ class ShadowDatabase:
             retry = []
             for step in pending:
                 try:
-                    self.conn.execute(step.sql)
+                    self._create(step)
                     self.report.created += 1
                     errors.pop(step.name, None)
                 except psycopg.Error as exc:
@@ -152,6 +170,24 @@ class ShadowDatabase:
         for step in pending:
             self.report.failed.append(f"{step.kind} {step.name}: {errors.get(step.name)}")
 
+    def _create(self, step: DdlStep) -> None:
+        """Create one object owned by the runner role, so analyzed DDL can alter it.
+
+        The object definitions come from production's own catalog (the snapshot), not from
+        the analyzed script, so falling back to the superuser for the rare object a
+        non-superuser cannot create (e.g. a LEAKPROOF function) is safe."""
+        if step.kind in _SUPERUSER_STEPS:
+            self.admin.execute(step.sql)
+            return
+        self.admin.execute(f"SET ROLE {qi(RUNNER_ROLE)}")
+        try:
+            self.admin.execute(step.sql)
+        except psycopg.errors.InsufficientPrivilege:
+            self.admin.execute("RESET ROLE")
+            self.admin.execute(step.sql)
+        finally:
+            self.admin.execute("RESET ROLE")
+
     # ----------------------------------------------------------------- statistics
 
     def _restore_relation(self, schema: str, name: str, pages: int, tuples: float,
@@ -163,7 +199,7 @@ class ShadowDatabase:
             args.append("'relallfrozen', %s::int")
             params.append(allfrozen)
         try:
-            return bool(self.conn.execute(f"SELECT pg_restore_relation_stats({', '.join(args)})", params).fetchone()[0])
+            return bool(self.admin.execute(f"SELECT pg_restore_relation_stats({', '.join(args)})", params).fetchone()[0])
         except psycopg.Error:
             return False
 
@@ -177,7 +213,7 @@ class ShadowDatabase:
                 args.append(f"'{key}', %s::{typ}")
                 params.append(value)
         try:
-            return bool(self.conn.execute(f"SELECT pg_restore_attribute_stats({', '.join(args)})", params).fetchone()[0])
+            return bool(self.admin.execute(f"SELECT pg_restore_attribute_stats({', '.join(args)})", params).fetchone()[0])
         except psycopg.Error:
             return False
 
@@ -210,8 +246,8 @@ class ShadowDatabase:
                 continue
             value = _setting_value(info["setting"], info.get("unit"))
             try:
-                self.conn.execute(f"ALTER DATABASE {qi(self.name)} SET {name} = '{value}'")
-                self.conn.execute(f"SET {name} = '{value}'")
+                self.admin.execute(f"ALTER DATABASE {qi(self.name)} SET {name} = '{value}'")
+                self.admin.execute(f"SET {name} = '{value}'")
                 self.report.settings_applied += 1
             except psycopg.Error as exc:
                 self.report.notes.append(Note("SETTING_NOT_APPLIED", f"{name}={value}: {str(exc).splitlines()[0]}"))
@@ -219,7 +255,7 @@ class ShadowDatabase:
     # ----------------------------------------------------------------- files
 
     def _relation_exists(self, schema: str, name: str) -> bool:
-        return self.conn.execute("SELECT to_regclass(%s) IS NOT NULL", (f"{qi(schema)}.{qi(name)}",)).fetchone()[0]
+        return self.admin.execute("SELECT to_regclass(%s) IS NOT NULL", (f"{qi(schema)}.{qi(name)}",)).fetchone()[0]
 
     def _index_exists(self, schema: str, name: str) -> bool:
         return self._relation_exists(schema, name)
@@ -227,7 +263,7 @@ class ShadowDatabase:
     def _extend(self, schema: str, name: str, size: int | None) -> None:
         if not size:
             return
-        row = self.conn.execute(
+        row = self.admin.execute(
             "SELECT pg_relation_filepath(c.oid), pg_relation_size(c.oid) FROM pg_class c "
             "WHERE c.oid = to_regclass(%s)", (f"{qi(schema)}.{qi(name)}",)).fetchone()
         if row is None or row[0] is None or row[1] >= size:
@@ -271,7 +307,7 @@ class ShadowDatabase:
         tables = [self.snapshot.table(*reversed(t.split(".", 1))) for t in touched if "." in t]
         tables = [t for t in tables if t is not None and t.kind in {"r", "m"}]
         for t in tables:  # empty the heap so the DDL does not scan the sparse zeros
-            path = self.conn.execute("SELECT pg_relation_filepath(to_regclass(%s))",
+            path = self.admin.execute("SELECT pg_relation_filepath(to_regclass(%s))",
                                      (f"{qi(t.schema)}.{qi(t.name)}",)).fetchone()[0]
             if path:
                 self.server.shrink_relation(path)
@@ -281,7 +317,8 @@ class ShadowDatabase:
             with self.conn.transaction():
                 files_before = self._relfilenodes()
                 scans_before = self._xact_scans()
-                self.conn.execute(sql)
+                with self._watchdog():
+                    self.conn.execute(sql)
                 files_after = self._relfilenodes()
                 scans_after = self._xact_scans()
             effects.rewritten = sorted(n for n, f in files_after.items() if n in files_before and files_before[n] != f)
@@ -289,7 +326,8 @@ class ShadowDatabase:
         except psycopg.errors.ActiveSqlTransaction:
             effects.measured = False
             try:
-                self.conn.execute(sql)
+                with self._watchdog():
+                    self.conn.execute(sql)
             except psycopg.Error as exc:
                 effects.error = str(exc).splitlines()[0]
         except psycopg.Error as exc:
@@ -305,10 +343,41 @@ class ShadowDatabase:
                 self._size_new_index(t, schema, index)
         return effects
 
+    @contextlib.contextmanager
+    def _watchdog(self) -> Iterator[None]:
+        """Cancel the runner's statement after ``statement_timeout_s``, from another session.
+
+        The runner role has a statement_timeout default, but analyzed SQL can change that
+        setting itself (e.g. inside a function); a pg_cancel_backend issued by a superuser
+        session cannot be undone by it."""
+        pid = self.conn.info.backend_pid
+        fired = threading.Event()
+
+        def cancel() -> None:
+            fired.set()
+            try:
+                with psycopg.connect(self.server.dsn("postgres"), autocommit=True, connect_timeout=5) as c:
+                    c.execute("SELECT pg_cancel_backend(%s)", (pid,))
+            except psycopg.Error:
+                pass
+
+        timer = threading.Timer(self.statement_timeout_s, cancel)
+        timer.daemon = True
+        timer.start()
+        try:
+            yield
+        except psycopg.errors.QueryCanceled as exc:
+            if fired.is_set():
+                raise psycopg.errors.QueryCanceled(
+                    f"gölge veritabanında {self.statement_timeout_s:g} sn zaman aşımı") from exc
+            raise
+        finally:
+            timer.cancel()
+
     def _relfilenodes(self) -> dict[str, int]:
         rows = self.conn.execute(
-            "SELECT n.nspname || '.' || c.relname, c.relfilenode FROM pg_class c "
-            "JOIN pg_namespace n ON n.oid = c.relnamespace "
+            "SELECT n.nspname || '.' || c.relname, c.relfilenode FROM pg_catalog.pg_class c "
+            "JOIN pg_catalog.pg_namespace n ON n.oid = c.relnamespace "
             "WHERE c.relkind IN ('r', 'm', 'i', 't') AND n.nspname NOT IN ('pg_catalog', 'information_schema') "
             "AND n.nspname NOT LIKE 'pg\\_toast%%'").fetchall()
         return dict(rows)
@@ -316,13 +385,13 @@ class ShadowDatabase:
     def _xact_scans(self) -> dict[str, int]:
         rows = self.conn.execute(
             "SELECT schemaname || '.' || relname, coalesce(seq_scan, 0) + coalesce(idx_scan, 0) "
-            "FROM pg_stat_xact_user_tables").fetchall()
+            "FROM pg_catalog.pg_stat_xact_user_tables").fetchall()
         return dict(rows)
 
     def _index_names(self, tables: list[Table]) -> set[tuple[str, str]]:
         out: set[tuple[str, str]] = set()
         for t in tables:
-            rows = self.conn.execute(
+            rows = self.admin.execute(
                 "SELECT n.nspname, c.relname FROM pg_index i JOIN pg_class c ON c.oid = i.indexrelid "
                 "JOIN pg_namespace n ON n.oid = c.relnamespace WHERE i.indrelid = to_regclass(%s)",
                 (f"{qi(t.schema)}.{qi(t.name)}",)).fetchall()
@@ -331,7 +400,7 @@ class ShadowDatabase:
 
     def _size_new_index(self, table: Table, schema: str, index: str) -> None:
         """Statistics and file size for an index that does not exist in production yet."""
-        cols = self.conn.execute(
+        cols = self.admin.execute(
             "SELECT a.attname FROM pg_index i CROSS JOIN LATERAL unnest(i.indkey::int2[]) k(attnum) "
             "LEFT JOIN pg_attribute a ON a.attrelid = i.indrelid AND a.attnum = k.attnum "
             "WHERE i.indexrelid = to_regclass(%s)", (f"{qi(schema)}.{qi(index)}",)).fetchall()
@@ -347,7 +416,8 @@ class ShadowDatabase:
 
     def explain(self, sql: str, *, generic: bool = False, costs_only: bool = False) -> dict[str, Any]:
         options = "FORMAT JSON, VERBOSE" + (", GENERIC_PLAN" if generic else "")
-        return self.conn.execute(f"EXPLAIN ({options}) {sql}").fetchone()[0][0]
+        with self._watchdog():
+            return self.conn.execute(f"EXPLAIN ({options}) {sql}").fetchone()[0][0]
 
     def _summarize(self) -> None:
         gin = [f"{t.schema}.{i.name}" for t in self.snapshot.tables for i in t.indexes if i.method == "gin"]

@@ -325,10 +325,10 @@ bir commit SHA'sı kullanın.
 **Güvenlik tasarımı**
 
 - **`pull_request` kullanın, asla `pull_request_target` değil.** Action, PR'daki DDL'i ölçmek için gölge
-  veritabanında (Docker container'ında, superuser olarak) çalıştırır; PR'daki bir fonksiyon orada kod
-  çalıştırabilir. `pull_request` tetikleyicisinde bu kod sır görmeyen, geçici bir runner'da kalır.
-  `pull_request_target` ise fork'tan gelen kodu sırlara ve yazma yetkili token'a erişen bir ortamda
-  çalıştırır.
+  veritabanında çalıştırır. Bu SQL yetkisiz bir rolle ve kısıtlı bir container'da çalışır (bkz.
+  [Güvenlik modeli](#güvenlik-modeli)), ama yine de güvenilmez koddur. `pull_request` tetikleyicisinde
+  sır görmeyen, geçici bir runner'da kalır. `pull_request_target` ise fork'tan gelen kodu sırlara ve
+  yazma yetkili token'a erişen bir ortamda çalıştırır.
 - **PR iş akışları canlıya bağlanmaz.** Canlı bağlantı bilgisi yalnızca zamanlanmış snapshot iş akışında,
   korumalı bir `environment` içinde tutulur. PR'daki (fork'tan gelenler dahil) kod bu sırra erişemez.
   Snapshot artifact olarak aktarılır; PR iş akışı onu `actions: read` izniyle indirir.
@@ -472,6 +472,26 @@ GRANT SELECT ON ALL TABLES IN SCHEMA public TO preflight_ro;
   doğruladık. O an kilitli olan bir tablo (ör. çalışan bir migration) snapshot'ı durdurmaz.
   Bu tablonun boyutu `relpages × block_size` ile tahmin edilir, tanım metinleri `null`
   bırakılır, ve rapora `SIZE_ESTIMATED` / `DEFINITIONS_INCOMPLETE` uyarıları eklenir.
+
+**Gölge veritabanı analiz edilen SQL'i güvenilmez kabul eder.** `--shadow` ile script'teki DDL
+ölçülmek için gölgede gerçekten çalıştırılır. CI'da bu SQL bir PR'dan gelir, bu yüzden:
+
+- Analiz edilen her ifade ve her EXPLAIN, superuser olmayan ayrı bir **login rolüyle**
+  (`preflight_runner`) çalışır. Bu rolle `COPY ... PROGRAM`, sunucu dosyası okuma
+  (`pg_read_file`) ve C ya da untrusted dillerde fonksiyon tanımlama mümkün değildir
+  ([önceden tanımlı roller](https://www.postgresql.org/docs/18/predefined-roles.html)).
+  Superuser bağlantısında `SET ROLE` kullanmak yetmezdi, çünkü SQL `RESET ROLE` ile geri
+  dönebilirdi. Gölgedeki nesnelerin sahibi bu roldür; sıradan migration'lar çalışmaya devam eder.
+- Superuser bağlantısı yalnızca gölgeyi kurmak için kullanılır: şema, istatistik aktarma ve
+  dosya boyutları. Bu işlemlerdeki tanımlar canlının kendi kataloğundan gelir.
+- Her ifade **120 sn sonra dışarıdan iptal edilir.** İptal, superuser oturumundan
+  `pg_cancel_backend` ile yapılır. Analiz edilen SQL kendi `statement_timeout` değerini
+  değiştirebilir, ama bu iptali engelleyemez.
+- Container Linux yetkileri olmadan çalışır (`--cap-drop ALL`). Yalnızca resmi imajın
+  açılışta veri dizinini `postgres` kullanıcısına devretmesi için gereken birkaç yetki
+  geri verilir. Ayrıca `no-new-privileges` ve süreç sınırı (`--pids-limit 512`) uygulanır.
+
+Testler bu sınırları gerçek PostgreSQL 18 üzerinde doğrular (`tests/test_shadow.py`).
 
 ## Mimari
 

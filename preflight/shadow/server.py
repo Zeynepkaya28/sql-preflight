@@ -4,6 +4,17 @@ The container is configured so restored statistics stay untouched:
 ``autovacuum=off`` (autovacuum/ANALYZE would overwrite them, see
 https://www.postgresql.org/docs/18/functions-admin.html#FUNCTIONS-ADMIN-STATSMOD).
 Durability settings are relaxed because the server holds no data worth keeping.
+
+Sandbox: the shadow database executes SQL taken from the analyzed script (a pull request
+in CI), so that SQL is treated as untrusted:
+
+* It runs as ``preflight_runner``, a separate *login* role without superuser rights
+  (no ``COPY ... PROGRAM``, no server file access, no untrusted languages; see
+  https://www.postgresql.org/docs/18/predefined-roles.html). ``SET ROLE`` on a
+  superuser session would not be enough: the analyzed SQL could simply ``RESET ROLE``.
+* The container runs without Linux capabilities except the few the official image's
+  entrypoint needs to hand the data directory to the ``postgres`` user and drop to it,
+  with ``no-new-privileges`` and a process limit.
 """
 
 from __future__ import annotations
@@ -15,8 +26,21 @@ import time
 import uuid
 
 import psycopg
+from psycopg import sql
 
 DEFAULT_IMAGE = "postgres:18"
+RUNNER_ROLE = "preflight_runner"
+# A role default is only a first line of defence: the analyzed SQL can change its own
+# statement_timeout, so ShadowDatabase also cancels runaway statements from outside.
+RUNNER_STATEMENT_TIMEOUT = "120s"
+_SANDBOX_ARGS = [
+    "--cap-drop", "ALL",
+    # docker-entrypoint.sh: chown/chmod of PGDATA and /var/run/postgresql, then gosu postgres
+    "--cap-add", "CHOWN", "--cap-add", "DAC_OVERRIDE", "--cap-add", "FOWNER",
+    "--cap-add", "SETUID", "--cap-add", "SETGID",
+    "--security-opt", "no-new-privileges",
+    "--pids-limit", "512",
+]
 _SERVER_ARGS = [
     "-c", "autovacuum=off",
     "-c", "fsync=off",
@@ -45,6 +69,7 @@ class ShadowServer:
         self.server_args = _SERVER_ARGS if server_args is None else server_args
         self.name = f"{name_prefix}-{uuid.uuid4().hex[:12]}"
         self.password = secrets.token_hex(16)
+        self.runner_password = secrets.token_hex(16)
         self.port: int | None = None
         self.data_directory: str | None = None
 
@@ -57,6 +82,7 @@ class ShadowServer:
                 "-e", f"POSTGRES_PASSWORD={self.password}",
                 "-p", "127.0.0.1::5432",
                 "--label", "sql-preflight=shadow",
+                *_SANDBOX_ARGS,
                 self.image, *self.server_args,
             )
             mapping = _docker("port", self.name, "5432/tcp").stdout.strip().splitlines()[0]
@@ -78,12 +104,20 @@ class ShadowServer:
                 time.sleep(0.5)
                 with psycopg.connect(self.dsn("postgres"), connect_timeout=2, autocommit=True) as conn:
                     conn.execute("SELECT 1")
+                    self._create_runner_role(conn)
                 return self
             except psycopg.OperationalError as exc:
                 last_error = exc
                 time.sleep(0.5)
         self.stop()
         raise ShadowServerError(f"Gölge sunucu {timeout:.0f} sn içinde hazır olmadı: {last_error}")
+
+    def _create_runner_role(self, conn: psycopg.Connection) -> None:
+        conn.execute(sql.SQL(
+            "CREATE ROLE {} LOGIN PASSWORD {} NOSUPERUSER NOCREATEDB NOCREATEROLE NOREPLICATION NOBYPASSRLS"
+        ).format(sql.Identifier(RUNNER_ROLE), sql.Literal(self.runner_password)))
+        conn.execute(sql.SQL("ALTER ROLE {} SET statement_timeout = {}").format(
+            sql.Identifier(RUNNER_ROLE), sql.Literal(RUNNER_STATEMENT_TIMEOUT)))
 
     def stop(self) -> None:
         _docker("rm", "-f", self.name, check=False)
@@ -97,7 +131,12 @@ class ShadowServer:
     # -- access
 
     def dsn(self, dbname: str) -> str:
+        """Superuser connection: only for building the shadow database, never for analyzed SQL."""
         return f"postgresql://postgres:{self.password}@127.0.0.1:{self.port}/{dbname}"
+
+    def runner_dsn(self, dbname: str) -> str:
+        """Unprivileged connection that runs the analyzed (untrusted) SQL."""
+        return f"postgresql://{RUNNER_ROLE}:{self.runner_password}@127.0.0.1:{self.port}/{dbname}"
 
     def set_file_size(self, relative_path: str, size: int) -> None:
         """Set the size of a relation data file inside the container (sparse when growing)."""
