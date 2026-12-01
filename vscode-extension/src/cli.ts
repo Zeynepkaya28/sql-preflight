@@ -50,7 +50,7 @@ export function runCli(cliPath: string, args: string[], options: { cwd?: string;
     }, (error, stdout, stderr) => {
       if (error && (error as NodeJS.ErrnoException).code === "ENOENT") {
         reject(new CliNotFoundError(
-          `'${cliPath}' bulunamadı. CLI'yi 'pip install sql-preflight' ile kurun veya sqlPreflight.cliPath ayarını düzeltin.`));
+          `'${cliPath}' bulunamadı. CLI'yi 'pip install "git+https://github.com/Zeynepkaya28/sql-preflight"' ile kurun veya sqlPreflight.cliPath ayarını düzeltin.`));
         return;
       }
       const code = typeof (error as { code?: unknown } | null)?.code === "number" ? (error as { code: number }).code : 0;
