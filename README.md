@@ -8,8 +8,7 @@ PostgreSQL database, without touching production data.
 - **IDE mode:** developers get an impact report before running a query against production by hand.
 - **CI mode:** new queries and migrations in a pull request are analyzed and risky changes are blocked.
 
-**Evaluation summary** (TPC-H-shaped data, SF 1, 6 million rows; [benchmarks/RESULTS.md](benchmarks/RESULTS.md),
-in Turkish):
+**Evaluation summary** (TPC-H-shaped data, SF 1, 6 million rows; [benchmarks/RESULTS.md](benchmarks/RESULTS.md)):
 
 - The shadow database produced the same plan as production for 9/9 queries.
 - Row estimates: median q-error 1.05, worst 4.5; the worst case was correlated columns, where the planner
@@ -80,6 +79,10 @@ gh attestation verify oci://ghcr.io/zeynepkaya28/sql-preflight:0.4.1 --repo Zeyn
 ```
 
 For development: `pip install -e ".[dev]"`.
+
+To try it without installing anything locally, open the repository in **GitHub Codespaces** (*Code* →
+*Codespaces*) or a VS Code dev container: `.devcontainer/` installs the CLI with the dev extras and a Docker
+daemon, so `--shadow` and the full test suite work there.
 
 > **Windows note:** the `psycopg-binary` DLLs fail to load from long paths (`DLL load failed ...`). Create the
 > virtual environment in a short path (e.g. `C:\venvs\preflight`) or enable long path support in Windows.
@@ -331,7 +334,7 @@ reasons that produced the level. Rules:
 
 ### VS Code extension
 
-[vscode-extension/](vscode-extension/README.md) (README in Turkish): shows a risk / rows / lock summary above every statement
+[vscode-extension/](vscode-extension/README.md): shows a risk / rows / lock summary above every statement
 (CodeLens). 🔴/🟡 statements appear in the Problems panel. Safe alternatives are applied with one click (quick
 fix), details open in a panel and rollback scripts are generated from the editor. The `preflight` CLI does all
 the analysis.

@@ -1,41 +1,44 @@
-# Güvenlik politikası
+# Security policy
 
-## Açık bildirme
+**English** · [Türkçe](SECURITY.tr.md)
 
-Bir güvenlik açığı bulduysanız **herkese açık bir issue açmayın**. Deponun *Security* sekmesindeki
-**Report a vulnerability** düğmesiyle özel olarak bildirin. Bildirimde şunlar yardımcı olur:
+## Reporting a vulnerability
 
-- etkilenen sürüm (`preflight --version`) ve komut (`check`, `ci`, `snapshot`, `rollback`, Action),
-- açığı yeniden üreten en küçük örnek (SQL, yapılandırma, iş akışı),
-- olası etki (ör. canlıya yazma, satır verisi okuma, CI'da kod çalıştırma, sır sızması).
+If you find a security vulnerability, **do not open a public issue**. Report it privately with the
+**Report a vulnerability** button on the repository's *Security* tab. These help:
 
-Bildirimlere bir hafta içinde yanıt verilmesi hedeflenir. Düzeltme yayınlanana kadar ayrıntılar
-gizli tutulur.
+- the affected version (`preflight --version`) and command (`check`, `ci`, `snapshot`, `rollback`, the Action),
+- the smallest example that reproduces it (SQL, configuration, workflow),
+- the possible impact (e.g. a write to production, reading row data, code execution in CI, a leaked secret).
 
-## Desteklenen sürümler
+The aim is to answer reports within a week. Details stay private until a fix is released.
 
-Yalnızca en son `0.x` sürümü (`v0` etiketi) güvenlik düzeltmesi alır.
+## Supported versions
 
-## Kapsam
+Only the latest `0.x` release (the `v0` tag) receives security fixes.
 
-Özellikle şu güvenceler kapsam içindedir; bunları bozan her durum bir güvenlik açığıdır:
+## Scope
 
-- Araç canlı veritabanına **hiçbir koşulda yazmaz**; bağlantılar salt-okunurdur.
-- Canlıdan **satır verisi okunmaz**. Tek istisna, açık onayla çalışan `rollback` komutudur.
-- Gölge veritabanında analiz edilen SQL, superuser olmayan bir rolle ve kısıtlı bir container'da çalışır.
-- GitHub Action'da girdiler betiklere enjekte edilemez. PR yorumu güvenilmeyen girdiyi temizler.
+These guarantees are in scope; anything that breaks one of them is a vulnerability:
 
-Ayrıntılar: [README — Güvenlik modeli](README.tr.md#güvenlik-modeli) ([English](README.md#security-model)).
+- The tool **never writes** to the production database; its connections are read-only.
+- **No row data** is read from production. The only exception is the `rollback` command, which runs
+  only after explicit confirmation.
+- In the shadow database, the analyzed SQL runs as a non-superuser role inside a restricted container.
+- In the GitHub Action, inputs cannot be injected into scripts. The PR comment sanitizes untrusted input.
 
-## Tedarik zinciri
+Details: [README — Security model](README.md#security-model) ([Türkçe](README.tr.md#güvenlik-modeli)).
 
-- Action ve iş akışlarındaki tüm üçüncü taraf action'lar commit SHA'sına sabitlenmiştir.
-- Action'ın Python bağımlılıkları, build aracı dahil, hash'leriyle kurulur (`requirements/`).
-  Çalışma anında PyPI'dan çözümleme yapılmaz.
-- Sürümler etiketten otomatik derlenir ve Sigstore ile imzalı derleme kaynağı (build provenance)
-  kaydı eklenir. Bir wheel'i doğrulamak için:
-  `gh attestation verify sql_preflight-<sürüm>-py3-none-any.whl --repo Zeynepkaya28/sql-preflight`
-- PyPI'a yalnızca bir release yayınlandığında, release'teki wheel'in derleme kaydı doğrulandıktan sonra,
-  token'sız (trusted publishing, OIDC) yükleme yapılır. Container imajı (`ghcr.io`) da imzalı derleme
-  kaydıyla yayınlanır; temel imajlar digest ile sabitlenmiştir ve imaj root olmayan bir kullanıcıyla çalışır.
-- Dependabot sabitlenmiş sürümleri günceller. CodeQL her push'ta kodu tarar.
+## Supply chain
+
+- Every third-party action in the Action and the workflows is pinned to a commit SHA.
+- The Action's Python dependencies, including the build backend, are installed by hash
+  (`requirements/`). Nothing is resolved from PyPI at run time.
+- Releases are built automatically from the tag and get a Sigstore-signed build provenance
+  attestation. To verify a wheel:
+  `gh attestation verify sql_preflight-<version>-py3-none-any.whl --repo Zeynepkaya28/sql-preflight`
+- Uploads to PyPI (once enabled) happen only when a release is published, after the release wheel's
+  attestation is verified, without a token (trusted publishing, OIDC). The container image
+  (`ghcr.io`) is also published with a signed provenance attestation; base images are pinned by
+  digest and the image runs as a non-root user.
+- Dependabot keeps pinned versions current. CodeQL scans the code on every push.

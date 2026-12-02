@@ -1,59 +1,71 @@
-# SQL PreFlight — VS Code eklentisi
+# SQL PreFlight — VS Code extension
 
-PostgreSQL 18 sorgularının ve migration'larının canlıdaki etkisini, **çalıştırmadan önce**
-editörde gösterir. Tüm analizi `preflight` CLI'si yapar; eklenti onu çalıştırır ve sonucu gösterir.
+**English** · [Türkçe](README.tr.md)
 
-## Ne gösterir?
+Shows the production impact of PostgreSQL 18 queries and migrations in the editor, **before you run
+them**. All analysis is done by the `preflight` CLI; the extension runs it and displays the result.
 
-- **CodeLens** (her ifadenin üstünde): risk seviyesi, tahmini satır sayısı, en güçlü kilit ve süresi,
-  güvenli alternatif sayısı. Tıklayınca ayrıntı paneli açılır.
-- **Sorunlar paneli**: 🔴 ifadeler hata, 🟡 ifadeler uyarı olarak görünür; sözdizimi hataları doğru
-  satır ve sütunda gösterilir.
-- **Hızlı düzeltme** (💡): güvenli alternatifi olan ifadeleri tek tıkla dönüştürür; örneğin
+> The extension's commands and messages are currently in Turkish. The command names below are given
+> with their English meaning.
+
+## What it shows
+
+- **CodeLens** (above every statement): risk level, estimated row count, strongest lock and its
+  duration, number of safe alternatives. Click it to open the details panel.
+- **Problems panel**: 🔴 statements appear as errors, 🟡 as warnings; syntax errors are shown at the
+  right line and column.
+- **Quick fix** (💡): rewrites a statement that has a safe alternative in one click, e.g.
   `CREATE INDEX` → `CREATE INDEX CONCURRENTLY`, `ADD CONSTRAINT` → `NOT VALID` + `VALIDATE`.
-- **Ayrıntı paneli**: gerekçeler, kilitler, ölçülen iş, alternatifler, kabul edilen riskler ve
-  analiz sınırları.
-- **Durum çubuğu**: dosyanın genel risk seviyesi.
-- **Geri alma betiği** (sağ tık → *Geri alma betiği oluştur*): `UPDATE` / `DELETE` ifadesinin
-  değiştireceği satırları canlıdan salt-okunur okur, FK cascade ile etkilenecek alt tabloları da
-  yedekler ve geri alma betiğini açar. Betik **çalıştırılmaz**; siz inceleyip çalıştırırsınız.
+- **Details panel**: reasons, locks, measured work, alternatives, accepted risks and analysis limits.
+- **Status bar**: the overall risk level of the file.
+- **Rollback script** (right-click → *Geri alma betiği oluştur*, "Create rollback script"): reads the
+  rows an `UPDATE` / `DELETE` would change from production, read-only, also backs up the child
+  tables an FK cascade would affect, and opens the rollback script. The script is **not run**; you
+  review and run it yourself.
 
-## Kurulum
+## Installation
 
-1. CLI'yi kurun: `pip install "git+https://github.com/Zeynepkaya28/sql-preflight"` (veya depoyu klonlayıp `pip install -e .`).
-2. Eklentiyi derleyin: `npm install && npm run compile`. VS Code'da *Run Extension* ile çalıştırın veya
-   `npx @vscode/vsce package` ile `.vsix` üretip kurun.
+1. Install the CLI: `pip install "git+https://github.com/Zeynepkaya28/sql-preflight@v0"` (or clone the
+   repository and run `pip install -e .`).
+2. Build the extension: `npm install && npm run compile`. Start it in VS Code with *Run Extension*, or
+   build a `.vsix` with `npx @vscode/vsce package` and install that.
 
-## Ayarlar
+The extension is not on the VS Code Marketplace.
 
-| Ayar | Açıklama |
+## Settings
+
+| Setting | Description |
 |---|---|
-| `sqlPreflight.cliPath` | `preflight` komutunun yolu |
-| `sqlPreflight.snapshot` | `preflight snapshot` ile alınmış snapshot (önerilen) |
-| `sqlPreflight.estimateSource` | `none` (en hızlı) · `shadow` (gölge veritabanı, Docker gerekir) · `live` (canlıda düz EXPLAIN) |
-| `sqlPreflight.searchPath` | Nitelenmemiş tablo adları için şema sırası |
-| `sqlPreflight.analyzeOnSave` | Kaydedince analiz et |
-| `sqlPreflight.maxRollbackRows` | Geri alma için ifade başına satır sınırı |
+| `sqlPreflight.cliPath` | Path to the `preflight` command (user settings only) |
+| `sqlPreflight.snapshot` | A snapshot taken with `preflight snapshot` (recommended) |
+| `sqlPreflight.estimateSource` | `none` (fastest) · `shadow` (shadow database, needs Docker) · `live` (plain EXPLAIN on production) |
+| `sqlPreflight.searchPath` | Schema order for unqualified table names |
+| `sqlPreflight.analyzeOnSave` | Analyze on save |
+| `sqlPreflight.maxRollbackRows` | Row limit per statement for the rollback script |
 
-## Güvenlik
+## Security
 
-- **Canlı bağlantı** *SQL PreFlight: Canlı bağlantıyı ayarla* komutuyla girilir ve VS Code'un
-  güvenli deposunda (SecretStorage) saklanır; ayar dosyalarına yazılmaz. CLI'ye komut satırında
-  değil ortam değişkeniyle (`SQL_PREFLIGHT_DSN`) aktarılır, bu yüzden işlem listesinde görünmez.
-  Yazma yetkisi olmayan bir rol kullanın.
-- **CLI kabuk olmadan çağrılır** (`execFile`); dosya adları ve ayarlar komut olarak yorumlanamaz.
-- **Ayrıntı paneli** betik çalıştırmaz (`enableScripts: false`, sıkı CSP); SQL'den gelen her şey
-  kaçışlanır.
-- **Geri alma** canlıdan satır okuyan tek özelliktir. Her seferinde onay ister; yedek çalışma
-  alanındaki `.preflight-rollback/` dizinine yazılır ve bu dizine otomatik `.gitignore` eklenir.
+- **The production connection** is entered with the *Canlı bağlantıyı ayarla* ("Set production
+  connection") command and stored in VS Code's secure storage (SecretStorage), never in settings
+  files. It is passed to the CLI through an environment variable (`SQL_PREFLIGHT_DSN`), not on the
+  command line, so it does not show up in the process list. Use a role without write privileges.
+- **The CLI is called without a shell** (`execFile`); file names and settings cannot be interpreted
+  as commands.
+- **The details panel** runs no scripts (`enableScripts: false`, strict CSP); everything that comes
+  from SQL is escaped.
+- **Rollback** is the only feature that reads rows from production. It asks for confirmation every
+  time; the backup is written to `.preflight-rollback/` in the workspace, and a `.gitignore` is added
+  to that directory automatically.
+- The extension is disabled in untrusted workspaces and virtual workspaces, and a repository's
+  `.vscode/settings.json` cannot change `sqlPreflight.cliPath`.
 
-## Geliştirme
+## Development
 
 ```bash
 npm install
-npm test        # derler ve node:test birim testlerini çalıştırır
+npm test        # compiles and runs the node:test unit tests
 ```
 
-Birim testleri, CLI'nin gerçek JSON çıktılarını (`test/fixtures/`) kullanır. Eklentinin okuduğu alanlar
-`src/contract.json` dosyasındadır. Python tarafındaki `tests/test_vscode_contract.py`, CLI'nin bu alanları
-ürettiğini doğrular ve `UPDATE_VSCODE_FIXTURES=1` ile fixture'ları yeniler.
+The unit tests use real JSON output from the CLI (`test/fixtures/`). The fields the extension reads
+are listed in `src/contract.json`. On the Python side, `tests/test_vscode_contract.py` checks that the
+CLI produces these fields, and refreshes the fixtures with `UPDATE_VSCODE_FIXTURES=1`.
