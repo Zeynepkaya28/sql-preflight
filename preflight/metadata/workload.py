@@ -16,7 +16,7 @@ https://www.postgresql.org/docs/18/pgstatstatements.html
 
 from __future__ import annotations
 
-from preflight.i18n import msg
+from preflight.i18n import msg, count
 
 from dataclasses import dataclass
 
@@ -181,7 +181,7 @@ def capture_workload(conn: psycopg.Connection, tables: list[Table]) -> list[Note
         notes.append(Note(
             "WORKLOAD_HIDDEN",
             msg(f"{hidden} pg_stat_statements girdisinin sorgu metni yetki nedeniyle görünmüyor; bu sorgular "
-            "sayılmadı, yük az tahmin edilir. 'preflight setup-role --workload' ile çözülür.", f"The query text of {hidden} pg_stat_statements entries is hidden from this role; those queries "
+            "sayılmadı, yük az tahmin edilir. 'preflight setup-role --workload' ile çözülür.", f"The query text of {count(hidden, 'pg_stat_statements entry', 'pg_stat_statements entries')} is hidden from this role; those queries "
 "were not counted, so the load is underestimated. 'preflight setup-role --workload' fixes this."), Severity.WARNING))
     if unparsable or ambiguous:
         notes.append(Note(
