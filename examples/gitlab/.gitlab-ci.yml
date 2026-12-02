@@ -10,7 +10,7 @@
 # değişkenlerini görmez; snapshot artifact'ı da bu yüzden ayrı bir işte üretilir.
 
 variables:
-  PREFLIGHT_REF: "v0.4.0"          # sabit sürüm (etiket ya da commit SHA)
+  PREFLIGHT_REF: "v0.4.1"          # sabit sürüm (etiket ya da commit SHA)
   PIP_DISABLE_PIP_VERSION_CHECK: "1"
 
 .install_preflight: &install_preflight
