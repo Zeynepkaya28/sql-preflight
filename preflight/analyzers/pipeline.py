@@ -7,7 +7,7 @@ optional plan comparison of ``queries_sql`` before/after the script, overall ris
 
 from __future__ import annotations
 
-from preflight.i18n import msg
+from preflight.i18n import msg, count
 
 from dataclasses import dataclass, field
 from typing import Any
@@ -280,7 +280,7 @@ def _finish_block(block: TransactionBlock, result: ScriptAnalysis) -> None:
                 "LOCK_HELD_ACROSS_STATEMENTS",
                 msg(f"{lock.table}: {lock.mode} kilidi {first}'de alınıp transaction sonuna kadar "
                 f"({len(later)} ifade daha) tutulur; toplam {span}.", f"{lock.table}: the {lock.mode} lock taken at {first} is held until the end of the transaction "
-f"({len(later)} more statements); {span} in total."),
+f"({count(len(later), "more statement")}); {span} in total."),
                 Severity.WARNING,
             ))
     result.transactions.append(block)

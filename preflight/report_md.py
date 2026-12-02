@@ -8,7 +8,7 @@ from inside a SQL snippet.
 
 from __future__ import annotations
 
-from preflight.i18n import msg
+from preflight.i18n import msg, count
 
 import datetime as dt
 
@@ -62,7 +62,7 @@ def render(report: CiReport, *, run_url: str | None = None) -> str:
     level = report.risk.level
     lines = [COMMENT_MARKER, f"## {level.emoji} SQL PreFlight: {level.label}", ""]
 
-    meta = [msg(f"**{len(report.files)} dosya, {report.statement_count} ifade**", f"**{len(report.files)} files, {report.statement_count} statements**")]
+    meta = [msg(f"**{len(report.files)} dosya, {report.statement_count} ifade**", f"**{count(len(report.files), "file")}, {count(report.statement_count, "statement")}**")]
     if report.snapshot:
         meta.append(f"snapshot `{cell(report.snapshot['database'])}` ({_age(report.snapshot['captured_at'])})")
     meta.append(msg(f"tahmin: {_SOURCE().get(report.estimate_source, report.estimate_source)}", f"estimates: {_SOURCE().get(report.estimate_source, report.estimate_source)}"))

@@ -55,3 +55,11 @@ def current() -> str:
 
 def msg(tr: str, en: str) -> str:
     return en if current() == "en" else tr
+
+
+def count(n: int, singular: str, plural: str | None = None) -> str:
+    """English count with the right noun form: ``count(1, "file")`` → ``"1 file"``, 2 → ``"2 files"``.
+
+    Turkish needs no such helper: the noun after a number stays singular ("2 ifade").
+    """
+    return f"{n} {singular if n == 1 else (plural or singular + 's')}"
