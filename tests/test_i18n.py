@@ -136,3 +136,18 @@ def test_english_markdown_ci_report(snapshot, tmp_path):
     prose = re.sub(r"\*\*reason \([^)]*\):\*\* .*", "", prose)
     assert "### Details" in prose or "### Reasons" in prose
     assert not _turkish([prose]), [line for line in prose.splitlines() if _turkish([line])]
+
+
+def test_count_uses_singular_for_one():
+    assert i18n.count(1, "statement") == "1 statement"
+    assert i18n.count(0, "statement") == "0 statements"
+    assert i18n.count(2, "more reason") == "2 more reasons"
+    assert i18n.count(3, "index", "indexes") == "3 indexes"
+
+
+def test_cli_header_says_1_statement(tmp_path):
+    sql = tmp_path / "one.sql"
+    sql.write_text("DELETE FROM users;", encoding="utf-8")
+    result = runner.invoke(app, ["--lang", "en", "check", str(sql)])
+    out = " ".join(result.stdout.split())  # rich wraps long lines (e.g. a long tmp path)
+    assert "1 statement (" in out and "1 statements" not in out

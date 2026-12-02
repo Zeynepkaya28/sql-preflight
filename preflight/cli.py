@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from preflight.i18n import msg
+from preflight.i18n import msg, count
 
 import contextlib
 import os
@@ -704,12 +704,12 @@ def ci(
 
     level = report.risk.level
     console.print(msg(f"{level.emoji} [bold]{level.label}[/bold] — {len(report.files)} dosya, {report.statement_count} ifade"
-                  f" (eşik: {report.fail_on})", f"{level.emoji} [bold]{level.label}[/bold] — {len(report.files)} files, {report.statement_count} statements"
+                  f" (eşik: {report.fail_on})", f"{level.emoji} [bold]{level.label}[/bold] — {count(len(report.files), "file")}, {count(report.statement_count, "statement")}"
 f" (threshold: {report.fail_on})"))
     for reason in report.risk.reasons[:15]:
         console.print(f"  {reason.level.emoji} {reason.message}")
     if len(report.risk.reasons) > 15:
-        console.print(msg(f"  … ve {len(report.risk.reasons) - 15} gerekçe daha (tamamı raporda)", f"  … and {len(report.risk.reasons) - 15} more reasons (all of them in the report)"))
+        console.print(msg(f"  … ve {len(report.risk.reasons) - 15} gerekçe daha (tamamı raporda)", f"  … and {count(len(report.risk.reasons) - 15, "more reason")} (all of them in the report)"))
 
     if gh is not None:
         write_step_summary(markdown)

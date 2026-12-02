@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from preflight.i18n import msg
+from preflight.i18n import msg, count
 
 import json
 from typing import Any
@@ -294,7 +294,7 @@ def render_check(console: Console, result: ScriptAnalysis, source: str) -> None:
     if not parsed.statements:
         console.print(msg("[yellow]Dosyada SQL ifadesi bulunamadı.[/yellow]", "[yellow]No SQL statements found in the file.[/yellow]"))
         return
-    header = msg(f"[bold]{source}[/bold]: {len(parsed.statements)} ifade (PostgreSQL {parsed.parser_postgres_version} ayrıştırıcısı)", f"[bold]{source}[/bold]: {len(parsed.statements)} statements (PostgreSQL {parsed.parser_postgres_version} parser)")
+    header = msg(f"[bold]{source}[/bold]: {len(parsed.statements)} ifade (PostgreSQL {parsed.parser_postgres_version} ayrıştırıcısı)", f"[bold]{source}[/bold]: {count(len(parsed.statements), "statement")} (PostgreSQL {parsed.parser_postgres_version} parser)")
     if result.snapshot:
         header += f" · snapshot: {result.snapshot['database']} ({result.snapshot['captured_at'][:19]})"
     header += msg(f" · tahmin: {result.estimate_source or 'yok'}", f" · estimates: {result.estimate_source or 'none'}")
