@@ -3,7 +3,9 @@
 # * PyPI: the exact wheel attached to the release, after its build-provenance attestation is
 #   verified, via trusted publishing (OIDC; no API token is stored anywhere).
 #   One-time setup on pypi.org: add a (pending) trusted publisher for this repository,
-#   workflow "publish.yml", environment "pypi".
+#   workflow "publish.yml", environment "pypi". Then turn the job on by setting the repository
+#   variable PYPI_PUBLISH to "true" (Settings → Secrets and variables → Actions → Variables);
+#   until then it is skipped instead of failing every release.
 # * Container image: ghcr.io/<owner>/sql-preflight (linux/amd64 + linux/arm64), with a signed
 #   provenance attestation pushed to the registry.
 name: Publish
@@ -17,6 +19,7 @@ permissions:
 
 jobs:
   pypi:
+    if: vars.PYPI_PUBLISH == 'true'
     runs-on: ubuntu-latest
     environment:
       name: pypi

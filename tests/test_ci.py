@@ -564,3 +564,5 @@ def test_publish_workflow_only_runs_on_published_releases():
     steps = " ".join(s.get("run", "") for s in pypi["steps"])
     assert "gh attestation verify" in steps        # never publish an unverified wheel
     assert "password" not in str(pypi)             # trusted publishing: no token
+    assert pypi["if"] == "vars.PYPI_PUBLISH == 'true'"   # off until a PyPI publisher is configured
+    assert "if" not in wf["jobs"]["image"]
