@@ -116,3 +116,28 @@ def test_repeated_findings_are_collapsed(snapshot):
     result = analyze_script(sql, snapshot)
     queue = [r for r in result.risk.reasons if r.code == "LOCK_QUEUE"]
     assert len(queue) == 1 and "#1, #2, #3, #4" in queue[0].message
+
+
+# --------------------------------------------------------------------------- statement level, no snapshot
+
+
+@pytest.mark.parametrize("sql, codes", [
+    ("DELETE FROM users;", {"NO_WHERE_CLAUSE", "IMPACT_UNKNOWN"}),
+    ("UPDATE accounts SET balance = 0;", {"NO_WHERE_CLAUSE", "IMPACT_UNKNOWN"}),
+    ("DELETE FROM users WHERE id = 1;", {"IMPACT_UNKNOWN"}),
+])
+def test_data_modifying_statement_without_snapshot_is_never_green(sql, codes):
+    """The statement's own level is what the editor and the PR report show next to it."""
+    from preflight.analyzers.pipeline import analyze_script
+
+    sa = analyze_script(sql).statements[0]
+    assert sa.risk.level is RiskLevel.YELLOW
+    assert codes <= {r.code for r in sa.risk.reasons}
+
+
+def test_read_only_statement_without_snapshot_stays_green_on_its_own():
+    from preflight.analyzers.pipeline import analyze_script
+
+    result = analyze_script("SELECT 1;")
+    assert result.statements[0].risk.level is RiskLevel.GREEN
+    assert result.risk.level is RiskLevel.YELLOW      # the script still says the snapshot is missing
