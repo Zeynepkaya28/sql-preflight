@@ -106,6 +106,7 @@ _NOTE_LEVELS = {
     "SHADOW_DDL_FAILED": RiskLevel.RED,
     "ESTIMATE_MAY_BE_LOW": RiskLevel.YELLOW,
     "EXT_STATS_NOT_IN_SHADOW": RiskLevel.YELLOW,
+    "NO_WHERE_CLAUSE": RiskLevel.YELLOW,      # UPDATE / DELETE on every row: never 🟢, whatever else is known
 }
 
 
@@ -130,6 +131,15 @@ def assess_statement(sa: Any, thresholds: RiskThresholds = RiskThresholds()) -> 
             risk.add(_NOTE_LEVELS[note.code], note.code, note.message, source)
 
     # -- impact: how many rows
+    if sa.impact is None and stmt.modifications:
+        # No snapshot: rows, cascades, triggers and locks of a data-modifying statement are all
+        # unknown. An incomplete analysis is never 🟢 (also for the statement on its own, which is
+        # what the editor and the PR report show next to it).
+        risk.add(RiskLevel.YELLOW, "IMPACT_UNKNOWN",
+                 msg("Snapshot olmadığı için etkilenecek satırlar, cascade'ler, trigger'lar ve kilitler "
+                     "analiz edilemedi.",
+                     "Without a snapshot, the affected rows, cascades, triggers and locks could not be "
+                     "analyzed."), "analysis")
     if sa.impact is not None:
         impact = sa.impact
         for m in impact.modifications:
