@@ -76,8 +76,8 @@ kullanılır.
 derleme kaydı taşır:
 
 ```bash
-gh attestation verify sql_preflight-0.4.0-py3-none-any.whl --repo Zeynepkaya28/sql-preflight
-gh attestation verify oci://ghcr.io/zeynepkaya28/sql-preflight:0.4.0 --repo Zeynepkaya28/sql-preflight
+gh attestation verify sql_preflight-0.4.1-py3-none-any.whl --repo Zeynepkaya28/sql-preflight
+gh attestation verify oci://ghcr.io/zeynepkaya28/sql-preflight:0.4.1 --repo Zeynepkaya28/sql-preflight
 ```
 
 Geliştirme için: `pip install -e ".[dev]"`.
@@ -515,7 +515,7 @@ kontrolü. Bulgular MR'daki **Code Quality** bölümünde görünür (`ci --code
 artifact olarak eklenir. Gölge veritabanı `docker:dind` servisinde çalışır: `DOCKER_HOST=tcp://docker:2375`
 verildiğinde araç container'a `docker` adresinden bağlanır.
 
-**Sürümler:** `@v0` en son 0.x sürümünü izler; belirli bir sürüm için `@v0.4.0`, en sıkı güvenlik için
+**Sürümler:** `@v0` en son 0.x sürümünü izler; belirli bir sürüm için `@v0.4.1`, en sıkı güvenlik için
 bir commit SHA'sı kullanın.
 
 **Güvenlik tasarımı**
