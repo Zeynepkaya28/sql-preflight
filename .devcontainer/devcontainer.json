@@ -1,0 +1,27 @@
+// GitHub Codespaces / VS Code Dev Containers.
+// Opens with Python, the `preflight` CLI installed in editable mode with the dev extras, and a
+// Docker daemon inside the container (docker-in-docker) so `--shadow` and the shadow tests work.
+//
+// Try it:  echo "DELETE FROM users;" | preflight --lang en check -
+// Tests:   pytest
+{
+  "name": "SQL PreFlight",
+  "image": "mcr.microsoft.com/devcontainers/python:3.13",
+  "features": {
+    "ghcr.io/devcontainers/features/docker-in-docker:2": {},
+    "ghcr.io/devcontainers/features/node:1": { "version": "lts" }
+  },
+  "postCreateCommand": "pip install -e \".[dev]\"",
+  "containerEnv": {
+    "PREFLIGHT_LANG": "en"
+  },
+  "customizations": {
+    "vscode": {
+      "extensions": ["ms-python.python"]
+    }
+  },
+  "hostRequirements": {
+    "cpus": 2,
+    "memory": "4gb"
+  }
+}

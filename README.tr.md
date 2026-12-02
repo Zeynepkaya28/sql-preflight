@@ -11,7 +11,7 @@ etkisini canlı veriye dokunmadan simüle eden araç.
 
 > **Durum: 7 / 7 aşama tamamlandı.** Ayrıştırma, metadata snapshot'ı, etki ve kilit analizi, gölge
 > veritabanı, plan karşılaştırma, migration analizi, 🟢 / 🟡 / 🔴 risk skoru, CI entegrasyonu, VS Code
-> eklentisi, geri alma betiği ve **değerlendirme benchmark'ı** ([benchmarks/RESULTS.md](benchmarks/RESULTS.md)).
+> eklentisi, geri alma betiği ve **değerlendirme benchmark'ı** ([benchmarks/RESULTS.tr.md](benchmarks/RESULTS.tr.md)).
 
 **Değerlendirme özeti** (TPC-H biçimli veri, SF 1, 6 milyon satır):
 
@@ -81,6 +81,10 @@ gh attestation verify oci://ghcr.io/zeynepkaya28/sql-preflight:0.4.1 --repo Zeyn
 ```
 
 Geliştirme için: `pip install -e ".[dev]"`.
+
+Yerelde hiçbir şey kurmadan denemek için depoyu **GitHub Codespaces**'te (*Code* → *Codespaces*) ya da bir
+VS Code dev container'ında açın: `.devcontainer/` CLI'yi geliştirme bağımlılıklarıyla ve bir Docker sunucusuyla
+kurar; `--shadow` ve tüm testler orada çalışır.
 
 > **Windows notu:** `psycopg-binary` DLL'leri uzun yollarda yüklenemiyor
 > (`DLL load failed ... çok uzun`). Sanal ortamı kısa bir yola kurun
@@ -188,7 +192,7 @@ içerir. Örnekler:
 - **Süre tahmini kabadır** (`confidence: low`). DDL için tablo boyutu bir throughput değerine bölünür,
   DML için satır sayısı bir satır/sn değerine bölünür. Varsayılanlar bilerek temkinlidir: tarama
   150 MB/sn, indeks 50 MB/sn, yeniden yazım 40 MB/sn, DML 20.000 satır/sn. Benchmark'ta
-  ([benchmarks/RESULTS.md](benchmarks/RESULTS.md)) gerçek süreler bu varsayımlara göre 3–15 kat daha kısa
+  ([benchmarks/RESULTS.tr.md](benchmarks/RESULTS.tr.md)) gerçek süreler bu varsayımlara göre 3–15 kat daha kısa
   çıktı; ölçüm sıcak önbellekte ve eşzamanlı yük olmadan yapıldı. Kendi donanımınız için
   `.preflight.toml` içinde ayarlayın:
 
@@ -344,7 +348,7 @@ puanlanır. Her seviyenin yanında onu belirleyen gerekçeler yazılır. Kuralla
 
 ### VS Code eklentisi
 
-[vscode-extension/](vscode-extension/README.md): Her ifadenin üstünde risk / satır / kilit özeti (CodeLens)
+[vscode-extension/](vscode-extension/README.tr.md): Her ifadenin üstünde risk / satır / kilit özeti (CodeLens)
 gösterir. 🔴/🟡 ifadeler Sorunlar panelinde görünür. Güvenli alternatifler tek tıkla uygulanır (hızlı
 düzeltme), ayrıntılar bir panelde açılır ve geri alma betiği editörden üretilir. Analizin tamamını
 `preflight` CLI'si yapar.
@@ -531,7 +535,7 @@ bir commit SHA'sı kullanın.
 - **Tedarik zinciri sabitlenmiştir.** Action'daki üçüncü taraf action'lar commit SHA'sına, Python
   bağımlılıkları (build aracı dahil) hash'lerine sabitlenmiştir (`requirements/`). Çalışma anında PyPI'dan
   sürüm çözümlenmez. Dependabot sürümleri günceller, CodeQL kodu tarar, sürümlere Sigstore ile imzalı
-  derleme kaydı eklenir. Ayrıntılar ve açık bildirme: [SECURITY.md](SECURITY.md).
+  derleme kaydı eklenir. Ayrıntılar ve açık bildirme: [SECURITY.tr.md](SECURITY.tr.md).
 - **Bağlantı dizesi komut satırına yazılmaz.** `dsn` girdisi CLI'ye ortam değişkeniyle
   (`--dsn-env`) aktarılır, işlem listesinde görünmez.
 - **Script enjeksiyonu yok.** Action içinde girdiler betiğe `${{ }}` ile gömülmez, yalnızca ortam
@@ -767,7 +771,7 @@ prototypes/    İstatistik aktarımı prototipi ve sonuç raporu
 action.yml     GitHub Action (composite)
 examples/      Örnek iş akışları ve yapılandırma
 vscode-extension/  VS Code eklentisi (TypeScript; CLI'yi çağırır)
-benchmarks/    TPC-H biçimli benchmark (run_benchmark.py) ve sonuç raporu (RESULTS.md)
+benchmarks/    TPC-H biçimli benchmark (run_benchmark.py) ve sonuç raporu (RESULTS.tr.md)
 ```
 
 ## Testler

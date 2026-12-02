@@ -1,137 +1,141 @@
-# SQL PreFlight değerlendirmesi — TPC-H biçimli veri, SF 1
+# SQL PreFlight evaluation — TPC-H-shaped data, SF 1
 
-Ham sonuçlar: [results/sf1.md](results/sf1.md) (tablolar) ve [results/sf1.json](results/sf1.json) (tüm ölçümler).
-Yeniden üretmek için:
+**English** · [Türkçe](RESULTS.tr.md)
+
+Raw results: [results/sf1.md](results/sf1.md) (tables) and [results/sf1.json](results/sf1.json) (every measurement).
+To reproduce:
 
 ```bash
 python benchmarks/run_benchmark.py --sf 1
 ```
 
-Ortam: PostgreSQL 18.7, Docker (WSL2), 16 CPU, 15 GB bellek. Veri yükleme 87 sn sürdü. Toplam veri
-1,7 GB; `lineitem` tablosu 6,0 milyon satır ve 1,1 GB.
+Environment: PostgreSQL 18.7, Docker (WSL2), 16 CPUs, 15 GB memory. Loading the data took 87 s. Total
+data 1.7 GB; the `lineitem` table has 6.0 million rows and 1.1 GB.
 
-## Yöntem
+## Method
 
-İki geçici PostgreSQL 18 container'ı kullanıldı: biri "canlı", biri gölge sunucusu.
+Two throwaway PostgreSQL 18 containers were used: one as "production", one as the shadow server.
 
-1. **Veri.** Canlıya TPC-H şemasını ve kardinalitelerini izleyen veri yüklendi, ardından `VACUUM ANALYZE`
-   çalıştırıldı. Veri PostgreSQL içinde, `hashint4` ile deterministik olarak üretildi. **Resmi `dbgen`
-   çıktısı değildir**; dağılımlar benzer şekilde büyük ölçüde üniformdur. `lineitem → orders` FK'si,
-   cascade ölçümü için `ON DELETE CASCADE` yapıldı.
-2. **Snapshot ve gölge.** Araç canlıdan snapshot aldı ve gölge veritabanını bu snapshot'tan kurdu.
-3. **Planlar.** 9 sorgu (TPC-H Q1, Q3, Q5, Q6, Q10, Q12, Q14 ve 2 nokta sorgusu) canlıda ve gölgede
-   `EXPLAIN` ile planlandı. Planlayıcının kendi hatasını görmek için canlıda `EXPLAIN ANALYZE` de çalıştırıldı.
-4. **DML.** 12 ifade için önce tahmin alındı; tahmin kaynağı hem gölge hem canlı EXPLAIN'di. Ardından ifade
-   canlıda gerçekten çalıştırıldı ve transaction geri alındı. Gerçekleşen satır sayısı `rowcount`'tan,
-   cascade ile silinen satırlar alt tablodaki sayım farkından ölçüldü.
-5. **DDL.** 13 ifadenin her biri için iki tahmin alındı: biri yeni bir gölge veritabanında ölçülerek, biri
-   yalnızca kurallarla. Ardından ifade canlıda geri alınan bir transaction'da çalıştırıldı. Gerçekte yapılan
-   iş, relfilenode değişimi, yeni indeks ve tarama sayaçlarından sınıflandırıldı. Gerçek kilit `pg_locks`'tan
-   okundu.
+1. **Data.** Production was loaded with data that follows the TPC-H schema and cardinalities, then
+   `VACUUM ANALYZE` was run. The data was generated deterministically inside PostgreSQL with `hashint4`.
+   **It is not official `dbgen` output**; like dbgen, the distributions are largely uniform. The
+   `lineitem → orders` FK was made `ON DELETE CASCADE` to measure cascades.
+2. **Snapshot and shadow.** The tool took a snapshot of production and built the shadow database from it.
+3. **Plans.** 9 queries (TPC-H Q1, Q3, Q5, Q6, Q10, Q12, Q14 and 2 point queries) were planned with
+   `EXPLAIN` on production and in the shadow. `EXPLAIN ANALYZE` was also run on production to see the
+   planner's own error.
+4. **DML.** For 12 statements an estimate was taken first, from both the shadow and a production EXPLAIN.
+   Then the statement was really run on production and the transaction rolled back. The actual row count
+   came from `rowcount`; rows deleted by cascade came from the change in the child table's count.
+5. **DDL.** Each of 13 statements got two estimates: one measured in a fresh shadow database, one from rules
+   only. Then the statement was run on production in a transaction that was rolled back. The work actually
+   done was classified from the relfilenode change, new indexes and scan counters. The actual lock was read
+   from `pg_locks`.
 
-**Ölçüt.** Satır tahminleri için **q-error** kullanıldı: `max(tahmin/gerçek, gerçek/tahmin)`, iki değer de
-en az 1'e yuvarlanarak. 1 kusursuz tahmindir, 2 en fazla 2 kat sapmadır.
+**Metric.** Row estimates use the **q-error**: `max(estimate/actual, actual/estimate)`, with both values
+rounded up to at least 1. 1 is a perfect estimate; 2 means off by at most 2×.
 
-Ölçümlerin temiz kalması için sıralama ayarlandı. Tahminler bozulmamış veride alındı. DDL'ler DML'den önce
-çalıştırıldı; hepsi geri alındığı için tablolar büyümedi. Her DML'den sonra tablo VACUUM'landı. Canlıda
-autovacuum kapalıydı, böylece çalışma boyunca istatistikler değişmedi.
+The order was arranged to keep the measurements clean. Estimates were taken on untouched data. DDL ran before
+DML; since everything was rolled back, the tables did not grow. The table was vacuumed after every DML.
+Autovacuum was off on production, so statistics did not change during the run.
 
-## Sonuçlar
+## Results
 
-### 1. Gölge veritabanı canlıyla aynı planı üretiyor
+### 1. The shadow database produces the same plans as production
 
-| | Sonuç |
+| | Result |
 |---|---|
-| Aynı plan şekli | **9 / 9** sorgu |
-| Aynı satır tahmini | **9 / 9** sorgu; DML'de **12 / 12** (gölge ve canlı EXPLAIN tahminleri birebir aynı) |
-| Gölge kurulum süresi | 5 sn (1,7 GB veri için; dosyalar sparse olduğu için boyuttan bağımsız) |
+| Same plan shape | **9 / 9** queries |
+| Same row estimate | **9 / 9** queries; **12 / 12** for DML (shadow and production EXPLAIN estimates identical) |
+| Shadow build time | 5 s (for 1.7 GB of data; independent of size because the files are sparse) |
 
-Bu, Aşama 3'teki prototip bulgusunu (13/13) gerçekçi boyutta doğruluyor. Gölge veritabanı canlıya
-bağlanmadan canlının planlayıcısıyla aynı kararları veriyor.
+This confirms the prototype finding from phase 3 (13/13) at a realistic size. Without connecting to
+production, the shadow database makes the same decisions as the production planner.
 
-### 2. Satır tahminleri planlayıcı kadar iyi, ondan iyi değil
+### 2. Row estimates are as good as the planner, not better
 
-| Ölçüt | n | Medyan | p90 | En kötü | 2× içinde |
+| Metric | n | Median | p90 | Worst | Within 2× |
 |---|---:|---:|---:|---:|---:|
-| DML etkilenen satır | 12 | **1,05** | 1,72 | 4,54 | 92 % |
-| FK cascade satır | 2 | **1,21** | 1,23 | 1,24 | 100 % |
-| Planlayıcının kendisi (EXPLAIN ANALYZE, sorgular) | 9 | 1,00 | 3,80 | 5,00 | 78 % |
+| DML affected rows | 12 | **1.05** | 1.72 | 4.54 | 92 % |
+| FK cascade rows | 2 | **1.21** | 1.23 | 1.24 | 100 % |
+| The planner itself (EXPLAIN ANALYZE, queries) | 9 | 1.00 | 3.80 | 5.00 | 78 % |
 
-- Tahminler doğrudan PostgreSQL planlayıcısından geldiği için, aracın doğruluğu **planlayıcının doğruluğuna
-  eşit**. Gölge ve canlı EXPLAIN her ifadede aynı sayıyı verdi.
-- En kötü sonuç (**D7, 4,5 kat düşük tahmin**) beklenen yerde çıktı: `l_receiptdate > l_commitdate AND
-  l_shipdate > l_commitdate` ilişkili koşullar. Planlayıcı koşulları bağımsız varsayıyor; gerçekte 3,0 milyon
-  satır etkilenirken 666 bin tahmin edildi. Risk skoru bu ifadeyi yine de 🟡 olarak işaretledi, çünkü tahmin
-  bile eşiğin üstündeydi. Yanıltıcı bir 🟢 vermedi.
-- Cascade tahmini (`n_distinct` ve üniform dağılım varsayımı) 1,2 kat içinde kaldı. TPC-H'de sipariş başına
-  satır sayısı üniform olduğu için bu iyimser bir koşul; eğik dağılımlarda sapma artar.
+- The estimates come straight from the PostgreSQL planner, so the tool's accuracy **equals the planner's**.
+  Shadow and production EXPLAIN gave the same number for every statement.
+- The worst result (**D7, a 4.5× underestimate**) appeared where expected: the correlated predicates
+  `l_receiptdate > l_commitdate AND l_shipdate > l_commitdate`. The planner assumes the conditions are
+  independent; 3.0 million rows were affected while 666 thousand were estimated. The risk score still flagged
+  the statement 🟡, because even the estimate was above the threshold. It did not give a misleading 🟢.
+- The cascade estimate (`n_distinct` and a uniform-distribution assumption) stayed within 1.2×. TPC-H has a
+  uniform number of rows per order, so this is a favourable case; the error grows with skewed distributions.
 
-### 3. DDL'in yapacağı iş: gölge ölçümü %100, kurallar %77
+### 3. The work a DDL will do: shadow measurement 100 %, rules 77 %
 
-| | Doğru |
+| | Correct |
 |---|---|
-| Gölgede ölçülen iş (metadata / scan / index_build / rewrite) | **13 / 13** |
-| Yalnızca kurallar | 10 / 13 |
-| Kilit seviyesi | **13 / 13** |
+| Work measured in the shadow (metadata / scan / index_build / rewrite) | **13 / 13** |
+| Rules only | 10 / 13 |
+| Lock level | **13 / 13** |
 
-Kuralların yanıldığı üç ifade (`numeric(15,2) → numeric(16,2)`, `varchar(117) → varchar(200)`,
-`varchar → text`) tip değişikliğinin yeniden yazım gerektirmediği durumlar. Kurallar bunlara "yeniden
-yazar" diyor, gölge ölçümü ise PostgreSQL'in gerçek davranışını görüyor. Hatalar güvenli yönde: kurallar
-riski abartıyor, gizlemiyor. Yine de gölgenin neden varsayılan olması gerektiğini gösteriyorlar.
+The three statements the rules got wrong (`numeric(15,2) → numeric(16,2)`, `varchar(117) → varchar(200)`,
+`varchar → text`) are type changes that need no rewrite. The rules say "rewrites"; the shadow measurement sees
+what PostgreSQL really does. The errors are on the safe side: the rules overstate the risk, they do not hide it.
+Still, they show why the shadow should be the default.
 
-### 4. Süre tahminleri fazla temkinli: 3–15 kat fazla
+### 4. Duration estimates are too cautious: 3–15× too high
 
-| İş türü | Varsayılan hız | Ölçülen (medyan) | Oran |
+| Kind of work | Default speed | Measured (median) | Ratio |
 |---|---:|---:|---:|
-| Tablo yeniden yazımı | 40 MB/sn | 202 MB/sn | 5× |
-| İndeks oluşturma | 50 MB/sn | 613 MB/sn | 12× |
-| Tam tarama | 150 MB/sn | 1.615 MB/sn | 11× |
-| DML | 20.000 satır/sn | 92.816 satır/sn | 4,6× |
+| Table rewrite | 40 MB/s | 202 MB/s | 5× |
+| Index build | 50 MB/s | 613 MB/s | 12× |
+| Full scan | 150 MB/s | 1,615 MB/s | 11× |
+| DML | 20,000 rows/s | 92,816 rows/s | 4.6× |
 
-| Süre oranı (tahmin/gerçek, yönsüz) | n | Medyan | p90 | En kötü |
+| Duration ratio (estimate/actual, either direction) | n | Median | p90 | Worst |
 |---|---:|---:|---:|---:|
-| DML | 12 | 3,46 | 9,98 | 12,62 |
-| DDL (metadata hariç) | 7 | 6,69 | 13,29 | 14,84 |
+| DML | 12 | 3.46 | 9.98 | 12.62 |
+| DDL (excluding metadata-only) | 7 | 6.69 | 13.29 | 14.84 |
 
-- Süreler neredeyse her zaman **fazla** tahmin edildi; yön güvenli. Örnek: `CREATE INDEX` 16 sn tahmin
-  edildi ve 🔴 verildi, gerçekte 1,3 sn sürdü. Bu fazla temkin gereksiz alarmlara yol açar.
-- Ölçülen hızlar en iyi durumu gösteriyor. Veri tamamen bellekteydi (sıcak önbellek), eşzamanlı yük yoktu,
-  replikasyona WAL gönderimi yoktu ve disk yerel bir NVMe idi. Gerçek bir canlı sistemde süreler daha uzun
-  olur.
-- Satır başına model, sorgunun kendi maliyetini hesaba katmıyor. D10'da (`IN (alt sorgu)`) süre
-  **az** tahmin edildi: 0,55 sn tahmin, 0,93 sn gerçek. Bunun nedeni, satırları bulmak için yapılan join'in
-  maliyetinin modelde yer almaması.
-- D7'de 4,5 kat az satır tahmini ile temkinli hız birbirini götürdü: 33 sn tahmin, 37 sn gerçek. Bu bir
-  tesadüf; modelin doğru olduğu anlamına gelmez.
+- Durations were almost always **over**estimated; the direction is safe. Example: a `CREATE INDEX` was
+  estimated at 16 s and rated 🔴; it actually took 1.3 s. This much caution causes needless alarms.
+- The measured speeds are a best case. The data was entirely in memory (warm cache), there was no concurrent
+  load, no WAL shipping to replicas, and the disk was a local NVMe. On a real production system durations
+  are longer.
+- The per-row model does not account for the cost of the query itself. In D10 (`IN (subquery)`) the duration
+  was **under**estimated: 0.55 s estimated, 0.93 s actual, because the cost of the join that finds the rows is
+  not in the model.
+- In D7 the 4.5× row underestimate and the cautious speed cancelled out: 33 s estimated, 37 s actual. That is
+  a coincidence, not a sign that the model is right.
 
-## Değerlendirme
+## Assessment
 
-| İddia | Durum |
+| Claim | Status |
 |---|---|
-| Gölge veritabanı canlıya bağlanmadan canlıyla aynı planları üretir | ✅ 9/9 plan, 12/12 DML tahmini aynı |
-| Satır tahmini doğruluğu planlayıcınınkine eşittir | ✅ q-error medyan 1,05 · en kötü 4,5 (ilişkili kolonlar) |
-| DDL'in tabloyu yeniden yazıp yazmayacağı / tarayacağı doğru belirlenir | ✅ gölgeyle 13/13 (kurallarla 10/13) |
-| Kilit seviyeleri doğrudur | ✅ 13/13 (Aşama 2'de 66 ifadede `pg_locks` ile de doğrulandı) |
-| Süre tahminleri doğrudur | ⚠️ Varsayılanlarla güvenli yönde ama 3–15 kat fazla; `[throughput]` ile kalibre edilir |
+| The shadow database produces the same plans as production without connecting to it | ✅ 9/9 plans, 12/12 DML estimates identical |
+| Row estimate accuracy equals the planner's | ✅ q-error median 1.05 · worst 4.5 (correlated columns) |
+| Whether a DDL will rewrite / scan the table is determined correctly | ✅ 13/13 with the shadow (10/13 with rules) |
+| Lock levels are correct | ✅ 13/13 (also verified with `pg_locks` for 66 statements in phase 2) |
+| Duration estimates are accurate | ⚠️ With the defaults, on the safe side but 3–15× too high; calibrate with `[throughput]` |
 
-## Sınırlar
+## Limits
 
-- **Veri dbgen değil ve üniform.** Gerçek veritabanlarında eğik dağılımlar ve ilişkili kolonlar daha sık
-  görülür. D7, bu durumda hatanın planlayıcının hatası kadar büyüyebileceğini gösteriyor. Araç planlayıcıyı
-  düzeltmiyor; yalnızca onun tahminini canlıya dokunmadan alıyor.
-- **Tek makine ve sıcak önbellek.** Süre ölçümleri eşzamanlı yük, kilit beklemesi ve soğuk önbellek
-  içermiyor. Kilit kuyruğunda bekleme süresi ölçülmedi; yalnızca kilidin tutulma süresi ölçüldü.
-- **Küçük örneklem.** 12 DML, 13 DDL ve 9 sorgu, yönü göstermek için yeterli ama istatistiksel güven aralığı
-  vermek için değil.
-- **Geri alınan transaction'lar.** DML ve DDL ölçümleri geri alınan transaction'larda yapıldı. Yapılan iş
-  aynıdır, ancak COMMIT sırasındaki fsync süresi ölçüme dahil değil.
+- **The data is not dbgen and is uniform.** Real databases more often have skewed distributions and
+  correlated columns. D7 shows that the error can then be as large as the planner's. The tool does not fix
+  the planner; it only obtains the planner's estimate without touching production.
+- **One machine, warm cache.** The duration measurements include no concurrent load, lock waits or cold
+  cache. Time spent waiting in the lock queue was not measured; only how long the lock was held.
+- **Small sample.** 12 DML, 13 DDL and 9 queries are enough to show the direction, not to give statistical
+  confidence intervals.
+- **Rolled-back transactions.** DML and DDL were measured in transactions that were rolled back. The work
+  done is the same, but the fsync time at COMMIT is not included.
 
-## Kalibrasyon
+## Calibration
 
-Hız değerleri `.preflight.toml` içindeki `[throughput]` bölümüyle ayarlanır. Varsayılanlar bilerek temkinli
-bırakıldı: bir ekibin donanımı bilinmeden fazla tahmin, az tahminden daha güvenlidir. Benchmark her
-çalıştırmada o makine için bir öneri üretir; öneri, ölçülen hızların yarısıdır, çünkü ölçümler sıcak önbellekte
-ve eşzamanlı yük olmadan yapılır. Bu çalıştırmanın önerisi:
+Speeds are set in the `[throughput]` section of `.preflight.toml` (or measured from production with
+`preflight calibrate`). The defaults are deliberately cautious: without knowing a team's hardware,
+overestimating is safer than underestimating. Each benchmark run produces a suggestion for that machine; the
+suggestion is half the measured speeds, because the measurements are taken with a warm cache and no
+concurrent load. This run's suggestion:
 
 ```toml
 [throughput]
@@ -141,5 +145,5 @@ rewrite_mb_per_s = 100
 dml_rows_per_s = 46000
 ```
 
-Bu değerlerle süre tahminleri bu makinede yaklaşık 2 kat fazla tahmin yönünde kalır. Değerleri canlıya benzer
-bir donanımda ölçmek en doğrusudur; benchmark'ı bir canlı kopyasında (staging) çalıştırmak önerilir.
+With these values the duration estimates on this machine stay about 2× on the high side. Measuring on hardware
+similar to production is best; running the benchmark on a copy of production (staging) is recommended.
