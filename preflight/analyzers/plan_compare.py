@@ -8,7 +8,7 @@
 
 from __future__ import annotations
 
-from preflight.i18n import msg
+from preflight.i18n import msg, count
 
 from dataclasses import dataclass, field
 from typing import Any
@@ -222,7 +222,7 @@ def compare_rewrite(shadow, before_sql: str, after_sql: str) -> PlanComparisonRe
     if len(old) != len(new):
         report.notes.append(Note(
             "QUERY_COUNT_MISMATCH",
-            msg(f"Eski dosyada {len(old)}, yeni dosyada {len(new)} planlanabilir ifade var; sırayla eşleştirildi.", f"The old file has {len(old)} and the new file {len(new)} plannable statements; they were matched in order."),
+            msg(f"Eski dosyada {len(old)}, yeni dosyada {len(new)} planlanabilir ifade var; sırayla eşleştirildi.", f"The old file has {count(len(old), 'plannable statement')} and the new file {len(new)}; they were matched in order."),
             Severity.WARNING))
     for o, n in zip(old, new):
         o_plan, o_err = _explain(source, o)

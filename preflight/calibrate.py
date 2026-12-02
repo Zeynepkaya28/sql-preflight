@@ -14,7 +14,7 @@ analysis), and large ``UPDATE`` / ``DELETE`` statements give rows/s (``rows`` co
 
 from __future__ import annotations
 
-from preflight.i18n import msg
+from preflight.i18n import msg, count
 
 import statistics
 from dataclasses import dataclass, field
@@ -139,15 +139,15 @@ def calibrate(conn: psycopg.Connection, snapshot: Snapshot, safety_factor: float
     if hidden:
         report.notes.append(Note(
             "WORKLOAD_HIDDEN", msg(f"{hidden} girdinin sorgu metni yetki nedeniyle görünmüyor; superuser ya da "
-            "pg_read_all_stats üyesi bir rolle çalıştırın.", f"The query text of {hidden} entries is hidden from this role; run as a superuser or a "
+            "pg_read_all_stats üyesi bir rolle çalıştırın.", f"The query text of {count(hidden, 'entry', 'entries')} is hidden from this role; run as a superuser or a "
 "member of pg_read_all_stats."), Severity.WARNING))
     if small:
         report.notes.append(Note("SMALL_TABLES_SKIPPED", msg(f"{small} ifade {min_table_mb:g} MB'tan küçük tablolarda "
-                                 "çalıştığı için sayılmadı (sabit maliyetler hızı bozar).", f"{small} statements were not counted because they ran on tables smaller than {min_table_mb:g} MB "
+                                 "çalıştığı için sayılmadı (sabit maliyetler hızı bozar).", f"{count(small, 'statement')} not counted: {'it' if small == 1 else 'they'} ran on tables smaller than {min_table_mb:g} MB "
 "(fixed costs distort the rate)."), Severity.INFO))
     if concurrent:
         report.notes.append(Note("CONCURRENTLY_SKIPPED", msg(f"{concurrent} CONCURRENTLY ifadesi sayılmadı: diğer "
-                                 "transaction'ları beklediği için süresi işi yansıtmaz.", f"{concurrent} CONCURRENTLY statements were not counted: they wait for other transactions, so "
+                                 "transaction'ları beklediği için süresi işi yansıtmaz.", f"{count(concurrent, 'CONCURRENTLY statement')} not counted: such statements wait for other transactions, so "
 "their duration does not reflect the work."), Severity.INFO))
     report.notes.append(Note(
         "CURRENT_SIZES", msg("Hızlar tabloların bugünkü boyutuyla hesaplandı; ifade çalıştığında tablo daha küçük "
