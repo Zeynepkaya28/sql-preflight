@@ -149,4 +149,5 @@ def test_cli_header_says_1_statement(tmp_path):
     sql = tmp_path / "one.sql"
     sql.write_text("DELETE FROM users;", encoding="utf-8")
     result = runner.invoke(app, ["--lang", "en", "check", str(sql)])
-    assert "1 statement " in result.stdout and "1 statements" not in result.stdout
+    out = " ".join(result.stdout.split())  # rich wraps long lines (e.g. a long tmp path)
+    assert "1 statement (" in out and "1 statements" not in out
