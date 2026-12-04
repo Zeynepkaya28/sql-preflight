@@ -1,0 +1,20 @@
+# pre-commit hook: https://pre-commit.com
+#
+#   repos:
+#     - repo: https://github.com/Zeynepkaya28/sql-preflight
+#       rev: v0.4.2
+#       hooks:
+#         - id: sql-preflight
+#           args: [--snapshot, snapshot.json]   # optional; without it only parsing is done
+#
+# The staged files are filtered by .preflight.toml (include / exclude / [[generate]]), so
+# Python migrations (Django, Alembic) are analyzed when a [[generate]] preset covers them.
+# The hook never connects to production: pass a snapshot taken with `preflight snapshot`.
+- id: sql-preflight
+  name: SQL PreFlight
+  description: Simulate the production impact of PostgreSQL 18 migrations before committing them.
+  entry: preflight ci --filter --no-comment
+  language: python
+  files: \.(sql|py)$
+  require_serial: true
+  minimum_pre_commit_version: "3.0.0"

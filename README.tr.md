@@ -437,6 +437,25 @@ preflight ci --base-ref origin/main --snapshot snapshot.json --json-out r.json -
   rapor yorumu eklenir; sonraki her push'ta **aynı yorum güncellenir**. Yorum yazılamazsa (ör. fork'tan
   gelen PR'larda salt-okunur token) kontrol yine çalışır; sonuç job özetinde ve çıkış kodunda görünür.
 
+### pre-commit
+
+[pre-commit](https://pre-commit.com) ile, commit'e eklenen migration'lar her commit'ten önce kontrol edilir:
+
+```yaml
+# .pre-commit-config.yaml
+repos:
+  - repo: https://github.com/Zeynepkaya28/sql-preflight
+    rev: v0.4.3
+    hooks:
+      - id: sql-preflight
+        args: [--snapshot, snapshot.json]   # isteğe bağlı; snapshot olmadan yalnızca ayrıştırma yapılır
+```
+
+Hook, commit'e eklenen `.sql` ve `.py` dosyalarında `preflight ci --filter` çalıştırır. `--filter` yalnızca
+`.preflight.toml`'un seçtiği dosyaları (`include` / `exclude` / `[[generate]]`) tutar; böylece Django ve Alembic
+migration'ları hazır ayarlarıyla kapsanır. Risk `fail_on` eşiğine ulaşırsa commit durdurulur. Hook canlıya hiç
+bağlanmaz; gölge veritabanını atlamak için (Docker gerekmez) `--no-shadow` ekleyin.
+
 ### Yapılandırma: `.preflight.toml`
 
 Örnek: [examples/.preflight.toml](examples/.preflight.toml). Ayarlar: `fail_on`, `lang`, `include`, `exclude`,
@@ -445,31 +464,44 @@ preflight ci --base-ref origin/main --snapshot snapshot.json --json-out r.json -
 `check` komutunun `--fail-on` değeri yapılandırmadan bağımsızdır.
 Bilinmeyen ayarlar hata verir; böylece yazım hataları sessizce yok sayılmaz.
 
-### Migration araçları: SQL olmayan migration dosyaları (`[[generate]]`)
+### Migration araçları (`[[generate]]`)
 
-Migration'ları SQL dosyası olmayan araçlar için `ci`, değişen dosyadan SQL'i bir komutla üretir.
-Komut kabuksuz ve depo kökünde çalışır; standart çıktısındaki SQL analiz edilir. Komut hata verirse
-dosya 🔴 olarak raporlanır, atlanmaz. Satır numaraları üretilen SQL'e aittir (`GENERATED_SQL` notu).
+`ci`, `.sql` dosyalarını olduğu gibi analiz eder. Migration'ları düz SQL olmayan araçlar için bir
+`[[generate]]` kuralı, değişen dosyayı çalışacak SQL'e çevirir:
+
+- **command** kuralları bir komutu kabuksuz olarak depo kökünde çalıştırır; standart çıktısındaki SQL analiz
+  edilir. Komut hata verirse dosya 🔴 olarak raporlanır, atlanmaz. Satır numaraları üretilen SQL'e aittir
+  (`GENERATED_SQL` notu).
+- **section** kuralları (dbmate, goose) geri almayı da içeren bir dosyanın yalnızca ileri ("up") bölümünü alır;
+  böylece geri alma bölümündeki `DROP`'lar risk olarak raporlanmaz. Satır numaraları dosyanınkilerle aynı kalır.
+  Aracın kendi transaction'ı korunur (`BEGIN` … `COMMIT`), dosya bunu kapatmadıkça (`transaction:false`,
+  `-- +goose NO TRANSACTION`). Bu yüzden onsuz yazılmış bir `CREATE INDEX CONCURRENTLY` yakalanır
+  (`NOT_ALLOWED_IN_TRANSACTION`).
 
 ```toml
-# Django: app/migrations/0042_xxx.py -> python manage.py sqlmigrate app 0042_xxx
 [[generate]]
-preset = "django"
+preset = "alembic"      # ya da "django", "dbmate", "goose"
 
-# Kendi aracınız: 'match' depo-göreli yol için bir düzenli ifade; adlandırılmış grupları ve
-# {path} / {stem} / {parent} 'command' argümanlarını doldurur.
+# Kendi aracınız: 'match' depo-göreli yol için bir düzenli ifade. Adlandırılmış grupları, 'content'in
+# (dosyanın içinde aranır) adlandırılmış grupları, 'defaults' ve {path} / {stem} / {parent}
+# 'command' argümanlarını doldurur.
 [[generate]]
-name = "alembic"
-match = 'alembic/versions/(?P<rev>[0-9a-f]+)_\w+\.py$'
-command = ["sh", "scripts/alembic-sql.sh", "{rev}"]   # ör. 'alembic upgrade <önceki>:<rev> --sql'
+name = "aracim"
+match = 'db/(?P<name>\w+)\.py$'
+command = ["python", "scripts/print_sql.py", "{name}"]
 ```
 
 | Araç | Yöntem |
 |---|---|
-| Flyway, Liquibase (SQL), Prisma (`migrations/*/migration.sql`), sqitch, dbmate, golang-migrate | Zaten SQL: ek ayar gerekmez |
-| Django | `preset = "django"` (`manage.py sqlmigrate`) |
-| Alembic | `alembic upgrade A:B --sql` çıktısını veren bir betikle `[[generate]]` |
-| Rails, Laravel, Knex vb. | SQL üretmeyen araçlar: SQL'i bir betikle üretip `[[generate]]` ya da `preflight check -` |
+| Django | `preset = "django"`: `python manage.py sqlmigrate <app> <name>` |
+| Alembic | `preset = "alembic"`: `alembic upgrade <down_revision>:<revision> --sql` ([offline mod](https://alembic.sqlalchemy.org/en/latest/offline.html)); iki sürüm de dosyadan okunur, ilk sürüm `base`'den başlar. `alembic.ini` depo kökünde olmalı (ya da `command`'ı `-c` ile değiştirin). Birleştirme sürümleri (birden çok `down_revision`) tahmin edilmez, raporlanır |
+| dbmate | `preset = "dbmate"` (`db/migrations/*.sql`; başka bir dizin için `match`'i değiştirin) |
+| goose | `preset = "goose"` (`-- +goose Up` içeren her `.sql`; diğer `.sql` dosyaları düz SQL kalır) |
+| golang-migrate | Düz SQL; geri almaları atlayın: `exclude = ["**/*.down.sql"]` |
+| Flyway | Düz SQL; undo migration'ları atlayın: `exclude = ["**/U*__*.sql"]` |
+| sqitch | Düz SQL; yalnızca deploy betikleri: `include = ["deploy/**/*.sql"]` |
+| Prisma | Düz SQL (`migrations/*/migration.sql`): ek ayar gerekmez |
+| Rails, Laravel, Knex, TypeORM, Liquibase (XML/YAML) | Bunlar SQL'i yalnızca veritabanı bağlantısıyla üretir, bu yüzden hazır ayar yok; SQL'i kendi `command`'ınızla üretin ya da `preflight check -` |
 
 `check` de standart girdiden okur: `python manage.py sqlmigrate shop 0042 | preflight check -`.
 
