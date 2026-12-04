@@ -421,6 +421,25 @@ preflight ci --base-ref origin/main --snapshot snapshot.json --json-out r.json -
   (e.g. the read-only token of a fork PR) the check still works; the result is in the job summary and the exit
   code.
 
+### pre-commit
+
+With [pre-commit](https://pre-commit.com), staged migrations are checked before every commit:
+
+```yaml
+# .pre-commit-config.yaml
+repos:
+  - repo: https://github.com/Zeynepkaya28/sql-preflight
+    rev: v0.4.3
+    hooks:
+      - id: sql-preflight
+        args: [--snapshot, snapshot.json]   # optional; without a snapshot only parsing is done
+```
+
+The hook runs `preflight ci --filter` on the staged `.sql` and `.py` files; `--filter` keeps only the files that
+`.preflight.toml` selects (`include` / `exclude` / `[[generate]]`), so Django and Alembic migrations are covered
+by their presets. The commit is stopped when the risk reaches `fail_on`. The hook never connects to production;
+add `--no-shadow` to skip the shadow database (no Docker needed).
+
 ### Configuration: `.preflight.toml`
 
 Example: [examples/.preflight.toml](examples/.preflight.toml). Settings: `fail_on`, `lang`, `include`,
@@ -429,31 +448,44 @@ Example: [examples/.preflight.toml](examples/.preflight.toml). Settings: `fail_o
 working directory (or `--config`); the `--fail-on` value of `check` is independent of the configuration.
 Unknown settings are an error, so typos are never silently ignored.
 
-### Migration tools: migration files that are not SQL (`[[generate]]`)
+### Migration tools (`[[generate]]`)
 
-For tools whose migrations are not SQL files, `ci` generates the SQL from the changed file with a command. The
-command runs without a shell in the repository root; the SQL on its standard output is analyzed. If the command
-fails, the file is reported as 🔴, never skipped. Line numbers refer to the generated SQL (`GENERATED_SQL` note).
+`ci` analyzes `.sql` files as they are. For tools whose migrations are not plain SQL, a `[[generate]]` rule
+turns the changed file into the SQL that will run:
+
+- **command** rules run a command without a shell in the repository root; the SQL on its standard output is
+  analyzed. If the command fails, the file is reported as 🔴, never skipped. Line numbers refer to the generated
+  SQL (`GENERATED_SQL` note).
+- **section** rules (dbmate, goose) keep only the forward ("up") part of a file that also holds the rollback, so
+  the rollback's `DROP` statements are not reported as risks. Line numbers stay those of the file. The tool's
+  own transaction is kept (`BEGIN` … `COMMIT`), unless the file turns it off (`transaction:false`,
+  `-- +goose NO TRANSACTION`); so a `CREATE INDEX CONCURRENTLY` without it is caught
+  (`NOT_ALLOWED_IN_TRANSACTION`).
 
 ```toml
-# Django: app/migrations/0042_xxx.py -> python manage.py sqlmigrate app 0042_xxx
 [[generate]]
-preset = "django"
+preset = "alembic"      # or "django", "dbmate", "goose"
 
-# Your own tool: 'match' is a regular expression on the repository-relative path; its named groups and
-# {path} / {stem} / {parent} fill in the 'command' arguments.
+# Your own tool: 'match' is a regular expression on the repository-relative path; its named groups,
+# the named groups of 'content' (searched in the file), 'defaults' and {path} / {stem} / {parent}
+# fill in the 'command' arguments.
 [[generate]]
-name = "alembic"
-match = 'alembic/versions/(?P<rev>[0-9a-f]+)_\w+\.py$'
-command = ["sh", "scripts/alembic-sql.sh", "{rev}"]   # e.g. 'alembic upgrade <previous>:<rev> --sql'
+name = "mytool"
+match = 'db/(?P<name>\w+)\.py$'
+command = ["python", "scripts/print_sql.py", "{name}"]
 ```
 
 | Tool | How |
 |---|---|
-| Flyway, Liquibase (SQL), Prisma (`migrations/*/migration.sql`), sqitch, dbmate, golang-migrate | Already SQL: nothing to configure |
-| Django | `preset = "django"` (`manage.py sqlmigrate`) |
-| Alembic | `[[generate]]` with a script that prints `alembic upgrade A:B --sql` |
-| Rails, Laravel, Knex etc. | Tools that do not produce SQL: generate it with a script for `[[generate]]`, or `preflight check -` |
+| Django | `preset = "django"`: `python manage.py sqlmigrate <app> <name>` |
+| Alembic | `preset = "alembic"`: `alembic upgrade <down_revision>:<revision> --sql` ([offline mode](https://alembic.sqlalchemy.org/en/latest/offline.html)); both revisions are read from the file, the first one starts at `base`. Needs `alembic.ini` in the repository root (or override `command` with `-c`). Merge revisions (several `down_revision`s) are reported, not guessed |
+| dbmate | `preset = "dbmate"` (`db/migrations/*.sql`; change `match` for another directory) |
+| goose | `preset = "goose"` (any `.sql` file with `-- +goose Up`; other `.sql` files stay plain SQL) |
+| golang-migrate | Plain SQL; skip the rollbacks: `exclude = ["**/*.down.sql"]` |
+| Flyway | Plain SQL; skip undo migrations: `exclude = ["**/U*__*.sql"]` |
+| sqitch | Plain SQL; only deploy scripts: `include = ["deploy/**/*.sql"]` |
+| Prisma | Plain SQL (`migrations/*/migration.sql`): nothing to configure |
+| Rails, Laravel, Knex, TypeORM, Liquibase (XML/YAML) | These print SQL only with a database connection, so there is no preset; generate the SQL with your own `command`, or `preflight check -` |
 
 `check` also reads standard input: `python manage.py sqlmigrate shop 0042 | preflight check -`.
 

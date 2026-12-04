@@ -49,24 +49,51 @@ class ConfigError(ValueError):
 
 @dataclass
 class Generator:
-    """Turns a migration file that is not SQL (e.g. Django's .py) into SQL by running a command.
+    """Turns a migration file that is not plain SQL into SQL.
 
-    ``match`` is a regular expression on the repository-relative path (forward slashes);
-    its named groups, plus {path}, {stem} and {parent}, fill the ``command`` arguments. The
-    command runs without a shell, in the repository root, and must print the SQL."""
+    ``match`` is a regular expression on the repository-relative path (forward slashes).
+    Either ``command`` runs (without a shell, in the repository root) and must print the SQL,
+    or ``section`` names a built-in extraction (see ``preflight.migration_tools.SECTIONS``)
+    that keeps only the forward ("up") part of a file that also holds the rollback.
+
+    Command arguments are filled from the named groups of ``match``, of ``content`` (a
+    regular expression searched in the file's text, multi-line) and from {path}, {stem} and
+    {parent}; ``defaults`` gives values for groups that did not match."""
 
     match: str
     command: list[str]
     name: str = ""
+    content: str = ""
+    defaults: dict[str, str] = field(default_factory=dict)
+    section: str = ""
 
     def pattern(self) -> "re.Pattern[str]":
         return re.compile(self.match)
+
+    def content_pattern(self) -> "re.Pattern[str] | None":
+        return re.compile(self.content, re.MULTILINE | re.DOTALL) if self.content else None
 
 
 PRESETS: dict[str, Generator] = {
     # https://docs.djangoproject.com/en/stable/ref/django-admin/#sqlmigrate
     "django": Generator(r"(?:^|/)(?P<app>[^/]+)/migrations/(?P<name>\d{4}_\w+)\.py$",
                         ["python", "manage.py", "sqlmigrate", "{app}", "{name}"], "django"),
+    # Offline ("--sql") mode prints the SQL without a database; a single revision needs the
+    # range <down_revision>:<revision>, and the first revision starts at "base".
+    # https://alembic.sqlalchemy.org/en/latest/offline.html
+    # (A relative start such as "<rev>-1" is not accepted there: "Can't locate revision".)
+    "alembic": Generator(
+        r"(?:^|/)versions/(?:[^/]+/)*[^/_][^/]*\.py$",
+        ["alembic", "upgrade", "{down}:{rev}", "--sql"], "alembic",
+        content=r"^revision\b[^=\n]*=\s*['\"](?P<rev>[^'\"]+)['\"].*?"
+                r"^down_revision\b[^=\n]*=\s*(?:['\"](?P<down>[^'\"]+)['\"]|None\b)",
+        defaults={"down": "base"}),
+    # One .sql file with "-- migrate:up" / "-- migrate:down" sections.
+    # https://github.com/amacneil/dbmate#creating-migrations
+    "dbmate": Generator(r"(?:^|/)db/migrations/[^/]+\.sql$", [], "dbmate", section="dbmate"),
+    # One .sql file with "-- +goose Up" / "-- +goose Down" annotations.
+    # https://github.com/pressly/goose#sql-migrations
+    "goose": Generator(r"\.sql$", [], "goose", section="goose"),
 }
 
 
@@ -95,29 +122,44 @@ _LISTS = {"include", "exclude", "search_path"}
 
 
 def _generator(path: Path, item: object) -> Generator:
+    from preflight.migration_tools import SECTIONS
+
     if not isinstance(item, dict):
         raise ConfigError(msg(f"{path}: [[generate]] bir tablo olmalı.", f"{path}: [[generate]] must be a table."))
-    unknown = set(item) - {"preset", "match", "command", "name"}
+    unknown = set(item) - {"preset", "match", "command", "name", "content", "defaults", "section"}
     if unknown:
         raise ConfigError(msg(f"{path}: [[generate]] bilinmeyen ayar(lar): {', '.join(sorted(unknown))}", f"{path}: [[generate]] unknown setting(s): {', '.join(sorted(unknown))}"))
     if "preset" in item:
         preset = PRESETS.get(str(item["preset"]))
         if preset is None:
             raise ConfigError(msg(f"{path}: bilinmeyen preset {item['preset']!r} (geçerli: {', '.join(PRESETS)})", f"{path}: unknown preset {item['preset']!r} (valid: {', '.join(PRESETS)})"))
-        gen = Generator(preset.match, list(preset.command), preset.name)
+        gen = Generator(preset.match, list(preset.command), preset.name, preset.content, dict(preset.defaults), preset.section)
     else:
         gen = Generator("", [], "")
     gen.match = item.get("match", gen.match)
     gen.command = item.get("command", gen.command)
     gen.name = item.get("name", gen.name or "generate")
+    gen.content = item.get("content", gen.content)
+    gen.defaults = item.get("defaults", gen.defaults)
+    gen.section = item.get("section", gen.section)
     if not isinstance(gen.match, str) or not gen.match:
         raise ConfigError(msg(f"{path}: [[generate]] 'match' (düzenli ifade) gerekli.", f"{path}: [[generate]] needs 'match' (a regular expression)."))
-    if not isinstance(gen.command, list) or not gen.command or not all(isinstance(c, str) for c in gen.command):
+    if gen.section:
+        if gen.section not in SECTIONS:
+            raise ConfigError(msg(f"{path}: [[generate]] bilinmeyen 'section' {gen.section!r} (geçerli: {', '.join(SECTIONS)})", f"{path}: [[generate]] unknown 'section' {gen.section!r} (valid: {', '.join(SECTIONS)})"))
+        if "command" in item:
+            raise ConfigError(msg(f"{path}: [[generate]] 'section' ile 'command' birlikte kullanılamaz.", f"{path}: [[generate]] 'section' and 'command' cannot be used together."))
+    elif not isinstance(gen.command, list) or not gen.command or not all(isinstance(c, str) for c in gen.command):
         raise ConfigError(msg(f"{path}: [[generate]] 'command' bir metin listesi olmalı (kabuk kullanılmaz).", f"{path}: [[generate]] 'command' must be a list of strings (no shell is used)."))
+    if not isinstance(gen.content, str):
+        raise ConfigError(msg(f"{path}: [[generate]] 'content' bir düzenli ifade olmalı.", f"{path}: [[generate]] 'content' must be a regular expression."))
+    if not isinstance(gen.defaults, dict) or not all(isinstance(k, str) and isinstance(v, str) for k, v in gen.defaults.items()):
+        raise ConfigError(msg(f"{path}: [[generate]] 'defaults' metin değerli bir tablo olmalı.", f"{path}: [[generate]] 'defaults' must be a table of strings."))
     try:
         gen.pattern()
+        gen.content_pattern()
     except re.error as exc:
-        raise ConfigError(msg(f"{path}: [[generate]] 'match' geçersiz: {exc}", f"{path}: [[generate]] 'match' is invalid: {exc}")) from exc
+        raise ConfigError(msg(f"{path}: [[generate]] düzenli ifade geçersiz: {exc}", f"{path}: [[generate]] invalid regular expression: {exc}")) from exc
     return gen
 
 

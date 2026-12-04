@@ -647,6 +647,10 @@ def ci(
     comment: Annotated[
         bool, typer.Option("--comment/--no-comment", help=msg("--github ile PR'a rapor yorumu yaz/güncelle.", "With --github, write/update the report comment on the PR."))
     ] = True,
+    filter_files: Annotated[
+        bool, typer.Option("--filter", help=msg("Verilen dosyalardan yalnızca yapılandırmanın seçtiklerini (include / exclude / [[generate]]) analiz et; pre-commit için.",
+                                                "Of the given files, analyze only those the configuration selects (include / exclude / [[generate]]); for pre-commit."))
+    ] = False,
 ) -> None:
     """CI modu: değişen SQL dosyalarını analiz eder, rapor üretir; risk eşiği aşılırsa çıkış kodu 1."""
     from preflight.analyzers import LiveExplainSource
@@ -673,7 +677,7 @@ def ci(
         if queries is not None:
             config.queries = queries
         try:
-            selected = discover_files(config, root, files, base_ref)
+            selected = discover_files(config, root, files, base_ref, filter_explicit=filter_files)
         except CiError as exc:
             raise _Fail(str(exc), EXIT_INPUT_ERROR) from exc
         queries_sql = _read_sql(str(root / config.queries))[0] if config.queries and selected else None
