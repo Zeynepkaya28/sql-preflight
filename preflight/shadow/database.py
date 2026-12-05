@@ -114,7 +114,10 @@ class ShadowDatabase:
 
     def build(self) -> "ShadowDatabase":
         with psycopg.connect(self.server.dsn("postgres"), autocommit=True) as admin:
-            admin.execute(f"CREATE DATABASE {qi(self.name)} OWNER {qi(self.server.runner_role)}")
+            # template0, not the default template1: whatever was added to template1 on the server
+            # (tables, functions, extensions) must not end up in the shadow.
+            # https://www.postgresql.org/docs/18/manage-ag-templatedbs.html
+            admin.execute(f"CREATE DATABASE {qi(self.name)} OWNER {qi(self.server.runner_role)} TEMPLATE template0")
         self.admin = psycopg.connect(self.server.dsn(self.name), autocommit=True)
         self._check_block_size()
         self.report.notes.extend(getattr(self.server, "notes", []))

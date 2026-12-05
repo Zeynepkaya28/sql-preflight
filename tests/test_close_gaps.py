@@ -9,6 +9,7 @@ import pytest
 from typer.testing import CliRunner
 
 from preflight.cli import app
+from preflight.metadata import take_snapshot
 from preflight.metadata.pii import classify, kind_of, parse_pg_array, secret_kinds
 
 runner = CliRunner()
@@ -108,10 +109,14 @@ def test_external_shadow_plans_like_the_docker_shadow(app_shadow, app_snapshot):
                "SELECT * FROM app.events WHERE at = '2025-03-01' AND kind = 'k3'",
                "SELECT o.id FROM app.orders o JOIN app.invoices i ON i.order_id = o.id WHERE i.total > 400"]
     with ShadowServer(name_prefix="preflight-test-external") as plain:
+        with psycopg.connect(plain.dsn("template1"), autocommit=True) as conn:   # a customized template1
+            conn.execute("CREATE TABLE leftover_in_template1 (x int)")
         with ExternalShadowServer(plain.dsn("postgres")) as server:
             db = ShadowDatabase(server, app_snapshot).build()
             try:
                 assert db.report.failed == []
+                # built from template0: nothing from template1 reaches the shadow
+                assert db.conn.execute("SELECT to_regclass('public.leftover_in_template1')").fetchone()[0] is None
                 for q in queries:
                     assert db.explain(q)["Plan"] == app_shadow.explain(q)["Plan"], q
             finally:
@@ -228,3 +233,80 @@ def test_verify_data_needs_dsn(tmp_path):
     script.write_text("SELECT 1;", encoding="utf-8")
     result = runner.invoke(app, ["check", str(script), "--verify-data"])
     assert result.exit_code != 0 and "--dsn" in result.output
+
+
+SEMANTICS_SETUP = """
+DROP SCHEMA IF EXISTS vs CASCADE;
+CREATE SCHEMA vs;
+CREATE TABLE vs.parents (a int, b int, PRIMARY KEY (a, b));
+INSERT INTO vs.parents VALUES (1, 1), (2, 2);
+CREATE TABLE vs.children (a int, b int, tag int, amount int);
+INSERT INTO vs.children VALUES (1, 1, 1, 5), (2, 2, 2, 6), (1, NULL, NULL, 7), (NULL, NULL, NULL, 8);
+ANALYZE vs.parents, vs.children;
+"""
+
+
+def _codes(admin_dsn, tmp_path, sql_text, *extra):
+    script = tmp_path / "s.sql"
+    script.write_text(sql_text, encoding="utf-8")
+    out = runner.invoke(app, ["check", str(script), "--dsn", admin_dsn, "--verify-data", "--json", *extra])
+    assert out.exit_code == 0, out.output
+    return [{n["code"] for n in s["notes"] if n["code"].startswith("DATA_")}
+            for s in json.loads(out.stdout)["statements"]]
+
+
+@pytest.mark.postgres
+def test_verify_data_follows_postgres_semantics(admin_dsn, tmp_path):
+    """MATCH FULL counts partly-NULL keys; NULLS NOT DISTINCT counts repeated NULLs; anything that
+    cannot be counted says so instead of passing. Each answer is checked against PostgreSQL itself."""
+    with psycopg.connect(admin_dsn, autocommit=True) as conn:
+        conn.execute(SEMANTICS_SETUP)
+    try:
+        cases = [
+            ("ALTER TABLE vs.children ADD FOREIGN KEY (a, b) REFERENCES vs.parents MATCH SIMPLE;", "DATA_VERIFIED"),
+            ("ALTER TABLE vs.children ADD FOREIGN KEY (a, b) REFERENCES vs.parents MATCH FULL;", "DATA_VIOLATES"),
+            ("ALTER TABLE vs.children ADD UNIQUE (tag);", "DATA_VERIFIED"),
+            ("ALTER TABLE vs.children ADD UNIQUE NULLS NOT DISTINCT (tag);", "DATA_VIOLATES"),
+            ("CREATE UNIQUE INDEX ON vs.children (tag) NULLS NOT DISTINCT;", "DATA_VIOLATES"),
+            ("ALTER TABLE vs.children ADD CHECK (amount > 5);", "DATA_NOT_VERIFIED"),
+            ("CREATE UNIQUE INDEX ON vs.children ((amount % 2));", "DATA_NOT_VERIFIED"),
+            ("CREATE UNIQUE INDEX ON vs.children (tag) WHERE amount > 0;", "DATA_NOT_VERIFIED"),
+        ]
+        for statement, expected in cases:
+            assert _codes(admin_dsn, tmp_path, statement) == [{expected}], statement
+            if expected in ("DATA_VERIFIED", "DATA_VIOLATES"):      # PostgreSQL agrees
+                with psycopg.connect(admin_dsn) as conn:
+                    try:
+                        conn.execute(statement)
+                        agreed = expected == "DATA_VERIFIED"
+                    except (psycopg.errors.ForeignKeyViolation, psycopg.errors.UniqueViolation):
+                        agreed = expected == "DATA_VIOLATES"
+                    conn.rollback()
+                assert agreed, statement
+        # the same check is counted once; the size cap turns checks into "not verified"
+        twice = "ALTER TABLE vs.children ADD UNIQUE (tag);\nCREATE UNIQUE INDEX ON vs.children (tag);\n"
+        assert _codes(admin_dsn, tmp_path, twice) == [{"DATA_VERIFIED"}, {"DATA_VERIFIED"}]
+        assert _codes(admin_dsn, tmp_path, twice, "--verify-max-mb", "0") == [{"DATA_NOT_VERIFIED"}] * 2
+    finally:
+        with psycopg.connect(admin_dsn, autocommit=True) as conn:
+            conn.execute("DROP SCHEMA vs CASCADE")
+
+
+@pytest.mark.postgres
+def test_verify_data_counts_each_check_once(admin_dsn):
+    from preflight.analyzers.pipeline import analyze_script
+    from preflight.analyzers.verify_data import DataVerifier
+    from preflight.metadata import connect_readonly
+
+    with psycopg.connect(admin_dsn, autocommit=True) as conn:
+        conn.execute(SEMANTICS_SETUP)
+    try:
+        snap = take_snapshot(admin_dsn, schemas=["vs"])
+        with connect_readonly(admin_dsn) as conn:
+            verifier = DataVerifier(conn)
+            analyze_script("ALTER TABLE vs.children ADD UNIQUE (tag);\nCREATE UNIQUE INDEX ON vs.children (tag);",
+                           snap, data_verifier=verifier)
+        assert verifier.queries_run == 1
+    finally:
+        with psycopg.connect(admin_dsn, autocommit=True) as conn:
+            conn.execute("DROP SCHEMA vs CASCADE")

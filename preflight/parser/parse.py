@@ -496,6 +496,7 @@ def _constraint_details(c: ast.Constraint) -> dict[str, Any]:
     details: dict[str, Any] = {
         "constraint_type": _enum_name(c.contype, "CONSTR_"),
         "not_valid": bool(c.skip_validation),
+        "nulls_not_distinct": bool(getattr(c, "nulls_not_distinct", False)),
     }
     if c.keys:
         details["columns"] = [k.sval for k in c.keys]
@@ -507,6 +508,7 @@ def _constraint_details(c: ast.Constraint) -> dict[str, Any]:
             details["referenced_columns"] = [k.sval for k in c.pk_attrs]
         details["on_delete"] = FK_ACTIONS.get(c.fk_del_action, c.fk_del_action)
         details["on_update"] = FK_ACTIONS.get(c.fk_upd_action, c.fk_upd_action)
+        details["match"] = {"f": "FULL", "s": "SIMPLE", "p": "PARTIAL"}.get(c.fk_matchtype, str(c.fk_matchtype))
     if c.indexname:
         details["using_index"] = c.indexname
     if c.raw_expr is not None:
@@ -584,6 +586,7 @@ def _describe(stmt: ast.Node) -> tuple[str, StatementCategory, DdlInfo | None, l
             options={
                 "concurrent": bool(stmt.concurrent),
                 "unique": bool(stmt.unique),
+                "nulls_not_distinct": bool(getattr(stmt, "nulls_not_distinct", False)),
                 "method": stmt.accessMethod,
                 "columns": cols,
                 "partial_predicate": _deparse(stmt.whereClause) if stmt.whereClause else None,

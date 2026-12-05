@@ -339,8 +339,8 @@ statement runs:
 | Statement | Counted |
 |---|---|
 | `SET NOT NULL`, `ADD PRIMARY KEY` | rows where the column is NULL |
-| `ADD PRIMARY KEY`, `ADD UNIQUE`, `CREATE UNIQUE INDEX` | key values that occur more than once |
-| `ADD FOREIGN KEY` (not `NOT VALID`) | child rows without a parent (rows with a NULL key are not checked, MATCH SIMPLE) |
+| `ADD PRIMARY KEY`, `ADD UNIQUE`, `CREATE UNIQUE INDEX` | key values that occur more than once; with `NULLS NOT DISTINCT`, repeated NULLs too |
+| `ADD FOREIGN KEY` (not `NOT VALID`) | `MATCH SIMPLE`: rows whose key is fully set and has no parent; `MATCH FULL`: also rows whose key is partly NULL |
 
 - A violation is `DATA_VIOLATES` 🔴 (the statement will fail), no violation `DATA_VERIFIED`. If the script
   changes the table earlier (an `UPDATE` that fills the NULLs, a `DO` block, ...), the count shows the data as it
@@ -350,8 +350,11 @@ statement runs:
 - They run on the read-only connection, each with `lock_timeout=200ms` and `--verify-timeout` (default 30 s).
   A check that cannot finish in time is `DATA_NOT_VERIFIED` 🟡.
 - Counting reads the whole table (or the index), which costs I/O on production; that is why it is off by default.
-- Not verified: CHECK constraints and expression / partial unique indexes (that would run expressions from the
-  analyzed script on production), and `UNIQUE ... NULLS NOT DISTINCT`.
+  The same check is counted once per run, and one run reads at most `--verify-max-mb` (default 10 GB, from the
+  snapshot's table sizes); checks beyond that are `DATA_NOT_VERIFIED` instead of run.
+- Never a silent pass: CHECK constraints, expression or partial unique indexes (they would run expressions from
+  the analyzed script on production), `MATCH PARTIAL` and columns missing from the snapshot are reported as
+  `DATA_NOT_VERIFIED` 🟡. Tests compare every answer with what PostgreSQL itself does with the statement.
 - The least-privilege role cannot count (it has no `SELECT` on tables): use a role that can read them.
 
 ### Sequence overflow (integer keys)
@@ -747,6 +750,7 @@ the Docker shadow.
   on Linux or macOS.
 - Run it with `autovacuum=off`; otherwise the report warns (`SHADOW_AUTOVACUUM_ON`) that ANALYZE may overwrite
   the restored statistics.
+- Shadow databases are created from `template0`, so objects added to the server's `template1` never reach them.
 - Each run creates its own runner role (`preflight_runner_<random>`) and drops its databases and that role at the
   end. The container sandbox (dropped Linux capabilities, process limit) does not apply here: isolate the server
   yourself.

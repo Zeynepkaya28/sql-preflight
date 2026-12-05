@@ -228,6 +228,9 @@ def check(
                  "FOREIGN KEY); returns numbers only, reads the whole table. Needs --dsn."))] = False,
     verify_timeout: Annotated[float, typer.Option(
         "--verify-timeout", help=msg("--verify-data sorgusu başına zaman sınırı (sn).", "Time limit per --verify-data query (s)."))] = 30.0,
+    verify_max_mb: Annotated[float, typer.Option(
+        "--verify-max-mb", help=msg("--verify-data'nın bir çalıştırmada okuyabileceği toplam tablo boyutu (MB); aşan kontroller sayılmaz, 'doğrulanmadı' olur.",
+                                    "Total table size --verify-data may read in one run (MB); checks beyond it are not counted and reported as not verified."))] = 10_240.0,
     fail_on: Annotated[
         str, typer.Option("--fail-on", help=msg("Bu risk seviyesinde çıkış kodu 1: red | yellow | never.", "Exit code 1 at this risk level: red | yellow | never."))
     ] = "never",
@@ -270,7 +273,8 @@ def check(
             if verify_data:
                 from preflight.analyzers.verify_data import DataVerifier
 
-                options["data_verifier"] = DataVerifier(stack.enter_context(connect_readonly(dsn)), verify_timeout)
+                options["data_verifier"] = DataVerifier(stack.enter_context(connect_readonly(dsn)), verify_timeout,
+                                                        budget_mb=verify_max_mb)
             if shadow:
                 if snap is None:
                     raise _Fail(msg("--shadow için --snapshot veya --dsn gerekir.", "--shadow needs --snapshot or --dsn."), EXIT_INPUT_ERROR)
