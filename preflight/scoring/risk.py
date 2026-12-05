@@ -113,7 +113,9 @@ _NOTE_LEVELS = {
     "SEQUENCE_NEAR_LIMIT": RiskLevel.YELLOW,
     "SEQUENCE_NOT_WIDENED": RiskLevel.YELLOW,
     "REPLICA_IDENTITY_REMOVED": RiskLevel.RED,
-    "PUBLISHED_TABLE_DDL": RiskLevel.YELLOW,      # UPDATE / DELETE on every row: never 🟢, whatever else is known
+    "PUBLISHED_TABLE_DDL": RiskLevel.YELLOW,
+    "ANTI_WRAPAROUND_VACUUM": RiskLevel.YELLOW,
+    "WRAPAROUND_FAILSAFE": RiskLevel.RED,      # UPDATE / DELETE on every row: never 🟢, whatever else is known
 }
 
 
@@ -238,6 +240,8 @@ def assess_script(result: Any, thresholds: RiskThresholds = RiskThresholds()) ->
     for note in result.notes:
         if note.code in {"SNAPSHOT_MISSING", "NO_ESTIMATE_SOURCE"}:
             overall.add(RiskLevel.YELLOW, note.code, note.message, "analysis")
+        elif note.code == "WRAPAROUND_IMMINENT":
+            overall.add(RiskLevel.RED, note.code, note.message, "analysis")
     grouped: dict[tuple[str, RiskLevel], list[tuple[int, RiskReason]]] = {}
     for sa in result.statements:
         if sa.risk is None:

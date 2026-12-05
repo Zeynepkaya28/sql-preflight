@@ -335,6 +335,24 @@ table without a usable replica identity rejects `UPDATE` / `DELETE` on the publi
 and `UPDATE` / `DELETE` reaching other tables through FK cascades or triggers. A snapshot taken by an older
 version has none of this data (`OVERFLOW_REPLICATION_NOT_CAPTURED`).
 
+### Transaction ID wraparound
+
+The snapshot records each table's and the database's transaction ID / multixact age (`age(relfrozenxid)`,
+`mxid_age(relminmxid)`; catalog values, readable by any role) and the vacuum freeze settings, including per-table
+`reloptions`. Per the [documentation](https://www.postgresql.org/docs/18/routine-vacuuming.html):
+
+- `ANTI_WRAPAROUND_VACUUM` 🟡: the table's age is past `autovacuum_freeze_max_age` (200M by default) or
+  `autovacuum_multixact_freeze_max_age` (400M). An autovacuum "to prevent wraparound" is running or due, and it
+  is **not interrupted** by a conflicting lock request. A statement needing `SHARE UPDATE EXCLUSIVE` or stronger
+  (most DDL, `CREATE INDEX CONCURRENTLY`) waits for it, and the table's queries queue behind the statement.
+  Plain `INSERT` / `UPDATE` / `DELETE` do not conflict and are not flagged.
+- `WRAPAROUND_FAILSAFE` 🔴: the age is past `vacuum_failsafe_age` (1.6B), VACUUM's last-resort mode.
+- `WRAPAROUND_IMMINENT` 🔴 (whole script): the database is within 40M transactions of the wraparound point; the
+  server is already warning and refuses new XIDs below 3M.
+
+The ages are those at snapshot time; they grow until the deployment. TOAST tables are not analyzed. A snapshot
+taken by an older version has no ages (`WRAPAROUND_NOT_CAPTURED`).
+
 ### Large UPDATE / DELETE: running in batches
 
 For an `UPDATE` or `DELETE` whose affected row count exceeds `rows_yellow`, a `DO` block is suggested that does
@@ -806,7 +824,7 @@ preflight/
                plan_diff.py + plan_compare.py (plan comparison);
                migration.py (measured work, findings, safe alternatives); batching.py; resources.py;
                correlation.py; rollback.py (IDE-mode rollback: backup + reverse script);
-               sequences.py (sequence overflow); replication.py (publications)
+               sequences.py (sequence overflow); replication.py (publications); wraparound.py
   scoring/     risk.py: 🟢 / 🟡 / 🔴 risk score, reasons and thresholds
   i18n.py      message language (tr / en)
   output.py    JSON and rich terminal output

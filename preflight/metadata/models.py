@@ -28,6 +28,9 @@ class ServerInfo:
     in_recovery: bool
     block_size: int
     current_user: str | None = None
+    # transaction ID / multixact age of the database (age(datfrozenxid), mxid_age(datminmxid))
+    xid_age: int | None = None
+    mxid_age: int | None = None
 
 
 @dataclass
@@ -159,6 +162,8 @@ class Table:
     n_live_tup: int | None = None
     n_dead_tup: int | None = None
     n_mod_since_analyze: int | None = None
+    xid_age: int | None = None    # age(relfrozenxid); None for relations without storage
+    mxid_age: int | None = None   # mxid_age(relminmxid)
     columns: list[Column] = field(default_factory=list)
     indexes: list[Index] = field(default_factory=list)
     constraints: list[Constraint] = field(default_factory=list)
