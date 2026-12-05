@@ -660,7 +660,10 @@ preflight shadow-verify sorgular.sql --dsn "postgresql://preflight_ro@db/prod" -
 - **GIN indeksleri** maliyetlerini kendi metasayfalarındaki istatistiklerle hesaplar; bunlar veri
   olmadan aktarılamaz (`GIN_COSTS_APPROXIMATE`). Satır tahminleri etkilenmez.
 - **Genişletilmiş istatistikler** (`CREATE STATISTICS`) PostgreSQL 18'de geri yüklenemez.
-- Boş B-tree'nin kök seviyesi farklı olduğu için indeks maliyetlerinde birkaç birimlik farklar olabilir.
+- **B-tree yüksekliği:** planlayıcı indeksin yüksekliğini metasayfasından okur; gölgedeki indeksler boştur
+  (yükseklik 0). Bu yüzden her indeks inişi gölgede biraz daha ucuzdur. Nested loop'ta bu her dış satır için
+  ödenir (ölçüm: 50.000 satırlık bir join'de ~%3 daha ucuz); canlıdaki join stratejilerinin maliyetleri
+  birbirine yüzde birkaç kadar yakınsa gölge nested loop'u seçebilir.
 - Foreign table'lar ve C dilindeki fonksiyonlar gölgede oluşturulmaz.
 
 ## `preflight plan-diff` — baz plan ile yeni planı karşılaştır

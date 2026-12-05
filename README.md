@@ -643,7 +643,10 @@ preflight shadow-verify queries.sql --dsn "postgresql://preflight_ro@db/prod" -s
 - **GIN indexes** compute their costs from statistics in their own metapage, which cannot be transferred
   without data (`GIN_COSTS_APPROXIMATE`). Row estimates are not affected.
 - **Extended statistics** (`CREATE STATISTICS`) cannot be restored in PostgreSQL 18.
-- Index costs may differ by a few units because an empty B-tree has a different root level.
+- **B-tree height:** the planner reads an index's height from its metapage, and the shadow's indexes are
+  empty (height 0). Each index descent therefore costs slightly less in the shadow. In a nested loop this
+  is paid once per outer row (measured: ~3% cheaper on a 50,000-row join), so when production's join
+  strategies are within a few percent of each other the shadow may pick the nested loop.
 - Foreign tables and C-language functions are not created in the shadow.
 
 ## `preflight plan-diff` — compare the baseline plan with the new plan
