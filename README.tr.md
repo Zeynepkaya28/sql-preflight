@@ -356,9 +356,14 @@ sayar:
 | `ADD PRIMARY KEY`, `ADD UNIQUE`, `CREATE UNIQUE INDEX` | birden çok kez geçen anahtar değerleri; `NULLS NOT DISTINCT` ile tekrar eden NULL'lar da |
 | `ADD FOREIGN KEY` (`NOT VALID` değilse) | `MATCH SIMPLE`: anahtarı tamamen dolu ve ebeveyni olmayan satırlar; `MATCH FULL`: ayrıca anahtarı kısmen NULL olan satırlar |
 
-- İhlal varsa `DATA_VIOLATES` 🔴 (ifade hata verir), yoksa `DATA_VERIFIED`. Script tabloyu daha önce
-  değiştiriyorsa (NULL'ları dolduran bir `UPDATE`, bir `DO` bloğu, ...) sayım verinin şimdiki halini gösterir;
-  sonuç bu yüzden yalnızca uyarıdır (`DATA_VIOLATES_NOW` 🟡).
+- İhlal varsa `DATA_VIOLATES` 🔴 (ifade hata verir), yoksa `DATA_VERIFIED`.
+- Script sayılan veriyi daha önce değiştiriyorsa (tabloda ya da yabancı anahtarda ebeveyn tabloda DML, veriyi
+  değiştiren bir `ALTER TABLE`, bir `DO` bloğu, ...) sayım verinin şimdiki halini gösterir, ifadenin göreceği halini
+  değil: ihlal yalnızca uyarıdır (`DATA_VIOLATES_NOW` 🟡), temiz sayım da `DATA_NOT_VERIFIED` 🟡 olur, asla
+  `DATA_VERIFIED` değil.
+- **Sayım yalnızca yapıldığı anı anlatır.** Sonradan yazılan satırlar, migration çalışmadan önce kısıtı bozabilir;
+  not, sayımın ne zaman yapıldığını söyler. Dağıtımdan hemen önce kontrolü yeniden çalıştırın ya da PostgreSQL'in
+  kendisinin kontrol ettiği `NOT VALID` + `VALIDATE CONSTRAINT` yolunu kullanın.
 - Yalnızca `count(*)` sonucu döner, satır değeri dönmez. Sorgular snapshot'taki (canlının kataloğundaki) tablo ve
   kolon adlarından, tanımlayıcı olarak tırnaklanıp kurulur; analiz edilen SQL'den hiçbir metin gönderilmez.
 - Salt-okunur bağlantıda, her biri `lock_timeout=200ms` ve `--verify-timeout` (varsayılan 30 sn) ile çalışır.
@@ -367,7 +372,8 @@ sayar:
   Aynı kontrol bir çalıştırmada bir kez sayılır ve bir çalıştırma en fazla `--verify-max-mb` (varsayılan 10 GB,
   snapshot'taki tablo boyutlarına göre) okur; bunu aşan kontroller çalıştırılmaz, `DATA_NOT_VERIFIED` olur.
 - Sessizce geçmez: CHECK kısıtları, ifade ya da kısmi unique indeksler (analiz edilen script'teki ifadeleri canlıda
-  çalıştırmak gerekirdi), `MATCH PARTIAL` ve snapshot'ta bulunmayan kolonlar `DATA_NOT_VERIFIED` 🟡 olarak
+  çalıştırmak gerekirdi), kolon başına `COLLATE` ya da operatör sınıfı olan unique indeksler (eşitlikleri kolonun
+  kendisinden farklı olabilir), `MATCH PARTIAL` ve snapshot'ta bulunmayan kolonlar `DATA_NOT_VERIFIED` 🟡 olarak
   raporlanır. Testler her cevabı PostgreSQL'in ifadeyle gerçekten yaptığıyla karşılaştırır.
 - En az yetkili rol sayamaz (tablolarda `SELECT` yetkisi yoktur): tabloları okuyabilen bir rol kullanın.
 

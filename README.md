@@ -342,9 +342,14 @@ statement runs:
 | `ADD PRIMARY KEY`, `ADD UNIQUE`, `CREATE UNIQUE INDEX` | key values that occur more than once; with `NULLS NOT DISTINCT`, repeated NULLs too |
 | `ADD FOREIGN KEY` (not `NOT VALID`) | `MATCH SIMPLE`: rows whose key is fully set and has no parent; `MATCH FULL`: also rows whose key is partly NULL |
 
-- A violation is `DATA_VIOLATES` 🔴 (the statement will fail), no violation `DATA_VERIFIED`. If the script
-  changes the table earlier (an `UPDATE` that fills the NULLs, a `DO` block, ...), the count shows the data as it
-  is now, so the result is only a warning (`DATA_VIOLATES_NOW` 🟡).
+- A violation is `DATA_VIOLATES` 🔴 (the statement will fail), no violation `DATA_VERIFIED`.
+- If the script changes the counted data earlier (DML on the table or, for a foreign key, on the parent; a
+  data-changing `ALTER TABLE`; a `DO` block, ...), the count shows the data as it is now, not as the statement will
+  see it: a violation is only a warning (`DATA_VIOLATES_NOW` 🟡) and a clean count is `DATA_NOT_VERIFIED` 🟡, never
+  `DATA_VERIFIED`.
+- **A count holds only for the moment it was taken.** Rows written after it can break the constraint before the
+  migration runs; the note says when it counted. Run the check again right before the deploy, or rely on the
+  `NOT VALID` + `VALIDATE CONSTRAINT` pattern, which PostgreSQL itself checks.
 - Only `count(*)` results come back, never row values. The queries are built from table and column names found in
   the snapshot (production's catalog), quoted as identifiers; no text from the analyzed SQL is sent.
 - They run on the read-only connection, each with `lock_timeout=200ms` and `--verify-timeout` (default 30 s).
@@ -353,7 +358,8 @@ statement runs:
   The same check is counted once per run, and one run reads at most `--verify-max-mb` (default 10 GB, from the
   snapshot's table sizes); checks beyond that are `DATA_NOT_VERIFIED` instead of run.
 - Never a silent pass: CHECK constraints, expression or partial unique indexes (they would run expressions from
-  the analyzed script on production), `MATCH PARTIAL` and columns missing from the snapshot are reported as
+  the analyzed script on production), unique indexes with a per-column `COLLATE` or operator class (their equality
+  may differ from the column's own), `MATCH PARTIAL` and columns missing from the snapshot are reported as
   `DATA_NOT_VERIFIED` 🟡. Tests compare every answer with what PostgreSQL itself does with the statement.
 - The least-privilege role cannot count (it has no `SELECT` on tables): use a role that can read them.
 

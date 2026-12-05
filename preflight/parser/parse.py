@@ -587,6 +587,8 @@ def _describe(stmt: ast.Node) -> tuple[str, StatementCategory, DdlInfo | None, l
                 "concurrent": bool(stmt.concurrent),
                 "unique": bool(stmt.unique),
                 "nulls_not_distinct": bool(getattr(stmt, "nulls_not_distinct", False)),
+                # per-column COLLATE / operator class: equality may differ from the column's own
+                "custom_equality": any(e.collation or e.opclass for e in stmt.indexParams or ()),
                 "method": stmt.accessMethod,
                 "columns": cols,
                 "partial_predicate": _deparse(stmt.whereClause) if stmt.whereClause else None,
