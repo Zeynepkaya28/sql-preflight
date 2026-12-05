@@ -75,6 +75,11 @@ def app_dsn(admin_dsn) -> str:
         conn.execute((PROTOTYPES / "data.sql").read_text(encoding="utf-8"))
         conn.execute((FIXTURES / "app_extras.sql").read_text(encoding="utf-8"))
         conn.execute("REFRESH MATERIALIZED VIEW app.mv_country_totals")
+        # ANALYZE samples 300 x (largest statistics target) rows at random; with a target that
+        # covers every row the statistics are the same in every run. A random sample once made
+        # a near-tie join flip in the shadow (B-tree height, see README "Shadow database").
+        for table, rows in (("customers", 50_000), ("orders", 400_000), ("events", 50_000)):
+            conn.execute(f"ALTER TABLE app.{table} ALTER COLUMN id SET STATISTICS {rows // 300 + 1}")
         for table in ("customers", "orders", "invoices", "audit", "events", "events_2025", "events_2026",
                       "mv_country_totals"):
             conn.execute(f"VACUUM ANALYZE app.{table}")

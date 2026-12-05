@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import pprint
 import sys
 from pathlib import Path
 
@@ -106,7 +107,9 @@ def test_shadow_plans_match_production(app_dsn, app_shadow):
     with connect_readonly(app_dsn) as conn:
         report = verify_shadow(app_shadow, LiveExplainSource(conn), queries)
     different = [(d.label, [c.message for c in d.changes]) for d in report.diffs if d.verdict != "same"]
-    assert not different, (different, _shadow_state(app_dsn, app_shadow))
+    if different:  # pytest.fail: an assert message this long would be truncated in the CI log
+        pytest.fail(pprint.pformat({"different": different, "state": _shadow_state(app_dsn, app_shadow)},
+                                   width=120), pytrace=False)
     assert len(report.diffs) == len(QUERIES) + len(EXTRA_QUERIES)
     for diff in report.diffs:  # same plan shape and the same row estimate at the top
         assert diff.after_rows == pytest.approx(diff.before_rows, rel=0.01)
