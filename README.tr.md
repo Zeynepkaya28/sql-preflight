@@ -290,7 +290,7 @@ gerçekten daha hafif oldukları doğrulanır:
 
 | Kod | Sorun | Güvenli alternatif |
 |---|---|---|
-| `INDEX_NOT_CONCURRENT` | `CREATE INDEX` yazmaları bloklar | `CREATE INDEX CONCURRENTLY` |
+| `INDEX_NOT_CONCURRENT` | `CREATE INDEX` yazmaları bloklar | `CREATE INDEX CONCURRENTLY`; partition'lı tabloda `CREATE INDEX ... ON ONLY` + her partition'a `CONCURRENTLY` + `ALTER INDEX ... ATTACH PARTITION` |
 | `DROP_INDEX_NOT_CONCURRENT` | `DROP INDEX` ACCESS EXCLUSIVE alır | `DROP INDEX CONCURRENTLY` |
 | `FK_VALIDATION_SCAN`, `CHECK_VALIDATION_SCAN` | Kısıt eklerken tam tarama | `... NOT VALID` + `VALIDATE CONSTRAINT` (SHARE UPDATE EXCLUSIVE) |
 | `NOT_NULL_SCAN` | `SET NOT NULL` tam tarama | PostgreSQL 18: `ADD CONSTRAINT ... NOT NULL col NOT VALID` + `VALIDATE CONSTRAINT` |
@@ -299,6 +299,8 @@ gerçekten daha hafif oldukları doğrulanır:
 | `ADD_COLUMN_REWRITE` | Volatile default / STORED generated kolon | Varsayılansız ekle + `SET DEFAULT` + parça parça doldur; veya PG18 `VIRTUAL` generated kolon |
 | `TABLE_REWRITE` | `VACUUM FULL`, `CLUSTER`, `SET LOGGED/TABLESPACE` | pg_repack / pg_squeeze veya bakım penceresi |
 | `REFRESH_BLOCKS_READS`, `DETACH_BLOCKS`, `ATTACH_SCAN` | Materialized view / partition işlemleri | `CONCURRENTLY` varyantları, eşleşen CHECK kısıtı |
+| `DEFAULT_PARTITION_SCAN` | `ATTACH PARTITION` / `CREATE TABLE ... PARTITION OF` varsayılan partition'ı ACCESS EXCLUSIVE kilitler ve tarar | Varsayılan partition'a yeni aralığı dışlayan bir CHECK kısıtı |
+| `CONCURRENT_INDEX_PARTITIONED`, `DETACH_CONCURRENTLY_DEFAULT` 🔴 | Partition'lı tabloda `CREATE INDEX CONCURRENTLY`; varsayılan partition varken `DETACH ... CONCURRENTLY` (ikisi de PostgreSQL'de hata verir) | Yukarıdaki `ON ONLY` adımları; kısa `lock_timeout` ile düz `DETACH` |
 | `LOCK_TIMEOUT_MISSING` | `lock_timeout` olmadan ACCESS EXCLUSIVE | `SET lock_timeout = '5s'` + yeniden deneme |
 | `BREAKING_CHANGE`, `DATA_LOSS` | Yeniden adlandırma, `DROP COLUMN/TABLE` | Expand/contract dağıtım sırası |
 

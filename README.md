@@ -276,7 +276,7 @@ really lighter:
 
 | Code | Problem | Safe alternative |
 |---|---|---|
-| `INDEX_NOT_CONCURRENT` | `CREATE INDEX` blocks writes | `CREATE INDEX CONCURRENTLY` |
+| `INDEX_NOT_CONCURRENT` | `CREATE INDEX` blocks writes | `CREATE INDEX CONCURRENTLY`; on a partitioned table `CREATE INDEX ... ON ONLY` + `CONCURRENTLY` per partition + `ALTER INDEX ... ATTACH PARTITION` |
 | `DROP_INDEX_NOT_CONCURRENT` | `DROP INDEX` takes ACCESS EXCLUSIVE | `DROP INDEX CONCURRENTLY` |
 | `FK_VALIDATION_SCAN`, `CHECK_VALIDATION_SCAN` | Full scan while adding a constraint | `... NOT VALID` + `VALIDATE CONSTRAINT` (SHARE UPDATE EXCLUSIVE) |
 | `NOT_NULL_SCAN` | `SET NOT NULL` full scan | PostgreSQL 18: `ADD CONSTRAINT ... NOT NULL col NOT VALID` + `VALIDATE CONSTRAINT` |
@@ -285,6 +285,8 @@ really lighter:
 | `ADD_COLUMN_REWRITE` | Volatile default / STORED generated column | Add without default + `SET DEFAULT` + backfill in batches; or a PG18 `VIRTUAL` generated column |
 | `TABLE_REWRITE` | `VACUUM FULL`, `CLUSTER`, `SET LOGGED/TABLESPACE` | pg_repack / pg_squeeze or a maintenance window |
 | `REFRESH_BLOCKS_READS`, `DETACH_BLOCKS`, `ATTACH_SCAN` | Materialized view / partition operations | `CONCURRENTLY` variants, a matching CHECK constraint |
+| `DEFAULT_PARTITION_SCAN` | `ATTACH PARTITION` / `CREATE TABLE ... PARTITION OF` locks the default partition ACCESS EXCLUSIVE and scans it | A CHECK constraint on the default partition that excludes the new range |
+| `CONCURRENT_INDEX_PARTITIONED`, `DETACH_CONCURRENTLY_DEFAULT` 🔴 | `CREATE INDEX CONCURRENTLY` on a partitioned table; `DETACH ... CONCURRENTLY` with a default partition (both error in PostgreSQL) | The `ON ONLY` steps above; a plain `DETACH` with a short `lock_timeout` |
 | `LOCK_TIMEOUT_MISSING` | ACCESS EXCLUSIVE without `lock_timeout` | `SET lock_timeout = '5s'` + retry |
 | `BREAKING_CHANGE`, `DATA_LOSS` | Rename, `DROP COLUMN/TABLE` | Expand/contract deployment order |
 

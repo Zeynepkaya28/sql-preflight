@@ -145,6 +145,9 @@ STATEMENT_LOCKS: dict[str, LockRule] = {
     "ATTACH PARTITION (partition)": LockRule(M.ACCESS_EXCLUSIVE, "pg_locks"),
     "DETACH PARTITION": LockRule(M.ACCESS_EXCLUSIVE, "pg_locks"),        # parent and partition
     "DETACH PARTITION CONCURRENTLY": LockRule(M.SHARE_UPDATE_EXCLUSIVE, "docs"),
+    # the DEFAULT partition is scanned for rows that belong to the new partition
+    # (sql-createtable.html, ddl-partitioning.html 5.12.2.2; pg_locks on PostgreSQL 18.7)
+    "DEFAULT PARTITION SCAN": LockRule(M.ACCESS_EXCLUSIVE, "pg_locks"),
 }
 
 # ----------------------------------------------------------------- ALTER TABLE

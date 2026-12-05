@@ -19,6 +19,7 @@ from __future__ import annotations
 
 from preflight.i18n import msg
 
+import copy
 import re
 from dataclasses import dataclass, field
 from typing import Any
@@ -129,7 +130,11 @@ class MigrationAnalyzer:
         node = _reparse(stmt.sql)
 
         if ddl.operation == "CREATE INDEX" and not ddl.options.get("concurrent") and not new_table:
-            self._create_index(report, node, table)
+            if not (target is not None and target.only and table is not None and table.kind == "p"):
+                self._create_index(report, node, table)   # ON ONLY a partitioned table: catalog-only, instant
+        elif ddl.operation == "CREATE TABLE" and ddl.options.get("partition_of"):
+            for parent in ddl.options["partition_of"]:
+                self._default_partition_scan(report, self.resolver.table(parent), f"CREATE TABLE ... PARTITION OF {parent}")
         elif ddl.operation == "DROP INDEX" and not ddl.options.get("concurrent"):
             self._drop_index(report, node, ddl.options)
         elif ddl.operation == "REFRESH MATERIALIZED VIEW" and not ddl.options.get("concurrent"):
@@ -175,6 +180,9 @@ class MigrationAnalyzer:
     # ----------------------------------------------------------------- statement kinds
 
     def _create_index(self, report: MigrationReport, node: Any, table: Table | None) -> None:
+        if table is not None and table.kind == "p":
+            self._create_partitioned_index(report, node, table)
+            return
         steps = []
         if isinstance(node, ast.IndexStmt):
             node.concurrent = True
@@ -187,6 +195,63 @@ class MigrationAnalyzer:
                        msg("Yazmaları bloklamaz (SHARE UPDATE EXCLUSIVE). Transaction dışında çalıştırılmalıdır; "
                        "başarısız olursa geride INVALID bir indeks kalır ve DROP INDEX CONCURRENTLY ile silinmelidir.", "Does not block writes (SHARE UPDATE EXCLUSIVE). Must run outside a transaction; "
 "if it fails, an INVALID index is left behind and must be removed with DROP INDEX CONCURRENTLY.")))
+
+    def _create_partitioned_index(self, report: MigrationReport, node: Any, table: Table) -> None:
+        """ "Concurrent builds for indexes on partitioned tables are currently not supported"; build it
+        ON ONLY the parent, CONCURRENTLY on each partition, then ATTACH each
+        (https://www.postgresql.org/docs/18/sql-createindex.html, ddl-partitioning.html 5.12.2.2)."""
+        partitions = self.resolver.partitions(table)
+        steps: list[str] = []
+        nested = [p.qualified for p in partitions if p.kind == "p"]
+        if isinstance(node, ast.IndexStmt) and node.idxname and partitions and not nested:
+            parent = copy.deepcopy(node)
+            parent.concurrent, parent.relation.inh = False, False
+            steps.append(_deparse(parent))
+            for p in partitions:
+                child = copy.deepcopy(node)
+                child.concurrent = True
+                child.relation = ast.RangeVar(schemaname=p.schema, relname=p.name, inh=True, relpersistence="p")
+                child.idxname = f"{node.idxname}_{p.name}"[:63]
+                steps.append(_deparse(child))
+                steps.append(f"ALTER INDEX {ident(table.schema)}.{ident(node.idxname)} "
+                             f"ATTACH PARTITION {ident(p.schema)}.{ident(child.idxname)};")
+        why = ""
+        if nested:
+            why = msg(f" Alt bölümlenmiş bölümler ({', '.join(nested)}) için aynı adımları onların bölümlerinde de uygulayın.",
+                      f" For sub-partitioned partitions ({', '.join(nested)}) repeat the steps on their partitions.")
+        elif not (isinstance(node, ast.IndexStmt) and node.idxname):
+            why = msg(" Adımları üretmek için indekse bir ad verin.", " Give the index a name to get the steps.")
+        report.add("INDEX_NOT_CONCURRENT", Severity.WARNING,
+                   msg(f"CREATE INDEX bölümlenmiş {table.qualified} tablosunun {len(partitions)} bölümünü indekslerken "
+                       "hepsinde SHARE kilidiyle INSERT/UPDATE/DELETE'leri bloklar.",
+                       f"CREATE INDEX blocks INSERT/UPDATE/DELETE with a SHARE lock on all {len(partitions)} partitions "
+                       f"of the partitioned table {table.qualified} while it indexes them."),
+                   SafeAlternative(
+                       "ON ONLY + CONCURRENTLY + ATTACH PARTITION", steps,
+                       msg("Bölümlenmiş tablolarda CREATE INDEX CONCURRENTLY desteklenmez. İndeksi ON ONLY ile üst tabloda "
+                           "oluşturun (geçersiz, anında), her bölümde CONCURRENTLY ile oluşturun ve bağlayın; tüm bölümler "
+                           "bağlanınca üst indeks geçerli olur. CONCURRENTLY adımları transaction dışında çalışır.",
+                           "CREATE INDEX CONCURRENTLY is not supported on partitioned tables. Create the index ON ONLY "
+                           "the parent (invalid, instant), build it CONCURRENTLY on each partition and attach it; the "
+                           "parent index becomes valid once every partition is attached. The CONCURRENTLY steps run "
+                           "outside a transaction.") + why))
+
+    def _default_partition_scan(self, report: MigrationReport, parent: Table | None, what: str) -> None:
+        default = self.resolver.default_partition(parent)
+        if default is None:
+            return
+        size = f" (~{default.size_bytes / 1024 / 1024:,.0f} MB)" if default.size_bytes else ""
+        report.add("DEFAULT_PARTITION_SCAN", Severity.WARNING,
+                   msg(f"{what}: DEFAULT bölüm {default.qualified}{size}, yeni bölüme ait satır içermediğini doğrulamak "
+                       "için ACCESS EXCLUSIVE kilit altında taranır.",
+                       f"{what}: the DEFAULT partition {default.qualified}{size} is scanned under an ACCESS EXCLUSIVE lock "
+                       "to verify it holds no rows that belong in the new partition."),
+                   SafeAlternative(
+                       msg("DEFAULT bölümde dışlayan CHECK kısıtı", "An excluding CHECK constraint on the DEFAULT partition"), [],
+                       msg("DEFAULT bölüme, yeni bölümün aralığını dışlayan bir CHECK kısıtını NOT VALID ekleyip VALIDATE "
+                           "edin; PostgreSQL kısıtı görünce taramayı atlar.",
+                           "Add a CHECK constraint that excludes the new partition's range to the DEFAULT partition as "
+                           "NOT VALID and VALIDATE it; PostgreSQL skips the scan when it sees the constraint.")))
 
     def _drop_index(self, report: MigrationReport, node: Any, options: dict[str, Any]) -> None:
         steps = []
@@ -222,6 +287,8 @@ class MigrationAnalyzer:
             cmd = cmds[i] if i < len(cmds) else None
             self._data_checks(report, sub, table, tname)
             raw = sub.raw_type
+            if raw == "AT_AttachPartition" and ddl.operation == "ALTER TABLE":
+                self._default_partition_scan(report, table, f"ATTACH PARTITION {sub.target}")
             if raw == "AT_AddConstraint" and sub.details.get("constraint_type") in {"FOREIGN", "CHECK"} \
                     and not sub.details.get("not_valid"):
                 self._not_valid(report, node, cmd, sub, tname)
@@ -247,6 +314,13 @@ class MigrationAnalyzer:
                                            msg("Bölüme, bölüm sınırıyla aynı koşulda bir CHECK kısıtını NOT VALID ekleyip "
                                            "VALIDATE edin; ATTACH bu kısıtı görünce taramayı atlar, sonra kısıt silinebilir.", "Add a CHECK constraint with the same condition as the partition bound to the partition as NOT VALID "
 "and VALIDATE it; ATTACH skips the scan when it sees this constraint, which can be dropped afterwards.")))
+            elif raw == "AT_DetachPartition" and not sub.details.get("concurrent") \
+                    and self.resolver.default_partition(table) is not None:
+                report.add("DETACH_BLOCKS", Severity.WARNING,
+                           msg("DETACH PARTITION üst tabloda ACCESS EXCLUSIVE alır. Tablonun DEFAULT bölümü olduğu için "
+                               "CONCURRENTLY kullanılamaz; kısa lock_timeout ile, yoğun olmayan bir saatte çalıştırın.",
+                               "DETACH PARTITION takes ACCESS EXCLUSIVE on the parent table. The table has a DEFAULT "
+                               "partition, so CONCURRENTLY cannot be used; run it with a short lock_timeout at a quiet time."))
             elif raw == "AT_DetachPartition" and not sub.details.get("concurrent"):
                 steps = []
                 if cmd is not None and isinstance(cmd.def_, ast.PartitionCmd):
