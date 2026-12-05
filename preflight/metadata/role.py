@@ -27,6 +27,7 @@ STATS_FUNCTION = f"{STATS_SCHEMA}.pg_stats()"
 SCHEMAS_FUNCTION = f"{STATS_SCHEMA}.visible_schemas()"
 STATEMENTS_FUNCTION = f"{STATS_SCHEMA}.statements()"
 ACTIVITY_FUNCTION = f"{STATS_SCHEMA}.activity()"
+DURATIONS_FUNCTION = f"{STATS_SCHEMA}.durations()"
 SEQUENCES_FUNCTION = f"{STATS_SCHEMA}.sequences()"
 _STATEMENTS_SQL = r'''
 CREATE OR REPLACE FUNCTION preflight_stats.statements()
@@ -54,6 +55,34 @@ BEGIN
 END
 $fn$;
 REVOKE ALL ON FUNCTION preflight_stats.statements() FROM PUBLIC;
+'''
+_DURATIONS_SQL = r'''
+CREATE OR REPLACE FUNCTION preflight_stats.durations()
+    RETURNS TABLE (query text, calls bigint, rows bigint, min_exec_time double precision,
+                   mean_exec_time double precision)
+    LANGUAGE plpgsql STABLE SECURITY DEFINER
+    SET search_path = pg_catalog, pg_temp
+    AS $fn$
+DECLARE
+    ext_schema name;
+BEGIN
+    SELECT n.nspname INTO ext_schema
+    FROM pg_extension e JOIN pg_namespace n ON n.oid = e.extnamespace
+    WHERE e.extname = 'pg_stat_statements';
+    IF ext_schema IS NULL THEN
+        RETURN;
+    END IF;
+    RETURN QUERY EXECUTE format($q$
+        SELECT s.query, s.calls, s.rows, s.min_exec_time, s.mean_exec_time
+        FROM %I.pg_stat_statements s
+        WHERE s.toplevel AND s.calls > 0
+          AND s.dbid = (SELECT oid FROM pg_database WHERE datname = current_database())
+          AND (s.query = '<insufficient privilege>'
+               OR s.query ~* '^\s*(/\*.*?\*/\s*)*(update|delete|with|create\s+(unique\s+)?index|alter\s+table|vacuum|cluster|reindex|refresh)\M')
+    $q$, ext_schema);
+END
+$fn$;
+REVOKE ALL ON FUNCTION preflight_stats.durations() FROM PUBLIC;
 '''
 _ACTIVITY_SQL = r'''
 CREATE OR REPLACE FUNCTION preflight_stats.activity()
@@ -91,7 +120,14 @@ def _statements_sql() -> str:
         "-- Only the DML entries of pg_stat_statements (--workload). The tool parses query texts in\n"
         "-- memory only, to find table names; they are never written to the snapshot. The owner must be\n"
         "-- a superuser or a member of pg_read_all_stats to see other users' queries.\n",
-    ) + _STATEMENTS_SQL.lstrip("\n")
+    ) + _STATEMENTS_SQL.lstrip("\n") + "\n" + msg(
+        "-- Geçmiş DDL ve büyük DML'in süreleri (--workload): snapshot bunlardan canlının hızlarını ölçer\n"
+        "-- (süre tahminleri için). Yalnızca CREATE INDEX / ALTER TABLE / VACUUM / CLUSTER / REINDEX /\n"
+        "-- REFRESH ve UPDATE / DELETE girdileri döner; metinler aynı şekilde yalnızca bellekte ayrıştırılır.\n",
+        "-- Durations of past DDL and large DML (--workload): the snapshot measures production's speeds\n"
+        "-- from them (for duration estimates). Only CREATE INDEX / ALTER TABLE / VACUUM / CLUSTER / REINDEX /\n"
+        "-- REFRESH and UPDATE / DELETE entries are returned; texts are likewise parsed in memory only.\n",
+    ) + _DURATIONS_SQL.lstrip("\n")
 
 
 def _activity_sql() -> str:
@@ -115,7 +151,7 @@ def setup_role_sql(role: str = "preflight_ro", schemas: list[str] | None = None,
     allowed = "NULL::text[]" if not schemas else "ARRAY[" + ", ".join(f"'{s}'" for s in schemas) + "]::text[]"
     scope = msg("tüm şemalar", "all schemas") if not schemas else ", ".join(schemas)
     statements_sql = ("\n" + _statements_sql() if workload else "") + ("\n" + _activity_sql() if activity else "")
-    statements_grant = (f", {STATEMENTS_FUNCTION}" if workload else "") + (f", {ACTIVITY_FUNCTION}" if activity else "")
+    statements_grant = (f", {STATEMENTS_FUNCTION}, {DURATIONS_FUNCTION}" if workload else "") + (f", {ACTIVITY_FUNCTION}" if activity else "")
     header = msg(
         f"""\
 -- SQL PreFlight: en az yetkili snapshot rolü ({role}; istatistik kapsamı: {scope}).

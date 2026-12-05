@@ -217,7 +217,9 @@ Every entry in `notes` has a machine-readable `code` and a `message` in the sele
   at half the median rate. The order is: `[throughput]` in `.preflight.toml` if set, else the measured speeds,
   else the defaults above. Reports state which one each duration rests on: `(measured on production)`,
   `(.preflight.toml [throughput])` or `(default)`. `python benchmarks/run_benchmark.py --sf 1` also prints a
-  suggested section. `check`, `ci` and the VS Code extension read the same file.
+  suggested section. `check`, `ci` and the VS Code extension read the same file. With the least-privilege role,
+  measuring needs `preflight setup-role --workload` (below); without it the snapshot's `THROUGHPUT_NOT_MEASURED`
+  note says the texts were hidden and the defaults are used.
 
 ### How many queries does a lock hold up? (`pg_stat_statements`)
 
@@ -243,9 +245,12 @@ shop.users: the ACCESS EXCLUSIVE lock holds up 350.0 read and write queries per 
   behind a long transaction) cannot be estimated from statistics and is not included.
 - Without `pg_stat_statements` the `WORKLOAD_UNAVAILABLE` note is added. If the role cannot see other users'
   queries, the `WORKLOAD_HIDDEN` warning says so explicitly and the load looks lower than it is. For the
-  least-privilege role use `preflight setup-role --workload` (and `--activity` for `preflight gate`). It adds a
-  function that returns only DML entries; it does not grant `pg_read_all_stats`, so the role cannot see other
-  running queries (`pg_stat_activity`).
+  least-privilege role use `preflight setup-role --workload` (and `--activity` for `preflight gate`). It adds
+  two functions: one that returns only DML entries (query rates), and one that returns only past
+  `CREATE INDEX` / `ALTER TABLE` / `VACUUM` / `CLUSTER` / `REINDEX` / `REFRESH` and `UPDATE` / `DELETE`
+  entries with their durations and row counts (measured speeds). It does not grant `pg_read_all_stats`, so the
+  role cannot see other running queries (`pg_stat_activity`). A role set up with an earlier version gets the
+  second function by running the script again.
 
 ### Disk and WAL
 

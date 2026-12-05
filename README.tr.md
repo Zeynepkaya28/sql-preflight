@@ -227,7 +227,9 @@ içerir. Örnekler:
   Öncelik sırası: ayarlıysa `.preflight.toml` içindeki `[throughput]`, yoksa ölçülen hızlar, o da yoksa
   yukarıdaki varsayılanlar. Raporlarda her süre tahminin hangisine dayandığı yazar: `(canlıdan ölçüldü)`,
   `(.preflight.toml [throughput])` ya da `(varsayılan)`. `python benchmarks/run_benchmark.py --sf 1` de
-  önerilen bir bölüm üretir. `check`, `ci` ve VS Code eklentisi aynı dosyayı okur.
+  önerilen bir bölüm üretir. `check`, `ci` ve VS Code eklentisi aynı dosyayı okur. En az yetkili rolle ölçüm için
+  `preflight setup-role --workload` gerekir (aşağıda); o olmadan snapshot'taki `THROUGHPUT_NOT_MEASURED` notu
+  metinlerin görünmediğini söyler ve varsayılanlar kullanılır.
 
 ### Kilit kaç sorguyu bekletir? (`pg_stat_statements`)
 
@@ -255,9 +257,11 @@ bekletir: yaklaşık 14.000 sorgu (pg_stat_statements ortalaması, son 3 gün; y
 - `pg_stat_statements` yoksa `WORKLOAD_UNAVAILABLE` notu eklenir. Rol diğer kullanıcıların sorgularını
   göremiyorsa bu açıkça `WORKLOAD_HIDDEN` uyarısıyla belirtilir ve yük olduğundan düşük görünür.
   En az yetkili rol için `preflight setup-role --workload` kullanın (`preflight gate` için
-  `--activity`). Bu seçenek yalnızca DML
-  girdilerini döndüren bir fonksiyon ekler; `pg_read_all_stats` vermez, böylece rol çalışan diğer
-  sorguları (`pg_stat_activity`) göremez.
+  `--activity`). Bu seçenek iki fonksiyon ekler: biri yalnızca DML girdilerini (sorgu hızları), diğeri yalnızca
+  geçmiş `CREATE INDEX` / `ALTER TABLE` / `VACUUM` / `CLUSTER` / `REINDEX` / `REFRESH` ve `UPDATE` / `DELETE`
+  girdilerini süre ve satır sayılarıyla (ölçülen hızlar) döndürür. `pg_read_all_stats` vermez, böylece rol
+  çalışan diğer sorguları (`pg_stat_activity`) göremez. Önceki bir sürümle kurulmuş rol, betik yeniden
+  çalıştırılınca ikinci fonksiyonu da alır.
 
 ### Disk ve WAL
 

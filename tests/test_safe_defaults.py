@@ -113,16 +113,51 @@ def busy_history(pg_container):
             conn.execute("SELECT pg_stat_statements_reset()")
             for col in ("a", "b", "c"):
                 conn.execute(f"CREATE INDEX big_{col} ON big ({col})")
-        yield dsn
+        yield server
 
 
 @pytest.mark.postgres
 def test_snapshot_measures_speeds(busy_history):
-    snap = take_snapshot(busy_history, schemas=["public"])
+    snap = take_snapshot(busy_history.dsn("postgres"), schemas=["public"])
     assert snap.throughput is not None
     assert snap.throughput["samples"]["index_build_mb_per_s"] == 3
     assert snap.throughput["values"]["index_build_mb_per_s"] > 0
     assert any(n.code == "THROUGHPUT_MEASURED" for n in snap.notes)
+
+
+@pytest.mark.postgres
+def test_least_privilege_role_measures_speeds_with_the_workload_function(busy_history):
+    """setup-role --workload gives the role preflight_stats.durations(); without it the role sees
+    only '<insufficient privilege>' texts and the snapshot says why nothing was measured."""
+    from preflight.metadata.role import setup_role_sql
+
+    admin = busy_history.dsn("postgres")
+
+    def hosted(user):
+        return f"postgresql://{user}:{user}@127.0.0.1:{busy_history.port}/postgres"
+
+    with psycopg.connect(admin, autocommit=True) as conn:
+        conn.execute(setup_role_sql("pf_thr_plain", ["public"]))
+        conn.execute("ALTER ROLE pf_thr_plain PASSWORD 'pf_thr_plain'")
+    plain = take_snapshot(hosted("pf_thr_plain"), schemas=["public"])
+    assert plain.throughput is None
+    note = next(n for n in plain.notes if n.code == "THROUGHPUT_NOT_MEASURED")
+    assert "setup-role --workload" in note.message
+
+    with psycopg.connect(admin, autocommit=True) as conn:
+        conn.execute("DROP SCHEMA preflight_stats CASCADE")
+        conn.execute(setup_role_sql("pf_thr_wl", ["public"], workload=True))
+        conn.execute("ALTER ROLE pf_thr_wl PASSWORD 'pf_thr_wl'")
+    measured = take_snapshot(hosted("pf_thr_wl"), schemas=["public"])
+    assert measured.throughput is not None
+    assert measured.throughput["samples"]["index_build_mb_per_s"] == 3
+    with psycopg.connect(hosted("pf_thr_wl"), autocommit=True) as conn:
+        texts = [r[0] for r in conn.execute("SELECT query FROM preflight_stats.durations()").fetchall()]
+        # only DDL and UPDATE/DELETE: no SELECTs, no role management
+        assert texts and all(t.lstrip().upper().startswith(("CREATE INDEX", "UPDATE", "DELETE", "ALTER TABLE",
+                                                             "VACUUM", "WITH")) for t in texts)
+        with pytest.raises(psycopg.errors.InsufficientPrivilege):
+            conn.execute("SELECT * FROM big LIMIT 1")
 
 
 @pytest.mark.postgres
