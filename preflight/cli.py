@@ -424,13 +424,16 @@ def snapshot(
         _write_stdout(dumps(snap.to_dict()))
     else:
         render_snapshot_summary(console, snap, str(output))
-        if not redact:
-            console.print(
-                msg("[yellow]⚠ Snapshot, pg_stats'tan örneklenmiş gerçek değerler içerir (most_common_vals, "
+    if not redact:
+        # in --json mode stdout is the snapshot itself, so the warning goes to stderr
+        target = Console(stderr=True, highlight=False) if json_output else console
+        target.print(
+            msg("[yellow]⚠ Snapshot, pg_stats'tan örneklenmiş gerçek değerler içerir (most_common_vals, "
                 "histogram_bounds). Canlı ağın dışına çıkacaksa hassas kolonları --redact ile ayıklayın; "
-                "--redact '*' tüm örnek değerleri çıkarır.[/yellow]", "[yellow]⚠ The snapshot contains real values sampled by pg_stats (most_common_vals, "
-"histogram_bounds). If it leaves the production network, strip sensitive columns with --redact; "
-"--redact '*' removes all sampled values.[/yellow]"))
+                "--redact '*' tüm örnek değerleri çıkarır.[/yellow]",
+                "[yellow]⚠ The snapshot contains real values sampled by pg_stats (most_common_vals, "
+                "histogram_bounds). If it leaves the production network, strip sensitive columns with --redact; "
+                "--redact '*' removes all sampled values.[/yellow]"))
 
 
 @app.command()

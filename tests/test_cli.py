@@ -235,3 +235,15 @@ def test_setup_role_prints_reviewable_sql(tmp_path):
 @pytest.mark.parametrize("args", [["--role", "x; DROP TABLE t"], ["--schema", "Shop"], ["--role", "a'b"]])
 def test_setup_role_rejects_unsafe_names(args):
     assert runner.invoke(app, ["setup-role", *args]).exit_code == EXIT_INPUT_ERROR
+
+
+@pytest.mark.postgres
+def test_snapshot_json_warns_about_sampled_values_on_stderr(admin_dsn, tmp_path):
+    out = tmp_path / "snap.json"
+    result = runner.invoke(app, ["snapshot", "--dsn", admin_dsn, "-s", "shop", "-o", str(out), "--json"])
+    assert result.exit_code == 0, result.output
+    json.loads(result.stdout)                       # stdout stays pure JSON
+    assert "most_common_vals" in result.stderr
+    redacted = runner.invoke(app, ["snapshot", "--dsn", admin_dsn, "-s", "shop", "-o", str(out), "--json",
+                                   "--redact", "*"])
+    assert "most_common_vals" not in redacted.stderr
