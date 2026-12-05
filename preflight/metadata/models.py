@@ -82,6 +82,7 @@ class Index:
     size_bytes: int | None = None
     constraint: str | None = None  # owning PRIMARY KEY / UNIQUE / EXCLUDE constraint
     is_inherited: bool = False     # partition index attached to a parent index
+    is_replica_identity: bool = False  # REPLICA IDENTITY USING INDEX this index
     stats: list[ColumnStats] = field(default_factory=list)  # expression indexes only
 
 
@@ -224,6 +225,48 @@ class Sequence:
 
 
 @dataclass
+class SequenceUsage:
+    """A sequence that feeds a column (serial, identity or OWNED BY) and how far it has come.
+
+    ``last_value`` is the sequence counter, not row data: "The last sequence value written to
+    disk" (https://www.postgresql.org/docs/18/view-pg-sequences.html). It is None when the
+    sequence was never used or the snapshot role may not see it."""
+
+    schema: str
+    name: str
+    table_schema: str
+    table: str
+    column: str
+    column_type: str
+    data_type: str
+    increment: int
+    min_value: int
+    max_value: int
+    cycle: bool
+    identity: bool
+    last_value: int | None = None
+
+    @property
+    def qualified(self) -> str:
+        return f"{self.schema}.{self.name}"
+
+
+@dataclass
+class Publication:
+    """A logical replication publication and the tables it publishes (pg_publication_tables,
+    which already expands FOR ALL TABLES / FOR TABLES IN SCHEMA)."""
+
+    name: str
+    all_tables: bool
+    insert: bool
+    update: bool
+    delete: bool
+    truncate: bool
+    via_root: bool
+    tables: list[str] = field(default_factory=list)   # schema.table
+
+
+@dataclass
 class Function:
     schema: str
     name: str
@@ -263,6 +306,9 @@ class Snapshot:
     sequences: list[Sequence] = field(default_factory=list)
     functions: list[Function] = field(default_factory=list)
     views: list[View] = field(default_factory=list)
+    # None: not captured (snapshot taken by an older version) -> the analyses say so
+    sequence_usage: list[SequenceUsage] | None = None
+    publications: list[Publication] | None = None
     notes: list[Note] = field(default_factory=list)
 
     def table(self, name: str, schema: str | None = None) -> Table | None:

@@ -49,6 +49,8 @@ class RiskThresholds:
     blocked_queries_yellow: float = 500       # queries that wait behind a lock (pg_stat_statements)
     blocked_queries_red: float = 10_000
     disk_gb_yellow: float = 10.0               # extra disk a statement needs until COMMIT
+    sequence_usage_yellow: float = 0.75        # share of a key sequence's limit already used
+    sequence_usage_red: float = 0.90
 
 
 @dataclass
@@ -106,7 +108,12 @@ _NOTE_LEVELS = {
     "SHADOW_DDL_FAILED": RiskLevel.RED,
     "ESTIMATE_MAY_BE_LOW": RiskLevel.YELLOW,
     "EXT_STATS_NOT_IN_SHADOW": RiskLevel.YELLOW,
-    "NO_WHERE_CLAUSE": RiskLevel.YELLOW,      # UPDATE / DELETE on every row: never 🟢, whatever else is known
+    "NO_WHERE_CLAUSE": RiskLevel.YELLOW,
+    "SEQUENCE_OVERFLOW_RISK": RiskLevel.RED,
+    "SEQUENCE_NEAR_LIMIT": RiskLevel.YELLOW,
+    "SEQUENCE_NOT_WIDENED": RiskLevel.YELLOW,
+    "REPLICA_IDENTITY_REMOVED": RiskLevel.RED,
+    "PUBLISHED_TABLE_DDL": RiskLevel.YELLOW,      # UPDATE / DELETE on every row: never 🟢, whatever else is known
 }
 
 

@@ -637,14 +637,26 @@ def _describe(stmt: ast.Node) -> tuple[str, StatementCategory, DdlInfo | None, l
     if isinstance(stmt, ast.RenameStmt):
         objtype = _object_type(stmt.renameType)
         target = _range_var(stmt.relation) if stmt.relation is not None else None
+        # relationType is only set when a sub-object (column, constraint, ...) is renamed; for
+        # "ALTER TABLE t RENAME TO u" it is left at 0 (OBJECT_ACCESS_METHOD) and renameType counts.
+        kind = objtype if _enum_name(stmt.relationType) in (None, "OBJECT_ACCESS_METHOD") else _object_type(stmt.relationType)
         ddl = DdlInfo(
-            operation=f"ALTER {_object_type(stmt.relationType) if target else objtype} RENAME",
+            operation=f"ALTER {kind if target else objtype} RENAME",
             object_type=objtype,
             object_name=target.qualified if target else None,
             target_table=target,
             options={"subname": stmt.subname, "new_name": stmt.newname},
         )
         return ddl.operation, StatementCategory.DDL, ddl, notes
+
+    if isinstance(stmt, ast.AlterSeqStmt):
+        name = _range_var(stmt.sequence).qualified
+        opts = {"if_exists": bool(stmt.missing_ok)}
+        for opt in stmt.options or ():
+            if getattr(opt, "defname", None) == "as" and opt.arg is not None:
+                opts["as"] = _deparse(opt.arg)
+        ddl = DdlInfo(operation="ALTER SEQUENCE", object_type="SEQUENCE", object_name=name, options=opts)
+        return "ALTER SEQUENCE", StatementCategory.DDL, ddl, notes
 
     if isinstance(stmt, ast.CreateTableAsStmt):
         objtype = _object_type(stmt.objtype)

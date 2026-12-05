@@ -27,6 +27,7 @@ STATS_FUNCTION = f"{STATS_SCHEMA}.pg_stats()"
 SCHEMAS_FUNCTION = f"{STATS_SCHEMA}.visible_schemas()"
 STATEMENTS_FUNCTION = f"{STATS_SCHEMA}.statements()"
 ACTIVITY_FUNCTION = f"{STATS_SCHEMA}.activity()"
+SEQUENCES_FUNCTION = f"{STATS_SCHEMA}.sequences()"
 _STATEMENTS_SQL = r'''
 CREATE OR REPLACE FUNCTION preflight_stats.statements()
     RETURNS TABLE (query text, calls bigint, total_exec_time double precision, age double precision)
@@ -142,6 +143,9 @@ def setup_role_sql(role: str = "preflight_ro", schemas: list[str] | None = None,
 """)
     schemas_comment = msg("Hangi şemaların istatistikleri verilir (NULL = tümü).",
                           "Which schemas' statistics are exposed (NULL = all).")
+    sequences_comment = msg(
+        "Sequence sayaçları (son değer) taşma analizi için; satır verisi değildir.",
+        "Sequence counters (last value) for the overflow analysis; this is not row data.")
     return f"""\
 {header}
 BEGIN;
@@ -167,7 +171,19 @@ CREATE OR REPLACE FUNCTION {STATS_FUNCTION} RETURNS SETOF pg_catalog.pg_stats
           AND ({SCHEMAS_FUNCTION} IS NULL OR s.schemaname = ANY ({SCHEMAS_FUNCTION}))
     $fn$;
 
-REVOKE ALL ON FUNCTION {STATS_FUNCTION}, {SCHEMAS_FUNCTION} FROM PUBLIC;
+-- {sequences_comment}
+CREATE OR REPLACE FUNCTION {SEQUENCES_FUNCTION}
+    RETURNS TABLE (schemaname name, sequencename name, last_value bigint)
+    LANGUAGE sql STABLE SECURITY DEFINER
+    SET search_path = pg_catalog, pg_temp
+    AS $fn$
+        SELECT s.schemaname, s.sequencename, s.last_value
+        FROM pg_catalog.pg_sequences s
+        WHERE s.schemaname NOT IN ('pg_catalog', 'information_schema', '{STATS_SCHEMA}')
+          AND ({SCHEMAS_FUNCTION} IS NULL OR s.schemaname = ANY ({SCHEMAS_FUNCTION}))
+    $fn$;
+
+REVOKE ALL ON FUNCTION {STATS_FUNCTION}, {SCHEMAS_FUNCTION}, {SEQUENCES_FUNCTION} FROM PUBLIC;
 {statements_sql}
 DO $do$
 BEGIN
@@ -180,7 +196,7 @@ $do$;
 
 ALTER ROLE {role} SET default_transaction_read_only = on;
 GRANT USAGE ON SCHEMA {STATS_SCHEMA} TO {role};
-GRANT EXECUTE ON FUNCTION {STATS_FUNCTION}, {SCHEMAS_FUNCTION}{statements_grant} TO {role};
+GRANT EXECUTE ON FUNCTION {STATS_FUNCTION}, {SCHEMAS_FUNCTION}, {SEQUENCES_FUNCTION}{statements_grant} TO {role};
 
 COMMIT;
 """

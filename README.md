@@ -295,6 +295,46 @@ estimated from statistics instead:
 - `WILL_FAIL_NOT_NULL`: adding a `NOT NULL` column without a default to a non-empty table.
 - `MAY_FAIL_DUPLICATES`: adding `UNIQUE` when `n_distinct` indicates duplicate values.
 
+### Sequence overflow (integer keys)
+
+A column fed by a sequence (`serial`, identity, `DEFAULT nextval(...)`) stops accepting `INSERT`s at the lower
+of the sequence's `MAXVALUE` and the column type's limit (`integer`: 2,147,483,647). The snapshot reads each
+sequence's counter (`pg_sequences.last_value`; a counter, not row data). A statement that writes to or alters
+such a table gets:
+
+- `SEQUENCE_OVERFLOW_RISK` 🔴 / `SEQUENCE_NEAR_LIMIT` 🟡: the sequence has used `[thresholds]`
+  `sequence_usage_red` (0.90) / `sequence_usage_yellow` (0.75) of its limit; the values left and the fix
+  (moving to `bigint`, which rewrites the table) are shown.
+- `SEQUENCE_NOT_WIDENED` 🟡: `ALTER COLUMN id TYPE bigint` on a **serial** column leaves its sequence `integer`
+  (checked on PostgreSQL 18.7), so the limit does not move; `ALTER SEQUENCE ... AS bigint` is needed too. Identity
+  columns follow the column type. A matching `ALTER SEQUENCE ... AS bigint` anywhere in the script counts.
+- `SEQUENCE_VALUE_UNKNOWN`: the snapshot role could not read the counter (`SEQUENCE_VALUES_NOT_VISIBLE` in the
+  snapshot); the analysis says so instead of reporting 🟢. The `setup-role` script's `preflight_stats.sequences()`
+  function fixes this.
+
+Not analyzed: sequences with a negative increment, sequences used only from application code, and the growth
+between the snapshot and the deployment.
+
+### Logical replication (publications)
+
+The snapshot records publications and their tables (`pg_publication_tables`) and each table's replica identity.
+Per the [documentation](https://www.postgresql.org/docs/18/logical-replication-publication.html), a published
+table without a usable replica identity rejects `UPDATE` / `DELETE` on the publisher:
+
+- `REPLICA_IDENTITY_MISSING` 🔴: `UPDATE` / `DELETE` / `MERGE` on such a table **will fail** (even when no row
+  matches; checked on PostgreSQL 18.7). Adding a primary key or `REPLICA IDENTITY` earlier in the script is
+  taken into account.
+- `REPLICA_IDENTITY_REMOVED` 🔴: dropping the primary key / the replica identity index, or
+  `REPLICA IDENTITY NOTHING`, makes every later `UPDATE` / `DELETE` on the table fail.
+- `PUBLISHED_TABLE_DDL` 🟡: adding, dropping, retyping or renaming columns (or renaming the table) of a published
+  table. [DDL is not replicated](https://www.postgresql.org/docs/18/logical-replication-restrictions.html):
+  apply additive changes on the subscriber first, removals on the publisher first.
+- `REPLICA_IDENTITY_FULL`, `TRUNCATE_REPLICATED`: informational.
+
+`REPLICATION_LIMITS` lists what is not analyzed: the subscriber, `CREATE` / `ALTER PUBLICATION` in the script,
+and `UPDATE` / `DELETE` reaching other tables through FK cascades or triggers. A snapshot taken by an older
+version has none of this data (`OVERFLOW_REPLICATION_NOT_CAPTURED`).
+
 ### Large UPDATE / DELETE: running in batches
 
 For an `UPDATE` or `DELETE` whose affected row count exceeds `rows_yellow`, a `DO` block is suggested that does
@@ -707,7 +747,9 @@ psql -d prod -c "ALTER ROLE preflight_ro PASSWORD '...'"
   superuser or a member of `pg_read_all_data`; both are tested). It returns `pg_stats` rows only for the given
   schemas. Its `search_path` is pinned
   ([why](https://www.postgresql.org/docs/18/sql-createfunction.html#SQL-CREATEFUNCTION-SECURITY)).
-- The `preflight_ro` role can only run this function. **It has no `SELECT` on any table, not even `USAGE` on
+- `preflight_stats.sequences()`: returns only the sequence counters (`pg_sequences.last_value`) of the given
+  schemas, for the overflow analysis; no row data.
+- The `preflight_ro` role can only run these functions. **It has no `SELECT` on any table, not even `USAGE` on
   the schemas.** The database refuses any row read. It is read-only by default.
 - The snapshot finds and uses this function automatically (`STATS_VIA_FUNCTION` note). The statistics it gets
   are identical to what a superuser sees; tests compare them.
@@ -763,7 +805,8 @@ preflight/
                triggers.py (PL/pgSQL analysis), estimates.py (EXPLAIN), pipeline.py;
                plan_diff.py + plan_compare.py (plan comparison);
                migration.py (measured work, findings, safe alternatives); batching.py; resources.py;
-               correlation.py; rollback.py (IDE-mode rollback: backup + reverse script)
+               correlation.py; rollback.py (IDE-mode rollback: backup + reverse script);
+               sequences.py (sequence overflow); replication.py (publications)
   scoring/     risk.py: 🟢 / 🟡 / 🔴 risk score, reasons and thresholds
   i18n.py      message language (tr / en)
   output.py    JSON and rich terminal output

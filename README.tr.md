@@ -309,6 +309,45 @@ istatistiklerden tahmin edilir:
 - `WILL_FAIL_NOT_NULL`: Dolu tabloya varsayılansız `NOT NULL` kolon eklemek.
 - `MAY_FAIL_DUPLICATES`: `n_distinct` değerine göre tekrar eden değerler varken `UNIQUE` eklemek.
 
+### Sequence taşması (integer anahtarlar)
+
+Bir sequence ile beslenen kolon (`serial`, identity, `DEFAULT nextval(...)`), sequence'in `MAXVALUE` değeri ile
+kolon tipinin sınırından (`integer`: 2.147.483.647) küçük olanına ulaşınca `INSERT` kabul etmez. Snapshot her
+sequence'in sayacını okur (`pg_sequences.last_value`; satır verisi değil, sayaçtır). Böyle bir tabloya yazan ya
+da onu değiştiren ifade şu bulguları alır:
+
+- `SEQUENCE_OVERFLOW_RISK` 🔴 / `SEQUENCE_NEAR_LIMIT` 🟡: sequence sınırının `[thresholds]`
+  `sequence_usage_red` (0.90) / `sequence_usage_yellow` (0.75) kadarını kullanmış; kalan değer sayısı ve çözüm
+  (`bigint`'e geçiş; tabloyu yeniden yazar) gösterilir.
+- `SEQUENCE_NOT_WIDENED` 🟡: **serial** bir kolonda `ALTER COLUMN id TYPE bigint` sequence'i `integer` bırakır
+  (PostgreSQL 18.7'de doğrulandı), sınır değişmez; ayrıca `ALTER SEQUENCE ... AS bigint` gerekir. Identity
+  kolonlarda sequence kolon tipini izler. Script'in herhangi bir yerindeki `ALTER SEQUENCE ... AS bigint` sayılır.
+- `SEQUENCE_VALUE_UNKNOWN`: snapshot rolü sayacı okuyamadı (snapshot'ta `SEQUENCE_VALUES_NOT_VISIBLE`); analiz
+  🟢 demek yerine bunu söyler. `setup-role` betiğindeki `preflight_stats.sequences()` fonksiyonu bunu çözer.
+
+Analiz edilmeyenler: negatif artışlı sequence'ler, yalnızca uygulama kodundan kullanılan sequence'ler ve
+snapshot ile deploy arasındaki büyüme.
+
+### Mantıksal replikasyon (publication)
+
+Snapshot publication'ları, tablolarını (`pg_publication_tables`) ve her tablonun replica identity'sini kaydeder.
+[Dokümantasyona](https://www.postgresql.org/docs/18/logical-replication-publication.html) göre kullanılabilir
+replica identity'si olmayan yayınlanan bir tablo, yayıncıda `UPDATE` / `DELETE`'i reddeder:
+
+- `REPLICA_IDENTITY_MISSING` 🔴: böyle bir tabloda `UPDATE` / `DELETE` / `MERGE` **hata verir** (hiçbir satır
+  eşleşmese bile; PostgreSQL 18.7'de doğrulandı). Script'te daha önce eklenen primary key ya da
+  `REPLICA IDENTITY` hesaba katılır.
+- `REPLICA_IDENTITY_REMOVED` 🔴: primary key'i / replica identity indeksini düşürmek ya da
+  `REPLICA IDENTITY NOTHING`, tablodaki sonraki tüm `UPDATE` / `DELETE`'lerin hata vermesine yol açar.
+- `PUBLISHED_TABLE_DDL` 🟡: yayınlanan tabloda kolon ekleme, silme, tip değiştirme, yeniden adlandırma (ya da
+  tabloyu yeniden adlandırma). [DDL replike edilmez](https://www.postgresql.org/docs/18/logical-replication-restrictions.html):
+  ekleyen değişiklikleri önce abonede, kaldıranları önce yayıncıda uygulayın.
+- `REPLICA_IDENTITY_FULL`, `TRUNCATE_REPLICATED`: bilgi amaçlı.
+
+`REPLICATION_LIMITS` analiz edilmeyenleri listeler: abone, script'teki `CREATE` / `ALTER PUBLICATION` ve FK
+cascade / trigger ile başka tablolara yayılan `UPDATE` / `DELETE`'ler. Eski bir sürümle alınmış snapshot'ta bu
+veriler yoktur (`OVERFLOW_REPLICATION_NOT_CAPTURED`).
+
 ### Büyük UPDATE / DELETE: toplu çalıştırma
 
 Etkilenecek satır sayısı `rows_yellow` eşiğini aşan bir `UPDATE` veya `DELETE` için, aynı işi
@@ -730,7 +769,9 @@ psql -d prod -c "ALTER ROLE preflight_ro PASSWORD '...'"
   yöneticidir (superuser ya da `pg_read_all_data` üyesi; ikisi de test edildi). `pg_stats`
   satırlarını yalnızca belirtilen şemalar için döndürür. `search_path` sabitlenmiştir
   ([neden](https://www.postgresql.org/docs/18/sql-createfunction.html#SQL-CREATEFUNCTION-SECURITY)).
-- `preflight_ro` rolü yalnızca bu fonksiyonu çalıştırabilir. **Hiçbir tabloda `SELECT` yetkisi,
+- `preflight_stats.sequences()`: overflow analizi için belirtilen şemalardaki sequence sayaçlarını
+  (`pg_sequences.last_value`) döndürür; satır verisi döndürmez.
+- `preflight_ro` rolü yalnızca bu fonksiyonları çalıştırabilir. **Hiçbir tabloda `SELECT` yetkisi,
   hatta şemalarda `USAGE` yetkisi yoktur.** Satır okuması veritabanı tarafından reddedilir.
   Varsayılan olarak salt-okunurdur.
 - Snapshot bu fonksiyonu otomatik bulur ve kullanır (`STATS_VIA_FUNCTION` notu). Elde edilen
@@ -789,6 +830,7 @@ preflight/
                triggers.py (PL/pgSQL analizi), estimates.py (EXPLAIN), pipeline.py;
                plan_diff.py + plan_compare.py (plan karşılaştırma);
                migration.py (ölçülen iş, bulgular, güvenli alternatifler);
+               sequences.py (sequence taşması); replication.py (publication'lar);
                (Aşama 6) rollback
 prototypes/    İstatistik aktarımı prototipi ve sonuç raporu
   scoring/     risk.py: 🟢 / 🟡 / 🔴 risk skoru, gerekçeler ve eşikler
