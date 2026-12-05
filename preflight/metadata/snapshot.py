@@ -30,7 +30,7 @@ from psycopg.rows import dict_row
 from preflight import __version__
 from preflight.common import FK_ACTIONS, Note, Severity
 from preflight.metadata.connection import connect_readonly
-from preflight.metadata.role import SCHEMAS_FUNCTION, STATS_FUNCTION, STATS_SCHEMA
+from preflight.metadata.role import SCHEMAS_FUNCTION, SEQUENCES_FUNCTION, STATS_FUNCTION, STATS_SCHEMA
 from preflight.metadata.workload import capture_workload
 from preflight.metadata.models import (
     SNAPSHOT_FORMAT_VERSION,
@@ -42,8 +42,10 @@ from preflight.metadata.models import (
     ForeignKey,
     Function,
     Index,
+    Publication,
     Rule,
     Sequence,
+    SequenceUsage,
     ServerInfo,
     Snapshot,
     Table,
@@ -317,6 +319,7 @@ def _indexes(conn: psycopg.Connection, oids: list[int], safe: bool = False) -> l
                i.indisready AS is_ready,
                i.indpred IS NOT NULL AS is_partial,
                EXISTS (SELECT 1 FROM pg_inherits ih WHERE ih.inhrelid = i.indexrelid) AS is_inherited,
+               i.indisreplident AS is_replica_identity,
                ic.reltuples, ic.relpages
         FROM pg_index i
         JOIN pg_class ic ON ic.oid = i.indexrelid
@@ -563,6 +566,83 @@ def _sequences(conn: psycopg.Connection, schemas: list[str] | None) -> list[dict
     )
 
 
+def _sequences_function_available(conn: psycopg.Connection) -> bool:
+    """Whether ``preflight setup-role``'s SECURITY DEFINER sequence counter function can be used."""
+    row = conn.execute(
+        """
+        SELECT EXISTS (
+            SELECT 1 FROM pg_proc p JOIN pg_namespace n ON n.oid = p.pronamespace
+            WHERE n.nspname = %s AND p.proname = 'sequences' AND p.pronargs = 0
+              AND has_function_privilege(p.oid, 'EXECUTE') AND has_schema_privilege(n.oid, 'USAGE'))
+        """, (STATS_SCHEMA,)).fetchone()
+    return bool(row[0])
+
+
+def _sequence_usage(conn: psycopg.Connection, schemas: list[str] | None, via_function: bool) -> list[dict[str, Any]]:
+    """Sequences that feed a table column: identity (pg_depend deptype 'i'), serial / OWNED BY
+    (deptype 'a') and plain ``DEFAULT nextval(...)`` (a normal dependency of the column default,
+    https://www.postgresql.org/docs/18/catalog-pg-depend.html).
+
+    last_value is the counter from pg_sequences, not row data. pg_sequences shows it as null
+    unless the role has USAGE or SELECT on the sequence
+    (https://www.postgresql.org/docs/18/view-pg-sequences.html); the setup-role function reads
+    it as its owner instead."""
+    source = SEQUENCES_FUNCTION if via_function else "pg_catalog.pg_sequences"
+    return _fetch(
+        conn,
+        f"""
+        WITH links AS (
+            SELECT d.objid AS seq, d.refobjid AS rel, d.refobjsubid AS attnum, d.deptype = 'i' AS identity
+            FROM pg_depend d
+            WHERE d.classid = 'pg_class'::regclass AND d.refclassid = 'pg_class'::regclass
+              AND d.deptype IN ('a', 'i') AND d.refobjsubid > 0
+            UNION
+            SELECT d.refobjid, ad.adrelid, ad.adnum, false
+            FROM pg_depend d
+            JOIN pg_attrdef ad ON ad.oid = d.objid
+            WHERE d.classid = 'pg_attrdef'::regclass AND d.refclassid = 'pg_class'::regclass
+              AND d.deptype = 'n'
+        )
+        SELECT DISTINCT ON (sc.oid, t.oid, a.attnum)
+               sn.nspname AS schema, sc.relname AS name, n.nspname AS table_schema, t.relname AS table,
+               a.attname AS column, format_type(a.atttypid, a.atttypmod) AS column_type,
+               format_type(q.seqtypid, NULL) AS data_type, q.seqincrement AS increment,
+               q.seqmin AS min_value, q.seqmax AS max_value, q.seqcycle AS cycle,
+               l.identity, v.last_value,
+               has_sequence_privilege(sc.oid, 'SELECT') OR has_sequence_privilege(sc.oid, 'USAGE') AS visible
+        FROM links l
+        JOIN pg_class sc ON sc.oid = l.seq AND sc.relkind = 'S'
+        JOIN pg_sequence q ON q.seqrelid = sc.oid
+        JOIN pg_namespace sn ON sn.oid = sc.relnamespace
+        JOIN pg_class t ON t.oid = l.rel
+        JOIN pg_namespace n ON n.oid = t.relnamespace
+        JOIN pg_attribute a ON a.attrelid = t.oid AND a.attnum = l.attnum AND NOT a.attisdropped
+        LEFT JOIN {source} v ON v.schemaname = sn.nspname AND v.sequencename = sc.relname
+        WHERE {_SYSTEM_SCHEMA_FILTER}
+        ORDER BY sc.oid, t.oid, a.attnum, l.identity DESC
+        """,
+        {"schemas": schemas},
+    )
+
+
+def _publications(conn: psycopg.Connection) -> list[dict[str, Any]]:
+    """Publications and their tables. pg_publication_tables already expands FOR ALL TABLES and
+    FOR TABLES IN SCHEMA; with publish_via_partition_root it lists the root, not the partitions
+    (https://www.postgresql.org/docs/18/view-pg-publication-tables.html)."""
+    return _fetch(
+        conn,
+        """
+        SELECT p.pubname AS name, p.puballtables AS all_tables, p.pubinsert AS insert,
+               p.pubupdate AS update, p.pubdelete AS delete, p.pubtruncate AS truncate,
+               p.pubviaroot AS via_root,
+               ARRAY(SELECT pt.schemaname || '.' || pt.tablename FROM pg_publication_tables pt
+                     WHERE pt.pubname = p.pubname ORDER BY 1) AS tables
+        FROM pg_publication p
+        ORDER BY p.pubname
+        """,
+    )
+
+
 def _functions(conn: psycopg.Connection, schemas: list[str] | None) -> list[dict[str, Any]]:
     # C-language functions cannot be recreated without their shared library.
     return _fetch(
@@ -688,6 +768,7 @@ def capture(conn: psycopg.Connection, schemas: list[str] | None = None) -> Snaps
                 is_ready=i["is_ready"],
                 is_partial=i["is_partial"],
                 is_inherited=i["is_inherited"],
+                is_replica_identity=i["is_replica_identity"],
                 reltuples=i["reltuples"],
                 relpages=i["relpages"],
                 size_bytes=index_sizes.get(i["index_oid"]),
@@ -807,6 +888,22 @@ def capture(conn: psycopg.Connection, schemas: list[str] | None = None) -> Snaps
             )
         )
     notes.extend(capture_workload(conn, tables))
+    sequences_via_function = _sequences_function_available(conn)
+    usage_rows = _sequence_usage(conn, schemas, sequences_via_function)
+    # null also means "never used"; only a missing privilege makes the value unknown
+    hidden = [f"{u['schema']}.{u['name']}" for u in usage_rows if not u["visible"]]
+    usage = [SequenceUsage(**{k: v for k, v in u.items() if k != "visible"}) for u in usage_rows]
+    if hidden and not sequences_via_function:
+        notes.append(Note(
+            "SEQUENCE_VALUES_NOT_VISIBLE",
+            msg(f"{len(hidden)} sequence'in son değeri okunamadı (rolün sequence üzerinde USAGE/SELECT "
+                f"yetkisi yok ve {SEQUENCES_FUNCTION} kurulu değil); bu sequence'ler için taşma "
+                "(overflow) analizi yapılamaz. 'preflight setup-role' betiğini yeniden çalıştırın.",
+                f"The last value of {len(hidden)} sequences could not be read (the role has no USAGE/SELECT "
+                f"on them and {SEQUENCES_FUNCTION} is not installed); overflow analysis is not possible for "
+                "these sequences. Run the 'preflight setup-role' script again."),
+            Severity.WARNING))
+    publications = [Publication(**{**p, "tables": list(p["tables"])}) for p in _publications(conn)]
     types = []
     for t in _types(conn, schemas):
         t["attributes"] = [list(a) for a in t["attributes"]]
@@ -827,6 +924,8 @@ def capture(conn: psycopg.Connection, schemas: list[str] | None = None) -> Snaps
         sequences=[Sequence(**q) for q in _sequences(conn, schemas)],
         functions=[Function(**f) for f in _functions(conn, schemas)],
         views=views,
+        sequence_usage=usage,
+        publications=publications,
         notes=notes,
     )
 

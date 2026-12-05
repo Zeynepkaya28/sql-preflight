@@ -29,6 +29,8 @@ from preflight.analyzers.plan_compare import (
 )
 from preflight.analyzers.plan_diff import DiffContext, PlanDiff
 from preflight.analyzers.resolver import Resolver
+from preflight.analyzers.replication import ReplicationAnalyzer
+from preflight.analyzers.sequences import SequenceAnalyzer
 from preflight.common import Note, Severity
 from preflight.metadata.models import Snapshot
 from preflight.parser import ParsedStatement, ParseResult, StatementCategory, parse
@@ -126,6 +128,18 @@ def analyze_script(
     impact_analyzer = ImpactAnalyzer(resolver, source)
     lock_analyzer = LockAnalyzer(resolver, throughput)
     migration_analyzer = MigrationAnalyzer(resolver)
+    sequence_analyzer = SequenceAnalyzer(snapshot, resolver, parsed.statements,
+                                         thresholds.sequence_usage_yellow, thresholds.sequence_usage_red)
+    replication_analyzer = ReplicationAnalyzer(snapshot, resolver)
+    if snapshot.sequence_usage is None or snapshot.publications is None:
+        result.notes.append(Note(
+            "OVERFLOW_REPLICATION_NOT_CAPTURED",
+            msg("Snapshot eski bir sürümle alınmış: sequence taşması ve mantıksal replikasyon (publication) "
+                "analizi yapılmadı. Snapshot'ı yeniden alın.",
+                "The snapshot was taken by an older version: sequence overflow and logical replication "
+                "(publication) analysis was not done. Take the snapshot again."),
+            Severity.INFO,
+        ))
     apply_ddl = getattr(source, "apply_ddl", None)
     result.analysis_scope = ["parse", "impact", "locks", "migration", "risk"]
     result.snapshot = _snapshot_summary(snapshot)
@@ -216,6 +230,8 @@ def analyze_script(
         sa.locks = lock_analyzer.analyze(stmt, sa.impact, ctx, measured_work(stmt, effects, resolver))
         sa.migration = migration_analyzer.analyze(stmt, sa.locks, effects, lock_timeout_set=ctx.lock_timeout_set)
         _batch_suggestion(sa, resolver, thresholds, ctx)
+        sa.notes.extend(sequence_analyzer.analyze(stmt))
+        sa.notes.extend(replication_analyzer.analyze(stmt))
         _score(sa, thresholds, accepted)
         if block is not None and sa.locks is not None:
             block.statements.append(stmt.index)
@@ -231,6 +247,7 @@ def analyze_script(
         ))
         _finish_block(block, result)
 
+    result.notes.extend(replication_analyzer.limits())
     if queries:
         result.plan_notes.extend(detect_stats_lost(source.shadow, touched_all, context))
         diffs, notes = diff_after(source, queries, before, context)
