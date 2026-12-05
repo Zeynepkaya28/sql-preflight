@@ -84,6 +84,11 @@ _EXTRA_SETTINGS = [
     "search_path",
     # not planner inputs: disk / WAL estimates (resources.py)
     "wal_level",
+    # transaction ID wraparound (wraparound.py)
+    "autovacuum_freeze_max_age",
+    "autovacuum_multixact_freeze_max_age",
+    "vacuum_failsafe_age",
+    "vacuum_multixact_failsafe_age",
     "max_wal_size",
 ]
 
@@ -140,7 +145,9 @@ def _server_info(conn: psycopg.Connection) -> ServerInfo:
                current_database()                          AS database,
                pg_is_in_recovery()                         AS in_recovery,
                current_setting('block_size')::int          AS block_size,
-               current_user::text                          AS current_user
+               current_user::text                          AS current_user,
+               (SELECT age(d.datfrozenxid) FROM pg_database d WHERE d.datname = current_database()) AS xid_age,
+               (SELECT mxid_age(d.datminmxid) FROM pg_database d WHERE d.datname = current_database()) AS mxid_age
         """,
     )[0]
     return ServerInfo(**row)
@@ -193,6 +200,8 @@ def _tables(conn: psycopg.Connection, schemas: list[str] | None, version_num: in
                c.relpages,
                c.relallvisible,
                {relallfrozen} AS relallfrozen,
+               CASE WHEN c.relkind IN ('r', 'm') THEN age(c.relfrozenxid) END AS xid_age,
+               CASE WHEN c.relkind IN ('r', 'm') THEN mxid_age(c.relminmxid) END AS mxid_age,
                c.relispartition AS is_partition,
                c.relreplident AS replica_identity,
                coalesce(c.reloptions, '{{}}') AS reloptions,
@@ -804,6 +813,8 @@ def capture(conn: psycopg.Connection, schemas: list[str] | None = None) -> Snaps
             relpages=r["relpages"],
             relallvisible=r["relallvisible"],
             relallfrozen=r["relallfrozen"],
+            xid_age=r["xid_age"],
+            mxid_age=r["mxid_age"],
             size_bytes=size[0],
             total_size_bytes=size[1],
             size_is_estimate=oid not in sizes,

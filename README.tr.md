@@ -348,6 +348,24 @@ replica identity'si olmayan yayınlanan bir tablo, yayıncıda `UPDATE` / `DELET
 cascade / trigger ile başka tablolara yayılan `UPDATE` / `DELETE`'ler. Eski bir sürümle alınmış snapshot'ta bu
 veriler yoktur (`OVERFLOW_REPLICATION_NOT_CAPTURED`).
 
+### Transaction ID wraparound
+
+Snapshot her tablonun ve veritabanının transaction ID / multixact yaşını (`age(relfrozenxid)`,
+`mxid_age(relminmxid)`; katalog değerleri, her rol okuyabilir) ve tablo bazındaki `reloptions` dahil vacuum
+freeze ayarlarını kaydeder. [Dokümantasyona](https://www.postgresql.org/docs/18/routine-vacuuming.html) göre:
+
+- `ANTI_WRAPAROUND_VACUUM` 🟡: tablonun yaşı `autovacuum_freeze_max_age` (varsayılan 200M) ya da
+  `autovacuum_multixact_freeze_max_age` (400M) değerini geçmiş. "To prevent wraparound" autovacuum çalışıyor ya
+  da başlamak üzere ve çakışan bir kilit isteğiyle **kesilmez**. `SHARE UPDATE EXCLUSIVE` ya da daha güçlü kilit
+  isteyen ifade (çoğu DDL, `CREATE INDEX CONCURRENTLY`) onu bekler; tablonun sorguları da ifadenin arkasında
+  kuyruğa girer. Düz `INSERT` / `UPDATE` / `DELETE` çakışmaz ve işaretlenmez.
+- `WRAPAROUND_FAILSAFE` 🔴: yaş `vacuum_failsafe_age` (1.6B) değerini geçmiş; VACUUM son çare modundadır.
+- `WRAPAROUND_IMMINENT` 🔴 (tüm script): veritabanı wraparound noktasına 40M transaction'dan yakın; sunucu
+  zaten uyarı veriyor ve 3M'nin altında yeni XID vermeyi reddeder.
+
+Yaşlar snapshot anındakilerdir; deploy'a kadar artar. TOAST tabloları analiz edilmez. Eski bir sürümle alınmış
+snapshot'ta yaşlar yoktur (`WRAPAROUND_NOT_CAPTURED`).
+
 ### Büyük UPDATE / DELETE: toplu çalıştırma
 
 Etkilenecek satır sayısı `rows_yellow` eşiğini aşan bir `UPDATE` veya `DELETE` için, aynı işi
@@ -833,7 +851,7 @@ preflight/
                triggers.py (PL/pgSQL analizi), estimates.py (EXPLAIN), pipeline.py;
                plan_diff.py + plan_compare.py (plan karşılaştırma);
                migration.py (ölçülen iş, bulgular, güvenli alternatifler);
-               sequences.py (sequence taşması); replication.py (publication'lar);
+               sequences.py (sequence taşması); replication.py (publication'lar); wraparound.py;
                (Aşama 6) rollback
 prototypes/    İstatistik aktarımı prototipi ve sonuç raporu
   scoring/     risk.py: 🟢 / 🟡 / 🔴 risk skoru, gerekçeler ve eşikler

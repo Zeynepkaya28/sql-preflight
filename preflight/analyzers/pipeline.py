@@ -31,6 +31,7 @@ from preflight.analyzers.plan_diff import DiffContext, PlanDiff
 from preflight.analyzers.resolver import Resolver
 from preflight.analyzers.replication import ReplicationAnalyzer
 from preflight.analyzers.sequences import SequenceAnalyzer
+from preflight.analyzers.wraparound import WraparoundAnalyzer
 from preflight.common import Note, Severity
 from preflight.metadata.models import Snapshot
 from preflight.parser import ParsedStatement, ParseResult, StatementCategory, parse
@@ -131,6 +132,8 @@ def analyze_script(
     sequence_analyzer = SequenceAnalyzer(snapshot, resolver, parsed.statements,
                                          thresholds.sequence_usage_yellow, thresholds.sequence_usage_red)
     replication_analyzer = ReplicationAnalyzer(snapshot, resolver)
+    wraparound_analyzer = WraparoundAnalyzer(snapshot, resolver)
+    result.notes.extend(wraparound_analyzer.script_notes())
     if snapshot.sequence_usage is None or snapshot.publications is None:
         result.notes.append(Note(
             "OVERFLOW_REPLICATION_NOT_CAPTURED",
@@ -232,6 +235,7 @@ def analyze_script(
         _batch_suggestion(sa, resolver, thresholds, ctx)
         sa.notes.extend(sequence_analyzer.analyze(stmt))
         sa.notes.extend(replication_analyzer.analyze(stmt))
+        sa.notes.extend(wraparound_analyzer.analyze(stmt, sa.locks))
         _score(sa, thresholds, accepted)
         if block is not None and sa.locks is not None:
             block.statements.append(stmt.index)
