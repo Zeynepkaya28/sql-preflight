@@ -123,6 +123,9 @@ def analyze_script(
         result.risk = _overall(result, thresholds, accepted)
         return result
 
+    # explicit [throughput] settings win; otherwise the speeds the snapshot measured on production
+    if (throughput is None or throughput.source == "varsayılan") and snapshot.throughput:
+        throughput = Throughput.from_snapshot(snapshot.throughput) or throughput
     resolver = Resolver(snapshot, search_path)
     if created_tables is not None:  # shared across the files of one CI run
         resolver.created_in_script = created_tables

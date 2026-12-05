@@ -10,7 +10,12 @@ tests/test_impact.py):
   (the executor skips the read-only check for EXPLAIN-only plans).
 * It still takes the statement's table locks while planning, e.g. ROW EXCLUSIVE on
   the target of an UPDATE (and its indexes). Each EXPLAIN runs in its own short
-  autocommit transaction with ``lock_timeout``, so these locks are released at once.
+  transaction, so these locks are released at once.
+* While it waits for such a lock, later conflicting lock requests queue behind it (checked on
+  PostgreSQL 18.7, see tests/test_safe_defaults.py). So EXPLAIN gets a
+  ``lock_timeout`` of 100 ms (SET LOCAL), much shorter than the connection's: on a busy table
+  it gives up quickly - retried a few times - instead of holding up production's queries.
+  https://www.postgresql.org/docs/18/runtime-config-client.html#GUC-LOCK-TIMEOUT
 * The planner may evaluate IMMUTABLE functions with constant arguments and may read
   index endpoints (get_actual_variable_range) to refine estimates. No row is returned.
 https://www.postgresql.org/docs/18/sql-explain.html
@@ -20,6 +25,7 @@ from __future__ import annotations
 
 from preflight.i18n import msg
 
+import time
 from dataclasses import dataclass, field
 from typing import Any, Protocol
 
@@ -57,6 +63,11 @@ def check_explainable(sql: str) -> None:
         raise EstimateError(msg("SELECT INTO için EXPLAIN tahmini yapılmaz.", "No EXPLAIN estimate for SELECT INTO."))
 
 
+EXPLAIN_LOCK_TIMEOUT = "100ms"
+EXPLAIN_LOCK_ATTEMPTS = 3
+EXPLAIN_LOCK_RETRY_DELAY = 0.2   # seconds
+
+
 class LiveExplainSource:
     """Plain EXPLAIN over a connection created by ``connect_readonly``."""
 
@@ -68,11 +79,23 @@ class LiveExplainSource:
     def explain(self, sql: str, *, generic: bool) -> dict[str, Any]:
         check_explainable(sql)
         options = "FORMAT JSON, VERBOSE" + (", GENERIC_PLAN" if generic else "")
-        try:
-            row = self.conn.execute(f"EXPLAIN ({options}) {sql}").fetchone()
-        except psycopg.Error as exc:
-            raise EstimateError(str(exc).splitlines()[0]) from exc
-        return row[0][0]
+        for attempt in range(EXPLAIN_LOCK_ATTEMPTS):
+            if attempt:
+                time.sleep(EXPLAIN_LOCK_RETRY_DELAY)
+            try:
+                with self.conn.transaction():
+                    self.conn.execute(f"SET LOCAL lock_timeout = '{EXPLAIN_LOCK_TIMEOUT}'")
+                    row = self.conn.execute(f"EXPLAIN ({options}) {sql}").fetchone()
+                return row[0][0]
+            except psycopg.errors.LockNotAvailable:
+                continue
+            except psycopg.Error as exc:
+                raise EstimateError(str(exc).splitlines()[0]) from exc
+        raise EstimateError(msg(
+            f"tablo meşgul: kilit {EXPLAIN_LOCK_ATTEMPTS} denemede {EXPLAIN_LOCK_TIMEOUT} içinde alınamadı; canlıdaki "
+            "sorguları bekletmemek için vazgeçildi",
+            f"the table is busy: the lock was not granted within {EXPLAIN_LOCK_TIMEOUT} in {EXPLAIN_LOCK_ATTEMPTS} "
+            "attempts; gave up so as not to hold up production's queries"))
 
 
 # ----------------------------------------------------------------- plan reading

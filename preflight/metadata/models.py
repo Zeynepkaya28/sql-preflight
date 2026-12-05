@@ -314,6 +314,10 @@ class Snapshot:
     # None: not captured (snapshot taken by an older version) -> the analyses say so
     sequence_usage: list[SequenceUsage] | None = None
     publications: list[Publication] | None = None
+    # speeds measured from production's own pg_stat_statements history when the snapshot was
+    # taken: {"values": {"scan_mb_per_s": ...}, "samples": {"scan_mb_per_s": 4, ...}}; None when
+    # not measured (older snapshot, pg_stat_statements missing, or too few samples)
+    throughput: dict[str, Any] | None = None
     notes: list[Note] = field(default_factory=list)
 
     def table(self, name: str, schema: str | None = None) -> Table | None:

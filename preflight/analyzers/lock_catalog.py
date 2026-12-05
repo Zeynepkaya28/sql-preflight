@@ -287,11 +287,29 @@ class Throughput:
     rewrite_mb_per_s: float = 40.0
     dml_rows_per_s: float = 20_000.0
     source: str = "varsayılan"   # where the values came from, shown in reports ("varsayılan" = built-in)
+    measured: tuple[str, ...] = ()  # with source "ölçüldü": the fields measured on production
 
     @property
     def label(self) -> str:
         """``source`` for display, in the current language."""
         return msg("varsayılan", "default") if self.source == "varsayılan" else self.source
+
+    def label_for(self, key: str) -> str:
+        """Where one value came from: a measured snapshot may measure only some of them."""
+        if self.source == "ölçüldü":
+            return (msg("canlıdan ölçüldü", "measured on production") if key in self.measured
+                    else msg("varsayılan", "default"))
+        return self.label
+
+    @classmethod
+    def from_snapshot(cls, measured: dict | None) -> "Throughput | None":
+        """The speeds a snapshot measured from production's history (``Snapshot.throughput``)."""
+        values = (measured or {}).get("values") or {}
+        known = {f for f in cls.__dataclass_fields__ if f not in ("source", "measured")}
+        values = {k: float(v) for k, v in values.items() if k in known and isinstance(v, (int, float)) and v > 0}
+        if not values:
+            return None
+        return cls(**values, source="ölçüldü", measured=tuple(sorted(values)))
 
     def mb_per_s(self, work: Work) -> float:
         return {Work.SCAN: self.scan_mb_per_s, Work.INDEX_BUILD: self.index_build_mb_per_s,

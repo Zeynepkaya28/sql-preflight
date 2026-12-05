@@ -1002,7 +1002,51 @@ f"{trig.function_language}) contains dynamic SQL or code that cannot be inspecte
     return notes
 
 
-def take_snapshot(dsn: str, schemas: list[str] | None = None, **connect_kwargs: Any) -> Snapshot:
-    """Connect read-only to ``dsn`` and capture a snapshot."""
+def take_snapshot(dsn: str, schemas: list[str] | None = None, *, measure_throughput: bool = True,
+                  **connect_kwargs: Any) -> Snapshot:
+    """Connect read-only to ``dsn`` and capture a snapshot.
+
+    With ``measure_throughput`` the duration model's speeds are also measured from production's
+    own history (see ``preflight.calibrate``), so estimates do not depend on hand-tuned settings."""
     with connect_readonly(dsn, **connect_kwargs) as conn:
-        return capture(conn, schemas)
+        snapshot = capture(conn, schemas)
+        if measure_throughput:
+            _measure_throughput(conn, snapshot)
+        return snapshot
+
+
+def _measure_throughput(conn: psycopg.Connection, snapshot: Snapshot) -> None:
+    from preflight.calibrate import MIN_AUTO_SAMPLES, calibrate   # calibrate imports the analyzers
+
+    try:
+        report = calibrate(conn, snapshot)
+    except Exception as exc:  # noqa: BLE001 - measuring is optional; the snapshot itself is fine
+        snapshot.notes.append(Note(
+            "THROUGHPUT_NOT_MEASURED",
+            msg(f"Canlının hızları ölçülemedi ({str(exc).splitlines()[0] if str(exc) else type(exc).__name__}); "
+                "süre tahminleri varsayılan (temkinli) hızlarla yapılır.",
+                f"Production's speeds could not be measured ({str(exc).splitlines()[0] if str(exc) else type(exc).__name__}); "
+                "duration estimates use the default (conservative) speeds."),
+            Severity.INFO))
+        return
+    samples = {key: sum(1 for s in report.samples if s.field == key) for key in report.suggested}
+    values = {key: round(v, 1) for key, v in report.suggested.items() if samples[key] >= MIN_AUTO_SAMPLES}
+    if values:
+        snapshot.throughput = {"values": values, "samples": {k: samples[k] for k in values}}
+        snapshot.notes.append(Note(
+            "THROUGHPUT_MEASURED",
+            msg(f"Süre tahminleri için canlının geçmişinden ölçülen hızlar kullanılacak: "
+                f"{', '.join(f'{k}={v:g}' for k, v in values.items())} (medyanın %50'si).",
+                f"Duration estimates will use speeds measured from production's history: "
+                f"{', '.join(f'{k}={v:g}' for k, v in values.items())} (50% of the median)."),
+            Severity.INFO))
+    else:
+        reason = next((n.message for n in report.notes if n.code.startswith("WORKLOAD_")),
+                      msg(f"her hız için en az {MIN_AUTO_SAMPLES} geçmiş ölçüm gerekir",
+                          f"each speed needs at least {MIN_AUTO_SAMPLES} past measurements"))
+        snapshot.notes.append(Note(
+            "THROUGHPUT_NOT_MEASURED",
+            msg(f"Canlının hızları ölçülemedi ({reason}); süre tahminleri varsayılan (temkinli) hızlarla yapılır.",
+                f"Production's speeds could not be measured ({reason}); duration estimates use the default "
+                "(conservative) speeds."),
+            Severity.INFO))
