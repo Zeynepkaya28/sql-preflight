@@ -3,12 +3,13 @@ and planner settings, so EXPLAIN produces production-like plans without producti
 
 from preflight.shadow.database import DdlEffects, ShadowBuildReport, ShadowDatabase, ShadowExplainSource
 from preflight.shadow.ddl import DdlStep, build_ddl
-from preflight.shadow.server import DEFAULT_IMAGE, ShadowServer, ShadowServerError
+from preflight.shadow.server import DEFAULT_IMAGE, ExternalShadowServer, ShadowServer, ShadowServerError
 
 __all__ = [
     "DEFAULT_IMAGE",
     "DdlEffects",
     "DdlStep",
+    "ExternalShadowServer",
     "ShadowBuildReport",
     "ShadowDatabase",
     "ShadowExplainSource",

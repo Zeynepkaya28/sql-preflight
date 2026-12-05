@@ -9,17 +9,21 @@ PostgreSQL database, without touching production data.
 - **CI mode:** new queries and migrations in a pull request are analyzed and risky changes are blocked.
 
 > **What it reads from production.** The connection is always read-only and the tool never writes. By
-> default it reads only the catalog and statistics, never table rows. Two features go further, and you
+> default it reads only the catalog and statistics, never table rows. Three features go further, and you
 > opt in to each:
 > - `check` and `ci` with `--dsn` (and without `--shadow`), and `shadow-verify`, run a plain `EXPLAIN` in production. EXPLAIN does not execute the statement, but planning takes
 >   the statement's table locks and can evaluate some functions
 >   ([details](#explain-with---dsn-what-happens-in-production)).
 > - `preflight rollback` reads the rows a statement will change, to back them up
 >   ([details](#preflight-rollback--rollback-script)).
+> - `check --verify-data` counts on production whether the data allows a new constraint (NULLs, duplicates,
+>   rows without a parent). It returns numbers only, never row values, but reads the whole table
+>   ([details](#counting-on-production---verify-data)).
 >
-> The snapshot holds values that `pg_stats` sampled from the tables. Columns whose names suggest personal data
-> (email, phone, national ID, IBAN, address, password, token, ...) are stripped automatically; `--redact` strips
-> others. See the
+> The snapshot holds values that `pg_stats` sampled from the tables. Columns whose names **or sampled values** look
+> like personal data (e-mail, phone, national ID, IBAN, card number, IP address, address, password, token, ...) are
+> stripped automatically; `--redact` strips others. Function, view and trigger definitions that seem to contain
+> credentials are reported. See the
 > [security model](#security-model).
 
 **Evaluation summary** (one synthetic TPC-H-shaped dataset, SF 1, 6 million rows, single machine; the limits are in
@@ -31,9 +35,11 @@ PostgreSQL database, without touching production data.
 - The work a DDL statement does was identified correctly 13/13 with the shadow (10/13 with rules only);
   lock levels 13/13.
 - A passing shadow run does not prove the statement succeeds on production data: the shadow tables are
-  empty, and data-dependent failures (NULLs, duplicates) are estimated from statistics.
+  empty, and data-dependent failures (NULLs, duplicates) are estimated from statistics, unless you count
+  them on production with `check --verify-data`.
 - Duration estimates with the built-in defaults are on the safe side but 3–15× too high. A snapshot therefore
-  measures production's own speeds from `pg_stat_statements` when it can, and estimates use those.
+  measures production's own speeds from `pg_stat_statements` when it can (and the scan speed from
+  `pg_stat_io` when that has too few samples), and estimates use those.
 
 Only **PostgreSQL 18** is supported.
 
@@ -324,6 +330,29 @@ estimated from statistics instead:
 - `WILL_FAIL_NULLS`: `SET NOT NULL` or `PRIMARY KEY` on a column with `null_frac > 0`.
 - `WILL_FAIL_NOT_NULL`: adding a `NOT NULL` column without a default to a non-empty table.
 - `MAY_FAIL_DUPLICATES`: adding `UNIQUE` when `n_distinct` indicates duplicate values.
+
+#### Counting on production (`--verify-data`)
+
+Statistics are a sample. To know for sure, `check --dsn ... --verify-data` counts it on production before the
+statement runs:
+
+| Statement | Counted |
+|---|---|
+| `SET NOT NULL`, `ADD PRIMARY KEY` | rows where the column is NULL |
+| `ADD PRIMARY KEY`, `ADD UNIQUE`, `CREATE UNIQUE INDEX` | key values that occur more than once |
+| `ADD FOREIGN KEY` (not `NOT VALID`) | child rows without a parent (rows with a NULL key are not checked, MATCH SIMPLE) |
+
+- A violation is `DATA_VIOLATES` 🔴 (the statement will fail), no violation `DATA_VERIFIED`. If the script
+  changes the table earlier (an `UPDATE` that fills the NULLs, a `DO` block, ...), the count shows the data as it
+  is now, so the result is only a warning (`DATA_VIOLATES_NOW` 🟡).
+- Only `count(*)` results come back, never row values. The queries are built from table and column names found in
+  the snapshot (production's catalog), quoted as identifiers; no text from the analyzed SQL is sent.
+- They run on the read-only connection, each with `lock_timeout=200ms` and `--verify-timeout` (default 30 s).
+  A check that cannot finish in time is `DATA_NOT_VERIFIED` 🟡.
+- Counting reads the whole table (or the index), which costs I/O on production; that is why it is off by default.
+- Not verified: CHECK constraints and expression / partial unique indexes (that would run expressions from the
+  analyzed script on production), and `UNIQUE ... NULLS NOT DISTINCT`.
+- The least-privilege role cannot count (it has no `SELECT` on tables): use a role that can read them.
 
 ### Sequence overflow (integer keys)
 
@@ -665,7 +694,8 @@ strictest security.
 ## Shadow database
 
 An empty PostgreSQL 18 database that produces **the same plans** as production without connecting to it. It is
-built in a temporary `postgres:18` Docker container and removed afterwards.
+built in a temporary `postgres:18` Docker container and removed afterwards, or, without Docker, on a server you
+provide ([`--shadow-dsn`](#without-docker---shadow-dsn)).
 
 1. The schema is recreated from the snapshot: schemas, extensions, enum/domain/composite types, sequences,
    functions, tables (partitions, generated/identity columns, collations, storage parameters), constraints,
@@ -698,6 +728,28 @@ preflight shadow-verify queries.sql --dsn "postgresql://preflight_ro@db/prod" -s
   is paid once per outer row (measured: ~3% cheaper on a 50,000-row join), so when production's join
   strategies are within a few percent of each other the shadow may pick the nested loop.
 - Foreign tables and C-language functions are not created in the shadow.
+
+### Without Docker (`--shadow-dsn`)
+
+```bash
+PREFLIGHT_SHADOW_DSN="postgresql://postgres:...@shadow-host/postgres" preflight check migration.sql --snapshot snapshot.json
+```
+
+`check`, `ci`, `plan-diff` and `shadow-verify` accept `--shadow-dsn` (or the `PREFLIGHT_SHADOW_DSN` environment
+variable) and build the shadow on that server instead of a container. Tests check that it plans the same as
+the Docker shadow.
+
+- It must be a **dedicated, empty PostgreSQL 18 server**, never production: the shadow runs the analyzed SQL and
+  resizes data files. The tool refuses a server that is not PostgreSQL 18, is a standby, has any database other
+  than `postgres` / `template0` / `template1` or any user table, or a connection that is not a superuser.
+- File sizes are set with `COPY ... TO PROGRAM 'truncate -s ...'`, which runs on the server host as the operating
+  system user that runs PostgreSQL ([COPY](https://www.postgresql.org/docs/18/sql-copy.html)); the server must run
+  on Linux or macOS.
+- Run it with `autovacuum=off`; otherwise the report warns (`SHADOW_AUTOVACUUM_ON`) that ANALYZE may overwrite
+  the restored statistics.
+- Each run creates its own runner role (`preflight_runner_<random>`) and drops its databases and that role at the
+  end. The container sandbox (dropped Linux capabilities, process limit) does not apply here: isolate the server
+  yourself.
 
 ## `preflight plan-diff` — compare the baseline plan with the new plan
 
@@ -769,11 +821,28 @@ source), rules, `pg_stats` rows, extended statistics definitions, and for the sh
 functions, views and partition definitions. The format is versioned (`format_version: 2`); loading an older
 snapshot asks you to take it again.
 
+**Speeds.** If `pg_stat_statements` has fewer than 3 samples for the scan speed and `track_io_timing` is on, the
+scan speed is taken from `pg_stat_io` instead: client backends' relation reads (`read_bytes` / `read_time`,
+[pg_stat_io](https://www.postgresql.org/docs/18/monitoring-stats.html#MONITORING-PG-STAT-IO-VIEW)), at least 1 GB,
+with the same 50% margin. That rate leaves out CPU time and also counts reads served from the kernel page cache, so
+it is an upper bound: it is used only when it is **slower** than the default (`THROUGHPUT_FROM_IO`), so it can only
+make estimates more cautious. It measures only the scan speed.
+
+**Personal data.** Before the snapshot is saved, the values sampled for every column (`most_common_vals`,
+`histogram_bounds`, `most_common_elems`) are checked for e-mail addresses, phone numbers, IBANs (mod 97), Turkish
+national ID numbers (checksum), card numbers (Luhn) and IP addresses. If most of a column's values match one kind,
+its values are removed like a sensitive-looking name (`PII_BY_CONTENT` note), whatever the column is called.
+Free text (names in a `note` column, say) is not recognized; use `--redact` for it. Function, view and trigger
+definitions are scanned for passwords, connection strings with a password, API keys, AWS keys and private keys:
+they are listed by name (`SECRETS_IN_DEFINITIONS`) but not removed, because the shadow needs them.
+
 ## Security model
 
 **No row data is read from production.** Only system catalogs and statistics views are queried (`pg_class`,
 `pg_attribute`, `pg_index`, `pg_constraint`, `pg_trigger`, `pg_stats`, `pg_stat_all_tables`, `pg_settings`).
 Tests check this by verifying that table scan counters (`seq_scan`, `idx_scan`) do not change across a snapshot.
+There are two exceptions, both opt-in: `rollback` (IDE mode) reads the rows it backs up, and `check --verify-data`
+counts rows (numbers only, [details](#counting-on-production---verify-data)).
 
 **The connection is always read-only.** On every connection:
 
@@ -844,7 +913,8 @@ shadow to be measured. In CI that SQL comes from a PR, so:
   startup to hand the data directory to the `postgres` user are added back. `no-new-privileges` and a process
   limit (`--pids-limit 512`) also apply.
 
-Tests verify these limits on real PostgreSQL 18 (`tests/test_shadow.py`).
+Tests verify these limits on real PostgreSQL 18 (`tests/test_shadow.py`). With `--shadow-dsn` the runner role,
+the outside cancellation and the superuser-only build stay the same, but the container limits are up to you.
 
 ## Architecture
 

@@ -115,6 +115,8 @@ class ShadowServer:
         self.port: int | None = None
         self.host, self._publish = docker_endpoint()
         self.data_directory: str | None = None
+        self.runner_role = RUNNER_ROLE
+        self.notes: list = []
 
     # -- lifecycle
 
@@ -185,7 +187,7 @@ class ShadowServer:
 
     def runner_dsn(self, dbname: str) -> str:
         """Unprivileged connection that runs the analyzed (untrusted) SQL."""
-        return f"postgresql://{RUNNER_ROLE}:{self.runner_password}@{self.host}:{self.port}/{dbname}"
+        return f"postgresql://{self.runner_role}:{self.runner_password}@{self.host}:{self.port}/{dbname}"
 
     def set_file_size(self, relative_path: str, size: int) -> None:
         """Set the size of a relation data file inside the container (sparse when growing)."""
@@ -200,3 +202,156 @@ class ShadowServer:
         path = f"{self.data_directory}/{relative_path}"
         script = f'for f in "{path}" "{path}".*; do [ -e "$f" ] && truncate -s 0 "$f"; done; true'
         _docker("exec", "-u", "postgres", self.name, "sh", "-c", script)
+
+
+# ----------------------------------------------------------------- without Docker
+
+_SYSTEM_DATABASES = ("postgres", "template0", "template1")
+
+
+class ExternalShadowServer:
+    """A PostgreSQL 18 server the user provides instead of a Docker container (``--shadow-dsn``).
+
+    It must be a dedicated, empty server: the shadow executes SQL from the analyzed script and
+    resizes data files, so ``start`` refuses a server that holds any user table or any database
+    other than the system ones (and leftover ``shadow_*`` databases of earlier runs), a standby,
+    a server that is not PostgreSQL 18, and a connection that is not a superuser.
+
+    Data files are sized with ``COPY ... TO PROGRAM 'truncate -s ...'``: the command runs on the
+    server host as the operating-system user that runs PostgreSQL, which owns the data
+    directory; it needs superuser rights (or pg_execute_server_program).
+    https://www.postgresql.org/docs/18/sql-copy.html
+    So the server must run on a host that has ``truncate`` (Linux, macOS, WSL).
+
+    A per-run runner role (``preflight_runner_<random>``) is created, and on ``stop`` the
+    shadow databases it owns and the role itself are dropped.
+    """
+
+    def __init__(self, dsn: str) -> None:
+        from psycopg.conninfo import conninfo_to_dict
+
+        self._dsn = dsn
+        self._params = conninfo_to_dict(dsn)
+        self.runner_role = f"{RUNNER_ROLE}_{uuid.uuid4().hex[:10]}"
+        self.runner_password = secrets.token_hex(16)
+        self.host = self._params.get("host")
+        self.port = int(self._params.get("port") or 5432)
+        self.data_directory: str | None = None
+        self.notes: list = []
+        self._started = False
+
+    def start(self) -> "ExternalShadowServer":
+        try:
+            with psycopg.connect(self.dsn(self._params.get("dbname") or "postgres"), autocommit=True,
+                                 connect_timeout=10) as conn:
+                self._check(conn)
+                self.data_directory = conn.execute("SHOW data_directory").fetchone()[0]
+                self._probe(conn)
+                conn.execute(sql.SQL(
+                    "CREATE ROLE {} LOGIN PASSWORD {} NOSUPERUSER NOCREATEDB NOCREATEROLE NOREPLICATION NOBYPASSRLS"
+                ).format(sql.Identifier(self.runner_role), sql.Literal(self.runner_password)))
+                conn.execute(sql.SQL("ALTER ROLE {} SET statement_timeout = {}").format(
+                    sql.Identifier(self.runner_role), sql.Literal(RUNNER_STATEMENT_TIMEOUT)))
+                self._started = True
+                if conn.execute("SHOW autovacuum").fetchone()[0] == "on":
+                    from preflight.common import Note, Severity
+
+                    self.notes.append(Note("SHADOW_AUTOVACUUM_ON", msg(
+                        "Gölge sunucuda autovacuum açık: geri yüklenen istatistikleri ANALYZE ile ezebilir. "
+                        "Gölge sunucuyu autovacuum=off ile çalıştırın.",
+                        "autovacuum is on in the shadow server: ANALYZE may overwrite the restored statistics. "
+                        "Run the shadow server with autovacuum=off."), Severity.WARNING))
+        except psycopg.Error as exc:
+            raise ShadowServerError(msg(f"Gölge sunucuya bağlanılamadı: {str(exc).splitlines()[0]}",
+                                        f"Could not use the shadow server: {str(exc).splitlines()[0]}")) from exc
+        return self
+
+    def _check(self, conn: psycopg.Connection) -> None:
+        def refuse(tr: str, en: str) -> None:
+            raise ShadowServerError(msg(f"--shadow-dsn reddedildi: {tr}", f"--shadow-dsn refused: {en}"))
+
+        version = int(conn.execute("SHOW server_version_num").fetchone()[0])
+        if version // 10000 != 18:
+            refuse(f"sunucu PostgreSQL 18 değil (server_version_num={version}).",
+                   f"the server is not PostgreSQL 18 (server_version_num={version}).")
+        if not conn.execute("SELECT rolsuper FROM pg_roles WHERE rolname = current_user").fetchone()[0]:
+            refuse("bağlantı süper kullanıcı değil; gölgeyi kurmak (rol, veritabanı, dosya boyutları) için gerekir.",
+                   "the connection is not a superuser; building the shadow (role, database, file sizes) needs one.")
+        if conn.execute("SELECT pg_is_in_recovery()").fetchone()[0]:
+            refuse("sunucu bir yedek (standby).", "the server is a standby.")
+        others = [r[0] for r in conn.execute(
+            "SELECT datname FROM pg_database WHERE NOT (datname = ANY(%s)) AND datname NOT LIKE 'shadow\\_%%' "
+            "ORDER BY datname", (list(_SYSTEM_DATABASES),)).fetchall()]
+        tables = conn.execute(
+            "SELECT count(*) FROM pg_class c JOIN pg_namespace n ON n.oid = c.relnamespace "
+            "WHERE c.relkind IN ('r', 'p', 'm', 'f') AND n.nspname <> 'information_schema' "
+            "AND n.nspname NOT LIKE 'pg\\_%%'").fetchone()[0]
+        if others or tables:
+            what_tr = f"başka veritabanları var ({', '.join(others)})" if others else f"{tables} kullanıcı tablosu var"
+            what_en = f"it has other databases ({', '.join(others)})" if others else f"it has {tables} user table(s)"
+            refuse(f"sunucu boş değil: {what_tr}. Gölge, analiz edilen SQL'i çalıştırır ve veri dosyalarını "
+                   "boyutlandırır; yalnızca bu iş için ayrılmış boş bir PostgreSQL 18 sunucusu verin.",
+                   f"the server is not empty: {what_en}. The shadow runs the analyzed SQL and resizes data "
+                   "files; give it an empty PostgreSQL 18 server set aside for this.")
+
+    def _program(self, conn: psycopg.Connection, command: str) -> None:
+        conn.execute(sql.SQL("COPY (SELECT 1 WHERE false) TO PROGRAM {}").format(sql.Literal(command)))
+
+    def _probe(self, conn: psycopg.Connection) -> None:
+        import shlex
+
+        probe = shlex.quote(f"{self.data_directory}/preflight_probe_{uuid.uuid4().hex[:8]}")
+        try:
+            self._program(conn, f"truncate -s 8192 {probe} && rm -f {probe}")
+        except psycopg.Error as exc:
+            raise ShadowServerError(msg(
+                f"Gölge sunucuda 'truncate' çalıştırılamadı ({str(exc).splitlines()[0]}); sunucu Linux/macOS üzerinde olmalı.",
+                f"Could not run 'truncate' on the shadow server ({str(exc).splitlines()[0]}); the server must run on Linux/macOS.")) from exc
+
+    def stop(self) -> None:
+        if not self._started:
+            return
+        self._started = False
+        try:
+            with psycopg.connect(self.dsn("postgres"), autocommit=True, connect_timeout=10) as conn:
+                owned = [r[0] for r in conn.execute(
+                    "SELECT datname FROM pg_database WHERE datdba = (SELECT oid FROM pg_roles WHERE rolname = %s)",
+                    (self.runner_role,)).fetchall()]
+                for name in owned:
+                    conn.execute(sql.SQL("DROP DATABASE IF EXISTS {} WITH (FORCE)").format(sql.Identifier(name)))
+                conn.execute(sql.SQL("DROP ROLE IF EXISTS {}").format(sql.Identifier(self.runner_role)))
+        except psycopg.Error:
+            pass
+
+    def __enter__(self) -> "ExternalShadowServer":
+        return self.start()
+
+    def __exit__(self, *exc: object) -> None:
+        self.stop()
+
+    def dsn(self, dbname: str) -> str:
+        from psycopg.conninfo import make_conninfo
+
+        return make_conninfo(self._dsn, dbname=dbname)
+
+    def runner_dsn(self, dbname: str) -> str:
+        from psycopg.conninfo import make_conninfo
+
+        return make_conninfo(self._dsn, dbname=dbname, user=self.runner_role, password=self.runner_password)
+
+    def set_file_size(self, relative_path: str, size: int) -> None:
+        import shlex
+
+        path = shlex.quote(f"{self.data_directory}/{relative_path}")
+        try:
+            with psycopg.connect(self.dsn("postgres"), autocommit=True) as conn:
+                self._program(conn, f"truncate -s {int(size)} {path}")
+        except psycopg.Error as exc:
+            raise ShadowServerError(msg(f"{relative_path} boyutlandırılamadı: {exc}", f"Could not resize {relative_path}: {exc}")) from exc
+
+    def shrink_relation(self, relative_path: str) -> None:
+        import shlex
+
+        path = shlex.quote(f"{self.data_directory}/{relative_path}")
+        with psycopg.connect(self.dsn("postgres"), autocommit=True) as conn:
+            self._program(conn, f'for f in {path} {path}.*; do [ -e "$f" ] && truncate -s 0 "$f"; done; true')

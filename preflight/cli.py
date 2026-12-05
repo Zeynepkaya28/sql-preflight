@@ -117,11 +117,11 @@ def _snapshot(snapshot_path: Path | None, dsn: str | None, schemas: list[str] | 
 
 
 @contextlib.contextmanager
-def _shadow(snap, image: str) -> Iterator[object]:
-    from preflight.shadow import ShadowDatabase, ShadowServer, ShadowServerError
+def _shadow(snap, image: str, shadow_dsn: str | None = None) -> Iterator[object]:
+    from preflight.shadow import ExternalShadowServer, ShadowDatabase, ShadowServer, ShadowServerError
 
     try:
-        with ShadowServer(image) as server:
+        with (ExternalShadowServer(shadow_dsn) if shadow_dsn else ShadowServer(image)) as server:
             shadow = ShadowDatabase(server, snap).build()
             try:
                 yield shadow
@@ -192,6 +192,10 @@ SearchPathOpt = Annotated[
     Optional[str], typer.Option("--search-path", help=msg("Nitelenmemiş tablo adları için şema sırası, ör. 'app,public'.", "Schema order for unqualified table names, e.g. 'app,public'."))
 ]
 ImageOpt = Annotated[str, typer.Option("--shadow-image", help=msg("Gölge veritabanı için Docker imajı.", "Docker image for the shadow database."))]
+ShadowDsnOpt = Annotated[Optional[str], typer.Option(
+    "--shadow-dsn", envvar="PREFLIGHT_SHADOW_DSN",
+    help=msg("Docker yerine kendi boş PostgreSQL 18 sunucunuzu gölge olarak kullan (süper kullanıcı; ortam değişkeni: PREFLIGHT_SHADOW_DSN).",
+             "Use your own empty PostgreSQL 18 server as the shadow instead of Docker (superuser; environment variable: PREFLIGHT_SHADOW_DSN)."))]
 JsonOpt = Annotated[bool, typer.Option("--json", help=msg("Sonucu JSON olarak yazdır.", "Print the result as JSON."))]
 
 
@@ -215,6 +219,15 @@ def check(
         typer.Option("--queries", help=msg("Script öncesi/sonrası planları karşılaştırılacak sorgular (.sql, --shadow ile).", "Queries whose plans are compared before/after the script (.sql, with --shadow).")),
     ] = None,
     shadow_image: ImageOpt = "postgres:18",
+    shadow_dsn: ShadowDsnOpt = None,
+    verify_data: Annotated[bool, typer.Option(
+        "--verify-data",
+        help=msg("Kısıtların veriye uyup uymadığını canlıda say (SET NOT NULL, PRIMARY KEY, UNIQUE, FOREIGN KEY); "
+                 "yalnızca sayı döner, tabloyu baştan sona okur. --dsn gerekir.",
+                 "Count on production whether the data allows the constraints (SET NOT NULL, PRIMARY KEY, UNIQUE, "
+                 "FOREIGN KEY); returns numbers only, reads the whole table. Needs --dsn."))] = False,
+    verify_timeout: Annotated[float, typer.Option(
+        "--verify-timeout", help=msg("--verify-data sorgusu başına zaman sınırı (sn).", "Time limit per --verify-data query (s)."))] = 30.0,
     fail_on: Annotated[
         str, typer.Option("--fail-on", help=msg("Bu risk seviyesinde çıkış kodu 1: red | yellow | never.", "Exit code 1 at this risk level: red | yellow | never."))
     ] = "never",
@@ -243,6 +256,7 @@ def check(
         except ConfigError as exc:
             raise _Fail(str(exc), EXIT_INPUT_ERROR) from exc
         dsn = _resolve_dsn(dsn, dsn_env)
+        shadow = shadow or bool(shadow_dsn)
         sql, source = _read_sql(file)
         queries_sql = _read_sql(queries)[0] if queries else None
         if queries_sql and not shadow:
@@ -250,18 +264,25 @@ def check(
         snap = _snapshot(snapshot_path, dsn)
         schemas = _search_path(search_path) or config.search_path
         options = {"thresholds": config.thresholds, "accepted": config.ignore, "throughput": config.throughput}
-        if shadow:
-            if snap is None:
-                raise _Fail(msg("--shadow için --snapshot veya --dsn gerekir.", "--shadow needs --snapshot or --dsn."), EXIT_INPUT_ERROR)
-            from preflight.shadow import ShadowExplainSource
+        if verify_data and not dsn:
+            raise _Fail(msg("--verify-data için --dsn gerekir.", "--verify-data needs --dsn."), EXIT_INPUT_ERROR)
+        with contextlib.ExitStack() as stack:
+            if verify_data:
+                from preflight.analyzers.verify_data import DataVerifier
 
-            with _shadow(snap, shadow_image) as db:
-                result = analyze_script(sql, snap, ShadowExplainSource(db), schemas, queries_sql, **options)
-        elif dsn:
-            with connect_readonly(dsn) as conn:
-                result = analyze_script(sql, snap, LiveExplainSource(conn), schemas, **options)
-        else:
-            result = analyze_script(sql, snap, None, schemas, **options)
+                options["data_verifier"] = DataVerifier(stack.enter_context(connect_readonly(dsn)), verify_timeout)
+            if shadow:
+                if snap is None:
+                    raise _Fail(msg("--shadow için --snapshot veya --dsn gerekir.", "--shadow needs --snapshot or --dsn."), EXIT_INPUT_ERROR)
+                from preflight.shadow import ShadowExplainSource
+
+                with _shadow(snap, shadow_image, shadow_dsn) as db:
+                    result = analyze_script(sql, snap, ShadowExplainSource(db), schemas, queries_sql, **options)
+            elif dsn:
+                with connect_readonly(dsn) as conn:
+                    result = analyze_script(sql, snap, LiveExplainSource(conn), schemas, **options)
+            else:
+                result = analyze_script(sql, snap, None, schemas, **options)
 
     if json_output:
         _write_stdout(dumps(check_report(result, source)))
@@ -294,6 +315,7 @@ def plan_diff(
     show_plans: Annotated[bool, typer.Option("--show-plans", help=msg("Tüm planları göster.", "Show all plans."))] = False,
     json_output: JsonOpt = False,
     shadow_image: ImageOpt = "postgres:18",
+    shadow_dsn: ShadowDsnOpt = None,
 ) -> None:
     """Gölge veritabanında baz plan ile yeni planı karşılaştırır ve gerilemeleri açıklar."""
     from preflight.analyzers.plan_compare import compare_migration, compare_rewrite
@@ -307,7 +329,7 @@ def plan_diff(
         snap = _snapshot(snapshot_path, dsn)
         if snap is None:
             raise _Fail(msg("Gölge veritabanı için --snapshot veya --dsn gerekir.", "The shadow database needs --snapshot or --dsn."), EXIT_INPUT_ERROR)
-        with _shadow(snap, shadow_image) as db:
+        with _shadow(snap, shadow_image, shadow_dsn) as db:
             if migration is not None:
                 report = compare_migration(db, queries_sql, other_sql, _search_path(search_path))
             else:
@@ -329,6 +351,7 @@ def shadow_verify(
     show_plans: Annotated[bool, typer.Option("--show-plans", help=msg("Tüm planları göster.", "Show all plans."))] = False,
     json_output: JsonOpt = False,
     shadow_image: ImageOpt = "postgres:18",
+    shadow_dsn: ShadowDsnOpt = None,
 ) -> None:
     """Gölge veritabanının canlıyla aynı planları üretip üretmediğini ölçer."""
     from preflight.analyzers import LiveExplainSource
@@ -339,7 +362,7 @@ def shadow_verify(
     with _errors(console):
         queries_sql, source = _read_sql(queries)
         snap = _snapshot(snapshot_path, dsn, schema or None)
-        with _shadow(snap, shadow_image) as db, connect_readonly(dsn) as conn:
+        with _shadow(snap, shadow_image, shadow_dsn) as db, connect_readonly(dsn) as conn:
             report = verify_shadow(db, LiveExplainSource(conn), queries_sql)
     if json_output:
         _write_stdout(dumps(plan_report_json(report, source)))
@@ -418,7 +441,7 @@ def snapshot(
 ) -> None:
     """Canlı veritabanından salt-okunur bağlantıyla şema + istatistik snapshot'ı alır."""
     from preflight.metadata import take_snapshot
-    from preflight.metadata.redact import auto_redact_snapshot, redact_snapshot
+    from preflight.metadata.redact import auto_redact_snapshot, redact_snapshot, scan_definitions
 
     dsn = dsn or os.environ.get("PREFLIGHT_DSN")
     console = _console()
@@ -428,6 +451,7 @@ def snapshot(
     with _errors(console):
         snap = take_snapshot(dsn, schemas=schema or None)
     auto_redacted = [] if no_auto_redact else auto_redact_snapshot(snap)
+    secrets = scan_definitions(snap)
     if redact:
         redact_snapshot(snap, redact)
     snap.save(output)
@@ -442,13 +466,18 @@ def snapshot(
                          "(kapatmak için --no-auto-redact).",
                          f"🔒 Sampled values of {len(auto_redacted)} sensitive-looking column(s) were removed "
                          "automatically (turn off with --no-auto-redact)."))
+    if secrets:
+        target.print(msg(f"[yellow]⚠ Şu tanımlar parola ya da anahtar içeriyor olabilir: {', '.join(secrets)}. "
+                         "Snapshot'ı paylaşmadan önce kontrol edin.[/yellow]",
+                         f"[yellow]⚠ These definitions may contain a password or key: {', '.join(secrets)}. "
+                         "Check before sharing the snapshot.[/yellow]"))
     if redact != ["*"]:
         target.print(
             msg("[yellow]⚠ Snapshot, pg_stats'tan örneklenmiş gerçek değerler içerir (most_common_vals, "
-                "histogram_bounds). Adı hassas görünmeyen kolonlarda da kişisel veri varsa --redact ile ayıklayın; "
+                "histogram_bounds). Adı ve biçimi tanınmayan kişisel veri (ör. serbest metindeki isimler) kalabilir; onları --redact ile ayıklayın; "
                 "--redact '*' tüm örnek değerleri çıkarır.[/yellow]",
                 "[yellow]⚠ The snapshot contains real values sampled by pg_stats (most_common_vals, "
-                "histogram_bounds). If columns with harmless-looking names hold personal data too, strip them with --redact; "
+                "histogram_bounds). Personal data whose name and format are not recognized (e.g. names in free text) may remain; strip it with --redact; "
                 "--redact '*' removes all sampled values.[/yellow]"))
 
 
@@ -650,6 +679,7 @@ def ci(
     shadow: Annotated[
         Optional[bool], typer.Option("--shadow/--no-shadow", help=msg("Gölge veritabanı kullan (varsayılan: yapılandırma).", "Use the shadow database (default: configuration)."))
     ] = None,
+    shadow_dsn: ShadowDsnOpt = None,
     queries: Annotated[Optional[str], typer.Option("--queries", help=msg("Kritik sorgular (.sql).", "Critical queries (.sql)."))] = None,
     fail_on: Annotated[Optional[str], typer.Option("--fail-on", help="red | yellow | never")] = None,
     json_out: Annotated[Optional[Path], typer.Option("--json-out", help=msg("JSON raporun yazılacağı dosya.", "File to write the JSON report to."))] = None,
@@ -693,6 +723,8 @@ def ci(
             config.fail_on = fail_on
         if shadow is not None:
             config.shadow = shadow
+        elif shadow_dsn:
+            config.shadow = True
         if queries is not None:
             config.queries = queries
         try:
@@ -705,7 +737,7 @@ def ci(
         if selected and snap is not None and config.shadow:
             from preflight.shadow import ShadowExplainSource
 
-            with _shadow(snap, config.shadow_image) as db:
+            with _shadow(snap, config.shadow_image, shadow_dsn) as db:
                 report = run_ci(selected, root, config, snap, ShadowExplainSource(db), queries_sql)
         elif selected and dsn:
             with connect_readonly(dsn) as conn:

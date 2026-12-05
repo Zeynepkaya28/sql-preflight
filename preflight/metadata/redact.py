@@ -17,6 +17,7 @@ import re
 
 from preflight.common import Note, Severity
 from preflight.metadata.models import ColumnStats, Snapshot
+from preflight.metadata.pii import classify, parse_pg_array, secret_kinds
 
 _VALUE_FIELDS = (
     "most_common_vals", "most_common_freqs", "histogram_bounds", "most_common_elems",
@@ -84,37 +85,85 @@ def is_sensitive_column(name: str) -> bool:
     return bool(words & _SENSITIVE_WORDS)
 
 
+def _sampled_values(stats: ColumnStats) -> list[str]:
+    return [*parse_pg_array(stats.most_common_vals), *parse_pg_array(stats.histogram_bounds),
+            *parse_pg_array(stats.most_common_elems)]
+
+
 def auto_redact_snapshot(snapshot: Snapshot) -> list[str]:
     """Strip the sampled values of every column whose name looks sensitive (see
-    ``is_sensitive_column``). Returns the ``schema.table.column`` names that were redacted."""
+    ``is_sensitive_column``) or whose sampled values are mostly personal data (see
+    ``preflight.metadata.pii``). Returns the ``schema.table.column`` names that were redacted."""
     columns: list[str] = []
+    by_content: list[str] = []
 
-    def add(name: str) -> None:
+    def add(name: str, content: str | None) -> None:
         if name not in columns:
             columns.append(name)
+            if content:
+                by_content.append(f"{name} ({content})")
 
     for table in snapshot.tables:
         for s in table.stats:
-            if is_sensitive_column(s.attname) and _strip(s):
-                add(f"{table.schema}.{table.name}.{s.attname}")
+            content = None if is_sensitive_column(s.attname) else classify(_sampled_values(s))
+            if (content or is_sensitive_column(s.attname)) and _strip(s):
+                add(f"{table.schema}.{table.name}.{s.attname}", content)
         for idx in table.indexes:
             # expression index statistics (e.g. lower(email)) hold values of the columns they use;
             # without a definition (table locked during the snapshot) they are stripped to be safe
             used = re.findall(r"\w+", idx.definition or "")
-            sensitive = idx.definition is None or any(is_sensitive_column(w) for w in used)
+            by_name = idx.definition is None or any(is_sensitive_column(w) for w in used)
             for s in idx.stats:
-                if sensitive and _strip(s):
-                    add(f"{table.schema}.{idx.name}.{s.attname}")
+                content = None if by_name else classify(_sampled_values(s))
+                if (by_name or content) and _strip(s):
+                    add(f"{table.schema}.{idx.name}.{s.attname}", content)
     if columns:
         shown = ", ".join(columns[:10]) + (f" (+{len(columns) - 10})" if len(columns) > 10 else "")
         snapshot.notes.append(Note(
             "STATS_AUTO_REDACTED",
-            msg(f"Adı hassas veri çağrıştıran {len(columns)} kolonun örnek değerleri otomatik çıkarıldı: {shown}. "
-                "Bu kolonlardaki koşullar için tahminler canlıdan farklı olabilir; kapatmak için "
-                "--no-auto-redact.",
-                f"The sampled values of {len(columns)} column(s) whose names suggest sensitive data were removed "
-                f"automatically: {shown}. Estimates for conditions on these columns may differ from production; "
-                "turn this off with --no-auto-redact."),
+            msg(f"Adı ya da değerleri kişisel veri çağrıştıran {len(columns)} kolonun örnek değerleri otomatik "
+                f"çıkarıldı: {shown}. Bu kolonlardaki koşullar için tahminler canlıdan farklı olabilir; kapatmak "
+                "için --no-auto-redact.",
+                f"The sampled values of {len(columns)} column(s) whose names or values suggest personal data were "
+                f"removed automatically: {shown}. Estimates for conditions on these columns may differ from "
+                "production; turn this off with --no-auto-redact."),
+            Severity.INFO,
+        ))
+    if by_content:
+        snapshot.notes.append(Note(
+            "PII_BY_CONTENT",
+            msg(f"Adı sıradan görünen ama örnek değerleri kişisel veri olan kolonlar: {', '.join(by_content)}.",
+                f"Columns with ordinary-looking names whose sampled values are personal data: "
+                f"{', '.join(by_content)}."),
             Severity.INFO,
         ))
     return columns
+
+
+def scan_definitions(snapshot: Snapshot) -> list[str]:
+    """Functions, views and triggers whose definitions look like they contain credentials.
+    They are reported, not removed: the shadow database needs the definitions."""
+    found: list[str] = []
+    for f in snapshot.functions:
+        kinds = secret_kinds(f.definition)
+        if kinds:
+            found.append(f"{f.schema}.{f.name} ({', '.join(kinds)})")
+    for v in snapshot.views:
+        kinds = secret_kinds(v.definition)
+        if kinds:
+            found.append(f"{v.schema}.{v.name} ({', '.join(kinds)})")
+    for t in snapshot.tables:
+        for trg in t.triggers:
+            kinds = secret_kinds(trg.definition)
+            if kinds:
+                found.append(f"{t.schema}.{t.name}.{trg.name} ({', '.join(kinds)})")
+    if found:
+        snapshot.notes.append(Note(
+            "SECRETS_IN_DEFINITIONS",
+            msg(f"Şu tanımlar parola ya da anahtar içeriyor olabilir: {', '.join(found)}. Snapshot'ı paylaşmadan "
+                "önce kontrol edin; tanımlar gölge veritabanı için gerektiğinden otomatik çıkarılmaz.",
+                f"These definitions may contain a password or key: {', '.join(found)}. Check before sharing the "
+                "snapshot; definitions are not removed automatically because the shadow database needs them."),
+            Severity.WARNING,
+        ))
+    return found
