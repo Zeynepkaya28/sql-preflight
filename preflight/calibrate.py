@@ -26,6 +26,7 @@ from preflight.analyzers.pipeline import analyze_script
 from preflight.analyzers.resolver import Resolver
 from preflight.common import Note, Severity
 from preflight.metadata.models import Snapshot
+from preflight.metadata.role import DURATIONS_FUNCTION, STATS_SCHEMA
 
 SAFETY_FACTOR = 0.5
 MIN_AUTO_SAMPLES = 3       # a snapshot applies a measured speed on its own only with this many samples
@@ -72,11 +73,25 @@ class CalibrationReport:
         return "\n".join(lines)
 
 
+def _durations_function(conn: psycopg.Connection) -> bool:
+    """Whether the least-privilege role's preflight_stats.durations() (setup-role --workload) can be used."""
+    row = conn.execute(
+        """
+        SELECT EXISTS (
+            SELECT 1 FROM pg_proc p JOIN pg_namespace n ON n.oid = p.pronamespace
+            WHERE n.nspname = %s AND p.proname = 'durations' AND p.pronargs = 0
+              AND has_function_privilege(p.oid, 'EXECUTE') AND has_schema_privilege(n.oid, 'USAGE'))
+        """, (STATS_SCHEMA,)).fetchone()
+    return bool(row[0])
+
+
 def _rows(conn: psycopg.Connection) -> list[tuple] | None:
     row = conn.execute("SELECT n.nspname FROM pg_extension e JOIN pg_namespace n ON n.oid = e.extnamespace "
                        "WHERE e.extname = 'pg_stat_statements'").fetchone()
     if row is None:
         return None
+    if _durations_function(conn):
+        return conn.execute(f"SELECT * FROM {DURATIONS_FUNCTION}").fetchall()
     schema = '"' + row[0].replace('"', '""') + '"'
     return conn.execute(_SQL.format(schema=schema)).fetchall()
 
@@ -143,9 +158,12 @@ def calibrate(conn: psycopg.Connection, snapshot: Snapshot, safety_factor: float
             report.suggested[key] = statistics.median(rates) * safety_factor
     if hidden:
         report.notes.append(Note(
-            "WORKLOAD_HIDDEN", msg(f"{hidden} girdinin sorgu metni yetki nedeniyle görünmüyor; superuser ya da "
-            "pg_read_all_stats üyesi bir rolle çalıştırın.", f"The query text of {count(hidden, 'entry', 'entries')} is hidden from this role; run as a superuser or a "
-"member of pg_read_all_stats."), Severity.WARNING))
+            "WORKLOAD_HIDDEN", msg(f"{hidden} girdinin sorgu metni yetki nedeniyle görünmüyor. En az yetkili rol için "
+            "'preflight setup-role --workload' betiğini (yeniden) çalıştırın; ya da superuser veya pg_read_all_stats "
+            "üyesi bir rol kullanın.",
+            f"The query text of {count(hidden, 'entry', 'entries')} is hidden from this role. For the least-privilege "
+            "role, (re)run the 'preflight setup-role --workload' script; or use a superuser or a member of "
+            "pg_read_all_stats."), Severity.WARNING))
     if small:
         report.notes.append(Note("SMALL_TABLES_SKIPPED", msg(f"{small} ifade {min_table_mb:g} MB'tan küçük tablolarda "
                                  "çalıştığı için sayılmadı (sabit maliyetler hızı bozar).", f"{count(small, 'statement')} not counted: {'it' if small == 1 else 'they'} ran on tables smaller than {min_table_mb:g} MB "
