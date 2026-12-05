@@ -28,8 +28,13 @@ not verified instead of run.
 Never silent: a constraint this module cannot count (CHECK, expression or partial unique
 indexes, columns it cannot find, MATCH PARTIAL) gets a ``DATA_NOT_VERIFIED`` note instead of
 an answer. Running CHECK expressions would mean running expressions from the analyzed script on
-production. Tables changed earlier in the same script are counted as they are now; such
-violations are reported as warnings, not errors.
+production. Unique indexes with a per-column COLLATE or operator class are not counted either:
+their equality may differ from the column's own, which GROUP BY uses.
+
+The count describes the data at the moment of counting, nothing later. If the script changes
+the counted data first (DML on the table or, for a foreign key, on the parent; data-changing
+ALTER TABLE; DO / CALL ...), a violation found now is only a warning and a clean count is
+"not verified": today's data is not the data the statement will see.
 """
 
 from __future__ import annotations
@@ -137,6 +142,13 @@ class DataVerifier:
             elif not cols:
                 out.append(unsupported("CREATE UNIQUE INDEX", "ifade içeren ya da bilinmeyen kolonlu unique indeks sayılmaz",
                                        "a unique index on expressions or unknown columns is not counted"))
+            elif ddl.options.get("custom_equality"):
+                # the index compares with its own collation / operator class, GROUP BY would use
+                # the column's; the counts could differ
+                out.append(unsupported("CREATE UNIQUE INDEX", "indeks kolonlarında COLLATE ya da operatör sınıfı var; "
+                                       "eşitlik kolonun kendisinden farklı olabilir",
+                                       "the index columns have a COLLATE or operator class; equality may differ "
+                                       "from the column's own"))
             else:
                 out.append(_Check("duplicates", table, cols, "CREATE UNIQUE INDEX",
                                   nulls_not_distinct=bool(ddl.options.get("nulls_not_distinct"))))
@@ -255,13 +267,34 @@ class DataVerifier:
         self._done[c.key] = (count, took)
         return self._result(c, where, count, took)
 
+    def _earlier_change(self, c: _Check) -> int | None:
+        """First earlier statement of the script that may change the counted data (the table, the
+        parent table of a foreign key, or an opaque DO / CALL ...)."""
+        found = [i for i in (self._changed.get(c.table.qualified),
+                             self._changed.get(c.parent.qualified) if c.parent else None, self._opaque) if i]
+        return min(found) if found else None
+
     def _result(self, c: _Check, where: str, count: int, took: float) -> Note:
+        earlier = self._earlier_change(c)
+        at = time.strftime("%H:%M:%S")
         if count == 0:
             what_tr = {"nulls": "NULL değer yok", "duplicates": "tekrar eden değer yok", "orphans": "ebeveyni olmayan satır yok"}[c.kind]
             what_en = {"nulls": "no NULLs", "duplicates": "no duplicate values", "orphans": "no rows without a parent"}[c.kind]
+            if earlier is not None:
+                # today's data is clean, but the script changes it before this statement:
+                # the count says nothing about the data the statement will see
+                return Note("DATA_NOT_VERIFIED", msg(
+                    f"Canlıda şu an {where} için {what_tr}, ama script bu veriyi daha önce (#{earlier}) değiştiriyor; "
+                    f"{c.what} anındaki veri doğrulanamaz.",
+                    f"On production {where} has {what_en} now, but the script changes this data earlier (#{earlier}); "
+                    f"the data {c.what} will see cannot be verified."), Severity.WARNING)
             return Note("DATA_VERIFIED", msg(
-                f"Canlıda sayıldı: {where} için {what_tr}; {c.what} veri yüzünden hata vermez ({took:.1f} sn).",
-                f"Counted on production: {where} has {what_en}; {c.what} will not fail because of the data ({took:.1f} s)."),
+                f"Canlıda sayıldı ({at}): {where} için {what_tr}; bu veriyle {c.what} veri yüzünden hata vermez "
+                f"({took:.1f} sn). Sayımdan sonra veri değişebilir; migration'ı çalıştırmadan hemen önce yeniden "
+                "kontrol edin.",
+                f"Counted on production ({at}): {where} has {what_en}; with this data {c.what} will not fail because "
+                f"of the data ({took:.1f} s). The data can change after the count; check again right before running "
+                "the migration."),
                 Severity.INFO)
         found_tr = {"nulls": f"{count:,} satırda NULL", "duplicates": f"{count:,} değer birden çok kez",
                     "orphans": f"{count:,} satır kısıtı ihlal ediyor ({c.parent.qualified if c.parent else ''} içinde karşılığı yok"
@@ -269,7 +302,6 @@ class DataVerifier:
         found_en = {"nulls": f"{count:,} row(s) are NULL", "duplicates": f"{count:,} value(s) occur more than once",
                     "orphans": f"{count:,} row(s) violate it (no match in {c.parent.qualified if c.parent else ''}"
                     + (" or a partly NULL key, MATCH FULL" if c.match_full else "") + ")"}[c.kind]
-        earlier = self._changed.get(c.table.qualified) or self._opaque
         if earlier is not None:
             return Note("DATA_VIOLATES_NOW", msg(
                 f"Canlıda sayıldı: {where} için {found_tr}. Script'te daha önce (#{earlier}) bu tablo değişiyor; "

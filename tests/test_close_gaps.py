@@ -283,6 +283,13 @@ def test_verify_data_follows_postgres_semantics(admin_dsn, tmp_path):
                         agreed = expected == "DATA_VIOLATES"
                     conn.rollback()
                 assert agreed, statement
+        # COLLATE / operator class on the index: equality may differ, so it is not counted
+        assert _codes(admin_dsn, tmp_path, "CREATE UNIQUE INDEX ON vs.children (tag int4_ops);") == [{"DATA_NOT_VERIFIED"}]
+        # clean today, but the script changes the data first: not "verified"
+        assert _codes(admin_dsn, tmp_path, "UPDATE vs.children SET amount = NULL WHERE amount = 8;\n"
+                      "ALTER TABLE vs.children ALTER COLUMN amount SET NOT NULL;") == [set(), {"DATA_NOT_VERIFIED"}]
+        assert _codes(admin_dsn, tmp_path, "DELETE FROM vs.parents WHERE a = 2;\n"
+                      "ALTER TABLE vs.children ADD FOREIGN KEY (a, b) REFERENCES vs.parents;") == [set(), {"DATA_NOT_VERIFIED"}]
         # the same check is counted once; the size cap turns checks into "not verified"
         twice = "ALTER TABLE vs.children ADD UNIQUE (tag);\nCREATE UNIQUE INDEX ON vs.children (tag);\n"
         assert _codes(admin_dsn, tmp_path, twice) == [{"DATA_VERIFIED"}, {"DATA_VERIFIED"}]
