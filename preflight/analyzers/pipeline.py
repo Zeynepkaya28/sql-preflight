@@ -96,6 +96,7 @@ def analyze_script(
     accepted: dict[str, str] | None = None,
     created_tables: set[str] | None = None,
     throughput: Throughput | None = None,
+    data_verifier: Any = None,
 ) -> ScriptAnalysis:
     """Analyze a script.
 
@@ -239,6 +240,8 @@ def analyze_script(
         sa.notes.extend(sequence_analyzer.analyze(stmt))
         sa.notes.extend(replication_analyzer.analyze(stmt))
         sa.notes.extend(wraparound_analyzer.analyze(stmt, sa.locks))
+        if data_verifier is not None:   # --verify-data: counts on production, opt-in
+            sa.notes.extend(data_verifier(stmt, resolver))
         _score(sa, thresholds, accepted)
         if block is not None and sa.locks is not None:
             block.statements.append(stmt.index)

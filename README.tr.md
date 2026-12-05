@@ -10,16 +10,20 @@ etkisini canlı veriye dokunmadan simüle eden araç.
   değişiklikler engellenir.
 
 > **Canlıdan ne okunur?** Bağlantı her zaman salt-okunurdur, araç yazma yapmaz. Varsayılan olarak yalnızca
-> katalog ve istatistikler okunur, tablo satırları okunmaz. Bunun ötesine geçen iki özellik var, ikisi de
+> katalog ve istatistikler okunur, tablo satırları okunmaz. Bunun ötesine geçen üç özellik var, hepsi de
 > ancak siz seçerseniz çalışır:
 > - `--dsn` ile (`--shadow` olmadan) `check` ve `ci`, bir de `shadow-verify`, canlıda düz `EXPLAIN` çalıştırır. EXPLAIN ifadeyi çalıştırmaz, ama planlama sırasında ifadenin tablo
 >   kilitlerini alır ve bazı fonksiyonları değerlendirebilir ([ayrıntılar](#--dsn-ile-explain-canlıda-ne-olur)).
 > - `preflight rollback`, yedeklemek için ifadenin değiştireceği satırları okur
 >   ([ayrıntılar](#preflight-rollback--geri-alma-betiği)).
+> - `check --verify-data`, verinin yeni kısıta uyup uymadığını (NULL, tekrar eden değer, ebeveyni olmayan
+>   satır) canlıda sayar. Yalnızca sayı döner, satır değeri dönmez; ama tabloyu baştan sona okur
+>   ([ayrıntılar](#canlıda-saymak---verify-data)).
 >
-> Snapshot, `pg_stats`'ın tablolardan örneklediği değerleri içerir. Adı kişisel veri çağrıştıran kolonlar
-> (email, telefon, tc_kimlik, iban, adres, password, token, ...) otomatik ayıklanır; diğerlerini `--redact`
-> ayıklar. Bkz.
+> Snapshot, `pg_stats`'ın tablolardan örneklediği değerleri içerir. Adı **ya da örneklenen değerleri** kişisel
+> veri gibi görünen kolonlar (e-posta, telefon, TC kimlik, IBAN, kart numarası, IP adresi, adres, password,
+> token, ...) otomatik ayıklanır; diğerlerini `--redact` ayıklar. Parola vb. içeriyor gibi görünen fonksiyon,
+> view ve trigger tanımları raporlanır. Bkz.
 > [güvenlik modeli](#güvenlik-modeli).
 
 > **Durum: 7 / 7 aşama tamamlandı.** Ayrıştırma, metadata snapshot'ı, etki ve kilit analizi, gölge
@@ -34,9 +38,11 @@ etkisini canlı veriye dokunmadan simüle eden araç.
   kolonlarda çıktı.
 - DDL'in yapacağı iş gölgeyle 13/13 doğru belirlendi (kurallarla 10/13); kilit seviyeleri de 13/13 doğru.
 - Gölgede başarılı olmak, ifadenin canlı veride de başarılı olacağını kanıtlamaz: gölge tablolar boştur,
-  veriye bağlı hatalar (NULL, tekrar eden değer) istatistikten tahmin edilir.
+  veriye bağlı hatalar (NULL, tekrar eden değer) istatistikten tahmin edilir; `check --verify-data` ile
+  canlıda sayılabilir.
 - Süre tahminleri yerleşik varsayılanlarla güvenli yönde ama 3–15 kat fazla. Bu yüzden snapshot, mümkünse
-  canlının kendi hızlarını `pg_stat_statements`'tan ölçer ve tahminler bu hızlarla yapılır.
+  canlının kendi hızlarını `pg_stat_statements`'tan ölçer (orada yeterli örnek yoksa tarama hızını
+  `pg_stat_io`'dan) ve tahminler bu hızlarla yapılır.
 
 Yalnızca **PostgreSQL 18** desteklenir.
 
@@ -338,6 +344,29 @@ istatistiklerden tahmin edilir:
 - `WILL_FAIL_NULLS`: `null_frac > 0` olan kolonda `SET NOT NULL` veya `PRIMARY KEY`.
 - `WILL_FAIL_NOT_NULL`: Dolu tabloya varsayılansız `NOT NULL` kolon eklemek.
 - `MAY_FAIL_DUPLICATES`: `n_distinct` değerine göre tekrar eden değerler varken `UNIQUE` eklemek.
+
+#### Canlıda saymak (`--verify-data`)
+
+İstatistikler bir örneklemdir. Kesin cevap için `check --dsn ... --verify-data`, ifade çalışmadan önce canlıda
+sayar:
+
+| İfade | Sayılan |
+|---|---|
+| `SET NOT NULL`, `ADD PRIMARY KEY` | kolonun NULL olduğu satırlar |
+| `ADD PRIMARY KEY`, `ADD UNIQUE`, `CREATE UNIQUE INDEX` | birden çok kez geçen anahtar değerleri |
+| `ADD FOREIGN KEY` (`NOT VALID` değilse) | ebeveyni olmayan satırlar (anahtarı NULL olan satırlar kontrol edilmez, MATCH SIMPLE) |
+
+- İhlal varsa `DATA_VIOLATES` 🔴 (ifade hata verir), yoksa `DATA_VERIFIED`. Script tabloyu daha önce
+  değiştiriyorsa (NULL'ları dolduran bir `UPDATE`, bir `DO` bloğu, ...) sayım verinin şimdiki halini gösterir;
+  sonuç bu yüzden yalnızca uyarıdır (`DATA_VIOLATES_NOW` 🟡).
+- Yalnızca `count(*)` sonucu döner, satır değeri dönmez. Sorgular snapshot'taki (canlının kataloğundaki) tablo ve
+  kolon adlarından, tanımlayıcı olarak tırnaklanıp kurulur; analiz edilen SQL'den hiçbir metin gönderilmez.
+- Salt-okunur bağlantıda, her biri `lock_timeout=200ms` ve `--verify-timeout` (varsayılan 30 sn) ile çalışır.
+  Zamanında bitmeyen kontrol `DATA_NOT_VERIFIED` 🟡 olur.
+- Saymak tabloyu (ya da indeksi) baştan sona okur, canlıda I/O maliyeti vardır; bu yüzden varsayılan olarak kapalıdır.
+- Doğrulanmayanlar: CHECK kısıtları ve ifade / kısmi unique indeksler (analiz edilen script'teki ifadeleri canlıda
+  çalıştırmak gerekirdi) ve `UNIQUE ... NULLS NOT DISTINCT`.
+- En az yetkili rol sayamaz (tablolarda `SELECT` yetkisi yoktur): tabloları okuyabilen bir rol kullanın.
 
 ### Sequence taşması (integer anahtarlar)
 
@@ -681,7 +710,8 @@ bir commit SHA'sı kullanın.
 ## Gölge veritabanı
 
 Canlıya bağlanmadan, canlıyla **aynı planları** üreten boş bir PostgreSQL 18 veritabanı.
-Docker'da geçici bir `postgres:18` container'ı içinde kurulur, iş bitince silinir.
+Docker'da geçici bir `postgres:18` container'ı içinde kurulur, iş bitince silinir; Docker olmadan da sizin
+verdiğiniz bir sunucuda kurulabilir ([`--shadow-dsn`](#dockersız---shadow-dsn)).
 
 1. Şema snapshot'tan yeniden üretilir: şemalar, extension'lar, enum/domain/composite tipler,
    sequence'lar, fonksiyonlar, tablolar (partition, generated/identity kolon, collation,
@@ -715,6 +745,29 @@ preflight shadow-verify sorgular.sql --dsn "postgresql://preflight_ro@db/prod" -
   ödenir (ölçüm: 50.000 satırlık bir join'de ~%3 daha ucuz); canlıdaki join stratejilerinin maliyetleri
   birbirine yüzde birkaç kadar yakınsa gölge nested loop'u seçebilir.
 - Foreign table'lar ve C dilindeki fonksiyonlar gölgede oluşturulmaz.
+
+### Docker'sız (`--shadow-dsn`)
+
+```bash
+PREFLIGHT_SHADOW_DSN="postgresql://postgres:...@shadow-host/postgres" preflight check migration.sql --snapshot snapshot.json
+```
+
+`check`, `ci`, `plan-diff` ve `shadow-verify`, `--shadow-dsn` seçeneğini (ya da `PREFLIGHT_SHADOW_DSN` ortam
+değişkenini) kabul eder ve gölgeyi container yerine o sunucuda kurar. Testler, Docker gölgesiyle aynı planları
+ürettiğini doğrular.
+
+- **Yalnızca bu iş için ayrılmış, boş bir PostgreSQL 18 sunucusu** olmalı, asla canlı değil: gölge analiz edilen
+  SQL'i çalıştırır ve veri dosyalarını boyutlandırır. Araç; PostgreSQL 18 olmayan, standby olan, `postgres` /
+  `template0` / `template1` dışında veritabanı ya da herhangi bir kullanıcı tablosu bulunan sunucuyu ve süper
+  kullanıcı olmayan bağlantıyı reddeder.
+- Dosya boyutları `COPY ... TO PROGRAM 'truncate -s ...'` ile ayarlanır; komut sunucu makinesinde PostgreSQL'i
+  çalıştıran işletim sistemi kullanıcısıyla çalışır ([COPY](https://www.postgresql.org/docs/18/sql-copy.html)).
+  Sunucu Linux ya da macOS üzerinde olmalı.
+- Sunucuyu `autovacuum=off` ile çalıştırın; yoksa rapor, ANALYZE'ın aktarılan istatistikleri ezebileceğini
+  söyler (`SHADOW_AUTOVACUUM_ON`).
+- Her çalıştırma kendi runner rolünü (`preflight_runner_<rastgele>`) oluşturur, sonunda veritabanlarını ve bu
+  rolü siler. Container kısıtları (Linux yetkileri, süreç sınırı) burada geçerli değildir: sunucuyu siz
+  yalıtın.
 
 ## `preflight plan-diff` — baz plan ile yeni planı karşılaştır
 
@@ -790,12 +843,29 @@ Snapshot (JSON) şunları içerir: sunucu sürümü, planlayıcıyı etkileyen a
 fonksiyonlar, view'lar ve partition tanımları. Snapshot biçimi sürümlüdür (`format_version: 2`); eski
 bir snapshot yüklenmek istenirse yeniden alınması istenir.
 
+**Hızlar.** `pg_stat_statements`'ta tarama hızı için 3'ten az örnek varsa ve `track_io_timing` açıksa, tarama
+hızı `pg_stat_io`'dan alınır: client backend'lerin ilişki okumaları (`read_bytes` / `read_time`,
+[pg_stat_io](https://www.postgresql.org/docs/18/monitoring-stats.html#MONITORING-PG-STAT-IO-VIEW)), en az 1 GB,
+aynı %50 payla. Bu hız CPU süresini içermez ve çekirdeğin sayfa önbelleğinden gelen okumaları da sayar, yani bir
+üst sınırdır: yalnızca varsayılandan **yavaşsa** kullanılır (`THROUGHPUT_FROM_IO`), böylece tahminleri ancak daha
+temkinli yapabilir. Yalnızca tarama hızını ölçer.
+
+**Kişisel veri.** Snapshot kaydedilmeden önce her kolon için örneklenen değerler (`most_common_vals`,
+`histogram_bounds`, `most_common_elems`) e-posta, telefon, IBAN (mod 97), TC kimlik no (sağlama), kart numarası
+(Luhn) ve IP adresine karşı kontrol edilir. Bir kolonun değerlerinin çoğu tek bir türe uyuyorsa, kolonun adı ne
+olursa olsun değerleri hassas adlı kolonlar gibi silinir (`PII_BY_CONTENT` notu). Serbest metin (ör. bir `note`
+kolonundaki isimler) tanınmaz; onun için `--redact` kullanın. Fonksiyon, view ve trigger tanımları parola,
+parolalı bağlantı dizesi, API anahtarı, AWS anahtarı ve özel anahtar için taranır: adlarıyla listelenir
+(`SECRETS_IN_DEFINITIONS`) ama silinmez, çünkü gölgenin onlara ihtiyacı var.
+
 ## Güvenlik modeli
 
 **Canlıdan satır verisi okunmaz.** Yalnızca sistem katalogları ve istatistik görünümleri
 sorgulanır (`pg_class`, `pg_attribute`, `pg_index`, `pg_constraint`, `pg_trigger`,
 `pg_stats`, `pg_stat_all_tables`, `pg_settings`). Testlerde bu, snapshot öncesi ve sonrası
 tablo tarama sayaçlarının (`seq_scan`, `idx_scan`) değişmediği doğrulanarak kontrol edilir.
+İki istisna var, ikisi de ancak siz seçerseniz çalışır: `rollback` (IDE modu) yedeklediği satırları okur,
+`check --verify-data` satır sayar (yalnızca sayı, [ayrıntılar](#canlıda-saymak---verify-data)).
 
 **Bağlantı her zaman salt-okunur.** Her bağlantıda:
 
@@ -869,7 +939,8 @@ Fonksiyonun kapsamı dışındaki tablolar snapshot'ta `STATS_NOT_VISIBLE` uyar�
   açılışta veri dizinini `postgres` kullanıcısına devretmesi için gereken birkaç yetki
   geri verilir. Ayrıca `no-new-privileges` ve süreç sınırı (`--pids-limit 512`) uygulanır.
 
-Testler bu sınırları gerçek PostgreSQL 18 üzerinde doğrular (`tests/test_shadow.py`).
+Testler bu sınırları gerçek PostgreSQL 18 üzerinde doğrular (`tests/test_shadow.py`). `--shadow-dsn` ile runner
+rolü, dışarıdan iptal ve yalnızca kurulumda süper kullanıcı aynı kalır; container kısıtları ise size kalır.
 
 ## Mimari
 

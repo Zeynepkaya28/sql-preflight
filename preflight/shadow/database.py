@@ -41,7 +41,7 @@ import psycopg
 from preflight.common import Note, Severity
 from preflight.metadata.models import ColumnStats, Snapshot, Table
 from preflight.shadow.ddl import DdlStep, build_ddl, qi
-from preflight.shadow.server import RUNNER_ROLE, ShadowServer
+from preflight.shadow.server import ShadowServer
 
 _STAT_TYPES = {
     "null_frac": "real", "avg_width": "integer", "n_distinct": "real",
@@ -114,9 +114,10 @@ class ShadowDatabase:
 
     def build(self) -> "ShadowDatabase":
         with psycopg.connect(self.server.dsn("postgres"), autocommit=True) as admin:
-            admin.execute(f"CREATE DATABASE {qi(self.name)} OWNER {qi(RUNNER_ROLE)}")
+            admin.execute(f"CREATE DATABASE {qi(self.name)} OWNER {qi(self.server.runner_role)}")
         self.admin = psycopg.connect(self.server.dsn(self.name), autocommit=True)
         self._check_block_size()
+        self.report.notes.extend(getattr(self.server, "notes", []))
         self.admin.execute(f"SET search_path = {self._search_path}")
         self.admin.execute("SET check_function_bodies = off")
         steps, skipped = build_ddl(self.snapshot)
@@ -182,7 +183,7 @@ class ShadowDatabase:
         if step.kind in _SUPERUSER_STEPS:
             self.admin.execute(step.sql)
             return
-        self.admin.execute(f"SET ROLE {qi(RUNNER_ROLE)}")
+        self.admin.execute(f"SET ROLE {qi(self.server.runner_role)}")
         try:
             self.admin.execute(step.sql)
         except psycopg.errors.InsufficientPrivilege:

@@ -96,6 +96,8 @@ def _fmt_rows(rows: float) -> str:
 
 # Notes whose mere presence sets a level (code -> level).
 _NOTE_LEVELS = {
+    "DATA_VIOLATES_NOW": RiskLevel.YELLOW,
+    "DATA_NOT_VERIFIED": RiskLevel.YELLOW,
     "DYNAMIC_CODE": RiskLevel.YELLOW,
     "EXPLAIN_ANALYZE_EXECUTES": RiskLevel.YELLOW,
     "OPAQUE_CALL": RiskLevel.YELLOW,

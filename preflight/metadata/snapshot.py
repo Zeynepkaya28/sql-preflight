@@ -1031,6 +1031,8 @@ def _measure_throughput(conn: psycopg.Connection, snapshot: Snapshot) -> None:
         return
     samples = {key: sum(1 for s in report.samples if s.field == key) for key in report.suggested}
     values = {key: round(v, 1) for key, v in report.suggested.items() if samples[key] >= MIN_AUTO_SAMPLES}
+    if "scan_mb_per_s" not in values:
+        _scan_speed_from_io(conn, snapshot, values, samples)
     if values:
         snapshot.throughput = {"values": values, "samples": {k: samples[k] for k in values}}
         snapshot.notes.append(Note(
@@ -1050,3 +1052,56 @@ def _measure_throughput(conn: psycopg.Connection, snapshot: Snapshot) -> None:
                 f"Production's speeds could not be measured ({reason}); duration estimates use the default "
                 "(conservative) speeds."),
             Severity.INFO))
+
+
+IO_MIN_BYTES = 1 << 30        # at least 1 GB read ...
+IO_MIN_READ_MS = 1000.0       # ... and 1 s of read wait before pg_stat_io says anything
+IO_SAFETY_FACTOR = 0.5        # same margin as the measured speeds (50% of the median)
+
+
+def _scan_speed_from_io(conn: psycopg.Connection, snapshot: Snapshot, values: dict, samples: dict) -> None:
+    """Scan speed from pg_stat_io when pg_stat_statements has too few samples.
+
+    PostgreSQL 18's pg_stat_io gives, per backend type / object / context, ``read_bytes`` and
+    ``read_time`` (milliseconds, non-zero only with track_io_timing):
+    https://www.postgresql.org/docs/18/monitoring-stats.html#MONITORING-PG-STAT-IO-VIEW
+    Client backends' relation reads in the normal and bulkread contexts are used.
+
+    The rate is bytes per second of *read wait*: it leaves out CPU time, and reads served from
+    the kernel page cache count as reads too (the view does not tell them apart), so it is an
+    upper bound on the scan speed. It is therefore only used when, after the usual 50% margin,
+    it is slower than the default, i.e. it can only make duration estimates more cautious."""
+    from preflight.analyzers.lock_catalog import Throughput
+
+    try:
+        if conn.execute("SHOW track_io_timing").fetchone()[0] != "on":
+            return
+        row = conn.execute(
+            "SELECT coalesce(sum(read_bytes), 0)::float8, coalesce(sum(read_time), 0)::float8 FROM pg_stat_io "
+            "WHERE backend_type = 'client backend' AND object = 'relation' AND context IN ('normal', 'bulkread')"
+        ).fetchone()
+    except psycopg.Error:
+        return
+    read_bytes, read_ms = row
+    if read_bytes < IO_MIN_BYTES or read_ms < IO_MIN_READ_MS:
+        return
+    rate = read_bytes / (1 << 20) / (read_ms / 1000.0) * IO_SAFETY_FACTOR
+    default = Throughput().scan_mb_per_s
+    if rate >= default:
+        snapshot.notes.append(Note(
+            "THROUGHPUT_IO_FAST",
+            msg(f"pg_stat_io okuma hızı (%50 payla {rate:,.0f} MB/sn) varsayılan tarama hızından ({default:g} MB/sn) "
+                "yüksek; CPU süresini içermediği için varsayılan korundu.",
+                f"pg_stat_io's read rate ({rate:,.0f} MB/s with the 50% margin) is above the default scan speed "
+                f"({default:g} MB/s); it leaves out CPU time, so the default is kept."),
+            Severity.INFO))
+        return
+    values["scan_mb_per_s"] = round(rate, 1)
+    samples["scan_mb_per_s"] = 0
+    snapshot.notes.append(Note(
+        "THROUGHPUT_FROM_IO",
+        msg(f"Tarama hızı pg_stat_io'dan ölçüldü: {rate:,.1f} MB/sn ({read_bytes / (1 << 30):,.1f} GB okuma, "
+            "%50 payla). Yalnızca okuma beklemesini kapsar; varsayılandan yavaş olduğu için kullanıldı.",
+            f"Scan speed measured from pg_stat_io: {rate:,.1f} MB/s ({read_bytes / (1 << 30):,.1f} GB read, "
+            "50% margin). It covers read wait only; used because it is slower than the default."),
+        Severity.INFO))
