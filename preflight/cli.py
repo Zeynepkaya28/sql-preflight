@@ -405,10 +405,20 @@ def snapshot(
 "(e.g. '*.users.email', '*' for all). Recommended when the snapshot is shared in CI."),
         ),
     ] = None,
+    no_auto_redact: Annotated[
+        bool,
+        typer.Option(
+            "--no-auto-redact",
+            help=msg("Adı hassas veri çağrıştıran kolonları (email, telefon, tc_kimlik, iban, adres, password, "
+                     "token, ...) otomatik ayıklama.",
+                     "Do not automatically redact columns whose names suggest sensitive data (email, phone, "
+                     "national ID, IBAN, address, password, token, ...)."),
+        ),
+    ] = False,
 ) -> None:
     """Canlı veritabanından salt-okunur bağlantıyla şema + istatistik snapshot'ı alır."""
     from preflight.metadata import take_snapshot
-    from preflight.metadata.redact import redact_snapshot
+    from preflight.metadata.redact import auto_redact_snapshot, redact_snapshot
 
     dsn = dsn or os.environ.get("PREFLIGHT_DSN")
     console = _console()
@@ -417,6 +427,7 @@ def snapshot(
         raise typer.Exit(EXIT_INPUT_ERROR)
     with _errors(console):
         snap = take_snapshot(dsn, schemas=schema or None)
+    auto_redacted = [] if no_auto_redact else auto_redact_snapshot(snap)
     if redact:
         redact_snapshot(snap, redact)
     snap.save(output)
@@ -424,15 +435,20 @@ def snapshot(
         _write_stdout(dumps(snap.to_dict()))
     else:
         render_snapshot_summary(console, snap, str(output))
-    if not redact:
-        # in --json mode stdout is the snapshot itself, so the warning goes to stderr
-        target = Console(stderr=True, highlight=False) if json_output else console
+    # in --json mode stdout is the snapshot itself, so messages go to stderr
+    target = Console(stderr=True, highlight=False) if json_output else console
+    if auto_redacted:
+        target.print(msg(f"🔒 Hassas görünen {len(auto_redacted)} kolonun örnek değerleri otomatik çıkarıldı "
+                         "(kapatmak için --no-auto-redact).",
+                         f"🔒 Sampled values of {len(auto_redacted)} sensitive-looking column(s) were removed "
+                         "automatically (turn off with --no-auto-redact)."))
+    if redact != ["*"]:
         target.print(
             msg("[yellow]⚠ Snapshot, pg_stats'tan örneklenmiş gerçek değerler içerir (most_common_vals, "
-                "histogram_bounds). Canlı ağın dışına çıkacaksa hassas kolonları --redact ile ayıklayın; "
+                "histogram_bounds). Adı hassas görünmeyen kolonlarda da kişisel veri varsa --redact ile ayıklayın; "
                 "--redact '*' tüm örnek değerleri çıkarır.[/yellow]",
                 "[yellow]⚠ The snapshot contains real values sampled by pg_stats (most_common_vals, "
-                "histogram_bounds). If it leaves the production network, strip sensitive columns with --redact; "
+                "histogram_bounds). If columns with harmless-looking names hold personal data too, strip them with --redact; "
                 "--redact '*' removes all sampled values.[/yellow]"))
 
 

@@ -39,6 +39,7 @@ def _WORK_TR() -> dict:
     Work.UNKNOWN: msg("bilinmiyor", "unknown"),
 }
 _WORK_ORDER = [Work.NONE, Work.METADATA, Work.ROWS, Work.SCAN, Work.INDEX_BUILD, Work.REWRITE]
+_SPEED_KEYS = {Work.SCAN: "scan_mb_per_s", Work.INDEX_BUILD: "index_build_mb_per_s", Work.REWRITE: "rewrite_mb_per_s"}
 
 
 @dataclass
@@ -521,7 +522,7 @@ class LockAnalyzer:
             row_triggers = sum(1 for t in impact.triggers if t.level == "ROW")
             rate = self.throughput.dml_rows_per_s
             seconds = total / rate * (1 + 0.5 * row_triggers)
-            basis = (msg(f"~{total:,.0f} satır / {rate:,.0f} satır/sn ({self.throughput.label})", f"~{total:,.0f} rows / {rate:,.0f} rows/s ({self.throughput.label})")
+            basis = (msg(f"~{total:,.0f} satır / {rate:,.0f} satır/sn ({self.throughput.label_for('dml_rows_per_s')})", f"~{total:,.0f} rows / {rate:,.0f} rows/s ({self.throughput.label_for('dml_rows_per_s')})")
                      + (msg(f", {row_triggers} satır seviyesi trigger", f", {row_triggers} row-level triggers") if row_triggers else ""))
             return DurationEstimate(seconds, work.value, basis, "low")
         if work is Work.UNKNOWN or table is None:
@@ -530,11 +531,12 @@ class LockAnalyzer:
         if size is None:
             return DurationEstimate(None, work.value, msg("Tablo boyutu bilinmiyor.", "Table size unknown."), "unknown")
         mbps = self.throughput.mb_per_s(work)
+        source = self.throughput.label_for(_SPEED_KEYS[work])
         seconds = size / 1024 / 1024 / mbps
         label = {Work.SCAN: msg("tam tarama", "full scan"), Work.INDEX_BUILD: msg("indeks oluşturma", "index build"), Work.REWRITE: msg("tablo yeniden yazımı", "table rewrite")}[work]
         return DurationEstimate(
             seconds, work.value,
-            msg(f"{label}: {size / 1024 / 1024:,.1f} MB / {mbps:,.0f} MB/sn ({self.throughput.label})", f"{label}: {size / 1024 / 1024:,.1f} MB / {mbps:,.0f} MB/s ({self.throughput.label})"),
+            msg(f"{label}: {size / 1024 / 1024:,.1f} MB / {mbps:,.0f} MB/sn ({source})", f"{label}: {size / 1024 / 1024:,.1f} MB / {mbps:,.0f} MB/s ({source})"),
             "low",
         )
 

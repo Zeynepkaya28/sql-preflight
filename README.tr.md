@@ -17,7 +17,9 @@ etkisini canlı veriye dokunmadan simüle eden araç.
 > - `preflight rollback`, yedeklemek için ifadenin değiştireceği satırları okur
 >   ([ayrıntılar](#preflight-rollback--geri-alma-betiği)).
 >
-> Snapshot, `pg_stats`'ın tablolardan örneklediği değerleri içerir (`--redact` bunları ayıklar). Bkz.
+> Snapshot, `pg_stats`'ın tablolardan örneklediği değerleri içerir. Adı kişisel veri çağrıştıran kolonlar
+> (email, telefon, tc_kimlik, iban, adres, password, token, ...) otomatik ayıklanır; diğerlerini `--redact`
+> ayıklar. Bkz.
 > [güvenlik modeli](#güvenlik-modeli).
 
 > **Durum: 7 / 7 aşama tamamlandı.** Ayrıştırma, metadata snapshot'ı, etki ve kilit analizi, gölge
@@ -33,7 +35,8 @@ etkisini canlı veriye dokunmadan simüle eden araç.
 - DDL'in yapacağı iş gölgeyle 13/13 doğru belirlendi (kurallarla 10/13); kilit seviyeleri de 13/13 doğru.
 - Gölgede başarılı olmak, ifadenin canlı veride de başarılı olacağını kanıtlamaz: gölge tablolar boştur,
   veriye bağlı hatalar (NULL, tekrar eden değer) istatistikten tahmin edilir.
-- Süre tahminleri varsayılan değerlerle güvenli yönde ama 3–15 kat fazla; `[throughput]` ile kendi donanımınıza göre ayarlanır.
+- Süre tahminleri yerleşik varsayılanlarla güvenli yönde ama 3–15 kat fazla. Bu yüzden snapshot, mümkünse
+  canlının kendi hızlarını `pg_stat_statements`'tan ölçer ve tahminler bu hızlarla yapılır.
 
 Yalnızca **PostgreSQL 18** desteklenir.
 
@@ -218,10 +221,13 @@ içerir. Örnekler:
   dml_rows_per_s = 45000
   ```
 
-  `python benchmarks/run_benchmark.py --sf 1` bu bölümü, ölçülen hızların yarısı olarak hazır üretir.
-  Canlının kendi geçmişinden kalibre etmek için `preflight calibrate` kullanın (aşağıda).
-  Raporlarda her süre tahminin hangi değere dayandığı yazar: `(varsayılan)` ya da
-  `(.preflight.toml [throughput])`. `check`, `ci` ve VS Code eklentisi aynı dosyayı okur.
+  **Otomatik ölçülür.** `pg_stat_statements` kuruluysa `preflight snapshot` (ve `--dsn`), bu hızları canlının
+  geçmişteki `CREATE INDEX` / `ALTER TABLE` / büyük DML ifadelerinden `preflight calibrate` (aşağıda) ile aynı
+  yöntemle ölçer ve snapshot'a yazar. Bir hız ancak en az 3 örnekle, medyanın yarısı olarak kullanılır.
+  Öncelik sırası: ayarlıysa `.preflight.toml` içindeki `[throughput]`, yoksa ölçülen hızlar, o da yoksa
+  yukarıdaki varsayılanlar. Raporlarda her süre tahminin hangisine dayandığı yazar: `(canlıdan ölçüldü)`,
+  `(.preflight.toml [throughput])` ya da `(varsayılan)`. `python benchmarks/run_benchmark.py --sf 1` de
+  önerilen bir bölüm üretir. `check`, `ci` ve VS Code eklentisi aynı dosyayı okur.
 
 ### Kilit kaç sorguyu bekletir? (`pg_stat_statements`)
 
@@ -274,8 +280,12 @@ aşarsa 🟡 verilir; boş alanı araç göremez, kontrol etmeniz gerekir. Tahmi
 verilir. Yine de canlı sunucuda şu yan etkileri vardır (PG18'de ölçüldü):
 
 - Planlama sırasında ifadenin tablo kilitlerini alır; örneğin `EXPLAIN UPDATE` hedef tabloda
-  ve indekslerinde ROW EXCLUSIVE alır. Her EXPLAIN ayrı ve kısa bir transaction'da,
-  `lock_timeout=1s` ile çalışır, kilitler hemen bırakılır.
+  ve indekslerinde ROW EXCLUSIVE alır. Her EXPLAIN ayrı ve kısa bir transaction'da çalışır, kilitler
+  hemen bırakılır.
+- EXPLAIN böyle bir kilidi beklerken (ör. tabloyu bir migration tutuyorsa), sonradan gelen çakışan kilit
+  istekleri onun arkasında sıraya girer; tutulan kilitle çakışmayanlar bile (PG18'de test edildi). Bu yüzden
+  EXPLAIN en fazla 100 ms bekler (`SET LOCAL lock_timeout`), 3 kez dener, sonra canlıdaki sorguları
+  bekletmek yerine `ESTIMATE_FAILED` ("tablo meşgul") ile vazgeçer.
 - Planlayıcı, sabit argümanlı IMMUTABLE fonksiyonları değerlendirebilir ve tahmini iyileştirmek
   için indeks uç değerlerini okuyabilir. Hiçbir satır istemciye dönmez.
 - Yalnızca tek bir `SELECT/INSERT/UPDATE/DELETE/MERGE` ifadesi gönderilir; diğer her şey
@@ -650,8 +660,10 @@ bir commit SHA'sı kullanın.
   etiketlemeleri kırılır, HTML kaçışlanır, tablo hücreleri ve kod blokları dışarı taşamaz. Yorum GitHub
   sınırına göre kısaltılır, tam rapor JSON'dadır.
 - **Snapshot gerçek veri örnekleri içerebilir.** `pg_stats`'taki `most_common_vals` ve `histogram_bounds`
-  tablodan örneklenmiş değerlerdir (ör. e-posta adresleri). Snapshot canlı ağın dışına çıkacaksa hassas
-  kolonları ayıklayın:
+  tablodan örneklenmiş değerlerdir (ör. e-posta adresleri). `preflight snapshot`, adı kişisel ya da gizli veri
+  çağrıştıran kolonlarda (email, telefon, tc_kimlik, iban, adres, password, token, doğum tarihi, maaş, ...) ve
+  bu kolonları kullanan ifade indekslerinde bunları otomatik çıkarır; `--no-auto-redact` bunu kapatır. Adlar her
+  şeyi yakalamaz, diğer hassas kolonları kendiniz ayıklayın:
 
   ```bash
   preflight snapshot -o snapshot.json --redact '*.users.email' --redact '*.*.phone'
@@ -818,7 +830,7 @@ psql -d prod -c "ALTER ROLE preflight_ro PASSWORD '...'"
 Fonksiyonun kapsamı dışındaki tablolar snapshot'ta `STATS_NOT_VISIBLE` uyarısıyla açıkça belirtilir.
 
 > `pg_stats`'taki `most_common_vals` ve `histogram_bounds` tablodan örneklenmiş değerlerdir. Bu rol de
-> onları görür; hassas kolonlar için `snapshot --redact` kullanın.
+> onları görür; hassas görünen kolonlar otomatik ayıklanır, diğerleri için `snapshot --redact` kullanın.
 >
 > Canlıda düz EXPLAIN (`--dsn`) ve geri alma (`rollback`) bu rolle çalışmaz. EXPLAIN, ifadenin
 > kendisiyle aynı tablo yetkilerini ister; geri alma ise satır okur. Önerilen akış
@@ -828,7 +840,7 @@ Fonksiyonun kapsamı dışındaki tablolar snapshot'ta `STATS_NOT_VISIBLE` uyar�
 
 - Her katalog sorgusu ayrı ve kısa bir transaction'dır (autocommit). Böylece alınan
   `AccessShareLock`'lar snapshot boyunca tutulmaz.
-- `lock_timeout=1s` ve `statement_timeout=30s` kullanılır.
+- `lock_timeout=1s` ve `statement_timeout=30s` kullanılır; düz EXPLAIN `lock_timeout=100ms` kullanır (yukarıda).
 - Bazı katalog fonksiyonları (`pg_relation_size`, `pg_get_indexdef`, `pg_get_expr`, CHECK
   için `pg_get_constraintdef`) tabloda kilit alır. Bunu PostgreSQL 18 üzerinde test ederek
   doğruladık. O an kilitli olan bir tablo (ör. çalışan bir migration) snapshot'ı durdurmaz.

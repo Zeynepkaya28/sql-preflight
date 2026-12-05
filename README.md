@@ -17,7 +17,9 @@ PostgreSQL database, without touching production data.
 > - `preflight rollback` reads the rows a statement will change, to back them up
 >   ([details](#preflight-rollback--rollback-script)).
 >
-> The snapshot holds values that `pg_stats` sampled from the tables (`--redact` strips them). See the
+> The snapshot holds values that `pg_stats` sampled from the tables. Columns whose names suggest personal data
+> (email, phone, national ID, IBAN, address, password, token, ...) are stripped automatically; `--redact` strips
+> others. See the
 > [security model](#security-model).
 
 **Evaluation summary** (one synthetic TPC-H-shaped dataset, SF 1, 6 million rows, single machine; the limits are in
@@ -30,8 +32,8 @@ PostgreSQL database, without touching production data.
   lock levels 13/13.
 - A passing shadow run does not prove the statement succeeds on production data: the shadow tables are
   empty, and data-dependent failures (NULLs, duplicates) are estimated from statistics.
-- Duration estimates with the defaults are on the safe side but 3–15× too high; tune them to your hardware
-  with `[throughput]` or `preflight calibrate`.
+- Duration estimates with the built-in defaults are on the safe side but 3–15× too high. A snapshot therefore
+  measures production's own speeds from `pg_stat_statements` when it can, and estimates use those.
 
 Only **PostgreSQL 18** is supported.
 
@@ -209,10 +211,13 @@ Every entry in `notes` has a machine-readable `code` and a `message` in the sele
   dml_rows_per_s = 45000
   ```
 
-  `python benchmarks/run_benchmark.py --sf 1` produces this section as half of the measured rates. To calibrate
-  from production's own history, use `preflight calibrate` (below). Reports state which value each duration
-  estimate rests on: `(default)` or `(.preflight.toml [throughput])`. `check`, `ci` and the VS Code extension
-  read the same file.
+  **Measured automatically.** When `pg_stat_statements` is installed, `preflight snapshot` (and `--dsn`)
+  measures these speeds from production's past `CREATE INDEX` / `ALTER TABLE` / large DML, the same way as
+  `preflight calibrate` (below), and stores them in the snapshot. A speed is used only with at least 3 samples,
+  at half the median rate. The order is: `[throughput]` in `.preflight.toml` if set, else the measured speeds,
+  else the defaults above. Reports state which one each duration rests on: `(measured on production)`,
+  `(.preflight.toml [throughput])` or `(default)`. `python benchmarks/run_benchmark.py --sf 1` also prints a
+  suggested section. `check`, `ci` and the VS Code extension read the same file.
 
 ### How many queries does a lock hold up? (`pg_stat_statements`)
 
@@ -262,8 +267,11 @@ WAL (`pg_current_wal_insert_lsn` difference).
 has these side effects on the production server (measured on PG18):
 
 - During planning it takes the statement's table locks; e.g. `EXPLAIN UPDATE` takes ROW EXCLUSIVE on the target
-  table and its indexes. Every EXPLAIN runs in its own short transaction with `lock_timeout=1s`; the locks are
-  released at once.
+  table and its indexes. Every EXPLAIN runs in its own short transaction and the locks are released at once.
+- While EXPLAIN waits for such a lock (say a migration holds the table), later conflicting lock requests queue
+  behind it, even ones that would not conflict with the lock actually held (tested on PG18). So EXPLAIN waits at
+  most 100 ms (`SET LOCAL lock_timeout`), tries 3 times, and then gives up with `ESTIMATE_FAILED` ("the table is
+  busy") instead of holding up production's queries.
 - The planner may evaluate IMMUTABLE functions with constant arguments and may read index boundary values to
   improve estimates. No rows are returned to the client.
 - Only a single `SELECT/INSERT/UPDATE/DELETE/MERGE` statement is sent; everything else (multiple statements,
@@ -635,8 +643,10 @@ strictest security.
   `@` mentions are broken, HTML is escaped, table cells and code blocks cannot break out. The comment is shortened
   to GitHub's limit; the full report is in the JSON.
 - **The snapshot may contain real data samples.** `most_common_vals` and `histogram_bounds` in `pg_stats` are
-  values sampled from the tables (e.g. email addresses). If the snapshot leaves the production network, strip
-  sensitive columns:
+  values sampled from the tables (e.g. email addresses). `preflight snapshot` strips them automatically for
+  columns whose names suggest personal or secret data (email, phone, tc_kimlik, iban, address, password, token,
+  birth date, salary, ...), and for expression indexes over such columns; `--no-auto-redact` turns this off.
+  Names do not catch everything, so strip other sensitive columns yourself:
 
   ```bash
   preflight snapshot -o snapshot.json --redact '*.users.email' --redact '*.*.phone'
@@ -796,7 +806,7 @@ psql -d prod -c "ALTER ROLE preflight_ro PASSWORD '...'"
 Tables outside the function's scope are reported explicitly in the snapshot with the `STATS_NOT_VISIBLE` warning.
 
 > `most_common_vals` and `histogram_bounds` in `pg_stats` are values sampled from the tables. This role sees them
-> too; use `snapshot --redact` for sensitive columns.
+> too; sensitive-looking columns are stripped automatically, use `snapshot --redact` for the others.
 >
 > Plain EXPLAIN in production (`--dsn`) and `rollback` do not work with this role: EXPLAIN needs the same table
 > privileges as the statement itself, and rollback reads rows. The recommended flow is snapshot + shadow
@@ -806,7 +816,7 @@ Tables outside the function's scope are reported explicitly in the snapshot with
 
 - Every catalog query is its own short transaction (autocommit), so the `AccessShareLock`s taken are not held for
   the whole snapshot.
-- `lock_timeout=1s` and `statement_timeout=30s` are used.
+- `lock_timeout=1s` and `statement_timeout=30s` are used; plain EXPLAIN uses `lock_timeout=100ms` (see above).
 - Some catalog functions (`pg_relation_size`, `pg_get_indexdef`, `pg_get_expr`, `pg_get_constraintdef` for CHECK)
   take a lock on the table; we verified this by testing on PostgreSQL 18. A table locked at that moment (e.g. by a
   running migration) does not stop the snapshot: its size is estimated as `relpages × block_size`, definition

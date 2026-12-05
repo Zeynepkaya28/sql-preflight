@@ -28,16 +28,21 @@ from preflight.common import Note, Severity
 from preflight.metadata.models import Snapshot
 
 SAFETY_FACTOR = 0.5
+MIN_AUTO_SAMPLES = 3       # a snapshot applies a measured speed on its own only with this many samples
 MIN_TABLE_MB = 10.0
 MIN_ROWS_PER_CALL = 1000
 _HIDDEN = "<insufficient privilege>"
 _FIELDS = {Work.SCAN: "scan_mb_per_s", Work.INDEX_BUILD: "index_build_mb_per_s", Work.REWRITE: "rewrite_mb_per_s"}
 
-_SQL = """
+_SQL = r"""
 SELECT s.query, s.calls, s.rows, s.min_exec_time, s.mean_exec_time
 FROM {schema}.pg_stat_statements s
 WHERE s.toplevel AND s.calls > 0
   AND s.dbid = (SELECT oid FROM pg_database WHERE datname = current_database())
+  -- only statements that can give a sample (or show that texts are hidden), so taking a
+  -- snapshot does not parse the whole workload
+  AND (s.query = '<insufficient privilege>'
+       OR s.query ~* '^\s*(update|delete|with|create|alter|vacuum|cluster|reindex|refresh)\M')
 """
 
 
