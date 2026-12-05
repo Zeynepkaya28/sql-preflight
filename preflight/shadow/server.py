@@ -215,7 +215,8 @@ class ExternalShadowServer:
     It must be a dedicated, empty server: the shadow executes SQL from the analyzed script and
     resizes data files, so ``start`` refuses a server that holds any user table or any database
     other than the system ones (and leftover ``shadow_*`` databases of earlier runs), a standby,
-    a server that is not PostgreSQL 18, and a connection that is not a superuser.
+    a server that is not PostgreSQL 18, and a connection that is not a superuser. Shadow databases
+    are created from ``template0``, so objects added to ``template1`` never reach the shadow.
 
     Data files are sized with ``COPY ... TO PROGRAM 'truncate -s ...'``: the command runs on the
     server host as the operating-system user that runs PostgreSQL, which owns the data

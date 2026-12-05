@@ -353,8 +353,8 @@ sayar:
 | İfade | Sayılan |
 |---|---|
 | `SET NOT NULL`, `ADD PRIMARY KEY` | kolonun NULL olduğu satırlar |
-| `ADD PRIMARY KEY`, `ADD UNIQUE`, `CREATE UNIQUE INDEX` | birden çok kez geçen anahtar değerleri |
-| `ADD FOREIGN KEY` (`NOT VALID` değilse) | ebeveyni olmayan satırlar (anahtarı NULL olan satırlar kontrol edilmez, MATCH SIMPLE) |
+| `ADD PRIMARY KEY`, `ADD UNIQUE`, `CREATE UNIQUE INDEX` | birden çok kez geçen anahtar değerleri; `NULLS NOT DISTINCT` ile tekrar eden NULL'lar da |
+| `ADD FOREIGN KEY` (`NOT VALID` değilse) | `MATCH SIMPLE`: anahtarı tamamen dolu ve ebeveyni olmayan satırlar; `MATCH FULL`: ayrıca anahtarı kısmen NULL olan satırlar |
 
 - İhlal varsa `DATA_VIOLATES` 🔴 (ifade hata verir), yoksa `DATA_VERIFIED`. Script tabloyu daha önce
   değiştiriyorsa (NULL'ları dolduran bir `UPDATE`, bir `DO` bloğu, ...) sayım verinin şimdiki halini gösterir;
@@ -364,8 +364,11 @@ sayar:
 - Salt-okunur bağlantıda, her biri `lock_timeout=200ms` ve `--verify-timeout` (varsayılan 30 sn) ile çalışır.
   Zamanında bitmeyen kontrol `DATA_NOT_VERIFIED` 🟡 olur.
 - Saymak tabloyu (ya da indeksi) baştan sona okur, canlıda I/O maliyeti vardır; bu yüzden varsayılan olarak kapalıdır.
-- Doğrulanmayanlar: CHECK kısıtları ve ifade / kısmi unique indeksler (analiz edilen script'teki ifadeleri canlıda
-  çalıştırmak gerekirdi) ve `UNIQUE ... NULLS NOT DISTINCT`.
+  Aynı kontrol bir çalıştırmada bir kez sayılır ve bir çalıştırma en fazla `--verify-max-mb` (varsayılan 10 GB,
+  snapshot'taki tablo boyutlarına göre) okur; bunu aşan kontroller çalıştırılmaz, `DATA_NOT_VERIFIED` olur.
+- Sessizce geçmez: CHECK kısıtları, ifade ya da kısmi unique indeksler (analiz edilen script'teki ifadeleri canlıda
+  çalıştırmak gerekirdi), `MATCH PARTIAL` ve snapshot'ta bulunmayan kolonlar `DATA_NOT_VERIFIED` 🟡 olarak
+  raporlanır. Testler her cevabı PostgreSQL'in ifadeyle gerçekten yaptığıyla karşılaştırır.
 - En az yetkili rol sayamaz (tablolarda `SELECT` yetkisi yoktur): tabloları okuyabilen bir rol kullanın.
 
 ### Sequence taşması (integer anahtarlar)
@@ -765,6 +768,7 @@ değişkenini) kabul eder ve gölgeyi container yerine o sunucuda kurar. Testler
   Sunucu Linux ya da macOS üzerinde olmalı.
 - Sunucuyu `autovacuum=off` ile çalıştırın; yoksa rapor, ANALYZE'ın aktarılan istatistikleri ezebileceğini
   söyler (`SHADOW_AUTOVACUUM_ON`).
+- Gölge veritabanları `template0`'dan oluşturulur; sunucunun `template1`'ine eklenen nesneler gölgeye geçmez.
 - Her çalıştırma kendi runner rolünü (`preflight_runner_<rastgele>`) oluşturur, sonunda veritabanlarını ve bu
   rolü siler. Container kısıtları (Linux yetkileri, süreç sınırı) burada geçerli değildir: sunucuyu siz
   yalıtın.
