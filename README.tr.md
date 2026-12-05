@@ -9,16 +9,30 @@ etkisini canlı veriye dokunmadan simüle eden araç.
 - **CI modu:** Pull request'teki yeni sorgular ve migration'lar analiz edilir, riskli
   değişiklikler engellenir.
 
+> **Canlıdan ne okunur?** Bağlantı her zaman salt-okunurdur, araç yazma yapmaz. Varsayılan olarak yalnızca
+> katalog ve istatistikler okunur, tablo satırları okunmaz. Bunun ötesine geçen iki özellik var, ikisi de
+> ancak siz seçerseniz çalışır:
+> - `--dsn` ile (`--shadow` olmadan) `check` ve `ci`, bir de `shadow-verify`, canlıda düz `EXPLAIN` çalıştırır. EXPLAIN ifadeyi çalıştırmaz, ama planlama sırasında ifadenin tablo
+>   kilitlerini alır ve bazı fonksiyonları değerlendirebilir ([ayrıntılar](#--dsn-ile-explain-canlıda-ne-olur)).
+> - `preflight rollback`, yedeklemek için ifadenin değiştireceği satırları okur
+>   ([ayrıntılar](#preflight-rollback--geri-alma-betiği)).
+>
+> Snapshot, `pg_stats`'ın tablolardan örneklediği değerleri içerir (`--redact` bunları ayıklar). Bkz.
+> [güvenlik modeli](#güvenlik-modeli).
+
 > **Durum: 7 / 7 aşama tamamlandı.** Ayrıştırma, metadata snapshot'ı, etki ve kilit analizi, gölge
 > veritabanı, plan karşılaştırma, migration analizi, 🟢 / 🟡 / 🔴 risk skoru, CI entegrasyonu, VS Code
 > eklentisi, geri alma betiği ve **değerlendirme benchmark'ı** ([benchmarks/RESULTS.tr.md](benchmarks/RESULTS.tr.md)).
 
-**Değerlendirme özeti** (TPC-H biçimli veri, SF 1, 6 milyon satır):
+**Değerlendirme özeti** (tek bir sentetik TPC-H biçimli veri seti, SF 1, 6 milyon satır, tek makine; sınırlar
+[benchmarks/RESULTS.tr.md](benchmarks/RESULTS.tr.md#sınırlar) içinde):
 
 - Gölge veritabanı 9/9 sorguda canlıyla aynı planı üretti.
 - Satır tahmini q-error medyanı 1,05, en kötü değeri 4,5; en kötü sonuç, planlayıcının da yanıldığı ilişkili
   kolonlarda çıktı.
 - DDL'in yapacağı iş gölgeyle 13/13 doğru belirlendi (kurallarla 10/13); kilit seviyeleri de 13/13 doğru.
+- Gölgede başarılı olmak, ifadenin canlı veride de başarılı olacağını kanıtlamaz: gölge tablolar boştur,
+  veriye bağlı hatalar (NULL, tekrar eden değer) istatistikten tahmin edilir.
 - Süre tahminleri varsayılan değerlerle güvenli yönde ama 3–15 kat fazla; `[throughput]` ile kendi donanımınıza göre ayarlanır.
 
 Yalnızca **PostgreSQL 18** desteklenir.

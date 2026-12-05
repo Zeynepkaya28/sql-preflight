@@ -8,13 +8,28 @@ PostgreSQL database, without touching production data.
 - **IDE mode:** developers get an impact report before running a query against production by hand.
 - **CI mode:** new queries and migrations in a pull request are analyzed and risky changes are blocked.
 
-**Evaluation summary** (TPC-H-shaped data, SF 1, 6 million rows; [benchmarks/RESULTS.md](benchmarks/RESULTS.md)):
+> **What it reads from production.** The connection is always read-only and the tool never writes. By
+> default it reads only the catalog and statistics, never table rows. Two features go further, and you
+> opt in to each:
+> - `check` and `ci` with `--dsn` (and without `--shadow`), and `shadow-verify`, run a plain `EXPLAIN` in production. EXPLAIN does not execute the statement, but planning takes
+>   the statement's table locks and can evaluate some functions
+>   ([details](#explain-with---dsn-what-happens-in-production)).
+> - `preflight rollback` reads the rows a statement will change, to back them up
+>   ([details](#preflight-rollback--rollback-script)).
+>
+> The snapshot holds values that `pg_stats` sampled from the tables (`--redact` strips them). See the
+> [security model](#security-model).
+
+**Evaluation summary** (one synthetic TPC-H-shaped dataset, SF 1, 6 million rows, single machine; the limits are in
+[benchmarks/RESULTS.md](benchmarks/RESULTS.md#limits)):
 
 - The shadow database produced the same plan as production for 9/9 queries.
 - Row estimates: median q-error 1.05, worst 4.5; the worst case was correlated columns, where the planner
   itself is wrong.
 - The work a DDL statement does was identified correctly 13/13 with the shadow (10/13 with rules only);
   lock levels 13/13.
+- A passing shadow run does not prove the statement succeeds on production data: the shadow tables are
+  empty, and data-dependent failures (NULLs, duplicates) are estimated from statistics.
 - Duration estimates with the defaults are on the safe side but 3–15× too high; tune them to your hardware
   with `[throughput]` or `preflight calibrate`.
 
