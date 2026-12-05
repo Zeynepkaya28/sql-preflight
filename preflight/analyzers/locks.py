@@ -191,6 +191,17 @@ class LockAnalyzer:
             locks.add(q(ddl.target_table), STATEMENT_LOCKS[key], key)
             if ddl.options.get("concurrent"):
                 self._not_in_tx(ctx, report, "CREATE INDEX CONCURRENTLY")
+                indexed = self.resolver.table(ddl.target_table)
+                if indexed is not None and indexed.kind == "p":
+                    # "Concurrent builds for indexes on partitioned tables are currently not supported."
+                    # (https://www.postgresql.org/docs/18/sql-createindex.html)
+                    report.error("CONCURRENT_INDEX_PARTITIONED",
+                                 msg(f"{indexed.qualified} bölümlenmiş bir tablo; CREATE INDEX CONCURRENTLY bölümlenmiş "
+                                     "tablolarda desteklenmez ve hata verir. İndeksi ON ONLY ile üst tabloda, "
+                                     "CONCURRENTLY ile her bölümde oluşturup ALTER INDEX ... ATTACH PARTITION ile bağlayın.",
+                                     f"{indexed.qualified} is a partitioned table; CREATE INDEX CONCURRENTLY is not supported "
+                                     "on partitioned tables and fails. Create the index ON ONLY the parent, CONCURRENTLY on "
+                                     "each partition, and connect them with ALTER INDEX ... ATTACH PARTITION."))
                 report.info(
                     "CONCURRENT_WAITS",
                     msg("CONCURRENTLY: yazmaları bloklamaz ama tabloyu iki kez tarar ve başlamadan önce "
@@ -292,6 +303,10 @@ class LockAnalyzer:
             for ref in stmt.tables_read + [r for r in stmt.tables_written if r.qualified in partition_parents]:
                 if ref.qualified in partition_parents:
                     locks.add(q(ref), STATEMENT_LOCKS["CREATE TABLE PARTITION OF"], "CREATE TABLE ... PARTITION OF")
+                    default = self.resolver.default_partition(self.resolver.table(ref))
+                    if default is not None:
+                        locks.add(default.qualified, STATEMENT_LOCKS["DEFAULT PARTITION SCAN"],
+                                  msg("DEFAULT bölüm taranır", "DEFAULT partition is scanned"))
                 else:
                     locks.add(q(ref), STATEMENT_LOCKS["CREATE TABLE REFERENCES"], "REFERENCES (FK)")
             self.resolver.created_in_script.add(q(ddl.target_table))
@@ -306,7 +321,7 @@ class LockAnalyzer:
             return (Work.NONE if "VIEW" in op and "MATERIALIZED" not in op else Work.SCAN), None, []
 
         if ddl is not None and ddl.operation.startswith("ALTER") and ddl.subcommands and ddl.target_table:
-            return self._alter_table(stmt, locks, report)
+            return self._alter_table(stmt, locks, report, ctx)
 
         if ddl is not None and (ddl.operation.endswith(" RENAME") or ddl.operation.endswith(" SET SCHEMA")):
             key = "RENAME" if ddl.operation.endswith("RENAME") else "SET SCHEMA"
@@ -436,7 +451,7 @@ class LockAnalyzer:
                         locks.add(child, STATEMENT_LOCKS["DROP TABLE"], msg(f"CASCADE: {fk.name} düşürülür", f"CASCADE: {fk.name} is dropped"))
         return Work.METADATA, None, []
 
-    def _alter_table(self, stmt: ParsedStatement, locks: _LockSet, report: LockReport):
+    def _alter_table(self, stmt: ParsedStatement, locks: _LockSet, report: LockReport, ctx: ScriptContext):
         ddl = stmt.ddl
         target = self.resolver.qualified(ddl.target_table)
         table = self.resolver.table(ddl.target_table)
@@ -463,9 +478,22 @@ class LockAnalyzer:
                                   msg(f"{fk.name} FK'si kaldırılırken referans verilen tablo", f"referenced table while dropping FK {fk.name}"))
             if sub.raw_type == "AT_AttachPartition" and sub.target:
                 locks.add(sub.target, STATEMENT_LOCKS["ATTACH PARTITION (partition)"], msg("ATTACH PARTITION (eklenen bölüm)", "ATTACH PARTITION (attached partition)"))
+                default = self.resolver.default_partition(table) if ddl.operation == "ALTER TABLE" else None
+                if default is not None:
+                    locks.add(default.qualified, STATEMENT_LOCKS["DEFAULT PARTITION SCAN"],
+                              msg("ATTACH PARTITION: DEFAULT bölüm taranır", "ATTACH PARTITION: DEFAULT partition is scanned"))
             if sub.raw_type == "AT_DetachPartition" and sub.target:
                 if sub.details.get("concurrent"):
                     locks.add(sub.target, STATEMENT_LOCKS["DETACH PARTITION CONCURRENTLY"], "DETACH PARTITION CONCURRENTLY")
+                    # checked on PostgreSQL 18.7: "ALTER TABLE ... DETACH CONCURRENTLY cannot run inside a
+                    # transaction block", "cannot detach partitions concurrently when a default partition exists"
+                    self._not_in_tx(ctx, report, "DETACH PARTITION CONCURRENTLY")
+                    if self.resolver.default_partition(table) is not None:
+                        report.error("DETACH_CONCURRENTLY_DEFAULT",
+                                     msg(f"{target} tablosunun DEFAULT bölümü var; DETACH PARTITION CONCURRENTLY bu durumda "
+                                         "hata verir (\"cannot detach partitions concurrently when a default partition exists\").",
+                                         f"{target} has a DEFAULT partition; DETACH PARTITION CONCURRENTLY then fails "
+                                         "(\"cannot detach partitions concurrently when a default partition exists\")."))
                 else:
                     locks.add(sub.target, STATEMENT_LOCKS["DETACH PARTITION"], msg("DETACH PARTITION (ayrılan bölüm)", "DETACH PARTITION (detached partition)"))
             w, caveat = alter_subcommand_work(sub.raw_type, sub.details)

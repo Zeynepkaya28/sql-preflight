@@ -74,6 +74,15 @@ class Resolver:
                         return t, idx
         return None
 
+    def partitions(self, table: Table) -> list[Table]:
+        """Direct partitions of a partitioned table."""
+        return [t for t in self.snapshot.tables if t.parent == table.qualified]
+
+    def default_partition(self, table: Table | None) -> Table | None:
+        if table is None:
+            return None
+        return next((t for t in self.partitions(table) if (t.partition_bound or "").strip().upper() == "DEFAULT"), None)
+
     def foreign_keys_referencing(self, table: Table) -> list[ForeignKey]:
         """FKs in other (or the same) tables that point at ``table``."""
         return [
