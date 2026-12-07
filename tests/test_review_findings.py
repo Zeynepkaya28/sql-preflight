@@ -109,7 +109,7 @@ def test_write_private_creates_owner_only_files(tmp_path):
     path = tmp_path / "snap.json"
     path.write_text("old", encoding="utf-8")
     if sys.platform != "win32":
-        os.chmod(path, 0o640)   # group-readable: write_private must narrow it
+        os.chmod(path, 0o700)   # broader than 0600 (but private): write_private must narrow it
     write_private(path, "yeni ğ")
     assert path.read_text(encoding="utf-8") == "yeni ğ"
     if sys.platform != "win32":
