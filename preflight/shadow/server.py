@@ -117,6 +117,8 @@ class ShadowServer:
         self.data_directory: str | None = None
         self.runner_role = RUNNER_ROLE
         self.notes: list = []
+        # a throwaway container: an object the runner role cannot create may be retried as superuser
+        self.superuser_fallback = True
 
     # -- lifecycle
 
@@ -239,6 +241,9 @@ class ExternalShadowServer:
         self.port = int(self._params.get("port") or 5432)
         self.data_directory: str | None = None
         self.notes: list = []
+        # never on a server the user runs: a tampered snapshot could otherwise run superuser-only SQL
+        # (COPY ... TO PROGRAM) on that host. Objects the runner role cannot create are reported.
+        self.superuser_fallback = False
         self._started = False
 
     def start(self) -> "ExternalShadowServer":

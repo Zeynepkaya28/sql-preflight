@@ -498,8 +498,14 @@ preflight gate migrations/V42__add_column.sql --dsn-env PREFLIGHT_DSN && psql -f
 
 - `pg_locks` birkaç kez örneklenir. Migration'ın alacağı kilitlerle çakışan bir kilidi her örnekte tutan
   oturumlar ve kuyrukta zaten bekleyenler engel sayılır. `pg_locks` her rol tarafından okunabilir.
-- `CREATE INDEX CONCURRENTLY` gibi işlemler veritabanındaki **tüm** eski transaction'ları bekler. Bunlar da
-  listelenir.
+- `CREATE INDEX CONCURRENTLY`, `REINDEX CONCURRENTLY` ve `DETACH PARTITION CONCURRENTLY` veritabanındaki
+  **tüm** eski transaction'ları bekler. Bunlar da listelenir. Bu ifadeler metinden değil ayrıştırma ağacından
+  tanınır: CONCURRENTLY yazan bir yorum sayılmaz (`REFRESH MATERIALIZED VIEW CONCURRENTLY` onları beklemez).
+- Hazırlanmış transaction'lar (`PREPARE TRANSACTION`) biri commit ya da rollback edene kadar kilitlerini tutar;
+  bu kilitlerin `pid`'i yoktur. `gid` ile (`pg_prepared_xacts`) raporlanır, her zaman engel sayılır ve
+  `PREPARED_TRANSACTIONS` uyarısında listelenir.
+- `ONLY` yazılmadığında bölümlenmiş tablodaki `ALTER TABLE` / `TRUNCATE` / `DROP TABLE` tüm bölümleri de
+  kilitler; gate snapshot'taki bölümleri de kontrol eder.
 - Transaction yaşı, durum ve uygulama adı `setup-role --activity` fonksiyonundan alınır. Bu fonksiyon sorgu
   metni döndürmez. Yetkili bir rolde `pg_stat_activity` kullanılır. İkisi de yoksa `ACTIVITY_HIDDEN`
   notu eklenir.
@@ -941,7 +947,14 @@ Fonksiyonun kapsamı dışındaki tablolar snapshot'ta `STATS_NOT_VISIBLE` uyar�
   Superuser bağlantısında `SET ROLE` kullanmak yetmezdi, çünkü SQL `RESET ROLE` ile geri
   dönebilirdi. Gölgedeki nesnelerin sahibi bu roldür; sıradan migration'lar çalışmaya devam eder.
 - Superuser bağlantısı yalnızca gölgeyi kurmak için kullanılır: şema, istatistik aktarma ve
-  dosya boyutları. Bu işlemlerdeki tanımlar canlının kendi kataloğundan gelir.
+  dosya boyutları. Nesneler (eklentiler hariç) yine runner rolüyle oluşturulur.
+- **Snapshot'ı kod gibi koruyun.** Gölgedeki tanımlar snapshot dosyasından gelir; dosyayı değiştirebilen,
+  gölgede çalışacak SQL'i seçer. Runner rolünün oluşturamadığı nadir bir nesne (ör. LEAKPROOF fonksiyon)
+  yalnızca atılabilir Docker konteynerinde superuser ile yeniden denenir. `--shadow-dsn` sunucusunda bu
+  yapılmaz, nesne "oluşturulamadı" olarak raporlanır: değiştirilmiş bir snapshot o sunucuda superuser SQL'i
+  (`COPY ... TO PROGRAM`) çalıştıramaz. Snapshot'ı CI artifact'i olarak paylaşıyorsanız erişimi kısıtlayın;
+  herkese açık depolarda `--redact '*'` kullanın. Snapshot ve rollback dosyaları yalnızca sahibinin
+  okuyabileceği izinle (0600) yazılır.
 - Her ifade **120 sn sonra dışarıdan iptal edilir.** İptal, superuser oturumundan
   `pg_cancel_backend` ile yapılır. Analiz edilen SQL kendi `statement_timeout` değerini
   değiştirebilir, ama bu iptali engelleyemez.

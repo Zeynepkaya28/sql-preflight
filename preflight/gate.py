@@ -15,7 +15,12 @@ https://www.postgresql.org/docs/18/monitoring-stats.html#MONITORING-PG-STAT-ACTI
   (``setup-role --activity``, no query texts) or, for privileged roles, ``pg_stat_activity``.
   Without either, ages are unknown and the report says so.
 * ``CREATE INDEX CONCURRENTLY`` / ``REINDEX CONCURRENTLY`` / ``DETACH ... CONCURRENTLY`` also
-  wait for every older transaction in the database, conflicting or not.
+  wait for every older transaction in the database, conflicting or not. They are recognized from
+  the parse tree, not from the text (a comment or a table name saying CONCURRENTLY does not count).
+* Prepared transactions (``PREPARE TRANSACTION``) keep their locks until someone commits or rolls
+  them back; their ``pg_locks`` rows have no ``pid`` (NULL). They are matched through
+  ``pg_prepared_xacts`` and always count as blockers: they never end on their own.
+  https://www.postgresql.org/docs/18/view-pg-prepared-xacts.html
 """
 
 from __future__ import annotations
@@ -39,14 +44,25 @@ _PG_LOCK_MODES = {
     "ExclusiveLock": LockMode.EXCLUSIVE, "AccessExclusiveLock": LockMode.ACCESS_EXCLUSIVE,
 }
 _LOCKS_SQL = """
-SELECT l.pid, l.mode, l.granted, n.nspname || '.' || c.relname AS rel
+SELECT l.pid, l.mode, l.granted, n.nspname || '.' || c.relname AS rel,
+       -- a prepared transaction's locks share one virtualtransaction with the ExclusiveLock on its
+       -- own transaction id, which is pg_prepared_xacts.transaction (checked on PostgreSQL 18)
+       CASE WHEN l.pid IS NULL THEN (SELECT p.gid FROM pg_locks x
+                                     JOIN pg_prepared_xacts p ON p.transaction = x.transactionid
+                                     WHERE x.locktype = 'transactionid' AND x.pid IS NULL
+                                       AND x.virtualtransaction = l.virtualtransaction
+                                     LIMIT 1) END AS gid
 FROM pg_locks l
 JOIN pg_class c ON c.oid = l.relation
 JOIN pg_namespace n ON n.oid = c.relnamespace
 WHERE l.locktype = 'relation'
   AND l.database = (SELECT oid FROM pg_database WHERE datname = current_database())
-  AND l.pid <> pg_backend_pid()
+  AND l.pid IS DISTINCT FROM pg_backend_pid()   -- prepared transactions have pid NULL
   AND n.nspname || '.' || c.relname = ANY(%s)
+"""
+_PREPARED_SQL = """
+SELECT gid, owner, extract(epoch FROM now() - prepared)::float8 AS age
+FROM pg_prepared_xacts WHERE database = current_database()
 """
 _ACTIVITY_SQL = """
 SELECT pid, usename, application_name, state, backend_type,
@@ -54,7 +70,6 @@ SELECT pid, usename, application_name, state, backend_type,
 FROM pg_stat_activity
 WHERE datname = current_database() AND pid <> pg_backend_pid()
 """
-_CONCURRENT = ("CONCURRENTLY",)
 
 
 @dataclass
@@ -67,14 +82,22 @@ class Session:
 
 
 @dataclass
+class PreparedXact:
+    gid: str
+    owner: str | None
+    age: float | None
+
+
+@dataclass
 class Blocker:
-    pid: int
+    pid: int | None               # None: a prepared transaction (see ``prepared``)
     table: str
     held_mode: str
     needed_mode: str
     granted: bool                 # False: already waiting in the lock queue itself
     seen_in_samples: int
     session: Session | None = None
+    prepared: str | None = None   # gid of the prepared transaction holding the lock
 
 
 @dataclass
@@ -83,10 +106,25 @@ class GateReport:
     needed: dict[str, str] = field(default_factory=dict)       # table -> strongest mode the migration takes
     blockers: list[Blocker] = field(default_factory=list)
     old_transactions: list[Session] = field(default_factory=list)  # for CONCURRENTLY statements
+    prepared: list[PreparedXact] = field(default_factory=list)      # prepared transactions in this database
     sampled_seconds: float = 0.0
     activity_source: str | None = None
     notes: list[Note] = field(default_factory=list)
     advice: list[str] = field(default_factory=list)
+
+
+def waits_for_older_transactions(analysis: ScriptAnalysis) -> bool:
+    """Statements that wait for every older transaction in the database, from the parse tree."""
+    for sa in analysis.statements:
+        ddl = sa.statement.ddl
+        if ddl is None:
+            continue
+        if ddl.operation == "CREATE INDEX" or ddl.operation.startswith("REINDEX"):
+            if ddl.options.get("concurrent"):
+                return True
+        if any(s.raw_type == "AT_DetachPartition" and s.details.get("concurrent") for s in ddl.subcommands):
+            return True
+    return False
 
 
 def needed_locks(analysis: ScriptAnalysis) -> dict[str, LockMode]:
@@ -125,23 +163,28 @@ def check_gate(conn: psycopg.Connection, analysis: ScriptAnalysis, *, samples: i
                interval: float = 1.0, lock_timeout_s: float = 2.0, old_xact_s: float = 60.0) -> GateReport:
     needed = needed_locks(analysis)
     report = GateReport(verdict="go", needed={t: m.label for t, m in needed.items()})
-    concurrent = any(any(k in sa.statement.sql.upper() for k in _CONCURRENT) for sa in analysis.statements)
+    concurrent = waits_for_older_transactions(analysis)
     tables = sorted(needed)
-    seen: dict[tuple[int, str, str, bool], int] = {}
+    seen: dict[tuple[int | None, str, str, bool, str | None], int] = {}
     started = time.monotonic()
     for i in range(max(1, samples)):
         if i:
             time.sleep(interval)
-        for pid, mode, granted, rel in conn.execute(_LOCKS_SQL, (tables,)).fetchall():
+        for pid, mode, granted, rel, gid in conn.execute(_LOCKS_SQL, (tables,)).fetchall():
             held = _PG_LOCK_MODES.get(mode)
             if held is None or not conflicts(needed[rel], held):
                 continue
-            key = (pid, rel, mode, granted)
+            key = (pid, rel, mode, granted, gid)
             seen[key] = seen.get(key, 0) + 1
     report.sampled_seconds = time.monotonic() - started
     sessions, report.activity_source = _activity(conn)
+    report.prepared = [PreparedXact(*row) for row in conn.execute(_PREPARED_SQL).fetchall()]
 
-    for (pid, rel, mode, granted), count in sorted(seen.items()):
+    for (pid, rel, mode, granted, gid), count in sorted(seen.items(), key=lambda kv: (kv[0][0] or 0, kv[0][1:3])):
+        if pid is None:   # prepared transaction: holds the lock until someone ends it
+            report.blockers.append(Blocker(None, rel, _PG_LOCK_MODES[mode].label, needed[rel].label, granted,
+                                           count, None, gid or "?"))
+            continue
         session = sessions.get(pid)
         age = session.xact_age if session and report.activity_source else None
         persistent = count == max(1, samples)
@@ -159,6 +202,15 @@ def check_gate(conn: psycopg.Connection, analysis: ScriptAnalysis, *, samples: i
             msg("CONCURRENTLY işlemleri veritabanındaki tüm eski transaction'ları bekler; transaction yaşları "
             "görünmediği için kontrol edilemedi ('setup-role --activity').", "CONCURRENTLY operations wait for every older transaction in the database; transaction ages are "
 "not visible, so this could not be checked ('setup-role --activity')."), Severity.WARNING))
+    if report.prepared:
+        names = ", ".join(f"'{p.gid}' ({p.age:,.0f} s)" if p.age is not None else f"'{p.gid}'" for p in report.prepared)
+        report.notes.append(Note(
+            "PREPARED_TRANSACTIONS",
+            msg(f"Veritabanında bekleyen prepared transaction var: {names}. Kilitlerini COMMIT PREPARED / "
+                "ROLLBACK PREPARED yapılana kadar tutarlar ve CONCURRENTLY işlemleri onları da bekler.",
+                f"There are pending prepared transactions in the database: {names}. They hold their locks until "
+                "COMMIT PREPARED / ROLLBACK PREPARED, and CONCURRENTLY operations wait for them too."),
+            Severity.WARNING))
     if report.activity_source is None:
         report.notes.append(Note(
             "ACTIVITY_HIDDEN",
@@ -167,7 +219,7 @@ def check_gate(conn: psycopg.Connection, analysis: ScriptAnalysis, *, samples: i
 f"over {report.sampled_seconds:.0f} s were counted as blockers. Use 'setup-role --activity' to see the ages."),
             Severity.INFO))
 
-    if report.blockers or report.old_transactions:
+    if report.blockers or report.old_transactions or (concurrent and report.prepared):
         report.verdict = "wait"
     report.advice.append(
         msg(f"Migration'ı 'SET lock_timeout = '{lock_timeout_s:g}s';' ile ve hata durumunda birkaç kez yeniden "

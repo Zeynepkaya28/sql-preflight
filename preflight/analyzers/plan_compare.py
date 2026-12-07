@@ -16,7 +16,7 @@ from typing import Any
 from preflight.analyzers.estimates import EstimateError, EstimateSource, check_explainable
 from preflight.analyzers.plan_diff import DiffContext, PlanDiff, broken_diff, diff_plans, same_shape
 from preflight.analyzers.resolver import Resolver
-from preflight.common import Note, Severity
+from preflight.common import InputError, Note, Severity
 from preflight.parser import ParsedStatement, StatementCategory, parse
 from preflight.parser.models import TableRef
 
@@ -60,7 +60,7 @@ def _queries(sql: str, report: PlanComparisonReport, label: str) -> list[ParsedS
     parsed = parse(sql)
     if not parsed.ok:
         err = parsed.errors[0]
-        raise ValueError(msg(f"{label}: {err.message} (satır {err.line})", f"{label}: {err.message} (line {err.line})"))
+        raise InputError(msg(f"{label}: {err.message} (satır {err.line})", f"{label}: {err.message} (line {err.line})"))
     out = []
     for stmt in parsed.statements:
         try:
@@ -112,7 +112,7 @@ def compare_migration(shadow, queries_sql: str, migration_sql: str,
     migration = parse(migration_sql)
     if not migration.ok:
         err = migration.errors[0]
-        raise ValueError(msg(f"Migration: {err.message} (satır {err.line})", f"Migration: {err.message} (line {err.line})"))
+        raise InputError(msg(f"Migration: {err.message} (satır {err.line})", f"Migration: {err.message} (line {err.line})"))
 
     before = {q.index: _explain(source, q) for q in queries}
 

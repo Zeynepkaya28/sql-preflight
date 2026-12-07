@@ -22,6 +22,8 @@ from preflight.i18n import msg
 
 import re
 
+from preflight.common import InputError
+
 STATS_SCHEMA = "preflight_stats"
 STATS_FUNCTION = f"{STATS_SCHEMA}.pg_stats()"
 SCHEMAS_FUNCTION = f"{STATS_SCHEMA}.visible_schemas()"
@@ -101,7 +103,7 @@ REVOKE ALL ON FUNCTION preflight_stats.activity() FROM PUBLIC;
 _NAME = re.compile(r"^[a-z_][a-z0-9_]{0,62}$")
 
 
-class RoleSqlError(ValueError):
+class RoleSqlError(InputError):
     pass
 
 

@@ -180,9 +180,12 @@ class ShadowDatabase:
     def _create(self, step: DdlStep) -> None:
         """Create one object owned by the runner role, so analyzed DDL can alter it.
 
-        The object definitions come from production's own catalog (the snapshot), not from
-        the analyzed script, so falling back to the superuser for the rare object a
-        non-superuser cannot create (e.g. a LEAKPROOF function) is safe."""
+        The definitions come from the snapshot file, so a snapshot is trusted like code: whoever
+        can change it chooses the SQL run here. Only extensions (by name, from the server's own
+        installed scripts) are created as superuser. The rare object the runner role cannot create
+        (e.g. a LEAKPROOF function) is retried as superuser only in the throwaway Docker container
+        (``server.superuser_fallback``); on a server given with --shadow-dsn it is reported as
+        not created instead."""
         if step.kind in _SUPERUSER_STEPS:
             self.admin.execute(step.sql)
             return
@@ -190,6 +193,8 @@ class ShadowDatabase:
         try:
             self.admin.execute(step.sql)
         except psycopg.errors.InsufficientPrivilege:
+            if not getattr(self.server, "superuser_fallback", False):
+                raise
             self.admin.execute("RESET ROLE")
             self.admin.execute(step.sql)
         finally:

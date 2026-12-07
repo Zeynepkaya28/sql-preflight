@@ -41,20 +41,33 @@ def redact_snapshot(snapshot: Snapshot, patterns: list[str]) -> int:
     ``*`` for all). Returns the number of redacted column statistics."""
     pats = [p.lower() for p in patterns]
     count = 0
+
+    def matches(table, column: str) -> bool:
+        return any(fnmatch.fnmatchcase(f"{table.schema}.{table.name}.{column}".lower(), p) for p in pats)
+
     for table in snapshot.tables:
         for s in table.stats:
-            if any(fnmatch.fnmatchcase(f"{table.schema}.{table.name}.{s.attname}".lower(), p) for p in pats):
+            if matches(table, s.attname):
                 count += _strip(s)
-        for idx in table.indexes:  # expression index statistics hold values too
-            for s in idx.stats:
-                if any(fnmatch.fnmatchcase(f"{table.schema}.{table.name}.{s.attname}".lower(), p) for p in pats):
+        for idx in table.indexes:
+            # expression index statistics (lower(email)) are named after the expression, not the
+            # column, but hold the column's values: they go when the index uses a matching column.
+            # Without a definition (table locked during the snapshot) any matching column counts.
+            used = re.findall(r"\w+", idx.definition) if idx.definition else [c.name for c in table.columns]
+            if any(matches(table, w) for w in used) or any(matches(table, s.attname) for s in idx.stats):
+                for s in idx.stats:
                     count += _strip(s)
     if count:
         snapshot.notes.append(Note(
             "STATS_REDACTED",
             msg(f"{count} kolon istatistiğinden örnek değerler çıkarıldı ({', '.join(patterns)}); bu kolonlardaki "
-            "koşullar için tahminler canlıdan farklı olabilir.", f"Sampled values were removed from {count} column statistics ({', '.join(patterns)}); estimates for "
-"conditions on these columns may differ from production."),
+                "koşullar için tahminler canlıdan farklı olabilir. Tanımlardaki sabitler (kısmi indeks WHERE, "
+                "CHECK, DEFAULT, bölüm sınırları, view ve fonksiyon gövdeleri) çıkarılmaz: gölge veritabanı "
+                "onlara ihtiyaç duyar.",
+                f"Sampled values were removed from {count} column statistics ({', '.join(patterns)}); estimates for "
+                "conditions on these columns may differ from production. Literals in definitions (partial index "
+                "WHERE, CHECK, DEFAULT, partition bounds, view and function bodies) are not removed: the shadow "
+                "database needs them."),
             Severity.INFO,
         ))
     return count

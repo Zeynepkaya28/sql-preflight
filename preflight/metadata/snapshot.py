@@ -262,14 +262,27 @@ def _fetch_lock_tolerant(
 
 
 def _sizes(conn: psycopg.Connection, oids: list[int], safe: bool = False) -> list[dict[str, Any]]:
-    """Exact on-disk sizes; in safe mode NULL (caller estimates from relpages)."""
+    """Exact on-disk sizes; in safe mode NULL (caller estimates from relpages).
+
+    A partitioned table or index has no storage of its own (pg_relation_size is 0), so its size is
+    the sum over the leaf partitions of its whole tree, in any schema (pg_partition_tree,
+    https://www.postgresql.org/docs/18/functions-admin.html#FUNCTIONS-INFO-PARTITION).
+    """
     if safe:
         return [{"oid": oid, "size": None, "total": None} for oid in oids]
     return _fetch(
         conn,
         """
-        SELECT oid, pg_relation_size(oid) AS size, pg_total_relation_size(oid) AS total
-        FROM pg_class WHERE oid = ANY(%(oids)s)
+        SELECT c.oid,
+               CASE WHEN c.relkind IN ('p', 'I') THEN
+                    (SELECT coalesce(sum(pg_relation_size(t.relid)), 0)::bigint
+                     FROM pg_partition_tree(c.oid) t WHERE t.isleaf)
+                    ELSE pg_relation_size(c.oid) END AS size,
+               CASE WHEN c.relkind IN ('p', 'I') THEN
+                    (SELECT coalesce(sum(pg_total_relation_size(t.relid)), 0)::bigint
+                     FROM pg_partition_tree(c.oid) t WHERE t.isleaf)
+                    ELSE pg_total_relation_size(c.oid) END AS total
+        FROM pg_class c WHERE c.oid = ANY(%(oids)s)
         """,
         {"oids": oids},
     )

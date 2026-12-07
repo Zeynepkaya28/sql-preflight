@@ -100,3 +100,55 @@ def test_gate_cli_exit_codes(admin_dsn, tmp_path):
         assert "BEKLEYİN" in result.output and "report-job" in result.output
     result = runner.invoke(app, args)
     assert result.exit_code == 0, result.output
+
+
+def test_concurrently_is_read_from_the_parse_tree(admin_dsn, snapshot):
+    """Only statements that really wait for older snapshots trigger the old-transaction check."""
+    with open_reader(admin_dsn) as pid:
+        time.sleep(0.3)
+        for sql in (
+            "/* CONCURRENTLY */ ANALYZE shop.users;",
+            "COMMENT ON TABLE shop.users IS 'created concurrently';",
+        ):
+            report = _gate(admin_dsn, snapshot, sql, old_xact_s=0.2)
+            assert pid not in {s.pid for s in report.old_transactions}, sql
+            assert report.verdict == "go", sql
+        report = _gate(admin_dsn, snapshot, "REINDEX INDEX CONCURRENTLY shop.users_pkey;", old_xact_s=0.2)
+        assert pid in {s.pid for s in report.old_transactions}
+
+
+@pytest.fixture(scope="module")
+def prepared_dsn(pg_container):
+    """A separate PostgreSQL 18 that allows PREPARE TRANSACTION (the setting needs a restart)."""
+    try:
+        from testcontainers.community.postgres import PostgresContainer
+    except ImportError:  # older testcontainers releases
+        from testcontainers.postgres import PostgresContainer
+    container = PostgresContainer("postgres:18", username="admin", password="admin", dbname="prod")
+    container.with_command("postgres -c max_prepared_transactions=10")
+    with container:
+        dsn = container.get_connection_url(driver=None)
+        with psycopg.connect(dsn, autocommit=True) as conn:
+            conn.execute("CREATE SCHEMA shop; CREATE TABLE shop.users (id int PRIMARY KEY, status text)")
+        yield dsn
+
+
+def test_prepared_transaction_holding_a_lock_is_a_blocker(prepared_dsn):
+    from preflight.metadata import take_snapshot
+
+    snap = take_snapshot(prepared_dsn, schemas=["shop"])
+    conn = psycopg.connect(prepared_dsn)
+    conn.execute("LOCK TABLE shop.users IN ACCESS SHARE MODE")
+    conn.execute("PREPARE TRANSACTION 'pf_test'")
+    conn.close()                                   # the lock outlives the session
+    try:
+        report = _gate(prepared_dsn, snap, ALTER)
+        assert report.verdict == "wait"
+        blocker = next(b for b in report.blockers if b.prepared == "pf_test")
+        assert blocker.pid is None and blocker.table == "shop.users"
+        assert [p.gid for p in report.prepared] == ["pf_test"]
+        assert "PREPARED_TRANSACTIONS" in {n.code for n in report.notes}
+    finally:
+        with psycopg.connect(prepared_dsn, autocommit=True) as c:
+            c.execute("ROLLBACK PREPARED 'pf_test'")
+    assert _gate(prepared_dsn, snap, ALTER).verdict == "go"
