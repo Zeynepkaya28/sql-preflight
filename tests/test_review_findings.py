@@ -220,9 +220,11 @@ def test_snapshot_captures_function_volatility_of_extension_and_c_functions(admi
     try:
         snap = take_snapshot(admin_dsn, schemas=["volx"])
         vol = snap.function_volatility
-        assert vol["public.uuid_generate_v4"] == "v"          # C function of an extension
-        assert vol["volx.f"] == "s"                           # the most volatile overload
-        assert not any(k.startswith("pg_catalog.") for k in vol)
+        assert vol["public.uuid_generate_v4/0"] == "v"        # C function of an extension
+        assert vol["volx.f/1"] == "s"                         # the most volatile of same-arity overloads
+        assert vol["pg_catalog.age/1"] == "s"                 # age(x) uses current_date
+        assert vol["pg_catalog.age/2"] == "i"
+        assert vol["pg_catalog.random/0"] == "v" and vol["pg_catalog.lower/1"] == "i"
     finally:
         with psycopg.connect(admin_dsn, autocommit=True) as conn:
             conn.execute("DROP SCHEMA IF EXISTS volx CASCADE")

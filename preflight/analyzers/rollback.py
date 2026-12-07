@@ -202,43 +202,89 @@ class RollbackBuilder:
         return package
 
     def _tables_changed(self, stmt: ParsedStatement) -> set[str]:
-        """Tables the statement writes: its targets, their partitions, and the tables FK actions
-        reach from them (ON DELETE / ON UPDATE CASCADE, SET NULL, SET DEFAULT), at every level."""
-        out = {self.resolver.qualified(m.table) for m in stmt.modifications}
+        """Tables the statement writes: its targets, their partitions, and what FKs reach from them.
+
+        DML follows the FK actions (ON DELETE / ON UPDATE CASCADE, SET NULL, SET DEFAULT).
+        TRUNCATE ignores them: TRUNCATE ... CASCADE empties every table that references a
+        truncated one, whatever its FK action, and plain TRUNCATE touches no other table (it fails
+        if one references it). https://www.postgresql.org/docs/18/sql-truncate.html"""
+        out: dict[str, bool] = {}          # table -> reached as a TRUNCATE ... CASCADE target
+        for m in stmt.modifications:
+            out[self.resolver.qualified(m.table)] = m.operation == "TRUNCATE" and m.cascade
         if stmt.ddl is not None and stmt.ddl.target_table is not None:
-            out.add(self.resolver.qualified(stmt.ddl.target_table))
-        events = {e.upper() for m in stmt.modifications for e in (m.events or [m.operation])} \
-            | {m.operation.upper() for m in stmt.modifications} or {stmt.statement_type}
-        todo = list(out)
+            out.setdefault(self.resolver.qualified(stmt.ddl.target_table), False)
+        dml = [m for m in stmt.modifications if m.operation != "TRUNCATE"]
+        events = {e.upper() for m in dml for e in (m.events or [m.operation])} | {m.operation.upper() for m in dml}
+        todo = list(out.items())
         while todo:
-            table = self.resolver.table(todo.pop())
+            name, truncating = todo.pop()
+            table = self.resolver.table(name)
             if table is None:
                 continue
             reached = [t.qualified for t in self.resolver.descendants(table)]
             for fk in self.resolver.foreign_keys_referencing(table):
-                actions = {fk.on_delete if "DELETE" in events or "TRUNCATE" in events else None,
+                if truncating:
+                    reached.append(self.resolver.qualified(TableRef(fk.table, fk.schema)))
+                    continue
+                actions = {fk.on_delete if "DELETE" in events else None,
                            fk.on_update if "UPDATE" in events or "MERGE" in events else None}
                 if fk.enforced and actions & {"CASCADE", "SET NULL", "SET DEFAULT"}:
                     reached.append(self.resolver.qualified(TableRef(fk.table, fk.schema)))
-            for name in reached:
-                if name not in out:
-                    out.add(name)
-                    todo.append(name)
-        return out
+            for child in reached:
+                if child not in out:
+                    out[child] = truncating
+                    todo.append((child, truncating))
+        return set(out)
 
     def _tables_read(self, stmt: ParsedStatement, plan: RollbackPlan) -> set[str]:
         """Every table the backup queries read: the target, FROM / USING, sub-selects in WHERE and
-        WITH, and the cascaded child tables backed up with it."""
+        WITH, the cascaded child tables backed up with it, and the tables under every view read
+        (views of views included; a materialized view is stored data and is not expanded)."""
         out = {s.table for s in plan.sets}
-        try:
-            tree = parse_sql(stmt.sql)
-        except Exception:   # noqa: BLE001 - the statement was parsed before; be safe anyway
-            return out
-        ctes = {n.ctename for n in _walk(tree) if isinstance(n, ast.CommonTableExpr)}
-        for n in _walk(tree):
-            if isinstance(n, ast.RangeVar) and not (n.schemaname is None and n.relname in ctes):
-                out.add(self.resolver.qualified(TableRef(n.relname, n.schemaname)))
+        views = {f"{v.schema}.{v.name}": v for v in self.snapshot.views}
+        unknown: list[str] = []
+        todo = [stmt.sql]
+        seen_views: set[str] = set()
+        while todo:
+            try:
+                tree = parse_sql(todo.pop())
+            except Exception:   # noqa: BLE001 - an unparsable view body is reported below
+                continue
+            ctes = {n.ctename for n in _walk(tree) if isinstance(n, ast.CommonTableExpr)}
+            for n in _walk(tree):
+                if not isinstance(n, ast.RangeVar) or (n.schemaname is None and n.relname in ctes):
+                    continue
+                name = self._relation_name(n, views)
+                out.add(name)
+                view = views.get(name)
+                if view is None or name in seen_views:
+                    continue
+                seen_views.add(name)
+                if view.definition is None:
+                    unknown.append(name)
+                else:
+                    todo.append(view.definition)
+        if unknown and plan.supported:
+            plan.notes.append(Note(
+                "ROLLBACK_VIEW_UNKNOWN",
+                msg(f"{', '.join(sorted(unknown))} view tanımı snapshot'ta yok (o anda kilitliydi); altındaki tabloları "
+                    "betikteki önceki ifadelerin değiştirip değiştirmediği kontrol edilemedi.",
+                    f"The definition of {', '.join(sorted(unknown))} is not in the snapshot (it was locked); whether "
+                    "earlier statements of the script change the tables under it could not be checked."),
+                Severity.WARNING))
         return out
+
+    def _relation_name(self, rv: Any, views: dict[str, Any]) -> str:
+        """schema.name of a table or view, following search_path for an unqualified name."""
+        if rv.schemaname:
+            return f"{rv.schemaname}.{rv.relname}"
+        table = self.resolver.table(TableRef(rv.relname, None))
+        if table is not None:
+            return table.qualified
+        for schema in self.resolver.search_path:
+            if f"{schema}.{rv.relname}" in views:
+                return f"{schema}.{rv.relname}"
+        return self.resolver.qualified(TableRef(rv.relname, None))
 
     @staticmethod
     def _earlier_writes(plan: RollbackPlan, read: set[str], written: dict[str, int]) -> None:
@@ -261,19 +307,46 @@ class RollbackBuilder:
                 "restored. Back up and run the statements one at a time."),
             Severity.WARNING))
 
-    def _not_immutable(self, schema: str | None, name: str) -> str | None:
-        """A label when a function outside pg_catalog that the call can resolve to is not
-        IMMUTABLE. Uses pg_proc.provolatile from the snapshot (extension and C functions
-        included); an older snapshot without it falls back to the captured definitions.
-        An unqualified name matches the function in any schema (the search_path at run time
-        is not known), so it errs toward a warning."""
-        names = {"v": "VOLATILE", "s": "STABLE"}
-        vol = getattr(self.snapshot, "function_volatility", None)
-        if vol is not None:
-            hits = sorted((k, v) for k, v in vol.items()
-                          if k.rpartition(".")[2].lower() == name
-                          and (schema is None or k.rpartition(".")[0].lower() == schema) and v in names)
-            return f"{hits[0][0]}() ({names[hits[0][1]]})" if hits else None
+    def _volatility_index(self) -> dict[str, dict[int | None, str]] | None:
+        """snapshot.function_volatility as "schema.name" -> {argument count: volatility}.
+        Keys of snapshots from 0.4.11 have no "/N" suffix: their count is None (any)."""
+        if not hasattr(self, "_vol_index"):
+            vol = getattr(self.snapshot, "function_volatility", None)
+            index: dict[str, dict[int | None, str]] | None = None
+            if vol is not None:
+                index = {}
+                for key, v in vol.items():
+                    base, slash, n = key.partition("/")
+                    index.setdefault(base.lower(), {})[int(n) if slash and n.isdigit() else None] = v
+            self._vol_index = index
+        return self._vol_index
+
+    def _search_path(self) -> list[str]:
+        path = list(getattr(self.resolver, "search_path", None) or ["public"])
+        # pg_catalog is searched first unless search_path names it elsewhere
+        # https://www.postgresql.org/docs/18/runtime-config-client.html#GUC-SEARCH-PATH
+        return path if "pg_catalog" in path else ["pg_catalog", *path]
+
+    def _not_immutable(self, schema: str | None, name: str, nargs: int) -> str | None:
+        """A label when the function the call resolves to is not IMMUTABLE.
+
+        With pg_proc.provolatile in the snapshot (every function, pg_catalog included): an
+        unqualified name is looked up along search_path, the first schema that has it wins,
+        as in PostgreSQL; the overload with the same argument count is used, or the most
+        volatile one when none matches exactly (default / VARIADIC arguments). Older snapshots
+        fall back to the captured definitions of user functions."""
+        labels = {"v": "VOLATILE", "s": "STABLE"}
+        rank = {"i": 0, "s": 1, "v": 2}
+        index = self._volatility_index()
+        if index is not None:
+            for sch in ([schema] if schema else self._search_path()):
+                overloads = index.get(f"{sch}.{name}")
+                if not overloads:
+                    continue
+                v = overloads.get(nargs) or overloads.get(None) \
+                    or max(overloads.values(), key=lambda x: rank.get(x, 2))
+                return f"{sch}.{name}() ({labels[v]})" if v in labels else None
+            return None
         defs = [f for f in self.snapshot.functions
                 if f.name.lower() == name and (schema is None or f.schema.lower() == schema)]
         if defs and not all(_is_immutable(f.definition) for f in defs):
@@ -285,13 +358,16 @@ class RollbackBuilder:
         built-in time / random / sequence / session functions, CURRENT_DATE & co, 'now'::date &
         co, and functions from the snapshot that are not IMMUTABLE."""
         found: list[str] = []
+        index = self._volatility_index()
+        catalog_known = index is not None and any(k.startswith("pg_catalog.") for k in index)
         for n in _walk(nodes):
             if isinstance(n, ast.FuncCall):
                 schema, name = _func_name(n)
-                if schema in (None, "pg_catalog") and name in _CHANGING_BUILTINS:
+                # snapshots before 0.4.12 have no pg_catalog volatility: a fixed list stands in
+                if not catalog_known and schema in (None, "pg_catalog") and name in _CHANGING_BUILTINS:
                     found.append(f"{name}()")
                     continue
-                label = self._not_immutable(schema, name)
+                label = self._not_immutable(schema, name, len(n.args or ()))
                 if label:
                     found.append(label)
             elif isinstance(n, getattr(ast, "SQLValueFunction", ())):

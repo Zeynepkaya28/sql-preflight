@@ -511,13 +511,16 @@ This is the **only command that reads row data from production** (the IDE mode e
   the same snapshot; each statement runs in its own savepoint, so one failing backup query does not drop the
   statements after it. The row limit per statement is set with `--max-rows` (default 10,000).
 - **What a backup can miss.** Every backup reads the data as it is before the script. When an earlier statement
-  of the same script changes a table this one reads (its target, a table in FROM / USING / a sub-select, or a
-  child table reached through an FK cascade, also when the earlier change reaches it by cascade), rows it makes
-  match are not in the backup (`ROLLBACK_EARLIER_CHANGE`). A row condition (WHERE, WITH, FROM / USING) with
-  `now()`, `current_date`, `'now'::date`, `random()`, `nextval()`, `pg_backend_pid()` ... or a function from the
-  database that is not IMMUTABLE (its `pg_proc.provolatile` is in the snapshot, extension and C functions such as
-  `uuid_generate_v4()` included) matches different rows when the statement really runs
-  (`ROLLBACK_VOLATILE_CONDITION`). Both are reported.
+  of the same script changes a table this one reads, rows it makes match are not in the backup
+  (`ROLLBACK_EARLIER_CHANGE`). "Reads" covers the target, tables in FROM / USING / sub-selects, the tables under
+  a view (views of views too), and child tables reached through FK cascades. "Changes" covers the FK actions
+  of the earlier statement (ON DELETE / ON UPDATE CASCADE, SET NULL, SET DEFAULT) and `TRUNCATE ... CASCADE`,
+  which empties every referencing table whatever its FK action. A view whose definition is missing from the
+  snapshot is reported (`ROLLBACK_VIEW_UNKNOWN`). A row condition (WHERE, WITH, FROM / USING) that calls a
+  function that is not IMMUTABLE (`now()`, `age(x)`, `random()`, `nextval()`, `uuid_generate_v4()`, a STABLE user
+  function ...), or uses `current_date` or `'now'::date`, matches different rows when the statement really runs
+  (`ROLLBACK_VOLATILE_CONDITION`). Volatility comes from `pg_proc.provolatile` of every function, built-in ones
+  included, by argument count; an unqualified name is resolved along `search_path`. Both are reported.
 - **Output.** `rollback.sql` (the rollback script) and `backup.json` (the backed-up rows). A `.gitignore` is
   added to the output directory, the directory is 0700 and the files are readable by their owner only;
   symbolic links are refused. **The script is not run**; the
@@ -668,10 +671,11 @@ Inputs: `snapshot`, `files`, `base-ref`, `config`, `queries`, `fail-on`, `shadow
 `github-token`, `comment-author`, `python-version`, `working-directory`, `lang`. Outputs: `risk-level`, `failed`, `report-json`,
 `sarif` (files are set only when a report was produced; empty on a tool error — exit code 2 and above).
 
-**Which comment is updated:** only a report comment written by the token's own account. A GitHub App's
-installation token cannot look its account up, so a report comment by any bot account is taken then; if
-several bots have one, the run warns. Set `comment-author: my-app[bot]` (CLI: `PREFLIGHT_COMMENT_AUTHOR`) to
-update only that account's comment; a wrong name is reported as an error.
+**Which comment is updated:** only a report comment written by the token's own account. With the default
+token (`github.token`) the action names that account itself: `github-actions[bot]`. A GitHub App's installation
+token cannot look its account up, so a report comment by any bot account is taken then; if several bots have
+one, the run warns. Set `comment-author: my-app[bot]` (CLI: `PREFLIGHT_COMMENT_AUTHOR`) to update only that
+account's comment; a wrong name is reported as an error.
 
 **Findings on the PR diff:** when the `sarif` output is uploaded with `github/codeql-action/upload-sarif`, every
 finding appears on its line and in the repository's *Code scanning* tab. Accepted risks stay as "suppressed",

@@ -314,9 +314,10 @@ class Snapshot:
     # None: not captured (snapshot taken by an older version) -> the analyses say so
     sequence_usage: list[SequenceUsage] | None = None
     publications: list[Publication] | None = None
-    # pg_proc.provolatile of every function outside pg_catalog / information_schema, extension and
-    # C functions included: "schema.name" -> "i" | "s" | "v", the most volatile of its overloads.
-    # None: not captured (snapshot taken by an older version).
+    # pg_proc.provolatile of every function except information_schema (pg_catalog, extension and
+    # C functions included): "schema.name/N" (N = argument count) -> "i" | "s" | "v", the most
+    # volatile of the overloads with that argument count. Snapshots of 0.4.11 used "schema.name"
+    # keys without pg_catalog. None: not captured (snapshot taken by an older version).
     function_volatility: dict[str, str] | None = None
     # speeds measured from production's own pg_stat_statements history when the snapshot was
     # taken: {"values": {"scan_mb_per_s": ...}, "samples": {"scan_mb_per_s": 4, ...}}; None when

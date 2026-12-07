@@ -895,7 +895,9 @@ def _analyze_statement(stmt: ast.Node, index: int, text: str, line: int) -> Pars
     modifications = [_modification(n, nested=n is not stmt) for n in collector.modifying]
     if isinstance(stmt, ast.TruncateStmt):
         modifications = [
-            Modification(_range_var(rv), "TRUNCATE", ["TRUNCATE"]) for rv in stmt.relations or ()
+            Modification(_range_var(rv), "TRUNCATE", ["TRUNCATE"],
+                         cascade=_enum_name(stmt.behavior) == "DROP_CASCADE")
+            for rv in stmt.relations or ()
         ]
 
     nested = [n for n in collector.modifying if n is not stmt]

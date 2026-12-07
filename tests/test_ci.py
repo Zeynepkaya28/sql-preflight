@@ -347,6 +347,16 @@ def test_several_bot_authors_are_reported_as_ambiguous(fake_github):
     assert client.ambiguous_authors == ["a-app[bot]", "b-app[bot]"]
 
 
+def test_the_action_pins_the_default_token_to_github_actions_bot():
+    """With the default token (github.token) the action names github-actions[bot] itself, so a
+    marker comment by another bot is never taken over."""
+    from pathlib import Path
+
+    action = (Path(__file__).resolve().parent.parent / "action.yml").read_text(encoding="utf-8")
+    assert ("PREFLIGHT_COMMENT_AUTHOR: ${{ inputs.comment-author || (inputs.github-token == github.token "
+            "&& 'github-actions[bot]' || '') }}") in action
+
+
 def test_comment_author_comes_from_the_environment():
     ctx = GitHubContext.from_env({"PREFLIGHT_COMMENT_AUTHOR": " my-app[bot] "})
     assert ctx.comment_author == "my-app[bot]"

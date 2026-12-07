@@ -296,8 +296,10 @@ def test_function_volatility_from_the_snapshot_covers_extension_functions():
     from pglast import parse_sql
 
     snap = SimpleNamespace(functions=[], function_volatility={
-        "public.uuid_generate_v4": "v", "app.cfg": "s", "app.norm": "i"})
-    builder = RollbackBuilder(None, snap, None)
+        "pg_catalog.age/1": "s", "pg_catalog.age/2": "i", "pg_catalog.lower/1": "i", "pg_catalog.now/0": "s",
+        "pg_catalog.random/0": "v", "public.uuid_generate_v4/0": "v", "other.lower/1": "v",
+        "app.cfg/1": "s", "app.norm/1": "i"})
+    builder = RollbackBuilder(None, snap, SimpleNamespace(search_path=["public"]))
 
     def found(sql):
         return builder._changing_calls([parse_sql(sql)[0].stmt.whereClause])
@@ -306,3 +308,64 @@ def test_function_volatility_from_the_snapshot_covers_extension_functions():
     assert found("DELETE FROM t WHERE k = app.cfg('x')") == ["app.cfg() (STABLE)"]
     assert found("DELETE FROM t WHERE k = app.norm(x)") == []
     assert found("DELETE FROM t WHERE k = other.cfg('x')") == []
+    # built-ins come from pg_proc too, per argument count: one-argument age() uses current_date
+    assert found("DELETE FROM t WHERE age(created_at) > interval '1 year'") == ["pg_catalog.age() (STABLE)"]
+    assert found("DELETE FROM t WHERE age(a, b) > interval '1 year'") == []
+    assert found("DELETE FROM t WHERE now() > d") == ["pg_catalog.now() (STABLE)"]
+    # an unqualified name follows search_path (pg_catalog first): other.lower is not on it
+    assert found("DELETE FROM t WHERE lower(x) = 'a'") == []
+    assert found("DELETE FROM t WHERE other.lower(x) = 'a'") == ["other.lower() (VOLATILE)"]
+    on_path = RollbackBuilder(None, snap, SimpleNamespace(search_path=["other", "public"]))
+    assert on_path._changing_calls([parse_sql("DELETE FROM t WHERE lower(x) = 'a'")[0].stmt.whereClause]) == []
+
+
+def test_snapshot_from_0_4_11_without_catalog_volatility_still_flags_builtins():
+    from types import SimpleNamespace
+
+    from pglast import parse_sql
+
+    snap = SimpleNamespace(functions=[], function_volatility={"public.uuid_generate_v4": "v"})
+    builder = RollbackBuilder(None, snap, None)
+    where = parse_sql("DELETE FROM t WHERE d < now() AND id = uuid_generate_v4()")[0].stmt.whereClause
+    assert builder._changing_calls([where]) == ["now()", "public.uuid_generate_v4() (VOLATILE)"]
+
+
+@pytestmark_pg
+def test_truncate_cascade_empties_tables_whatever_their_fk_action(admin_dsn, snapshot):
+    """TRUNCATE orders CASCADE also empties shipments, whose FK is NO ACTION; #2 reads shipments."""
+    second = "DELETE FROM shop.reviews WHERE id IN (SELECT 249 FROM shop.shipments);"
+    _, plan = build(admin_dsn, snapshot, "TRUNCATE shop.orders CASCADE;\n" + second).plans
+    note = next((n for n in plan.notes if n.code == "ROLLBACK_EARLIER_CHANGE"), None)
+    assert note is not None and "shop.shipments" in note.message, plan.notes
+    # without CASCADE no other table is touched (PostgreSQL refuses it while shipments references orders)
+    _, plan = build(admin_dsn, snapshot, "TRUNCATE shop.orders;\n" + second).plans
+    assert "ROLLBACK_EARLIER_CHANGE" not in _codes(plan)
+
+
+@pytestmark_pg
+def test_a_view_is_expanded_to_the_tables_under_it(admin_dsn, snapshot):
+    import dataclasses
+
+    from preflight.metadata.models import View
+
+    defs = {"v_rev": "SELECT r.id FROM shop.reviews r",
+            "v_v": "SELECT id FROM shop.v_rev",                         # a view of a view
+            "v_locked": "SELECT id FROM shop.reviews"}
+    with psycopg.connect(admin_dsn, autocommit=True) as conn:
+        for name, body in defs.items():
+            conn.execute(f"CREATE OR REPLACE VIEW shop.{name} AS {body}")
+    try:
+        # v_locked: as if it was locked while the snapshot was taken (no definition)
+        views = [View("shop", n, None if n == "v_locked" else body) for n, body in defs.items()]
+        snap = dataclasses.replace(snapshot, views=views)
+        sql = ("UPDATE shop.reviews SET stars = 5 WHERE id = 249;\n"
+               "DELETE FROM shop.orders WHERE id IN (SELECT 1 FROM shop.v_v);")
+        _, plan = build(admin_dsn, snap, sql).plans
+        note = next((n for n in plan.notes if n.code == "ROLLBACK_EARLIER_CHANGE"), None)
+        assert note is not None and "shop.reviews" in note.message, plan.notes
+        _, plan = build(admin_dsn, snap, "UPDATE shop.reviews SET stars = 5 WHERE id = 249;\n"
+                                         "DELETE FROM shop.orders WHERE id IN (SELECT 1 FROM shop.v_locked);").plans
+        assert "ROLLBACK_VIEW_UNKNOWN" in _codes(plan)
+    finally:
+        with psycopg.connect(admin_dsn, autocommit=True) as conn:
+            conn.execute("DROP VIEW IF EXISTS shop.v_v, shop.v_rev, shop.v_locked")
