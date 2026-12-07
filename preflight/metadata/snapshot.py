@@ -767,12 +767,17 @@ def capture(conn: psycopg.Connection, schemas: list[str] | None = None) -> Snaps
 
     tables: list[Table] = []
     size_estimated: list[str] = []
+    size_unknown: list[str] = []
     incomplete: list[str] = []
     for r in table_rows:
         oid = r["oid"]
         qualified = f"{r['schema']}.{r['name']}"
         size = sizes.get(oid)
-        if size is None:
+        if size is None and r["kind"] == "p":
+            # no storage of its own (relpages 0): a partition was locked, so the size is unknown
+            size_unknown.append(qualified)
+            size = (None, None)
+        elif size is None:
             size_estimated.append(qualified)
             size = (r["relpages"] * server.block_size, None)
         if oid in definitions_locked:
@@ -870,6 +875,14 @@ def capture(conn: psycopg.Connection, schemas: list[str] | None = None) -> Snaps
                 Severity.WARNING,
             )
         )
+    if size_unknown:
+        notes.append(Note(
+            "SIZE_UNKNOWN",
+            msg("Şu bölümlü tabloların bir bölümü o anda kilitli olduğu için boyutları ölçülemedi; süre ve kaynak "
+                "tahmini yapılmaz: ", "A partition of these partitioned tables was locked at the time, so their "
+                "size could not be measured; no duration or resource estimate is made: ") + ", ".join(size_unknown),
+            Severity.WARNING,
+        ))
     if incomplete:
         notes.append(
             Note(

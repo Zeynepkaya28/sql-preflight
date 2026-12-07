@@ -23,6 +23,9 @@ class GitHubError(RuntimeError):
     pass
 
 
+GITHUB_ACTIONS_BOT = "github-actions[bot]"
+
+
 @dataclass
 class GitHubContext:
     token: str | None
@@ -93,13 +96,28 @@ class GitHubClient:
             raise GitHubError(msg(f"GitHub API'ye ulaşılamadı: {exc.reason}", f"Cannot reach the GitHub API: {exc.reason}")) from exc
         return json.loads(payload) if payload else None
 
+    def own_login(self) -> str:
+        """The account the token acts as. GITHUB_TOKEN cannot read /user (HTTP 403); its comments
+        are posted as github-actions[bot]."""
+        if not hasattr(self, "_login"):
+            try:
+                self._login = (self._request("GET", "/user") or {}).get("login") or GITHUB_ACTIONS_BOT
+            except GitHubError:
+                self._login = GITHUB_ACTIONS_BOT
+        return self._login
+
     def find_comment(self, pr_number: int, marker: str) -> dict[str, Any] | None:
+        """Our earlier report comment: it starts with the marker AND was written by this token's
+        account. Anyone can post a comment starting with the marker; updating theirs would let
+        them edit the report afterwards (e.g. into a fake green one)."""
+        me = self.own_login()
         page = 1
         while True:
             comments = self._request(
                 "GET", f"/repos/{self.repository}/issues/{pr_number}/comments?per_page=100&page={page}")
             for comment in comments or []:
-                if (comment.get("body") or "").startswith(marker):
+                author = (comment.get("user") or {}).get("login")
+                if author == me and (comment.get("body") or "").startswith(marker):
                     return comment
             if not comments or len(comments) < 100:
                 return None

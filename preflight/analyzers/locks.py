@@ -130,6 +130,16 @@ class _LockSet:
             current.mode, current.level, current.provenance = rule.mode.label, int(rule.mode), rule.provenance
 
 
+# ALTER TABLE subcommands on a partitioned table that lock only the parent, measured in pg_locks on
+# PostgreSQL 18.7 (tests/test_partitions.py). Subcommands not listed are assumed to reach every
+# partition: a lock too many is a cautious answer, a missing one is a wrong "go".
+_NOT_RECURSING = {
+    "AT_AttachPartition", "AT_DetachPartition", "AT_ReplicaIdentity", "AT_SetTableSpace", "AT_ChangeOwner",
+    "AT_SetOptions", "AT_ResetOptions", "AT_SetCompression", "AT_SetAccessMethod",
+    "AT_EnableRowSecurity", "AT_DisableRowSecurity", "AT_ForceRowSecurity", "AT_NoForceRowSecurity",
+}   # ENABLE/DISABLE TRIGGER does reach the partitions when the parent has triggers
+
+
 def _rule(mode: LockMode, provenance: str) -> LockRule:
     return LockRule(mode, provenance)
 
@@ -191,6 +201,14 @@ class LockAnalyzer:
         if op == "CREATE INDEX":
             key = "CREATE INDEX CONCURRENTLY" if ddl.options.get("concurrent") else "CREATE INDEX"
             locks.add(q(ddl.target_table), STATEMENT_LOCKS[key], key)
+            indexed = self.resolver.table(ddl.target_table)
+            if indexed is not None and indexed.kind == "p" and not ddl.options.get("concurrent"):
+                if ddl.target_table.only:
+                    # ON ONLY: an invalid index on the parent alone, catalog only (pg_locks on 18.7:
+                    # SHARE on the parent, nothing on the partitions)
+                    return Work.METADATA, indexed, []
+                # the index is built on every partition, each under SHARE (pg_locks on 18.7)
+                self._to_partitions(ddl.target_table, STATEMENT_LOCKS[key], key, locks, report)
             if ddl.options.get("concurrent"):
                 self._not_in_tx(ctx, report, "CREATE INDEX CONCURRENTLY")
                 indexed = self.resolver.table(ddl.target_table)
@@ -329,6 +347,8 @@ class LockAnalyzer:
             key = "RENAME" if ddl.operation.endswith("RENAME") else "SET SCHEMA"
             if ddl.target_table is not None:
                 locks.add(q(ddl.target_table), STATEMENT_LOCKS[key], ddl.operation)
+                if key == "RENAME" and ddl.object_type == "COLUMN":   # renamed in every partition too
+                    self._to_partitions(ddl.target_table, STATEMENT_LOCKS[key], ddl.operation, locks, report)
             else:
                 report.warn("LOCKS_APPROXIMATE", msg(f"{ddl.operation}: kilitlenecek tablo belirlenemedi.", f"{ddl.operation}: could not determine the table to be locked."), incomplete=True)
             return Work.METADATA, None, []
@@ -465,7 +485,7 @@ class LockAnalyzer:
         for sub in ddl.subcommands:
             rule = alter_subcommand_lock(sub.raw_type, sub.details)
             locks.add(target, rule, sub.action + (f" {sub.target}" if sub.target else ""))
-            if sub.raw_type not in {"AT_AttachPartition", "AT_DetachPartition"} and ddl.operation == "ALTER TABLE":
+            if sub.raw_type not in _NOT_RECURSING and ddl.operation == "ALTER TABLE":
                 self._to_partitions(ddl.target_table, rule, sub.action, locks, report)
             if rule.provenance == "default":
                 report.info("LOCK_FROM_DEFAULT",

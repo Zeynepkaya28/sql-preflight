@@ -109,7 +109,7 @@ def test_write_private_creates_owner_only_files(tmp_path):
     path = tmp_path / "snap.json"
     path.write_text("old", encoding="utf-8")
     if sys.platform != "win32":
-        os.chmod(path, 0o644)
+        os.chmod(path, 0o640)   # group-readable: write_private must narrow it
     write_private(path, "yeni ğ")
     assert path.read_text(encoding="utf-8") == "yeni ğ"
     if sys.platform != "win32":
@@ -151,3 +151,46 @@ def test_verify_data_without_dsn_fails_before_any_snapshot(monkeypatch, tmp_path
     sql.write_text("SELECT 1;", encoding="utf-8")
     result = CliRunner().invoke(app, ["check", str(sql), "--verify-data", "--snapshot", str(sql)])
     assert result.exit_code == EXIT_INPUT_ERROR and called == []
+
+
+@pytest.mark.postgres
+def test_external_shadow_creates_only_trusted_extensions(shadow_server):
+    """Without the superuser fallback an extension is created as the runner role (owner of the
+    database): trusted ones work, dblink (not trusted) is refused."""
+    import uuid
+
+    from preflight.shadow.ddl import qi
+
+    name = f"shadow_ext_{uuid.uuid4().hex[:8]}"
+    with psycopg.connect(shadow_server.dsn("postgres"), autocommit=True) as admin:
+        admin.execute(f"CREATE DATABASE {qi(name)} OWNER {qi(shadow_server.runner_role)} TEMPLATE template0")
+    try:
+        with psycopg.connect(shadow_server.dsn(name), autocommit=True) as admin:
+            db = ShadowDatabase.__new__(ShadowDatabase)
+            db.server = SimpleNamespace(runner_role=shadow_server.runner_role, superuser_fallback=False)
+            db.admin = admin
+            db._create(DdlStep("extension", "pg_trgm", "CREATE EXTENSION IF NOT EXISTS pg_trgm"))
+            with pytest.raises(psycopg.errors.InsufficientPrivilege):
+                db._create(DdlStep("extension", "dblink", "CREATE EXTENSION IF NOT EXISTS dblink"))
+            installed = {r[0] for r in admin.execute("SELECT extname FROM pg_extension")}
+            assert "pg_trgm" in installed and "dblink" not in installed
+    finally:
+        with psycopg.connect(shadow_server.dsn("postgres"), autocommit=True) as admin:
+            admin.execute(f"DROP DATABASE IF EXISTS {qi(name)} WITH (FORCE)")
+
+
+def test_write_private_refuses_a_symlink(tmp_path):
+    import os
+
+    from preflight.common import InputError, write_private
+
+    target = tmp_path / "elsewhere.json"
+    target.write_text("keep", encoding="utf-8")
+    link = tmp_path / "backup.json"
+    try:
+        os.symlink(target, link)
+    except (OSError, NotImplementedError):
+        pytest.skip("symbolic links cannot be created here")
+    with pytest.raises(InputError):
+        write_private(link, "production rows")
+    assert target.read_text(encoding="utf-8") == "keep"

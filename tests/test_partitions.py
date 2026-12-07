@@ -154,3 +154,50 @@ def test_only_keeps_the_lock_on_the_parent(db, snap):
     locks = _locks(analyze_script(sql, snap))
     assert "part.ev_2025" not in real and "part.ev_2025" not in locks
     assert "part.ev" in locks
+
+
+@pytest.mark.parametrize("sql", [
+    "CREATE INDEX ev_kind_all ON part.ev (kind);",
+    "ALTER TABLE part.ev ALTER COLUMN kind SET STATISTICS 100;",
+    "ALTER TABLE part.ev RENAME COLUMN kind TO kind2;",
+])
+def test_partition_locks_match_pg_locks(db, snap, sql):
+    real = _pg_locks(db, sql)
+    locks = _locks(analyze_script(sql, snap))
+    for part in ("part.ev_2025", "part.ev_2026", "part.ev_def"):
+        assert part in real and part in locks, (sql, part)
+
+
+@pytest.mark.parametrize("sql", [
+    "ALTER TABLE part.ev REPLICA IDENTITY FULL;",
+    "ALTER TABLE part.ev OWNER TO CURRENT_USER;",
+    "ALTER TABLE part.ev ENABLE ROW LEVEL SECURITY;",
+    "ALTER TABLE part.ev ALTER COLUMN kind SET (n_distinct = 5);",
+])
+def test_parent_only_subcommands(db, snap, sql):
+    real = _pg_locks(db, sql)
+    locks = _locks(analyze_script(sql, snap))
+    assert "part.ev_2025" not in real and "part.ev_2025" not in locks, sql
+
+
+def test_create_index_on_only_is_instant(db, snap):
+    sql = "CREATE INDEX ev_kind_only ON ONLY part.ev (kind);"
+    real = _pg_locks(db, sql)
+    sa = analyze_script(sql, snap).statements[0]
+    assert "part.ev_2025" not in real and "part.ev_2025" not in _locks(analyze_script(sql, snap))
+    assert sa.locks.duration.seconds == 0.0 and sa.locks.duration.work == "metadata"
+
+
+def test_locked_partition_leaves_the_parent_size_unknown(db):
+    locker = psycopg.connect(db)
+    try:
+        locker.execute("LOCK TABLE part.ev_2026 IN ACCESS EXCLUSIVE MODE")
+        snap = take_snapshot(db, schemas=["part"], lock_timeout="200ms")
+    finally:
+        locker.rollback()
+        locker.close()
+    parent = next(t for t in snap.tables if t.qualified == "part.ev")
+    assert parent.size_bytes is None and parent.total_size_bytes is None
+    assert "part.ev" in next(n for n in snap.notes if n.code == "SIZE_UNKNOWN").message
+    sa = analyze_script("ALTER TABLE part.ev ALTER COLUMN kind TYPE varchar(50);", snap).statements[0]
+    assert sa.locks.duration.seconds is None
