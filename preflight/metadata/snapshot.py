@@ -686,26 +686,28 @@ def _functions(conn: psycopg.Connection, schemas: list[str] | None) -> list[dict
 
 
 def _function_volatility(conn: psycopg.Connection) -> dict[str, str]:
-    """provolatile of every function outside the system schemas, including extension members and
-    C-language functions that ``_functions`` leaves out (e.g. uuid_generate_v4 is VOLATILE).
-    Overloads share a name: the most volatile one is kept, since a call is not matched to its
-    overload here. https://www.postgresql.org/docs/18/catalog-pg-proc.html"""
+    """provolatile of every function, pg_catalog included, extension members and C-language
+    functions too (``_functions`` leaves those out; e.g. uuid_generate_v4 is VOLATILE, one-argument
+    age() is STABLE because it uses current_date). Key "schema.name/N", N = pronargs; overloads
+    with the same argument count keep the most volatile one.
+    https://www.postgresql.org/docs/18/catalog-pg-proc.html"""
     rows = _fetch(
         conn,
-        f"""
-        SELECT n.nspname || '.' || p.proname AS name, p.provolatile::text AS volatility
+        r"""
+        SELECT n.nspname || '.' || p.proname || '/' || p.pronargs AS name, p.provolatile::text AS volatility
         FROM pg_proc p JOIN pg_namespace n ON n.oid = p.pronamespace
-        WHERE p.prokind IN ('f', 'w') AND {_SYSTEM_SCHEMA_FILTER}
+        WHERE p.prokind IN ('f', 'w')
+          AND n.nspname <> 'information_schema'
+          AND n.nspname NOT LIKE 'pg\_toast%%'
+          AND n.nspname NOT LIKE 'pg\_temp\_%%'
         """,
-        # every schema, not only --schema: a function in an extension's schema is called from the
-        # analyzed ones
-        {"schemas": None},
+        {},
     )
-    rank ={"i": 0, "s": 1, "v": 2}
+    rank = {"i": 0, "s": 1, "v": 2}
     out: dict[str, str] = {}
     for r in rows:
         name, vol = r["name"], r["volatility"]
-        if rank.get(vol, 2) >= rank.get(out.get(name, "i"), 0):
+        if name not in out or rank.get(vol, 2) > rank.get(out[name], 2):
             out[name] = vol
     return out
 

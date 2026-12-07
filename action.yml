@@ -114,7 +114,9 @@ runs:
         INPUT_COMMENT: ${{ inputs.comment }}
         PREFLIGHT_DSN: ${{ inputs.dsn }}
         GITHUB_TOKEN: ${{ inputs.github-token }}
-        PREFLIGHT_COMMENT_AUTHOR: ${{ inputs.comment-author }}
+        # The default token (github.token) always comments as github-actions[bot]: pin it, so no
+        # other bot's comment is ever taken. Another token without comment-author: any bot account.
+        PREFLIGHT_COMMENT_AUTHOR: ${{ inputs.comment-author || (inputs.github-token == github.token && 'github-actions[bot]' || '') }}
         PREFLIGHT_LANG: ${{ inputs.lang }}
       run: |
         set -euo pipefail

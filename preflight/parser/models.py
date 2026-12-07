@@ -64,6 +64,7 @@ class Modification:
     columns: list[str] | None = None
     has_where: bool | None = None
     nested: bool = False            # inside a WITH clause
+    cascade: bool = False           # TRUNCATE ... CASCADE: also empties every referencing table
 
 
 @dataclass(frozen=True)

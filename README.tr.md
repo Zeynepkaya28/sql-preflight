@@ -526,13 +526,16 @@ Bu, aracın **canlıdan satır verisi okuduğu tek komuttur** (IDE modu istisnas
   anlık görüntüden gelir. Her ifade kendi savepoint'inde çalışır; bir yedek sorgusunun hatası sonraki
   ifadeleri düşürmez. İfade başına satır sınırı `--max-rows` ile belirlenir (varsayılan 10.000).
 - **Yedeğin kaçırabilecekleri.** Her yedek, betik çalışmadan önceki veriyi okur. Aynı betikte önceki bir ifade
-  bu ifadenin okuduğu bir tabloyu (hedefi, FROM / USING / alt sorgudaki bir tablo ya da FK cascade ile ulaşılan
-  bir alt tablo; önceki değişiklik oraya cascade ile ulaşsa bile) değiştiriyorsa, onun bu ifadeye uygun hale
-  getirdiği satırlar yedekte yoktur (`ROLLBACK_EARLIER_CHANGE`). Satırları seçen koşulda (WHERE, WITH, FROM /
-  USING) `now()`, `current_date`, `'now'::date`, `random()`, `nextval()`, `pg_backend_pid()` ... ya da veritabanındaki
-  IMMUTABLE olmayan bir fonksiyon (snapshot her fonksiyonun `pg_proc.provolatile` değerini alır; `uuid_generate_v4()`
-  gibi eklenti ve C fonksiyonları dahil) varsa, ifade gerçekten çalıştığında başka satırlara uyar
-  (`ROLLBACK_VOLATILE_CONDITION`). İkisi de raporlanır.
+  bu ifadenin okuduğu bir tabloyu değiştiriyorsa, onun bu ifadeye uygun hale getirdiği satırlar yedekte yoktur
+  (`ROLLBACK_EARLIER_CHANGE`). "Okuduğu" tablolar: hedef, FROM / USING / alt sorgulardaki tablolar, bir view'ın
+  altındaki tablolar (view'ların view'ları dahil) ve FK cascade ile ulaşılan alt tablolar. "Değiştirdiği"
+  tablolar: önceki ifadenin FK eylemleri (ON DELETE / ON UPDATE CASCADE, SET NULL, SET DEFAULT) ve FK eylemi ne
+  olursa olsun başvuran her tabloyu boşaltan `TRUNCATE ... CASCADE`. Tanımı snapshot'ta olmayan view raporlanır
+  (`ROLLBACK_VIEW_UNKNOWN`). Satırları seçen koşulda (WHERE, WITH, FROM / USING) IMMUTABLE olmayan bir fonksiyon
+  (`now()`, `age(x)`, `random()`, `nextval()`, `uuid_generate_v4()`, STABLE bir kullanıcı fonksiyonu ...) ya da
+  `current_date`, `'now'::date` varsa, ifade gerçekten çalıştığında başka satırlara uyar
+  (`ROLLBACK_VOLATILE_CONDITION`). Volatility, yerleşikler dahil her fonksiyonun argüman sayısına göre
+  `pg_proc.provolatile` değerinden gelir; şema belirtilmemiş ad `search_path`'e göre çözülür. İkisi de raporlanır.
 - **Çıktı.** `rollback.sql` (geri alma betiği) ve `backup.json` (yedeklenen satırlar) üretilir. Çıktı
   dizinine `.gitignore` eklenir, dizin 0700 olur ve dosyalar yalnızca sahibine okunabilir yapılır;
   sembolik bağlantılara yazılmaz. **Betik
@@ -682,9 +685,10 @@ Girdiler: `snapshot`, `files`, `base-ref`, `config`, `queries`, `fail-on`, `shad
 `github-token`, `comment-author`, `python-version`, `working-directory`, `lang`. Çıktılar: `risk-level`, `failed`, `report-json`,
 `sarif` (dosya yalnızca rapor üretildiyse dolu; araç hatasında — çıkış kodu 2 ve üstü — boştur).
 
-**Hangi yorum güncellenir:** yalnızca token'ın kendi hesabının yazdığı rapor yorumu. GitHub App token'ı kendi
-hesabını sorgulayamaz; o durumda herhangi bir bot hesabının rapor yorumu kabul edilir, birden çok bot varsa
-uyarı verilir. Yalnızca o hesabın yorumunun güncellenmesi için `comment-author: my-app[bot]` verin (CLI:
+**Hangi yorum güncellenir:** yalnızca token'ın kendi hesabının yazdığı rapor yorumu. Varsayılan token'la
+(`github.token`) action bu hesabı kendisi belirtir: `github-actions[bot]`. GitHub App token'ı kendi hesabını
+sorgulayamaz; o durumda herhangi bir bot hesabının rapor yorumu kabul edilir, birden çok bot varsa uyarı verilir.
+Yalnızca o hesabın yorumunun güncellenmesi için `comment-author: my-app[bot]` verin (CLI:
 `PREFLIGHT_COMMENT_AUTHOR`); yanlış ad hata olarak bildirilir.
 
 **Bulgular PR diff'inde:** `sarif` çıktısı `github/codeql-action/upload-sarif` ile yüklenince her bulgu
