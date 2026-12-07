@@ -1,3 +1,3 @@
 """SQL PreFlight: simulate the production impact of PostgreSQL statements."""
 
-__version__ = "0.4.9"
+__version__ = "0.4.10"
