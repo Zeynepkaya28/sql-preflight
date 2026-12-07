@@ -135,6 +135,7 @@ def _shadow(snap, image: str, shadow_dsn: str | None = None) -> Iterator[object]
 def _errors(console: Console) -> Iterator[None]:
     import psycopg
 
+    from preflight.common import InputError
     from preflight.metadata import ReadOnlyViolation
 
     try:
@@ -148,7 +149,7 @@ def _errors(console: Console) -> Iterator[None]:
     except psycopg.Error as exc:
         console.print(msg(f"[red]✖ Veritabanı hatası: {exc}[/red]", f"[red]✖ Database error: {exc}[/red]"))
         raise typer.Exit(EXIT_CONNECTION_ERROR)
-    except ValueError as exc:
+    except InputError as exc:
         console.print(f"[red]✖ {exc}[/red]")
         raise typer.Exit(EXIT_INPUT_ERROR)
 
@@ -264,11 +265,11 @@ def check(
         queries_sql = _read_sql(queries)[0] if queries else None
         if queries_sql and not shadow:
             raise _Fail(msg("--queries yalnızca --shadow ile kullanılabilir.", "--queries can only be used with --shadow."), EXIT_INPUT_ERROR)
+        if verify_data and not dsn:   # before the snapshot: fail before touching production
+            raise _Fail(msg("--verify-data için --dsn gerekir.", "--verify-data needs --dsn."), EXIT_INPUT_ERROR)
         snap = _snapshot(snapshot_path, dsn)
         schemas = _search_path(search_path) or config.search_path
         options = {"thresholds": config.thresholds, "accepted": config.ignore, "throughput": config.throughput}
-        if verify_data and not dsn:
-            raise _Fail(msg("--verify-data için --dsn gerekir.", "--verify-data needs --dsn."), EXIT_INPUT_ERROR)
         with contextlib.ExitStack() as stack:
             if verify_data:
                 from preflight.analyzers.verify_data import DataVerifier
@@ -475,7 +476,7 @@ def snapshot(
                          "Snapshot'ı paylaşmadan önce kontrol edin.[/yellow]",
                          f"[yellow]⚠ These definitions may contain a password or key: {', '.join(secrets)}. "
                          "Check before sharing the snapshot.[/yellow]"))
-    if redact != ["*"]:
+    if "*" not in (redact or []):   # "*" redacts everything, even next to other patterns
         target.print(
             msg("[yellow]⚠ Snapshot, pg_stats'tan örneklenmiş gerçek değerler içerir (most_common_vals, "
                 "histogram_bounds). Adı ve biçimi tanınmayan kişisel veri (ör. serbest metindeki isimler) kalabilir; onları --redact ile ayıklayın; "
@@ -528,6 +529,12 @@ def gate(
             who = f"{s.usename or '?'} / {s.application_name or '-'} / {s.state or '?'}" if s else msg("oturum bilgisi gizli", "session details hidden")
             age = msg(f", transaction {s.xact_age:,.0f} sn", f", transaction {s.xact_age:,.0f} s") if s and s.xact_age is not None else ""
             queue = msg(" (kuyrukta bekliyor)", " (waiting in the queue)") if not b.granted else ""
+            if b.prepared is not None:
+                console.print(msg(f"  • prepared transaction '{b.prepared}': {b.table} üzerinde {b.held_mode}; migration "
+                                  f"{b.needed_mode} istiyor (COMMIT PREPARED / ROLLBACK PREPARED edilene kadar sürer)",
+                                  f"  • prepared transaction '{b.prepared}': {b.held_mode} on {b.table}; the migration needs "
+                                  f"{b.needed_mode} (held until COMMIT PREPARED / ROLLBACK PREPARED)"))
+                continue
             console.print(msg(f"  • pid {b.pid}: {b.table} üzerinde {b.held_mode}{queue}; migration {b.needed_mode} "
                           f"istiyor ({who}{age})", f"  • pid {b.pid}: {b.held_mode} on {b.table}{queue}; the migration needs {b.needed_mode} "
 f"({who}{age})"))
@@ -607,7 +614,7 @@ def rollback(
     Bu, aracın canlıdan satır verisi okuduğu tek komuttur. Üretilen betik çalıştırılmaz."""
     from preflight.analyzers.resolver import Resolver
     from preflight.analyzers.rollback import RollbackBuilder
-    from preflight.common import to_jsonable
+    from preflight.common import to_jsonable, write_private
     from preflight.metadata import connect_readonly
     from preflight.parser import parse
 
@@ -631,17 +638,13 @@ f"writes the backup to the {out} directory. Continue?"), default=False):
             builder = RollbackBuilder(conn, snap, Resolver(snap, _search_path(search_path)), max_rows)
             package = builder.build(parsed.statements)
 
-    out.mkdir(parents=True, exist_ok=True)
-    # The backup holds production rows: keep it out of version control and private.
+    # The backup holds production rows: keep it out of version control and private (directory 0700,
+    # files created 0600 - never readable by others, not even between write and chmod).
+    out.mkdir(parents=True, exist_ok=True, mode=0o700)
     (out / ".gitignore").write_text("*\n", encoding="utf-8")
     script_path, backup_path = out / "rollback.sql", out / "backup.json"
-    script_path.write_text(package.script, encoding="utf-8")
-    backup_path.write_text(dumps(to_jsonable(package)), encoding="utf-8")
-    for path in (script_path, backup_path):
-        try:
-            os.chmod(path, 0o600)
-        except OSError:  # pragma: no cover - e.g. some Windows file systems
-            pass
+    write_private(script_path, package.script)
+    write_private(backup_path, dumps(to_jsonable(package)))
 
     if json_output:
         _write_stdout(dumps({"script": str(script_path), "backup": str(backup_path),

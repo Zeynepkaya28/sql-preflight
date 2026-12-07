@@ -11,7 +11,7 @@ inputs:
     required: false
     default: ""
   files:
-    description: "Analiz edilecek SQL dosyaları (boşlukla ayrılmış). Boşsa base-ref'ten bu yana değişen dosyalar."
+    description: "Analiz edilecek SQL dosyaları: her satıra bir dosya (adında boşluk olabilir) ya da tek satırda boşlukla ayrılmış. Boşsa base-ref'ten bu yana değişen dosyalar."
     required: false
     default: ""
   base-ref:
@@ -127,8 +127,13 @@ runs:
         if [ "$INPUT_SHADOW" = "true" ]; then args+=(--shadow); else args+=(--no-shadow); fi
         if [ "$INPUT_COMMENT" = "true" ]; then args+=(--comment); else args+=(--no-comment); fi
         if [ -n "$INPUT_FILES" ]; then
-          read -r -a files <<< "$INPUT_FILES"
-          args+=("${files[@]}")
+          if [[ "$INPUT_FILES" == *$'\n'* ]]; then
+            # one file per line: names may contain spaces
+            while IFS= read -r f; do [ -n "$f" ] && args+=("$f"); done <<< "$INPUT_FILES"
+          else
+            read -r -a files <<< "$INPUT_FILES"
+            args+=("${files[@]}")
+          fi
         elif [ -n "$INPUT_BASE_REF" ]; then
           args+=(--base-ref "$INPUT_BASE_REF")
         fi

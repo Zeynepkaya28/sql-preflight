@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import dataclasses
+import os
 import enum
 import types
 import typing
@@ -35,6 +36,25 @@ class Note:
     code: str
     message: str
     severity: Severity = Severity.INFO
+
+
+class InputError(ValueError):
+    """Bad input from the user (file, snapshot, option); the CLI exits with code 2.
+
+    Other ValueErrors are bugs and are not turned into an input error."""
+
+
+def write_private(path: Any, text: str) -> None:
+    """Write ``text`` (UTF-8) to a file only its owner can read (0600 on POSIX).
+
+    The file is created with that mode, so it is never readable by others, not even for a moment;
+    an existing file is narrowed to it before anything is written. Windows ignores the mode bits
+    (the file inherits the directory's ACL)."""
+    fd = os.open(os.fspath(path), os.O_WRONLY | os.O_CREAT | os.O_TRUNC | getattr(os, "O_BINARY", 0), 0o600)
+    with os.fdopen(fd, "wb") as f:
+        if hasattr(os, "fchmod"):
+            os.fchmod(f.fileno(), 0o600)
+        f.write(text.encode("utf-8"))
 
 
 def to_jsonable(value: Any) -> Any:

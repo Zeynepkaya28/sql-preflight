@@ -247,6 +247,7 @@ class DataVerifier:
                 f"({self.budget_mb:,.0f} MB, --verify-max-mb) aşılırdı ({size:,.0f} MB).",
                 f"{where} was not counted for {c.what}: it would exceed the total size this run may read "
                 f"({self.budget_mb:,.0f} MB, --verify-max-mb; this check: {size:,.0f} MB)."), Severity.WARNING)
+        # charged before the query: a count that times out has still read up to this much
         self.read_mb += size
         started = time.monotonic()
         try:
@@ -276,7 +277,7 @@ class DataVerifier:
 
     def _result(self, c: _Check, where: str, count: int, took: float) -> Note:
         earlier = self._earlier_change(c)
-        at = time.strftime("%H:%M:%S")
+        at = time.strftime("%H:%M:%S UTC", time.gmtime())
         if count == 0:
             what_tr = {"nulls": "NULL değer yok", "duplicates": "tekrar eden değer yok", "orphans": "ebeveyni olmayan satır yok"}[c.kind]
             what_en = {"nulls": "no NULLs", "duplicates": "no duplicate values", "orphans": "no rows without a parent"}[c.kind]

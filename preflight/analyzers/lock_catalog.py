@@ -162,7 +162,11 @@ _ALTER_SRE = {
 }
 # Storage parameters that only need SHARE UPDATE EXCLUSIVE (ALTER TABLE docs, SET (...)):
 # fillfactor, toast and autovacuum parameters, and the planner parameter parallel_workers.
-_SUE_RELOPTIONS = re.compile(r"^(fillfactor|parallel_workers|autovacuum_\w+|toast\.\w+|toast_tuple_target)$")
+# The vacuum parameters vacuum_truncate, vacuum_index_cleanup and log_autovacuum_min_duration take
+# it too (measured in pg_locks on PostgreSQL 18.7; user_catalog_table: ACCESS EXCLUSIVE).
+_SUE_RELOPTIONS = re.compile(
+    r"^(fillfactor|parallel_workers|autovacuum_\w+|toast\.\w+|toast_tuple_target"
+    r"|vacuum_truncate|vacuum_index_cleanup|log_autovacuum_min_duration)$")
 
 _ALTER_VERIFIED = {
     # measured with pg_locks (tests/test_lock_catalog.py)

@@ -15,7 +15,7 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
 
-from preflight.common import Note, from_dict, to_jsonable
+from preflight.common import InputError, Note, from_dict, to_jsonable, write_private
 
 SNAPSHOT_FORMAT_VERSION = 2
 
@@ -330,15 +330,14 @@ class Snapshot:
         return to_jsonable(self)
 
     def save(self, path: str | Path) -> None:
-        Path(path).write_text(
-            json.dumps(self.to_dict(), ensure_ascii=False, indent=2), encoding="utf-8"
-        )
+        """Owner-only (0600): a snapshot holds sampled values and definitions from production."""
+        write_private(path, json.dumps(self.to_dict(), ensure_ascii=False, indent=2))
 
     @classmethod
     def from_dict(cls, data: dict[str, Any]) -> "Snapshot":
         version = data.get("format_version")
         if version != SNAPSHOT_FORMAT_VERSION:
-            raise ValueError(
+            raise InputError(
                 msg(f"Desteklenmeyen snapshot biçimi: {version} (beklenen {SNAPSHOT_FORMAT_VERSION}). "
                 "Snapshot'ı bu sürümle yeniden alın.", f"Unsupported snapshot format: {version} (expected {SNAPSHOT_FORMAT_VERSION}). "
 "Take the snapshot again with this version.")

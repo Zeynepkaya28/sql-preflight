@@ -484,8 +484,14 @@ preflight gate migrations/V42__add_column.sql --dsn-env PREFLIGHT_DSN && psql -f
 
 - `pg_locks` is sampled several times. Sessions that hold a lock conflicting with the migration's locks in every
   sample, and sessions already waiting in the queue, count as blockers. `pg_locks` is readable by every role.
-- Operations such as `CREATE INDEX CONCURRENTLY` wait for **every** older transaction in the database; those are
-  listed too.
+- `CREATE INDEX CONCURRENTLY`, `REINDEX CONCURRENTLY` and `DETACH PARTITION CONCURRENTLY` wait for **every**
+  older transaction in the database; those are listed too. They are recognized from the parse tree, so a comment
+  that says CONCURRENTLY does not count (`REFRESH MATERIALIZED VIEW CONCURRENTLY` does not wait for them).
+- Prepared transactions (`PREPARE TRANSACTION`) keep their locks until someone commits or rolls them back; their
+  locks have no `pid`. They are reported by `gid` (`pg_prepared_xacts`), always count as blockers, and a
+  `PREPARED_TRANSACTIONS` warning lists them.
+- Without `ONLY`, `ALTER TABLE` / `TRUNCATE` / `DROP TABLE` on a partitioned table lock every partition too; the
+  gate checks the partitions in the snapshot.
 - Transaction age, state and application name come from the `setup-role --activity` function, which returns no
   query texts. A privileged role uses `pg_stat_activity`. Without either, the `ACTIVITY_HIDDEN` note is added.
 - Exit code: `0` safe to run now, `1` wait. Read-only; it never touches any session.
@@ -915,8 +921,14 @@ shadow to be measured. In CI that SQL comes from a PR, so:
   ([predefined roles](https://www.postgresql.org/docs/18/predefined-roles.html)). `SET ROLE` on a superuser
   connection would not have been enough, because the SQL could `RESET ROLE`. The shadow's objects are owned by
   this role, so ordinary migrations keep working.
-- The superuser connection is used only to build the shadow: schema, statistics transfer and file sizes. The
-  definitions used there come from production's own catalog.
+- The superuser connection is used only to build the shadow: schema, statistics transfer and file sizes. Objects
+  (except extensions) are still created as the runner role.
+- **Protect the snapshot like code.** The shadow's definitions come from the snapshot file; whoever can change it
+  chooses the SQL run in the shadow. The rare object the runner role cannot create (e.g. a LEAKPROOF function) is
+  retried as superuser only in the throwaway Docker container. On a `--shadow-dsn` server it is reported as not
+  created instead, so a tampered snapshot cannot run superuser SQL (`COPY ... TO PROGRAM`) there. If you share the
+  snapshot as a CI artifact, restrict access to it; in public repositories use `--redact '*'`. Snapshot and
+  rollback files are written owner-only (0600).
 - Every statement is **cancelled from outside after 120 s**, with `pg_cancel_backend` from a superuser session.
   The analyzed SQL can change its own `statement_timeout`, but it cannot prevent this cancellation.
 - The container runs without Linux capabilities (`--cap-drop ALL`); only the few the official image needs at

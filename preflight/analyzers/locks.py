@@ -182,6 +182,7 @@ class LockAnalyzer:
         if op == "TRUNCATE":
             for m in stmt.modifications:
                 locks.add(q(m.table), STATEMENT_LOCKS["TRUNCATE"], "TRUNCATE")
+                self._to_partitions(m.table, STATEMENT_LOCKS["TRUNCATE"], "TRUNCATE", locks, report)
             if impact:
                 self._cascade_locks(impact.cascade, locks)
             report.info("TRUNCATE_FAST", msg("TRUNCATE dosyaları değiştirir; süre tablo boyutundan bağımsızdır ama kilit ACCESS EXCLUSIVE'dir.", "TRUNCATE swaps the files; its duration does not depend on the table size, but the lock is ACCESS EXCLUSIVE."))
@@ -437,6 +438,7 @@ class LockAnalyzer:
         dropped = {self.resolver.qualified(r) for r in stmt.tables_written}
         for ref in stmt.tables_written:
             locks.add(self.resolver.qualified(ref), STATEMENT_LOCKS["DROP TABLE"], "DROP TABLE")
+            self._to_partitions(TableRef(ref.name, ref.schema), STATEMENT_LOCKS["DROP TABLE"], "DROP TABLE", locks, report)
             table = self.resolver.table(ref)
             if table is None:
                 continue
@@ -463,6 +465,8 @@ class LockAnalyzer:
         for sub in ddl.subcommands:
             rule = alter_subcommand_lock(sub.raw_type, sub.details)
             locks.add(target, rule, sub.action + (f" {sub.target}" if sub.target else ""))
+            if sub.raw_type not in {"AT_AttachPartition", "AT_DetachPartition"} and ddl.operation == "ALTER TABLE":
+                self._to_partitions(ddl.target_table, rule, sub.action, locks, report)
             if rule.provenance == "default":
                 report.info("LOCK_FROM_DEFAULT",
                             msg(f"{sub.action}: kilit seviyesi ölçülmedi; ALTER TABLE'ın belgelenmiş varsayılanı "
@@ -505,6 +509,26 @@ class LockAnalyzer:
             elif _WORK_ORDER.index(w) > _WORK_ORDER.index(work):
                 work = w
         return work, table, notes
+
+    def _to_partitions(self, ref: TableRef, rule: LockRule, reason: str, locks: _LockSet, report: LockReport) -> None:
+        """Without ONLY, ALTER TABLE / TRUNCATE / DROP on a partitioned table act on every partition
+        too, and lock each of them in the same mode (ATTACH/DETACH PARTITION are the exception).
+        https://www.postgresql.org/docs/18/sql-altertable.html ("If ONLY is not specified, the table
+        and all its descendant tables (if any) are altered"), sql-truncate.html, ddl-partitioning.html.
+        """
+        table = self.resolver.table(ref)
+        if table is None or table.kind != "p" or ref.only:
+            return
+        parts = self.resolver.descendants(table)
+        for part in parts:
+            locks.add(part.qualified, rule, msg(f"{reason}: {table.qualified} bölümü", f"{reason}: partition of {table.qualified}"))
+        if not parts:
+            report.warn("PARTITIONS_NOT_IN_SNAPSHOT",
+                        msg(f"{table.qualified} bölümlü bir tablo ama bölümleri snapshot'ta yok; bölümlerin alacağı "
+                            "kilitler listelenemedi (snapshot'ı bölümlerin şemalarıyla birlikte alın).",
+                            f"{table.qualified} is partitioned but none of its partitions are in the snapshot; the locks "
+                            "taken on the partitions are not listed (take the snapshot with the partitions' schemas)."),
+                        incomplete=True)
 
     # ----------------------------------------------------------------- duration & advice
 

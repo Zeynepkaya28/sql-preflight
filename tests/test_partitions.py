@@ -112,3 +112,45 @@ def test_index_on_partitioned_table_suggests_steps_that_work(db, snap):
 def test_on_only_index_is_not_flagged(snap):
     result = analyze_script("CREATE INDEX ev_kind ON ONLY part.ev (kind);", snap)
     assert "INDEX_NOT_CONCURRENT" not in _all_codes(result)
+
+
+def test_partitioned_table_size_is_the_sum_of_its_leaves(snap):
+    tables = {t.qualified: t for t in snap.tables}
+    leaves = [tables[n] for n in ("part.ev_2025", "part.ev_2026", "part.ev_def")]
+    assert tables["part.ev"].size_bytes == sum(t.size_bytes for t in leaves) > 0
+    assert tables["part.ev"].total_size_bytes == sum(t.total_size_bytes for t in leaves)
+
+
+def _pg_locks(dsn, sql):
+    """Modes of the relation locks really taken by ``sql`` (in a transaction that is rolled back)."""
+    with psycopg.connect(dsn) as conn:
+        conn.execute(sql)
+        rows = conn.execute("""
+            SELECT n.nspname || '.' || c.relname, l.mode FROM pg_locks l
+            JOIN pg_class c ON c.oid = l.relation JOIN pg_namespace n ON n.oid = c.relnamespace
+            WHERE l.pid = pg_backend_pid() AND c.relkind IN ('r', 'p') AND n.nspname = 'part'
+        """).fetchall()
+        conn.rollback()
+    out: dict[str, set[str]] = {}
+    for rel, mode in rows:
+        out.setdefault(rel, set()).add(mode)
+    return out
+
+
+@pytest.mark.parametrize("sql", [
+    "ALTER TABLE part.ev ADD COLUMN extra int;",
+    "TRUNCATE part.ev;",
+])
+def test_locks_reach_every_partition_unless_only(db, snap, sql):
+    real = _pg_locks(db, sql)
+    locks = _locks(analyze_script(sql, snap))
+    for part in ("part.ev_2025", "part.ev_2026", "part.ev_def"):
+        assert "AccessExclusiveLock" in real[part] and locks[part] == "ACCESS EXCLUSIVE", (sql, part)
+
+
+def test_only_keeps_the_lock_on_the_parent(db, snap):
+    sql = "ALTER TABLE ONLY part.ev ALTER COLUMN kind SET STATISTICS 200;"
+    real = _pg_locks(db, sql)
+    locks = _locks(analyze_script(sql, snap))
+    assert "part.ev_2025" not in real and "part.ev_2025" not in locks
+    assert "part.ev" in locks

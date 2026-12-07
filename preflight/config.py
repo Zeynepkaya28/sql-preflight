@@ -37,13 +37,14 @@ from dataclasses import dataclass, field
 from pathlib import Path
 
 from preflight.analyzers.lock_catalog import Throughput
+from preflight.common import InputError
 from preflight.scoring import RiskThresholds
 
 DEFAULT_CONFIG_FILE = ".preflight.toml"
 FAIL_ON_VALUES = ("red", "yellow", "never")
 
 
-class ConfigError(ValueError):
+class ConfigError(InputError):
     pass
 
 

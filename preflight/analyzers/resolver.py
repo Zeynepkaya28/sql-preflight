@@ -78,6 +78,15 @@ class Resolver:
         """Direct partitions of a partitioned table."""
         return [t for t in self.snapshot.tables if t.parent == table.qualified]
 
+    def descendants(self, table: Table) -> list[Table]:
+        """All partitions below a partitioned table, at every level (only those in the snapshot)."""
+        out: list[Table] = []
+        for child in self.partitions(table):
+            out.append(child)
+            if child.kind == "p":
+                out.extend(self.descendants(child))
+        return out
+
     def default_partition(self, table: Table | None) -> Table | None:
         if table is None:
             return None
