@@ -628,6 +628,9 @@ def rollback(
         if not parsed.ok:
             err = parsed.errors[0]
             raise _Fail(msg(f"{err.message} (satır {err.line})", f"{err.message} (line {err.line})"), EXIT_INPUT_ERROR)
+        if out.is_symlink():   # checked before reading production: the backup must not go elsewhere
+            raise _Fail(msg(f"{out} bir sembolik bağlantı; yedek oraya yazılmaz.",
+                            f"{out} is a symbolic link; the backup is not written there."), EXIT_INPUT_ERROR)
         if not yes and not typer.confirm(
             msg("Bu işlem, ifadenin değiştireceği satırları canlı veritabanından OKUR (salt-okunur bağlantı) ve "
             f"yedeği {out} dizinine yazar. Devam edilsin mi?", "This READS the rows the statement will change from the production database (read-only connection) and "
@@ -638,13 +641,15 @@ f"writes the backup to the {out} directory. Continue?"), default=False):
             builder = RollbackBuilder(conn, snap, Resolver(snap, _search_path(search_path)), max_rows)
             package = builder.build(parsed.statements)
 
-    # The backup holds production rows: keep it out of version control and private (directory 0700,
-    # files created 0600 - never readable by others, not even between write and chmod).
-    out.mkdir(parents=True, exist_ok=True, mode=0o700)
-    (out / ".gitignore").write_text("*\n", encoding="utf-8")
-    script_path, backup_path = out / "rollback.sql", out / "backup.json"
-    write_private(script_path, package.script)
-    write_private(backup_path, dumps(to_jsonable(package)))
+        # The backup holds production rows: keep it out of version control and private (directory 0700,
+        # files created 0600 - never readable by others, not even between write and chmod; no symlinks).
+        out.mkdir(parents=True, exist_ok=True, mode=0o700)
+        if os.name == "posix":
+            os.chmod(out, 0o700)   # mkdir's mode does nothing for a directory that already exists
+        write_private(out / ".gitignore", "*\n")
+        script_path, backup_path = out / "rollback.sql", out / "backup.json"
+        write_private(script_path, package.script)
+        write_private(backup_path, dumps(to_jsonable(package)))
 
     if json_output:
         _write_stdout(dumps({"script": str(script_path), "backup": str(backup_path),

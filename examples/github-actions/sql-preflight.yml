@@ -43,7 +43,8 @@ jobs:
             echo "::warning::Snapshot bulunamadı; analiz snapshot olmadan, sınırlı yapılacak."
           fi
 
-      - uses: Zeynepkaya28/sql-preflight@v0   # en sıkı güvenlik için bir commit SHA'sına sabitleyin
+      # preflight-snapshot.yml ile AYNI commit: snapshot'ı alan ve analiz eden sürüm aynı olmalı
+      - uses: Zeynepkaya28/sql-preflight@56987a3f8ece93454eb94b1e89b4125e2cc8769f
         id: preflight
         with:
           snapshot: ${{ steps.snapshot.outputs.path }}

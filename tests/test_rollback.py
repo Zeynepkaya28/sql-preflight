@@ -203,3 +203,33 @@ def test_cli_rollback_requires_connection(tmp_path, monkeypatch):
     assert runner.invoke(app, ["rollback", str(sql), "--yes"]).exit_code == EXIT_INPUT_ERROR
     monkeypatch.delenv("NOPE_DSN", raising=False)
     assert runner.invoke(app, ["rollback", str(sql), "--dsn-env", "NOPE_DSN", "--yes"]).exit_code == EXIT_INPUT_ERROR
+
+
+def _codes(plan):
+    return {n.code for n in plan.notes}
+
+
+@pytestmark_pg
+def test_a_failing_backup_query_does_not_abort_the_next_statements(admin_dsn, snapshot):
+    sql = ("UPDATE shop.users SET status = 'x' WHERE no_such_column = 1;\n"
+           "DELETE FROM shop.reviews WHERE id = 249;")
+    first, second = build(admin_dsn, snapshot, sql).plans
+    assert "ROLLBACK_QUERY_FAILED" in _codes(first)
+    assert second.supported and second.row_count == 1, second.notes
+
+
+@pytestmark_pg
+def test_earlier_change_to_the_same_table_is_flagged(admin_dsn, snapshot):
+    sql = ("UPDATE shop.reviews SET stars = 99 WHERE id = 249;\n"
+           "DELETE FROM shop.reviews WHERE stars = 99;")
+    first, second = build(admin_dsn, snapshot, sql).plans
+    assert "ROLLBACK_EARLIER_CHANGE" not in _codes(first)
+    assert "ROLLBACK_EARLIER_CHANGE" in _codes(second)
+
+
+@pytestmark_pg
+def test_time_dependent_condition_is_flagged(admin_dsn, snapshot):
+    plan = build(admin_dsn, snapshot, "DELETE FROM shop.reviews WHERE id = 249 AND now() > '2000-01-01';").plans[0]
+    assert "ROLLBACK_VOLATILE_CONDITION" in _codes(plan)
+    plan = build(admin_dsn, snapshot, "DELETE FROM shop.reviews WHERE id = 249;").plans[0]
+    assert "ROLLBACK_VOLATILE_CONDITION" not in _codes(plan)

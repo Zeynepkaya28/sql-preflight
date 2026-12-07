@@ -181,19 +181,22 @@ class ShadowDatabase:
         """Create one object owned by the runner role, so analyzed DDL can alter it.
 
         The definitions come from the snapshot file, so a snapshot is trusted like code: whoever
-        can change it chooses the SQL run here. Only extensions (by name, from the server's own
-        installed scripts) are created as superuser. The rare object the runner role cannot create
-        (e.g. a LEAKPROOF function) is retried as superuser only in the throwaway Docker container
-        (``server.superuser_fallback``); on a server given with --shadow-dsn it is reported as
-        not created instead."""
-        if step.kind in _SUPERUSER_STEPS:
+        can change it chooses the SQL run here. In the throwaway Docker container
+        (``server.superuser_fallback``) extensions are created as superuser, and the rare object the
+        runner role cannot create (e.g. a LEAKPROOF function) is retried as superuser. On a server
+        given with --shadow-dsn everything runs as the runner role: only extensions PostgreSQL marks
+        trusted can be created (the role owns the database), so a tampered snapshot cannot switch on
+        dblink, postgres_fdw or an untrusted language there; anything else is reported as not created.
+        https://www.postgresql.org/docs/18/sql-createextension.html"""
+        fallback = getattr(self.server, "superuser_fallback", False)
+        if step.kind in _SUPERUSER_STEPS and fallback:
             self.admin.execute(step.sql)
             return
         self.admin.execute(f"SET ROLE {qi(self.server.runner_role)}")
         try:
             self.admin.execute(step.sql)
         except psycopg.errors.InsufficientPrivilege:
-            if not getattr(self.server, "superuser_fallback", False):
+            if not fallback:
                 raise
             self.admin.execute("RESET ROLE")
             self.admin.execute(step.sql)

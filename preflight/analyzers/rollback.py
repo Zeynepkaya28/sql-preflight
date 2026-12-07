@@ -20,6 +20,7 @@ from __future__ import annotations
 from preflight.i18n import msg
 
 import datetime as dt
+import re
 from dataclasses import dataclass, field
 from typing import Any
 
@@ -115,6 +116,11 @@ def _writable_columns(table: Table) -> list[str]:
     return [c.name for c in table.columns if not c.generated]
 
 
+_VOLATILE = re.compile(
+    r"\b(now|clock_timestamp|statement_timestamp|transaction_timestamp|timeofday|random|gen_random_uuid)\s*\("
+    r"|\b(current_timestamp|current_date|current_time|localtimestamp|localtime)\b", re.I)
+
+
 class RollbackBuilder:
     def __init__(self, conn: psycopg.Connection, snapshot: Snapshot, resolver: Resolver,
                  max_rows: int = MAX_ROWS_DEFAULT) -> None:
@@ -129,11 +135,23 @@ class RollbackBuilder:
         package = RollbackPackage(created_at=dt.datetime.now(dt.timezone.utc).isoformat(),
                                   database=self.snapshot.server.database)
         self.conn.execute("BEGIN ISOLATION LEVEL REPEATABLE READ READ ONLY")
+        written: dict[str, int] = {}   # table -> first earlier statement of the script that changes it
         try:
             for stmt in statements:
                 if stmt.category is StatementCategory.TRANSACTION or stmt.statement_type in {"SET", "RESET"}:
                     continue
-                package.plans.append(self._plan(stmt))
+                # each statement in its own savepoint: a failed backup query must not abort the
+                # transaction for the statements after it (all of them still read one snapshot)
+                self.conn.execute("SAVEPOINT pf_stmt")
+                try:
+                    plan = self._plan(stmt)
+                finally:
+                    self.conn.execute("ROLLBACK TO SAVEPOINT pf_stmt")
+                    self.conn.execute("RELEASE SAVEPOINT pf_stmt")
+                self._earlier_writes(plan, written)
+                package.plans.append(plan)
+                for table in self._tables_changed(stmt):
+                    written.setdefault(table, stmt.index)
         finally:
             self.conn.execute("ROLLBACK")
         package.notes.append(Note(
@@ -143,6 +161,30 @@ class RollbackBuilder:
 "backup and running the statement are not in it; run the statement right after the backup."), Severity.WARNING))
         package.script = render_script(package)
         return package
+
+    def _tables_changed(self, stmt: ParsedStatement) -> set[str]:
+        out = {self.resolver.qualified(m.table) for m in stmt.modifications}
+        if stmt.ddl is not None and stmt.ddl.target_table is not None:
+            out.add(self.resolver.qualified(stmt.ddl.target_table))
+        return out
+
+    @staticmethod
+    def _earlier_writes(plan: RollbackPlan, written: dict[str, int]) -> None:
+        """The backup reads the data as it is before the whole script. When an earlier statement
+        changes a table this one backs up, rows it makes match (or stop matching) are missed."""
+        hit = sorted({(written[s.table], s.table) for s in plan.sets if s.table in written})
+        if not plan.supported or not hit:
+            return
+        where = ", ".join(f"{t} (#{i})" for i, t in hit)
+        plan.notes.append(Note(
+            "ROLLBACK_EARLIER_CHANGE",
+            msg(f"Betikteki önceki bir ifade de bu tabloları değiştiriyor: {where}. Yedek, betik çalışmadan önceki "
+                "veriyi okur; önceki ifadenin bu ifadeye uygun hale getirdiği satırlar yedekte YOKTUR ve geri "
+                "alınamaz. İfadeleri ayrı ayrı yedekleyip çalıştırın.",
+                f"An earlier statement of the script also changes these tables: {where}. The backup reads the "
+                "data as it is before the script runs; rows the earlier statement makes match this one are NOT "
+                "in the backup and cannot be restored. Back up and run the statements one at a time."),
+            Severity.WARNING))
 
     # ----------------------------------------------------------------- one statement
 
@@ -202,6 +244,16 @@ class RollbackBuilder:
             return refuse("ROLLBACK_QUERY_FAILED", msg(f"Yedek sorgusu çalışmadı: {str(exc).splitlines()[0]}", f"The backup query failed: {str(exc).splitlines()[0]}"))
 
         plan.supported = True
+        if _VOLATILE.search(where_sql):
+            plan.notes.append(Note(
+                "ROLLBACK_VOLATILE_CONDITION",
+                msg("Koşul zamana ya da rastgeleliğe bağlı (now(), current_date, random() ...): yedeğin alındığı an "
+                    "ile ifadenin çalıştığı an arasında koşula uyan satırlar değişir. Yedekte olmayan satırlar "
+                    "geri alınamaz; koşuldaki zamanı sabit bir değerle yazın.",
+                    "The condition depends on time or randomness (now(), current_date, random() ...): the rows it "
+                    "matches change between the backup and running the statement. Rows missing from the backup "
+                    "cannot be restored; write the time in the condition as a constant."),
+                Severity.WARNING))
         trigger_tables = sorted({s.table for s in plan.sets if self._has_side_effect_triggers(s.table, s.kind)})
         if trigger_tables:
             plan.notes.append(Note(

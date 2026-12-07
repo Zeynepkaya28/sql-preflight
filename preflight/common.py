@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import dataclasses
+import errno
 import os
 import enum
 import types
@@ -49,8 +50,24 @@ def write_private(path: Any, text: str) -> None:
 
     The file is created with that mode, so it is never readable by others, not even for a moment;
     an existing file is narrowed to it before anything is written. Windows ignores the mode bits
-    (the file inherits the directory's ACL)."""
-    fd = os.open(os.fspath(path), os.O_WRONLY | os.O_CREAT | os.O_TRUNC | getattr(os, "O_BINARY", 0), 0o600)
+    (the file inherits the directory's ACL).
+
+    A symbolic link at ``path`` is refused (O_NOFOLLOW where the OS has it): a link left in a
+    checkout could otherwise send production data to a file elsewhere."""
+    from preflight.i18n import msg
+
+    path = os.fspath(path)
+    refused = InputError(msg(f"{path} bir sembolik bağlantı; üzerine yazılmadı.",
+                             f"{path} is a symbolic link; it was not written to."))
+    if os.path.islink(path):
+        raise refused
+    flags = os.O_WRONLY | os.O_CREAT | os.O_TRUNC | getattr(os, "O_BINARY", 0) | getattr(os, "O_NOFOLLOW", 0)
+    try:
+        fd = os.open(path, flags, 0o600)
+    except OSError as exc:
+        if exc.errno == errno.ELOOP:   # replaced by a link between the check and the open
+            raise refused from exc
+        raise
     with os.fdopen(fd, "wb") as f:
         if hasattr(os, "fchmod"):
             os.fchmod(f.fileno(), 0o600)

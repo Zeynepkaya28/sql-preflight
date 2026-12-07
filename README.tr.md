@@ -504,8 +504,10 @@ preflight gate migrations/V42__add_column.sql --dsn-env PREFLIGHT_DSN && psql -f
 - Hazırlanmış transaction'lar (`PREPARE TRANSACTION`) biri commit ya da rollback edene kadar kilitlerini tutar;
   bu kilitlerin `pid`'i yoktur. `gid` ile (`pg_prepared_xacts`) raporlanır, her zaman engel sayılır ve
   `PREPARED_TRANSACTIONS` uyarısında listelenir.
-- `ONLY` yazılmadığında bölümlenmiş tablodaki `ALTER TABLE` / `TRUNCATE` / `DROP TABLE` tüm bölümleri de
-  kilitler; gate snapshot'taki bölümleri de kontrol eder.
+- `ONLY` yazılmadığında bölümlenmiş tablodaki `CREATE INDEX`, `TRUNCATE`, `DROP TABLE` ve çoğu `ALTER TABLE`
+  alt komutu tüm bölümleri de kilitler; gate snapshot'taki bölümleri de kontrol eder. Yalnızca üst tabloda
+  kalan alt komutlar (`REPLICA IDENTITY`, `SET TABLESPACE`, `OWNER TO`, satır düzeyi güvenlik, kolon
+  seçenekleri, ...) ve `CREATE INDEX ON ONLY` (yalnızca katalog, anlık) PostgreSQL 18'de `pg_locks` ile ölçüldü.
 - Transaction yaşı, durum ve uygulama adı `setup-role --activity` fonksiyonundan alınır. Bu fonksiyon sorgu
   metni döndürmez. Yetkili bir rolde `pg_stat_activity` kullanılır. İkisi de yoksa `ACTIVITY_HIDDEN`
   notu eklenir.
@@ -521,9 +523,15 @@ Bu, aracın **canlıdan satır verisi okuduğu tek komuttur** (IDE modu istisnas
 
 - **Onay ve sınır.** Okumadan önce onay istenir (`--yes` ile atlanır). Bağlantı salt-okunurdur. Tüm yedek
   tek bir `REPEATABLE READ READ ONLY` transaction'ında alınır, böylece ana ve alt tablo satırları aynı
-  anlık görüntüden gelir. İfade başına satır sınırı `--max-rows` ile belirlenir (varsayılan 10.000).
+  anlık görüntüden gelir. Her ifade kendi savepoint'inde çalışır; bir yedek sorgusunun hatası sonraki
+  ifadeleri düşürmez. İfade başına satır sınırı `--max-rows` ile belirlenir (varsayılan 10.000).
+- **Yedeğin kaçırabilecekleri.** Her yedek, betik çalışmadan önceki veriyi okur. Aynı betikte önceki bir ifade
+  bu ifadenin yedeklediği tabloyu değiştiriyorsa, onun bu ifadeye uygun hale getirdiği satırlar yedekte
+  yoktur (`ROLLBACK_EARLIER_CHANGE`). `now()`, `current_date`, `random()` ... içeren bir koşul, ifade gerçekten
+  çalıştığında başka satırlara uyar (`ROLLBACK_VOLATILE_CONDITION`). İkisi de raporlanır.
 - **Çıktı.** `rollback.sql` (geri alma betiği) ve `backup.json` (yedeklenen satırlar) üretilir. Çıktı
-  dizinine `.gitignore` eklenir ve dosyalar yalnızca sahibine okunabilir yapılır. **Betik
+  dizinine `.gitignore` eklenir, dizin 0700 olur ve dosyalar yalnızca sahibine okunabilir yapılır;
+  sembolik bağlantılara yazılmaz. **Betik
   çalıştırılmaz**; kullanıcı inceleyip çalıştırır.
 - **DELETE.** Silinecek satırlar ve FK ile cascade silinecek tüm alt tablo satırları yedeklenir.
   `ON DELETE SET NULL / SET DEFAULT` ile değişecek alt satırların eski değerleri de saklanır. Geri yükleme
@@ -949,10 +957,11 @@ Fonksiyonun kapsamı dışındaki tablolar snapshot'ta `STATS_NOT_VISIBLE` uyar�
 - Superuser bağlantısı yalnızca gölgeyi kurmak için kullanılır: şema, istatistik aktarma ve
   dosya boyutları. Nesneler (eklentiler hariç) yine runner rolüyle oluşturulur.
 - **Snapshot'ı kod gibi koruyun.** Gölgedeki tanımlar snapshot dosyasından gelir; dosyayı değiştirebilen,
-  gölgede çalışacak SQL'i seçer. Runner rolünün oluşturamadığı nadir bir nesne (ör. LEAKPROOF fonksiyon)
-  yalnızca atılabilir Docker konteynerinde superuser ile yeniden denenir. `--shadow-dsn` sunucusunda bu
-  yapılmaz, nesne "oluşturulamadı" olarak raporlanır: değiştirilmiş bir snapshot o sunucuda superuser SQL'i
-  (`COPY ... TO PROGRAM`) çalıştıramaz. Snapshot'ı CI artifact'i olarak paylaşıyorsanız erişimi kısıtlayın;
+  gölgede çalışacak SQL'i seçer. Eklentiler ve runner rolünün oluşturamadığı nadir nesneler (ör. LEAKPROOF
+  fonksiyon) yalnızca atılabilir Docker konteynerinde superuser ile oluşturulur. `--shadow-dsn` sunucusunda
+  her şey runner rolüyle çalışır: yalnızca PostgreSQL'in trusted saydığı eklentiler kurulabilir (`dblink`,
+  `postgres_fdw` ya da untrusted diller kurulamaz), gerisi "oluşturulamadı" olarak raporlanır. Değiştirilmiş
+  bir snapshot o sunucuda superuser SQL'i (`COPY ... TO PROGRAM`) çalıştıramaz. Snapshot'ı CI artifact'i olarak paylaşıyorsanız erişimi kısıtlayın;
   herkese açık depolarda `--redact '*'` kullanın. Snapshot ve rollback dosyaları yalnızca sahibinin
   okuyabileceği izinle (0600) yazılır.
 - Her ifade **120 sn sonra dışarıdan iptal edilir.** İptal, superuser oturumundan

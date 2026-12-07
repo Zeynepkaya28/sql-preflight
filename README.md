@@ -490,8 +490,10 @@ preflight gate migrations/V42__add_column.sql --dsn-env PREFLIGHT_DSN && psql -f
 - Prepared transactions (`PREPARE TRANSACTION`) keep their locks until someone commits or rolls them back; their
   locks have no `pid`. They are reported by `gid` (`pg_prepared_xacts`), always count as blockers, and a
   `PREPARED_TRANSACTIONS` warning lists them.
-- Without `ONLY`, `ALTER TABLE` / `TRUNCATE` / `DROP TABLE` on a partitioned table lock every partition too; the
-  gate checks the partitions in the snapshot.
+- Without `ONLY`, `CREATE INDEX`, `TRUNCATE`, `DROP TABLE` and most `ALTER TABLE` subcommands on a partitioned
+  table lock every partition too; the gate checks the partitions in the snapshot. Subcommands that stay on the
+  parent (`REPLICA IDENTITY`, `SET TABLESPACE`, `OWNER TO`, row level security, column options, ...) and
+  `CREATE INDEX ON ONLY` (catalog only, instant) were measured in `pg_locks` on PostgreSQL 18.
 - Transaction age, state and application name come from the `setup-role --activity` function, which returns no
   query texts. A privileged role uses `pg_stat_activity`. Without either, the `ACTIVITY_HIDDEN` note is added.
 - Exit code: `0` safe to run now, `1` wait. Read-only; it never touches any session.
@@ -506,9 +508,15 @@ This is the **only command that reads row data from production** (the IDE mode e
 
 - **Confirmation and limit.** It asks before reading (`--yes` skips this). The connection is read-only. The
   whole backup is taken in a single `REPEATABLE READ READ ONLY` transaction, so parent and child rows come from
-  the same snapshot. The row limit per statement is set with `--max-rows` (default 10,000).
+  the same snapshot; each statement runs in its own savepoint, so one failing backup query does not drop the
+  statements after it. The row limit per statement is set with `--max-rows` (default 10,000).
+- **What a backup can miss.** Every backup reads the data as it is before the script. When an earlier statement
+  of the same script changes a table this one backs up, rows it makes match are not in the backup
+  (`ROLLBACK_EARLIER_CHANGE`); a condition on `now()`, `current_date`, `random()` ... matches different rows when
+  the statement really runs (`ROLLBACK_VOLATILE_CONDITION`). Both are reported.
 - **Output.** `rollback.sql` (the rollback script) and `backup.json` (the backed-up rows). A `.gitignore` is
-  added to the output directory and the files are readable by their owner only. **The script is not run**; the
+  added to the output directory, the directory is 0700 and the files are readable by their owner only;
+  symbolic links are refused. **The script is not run**; the
   user reviews and runs it.
 - **DELETE.** The rows to be deleted and all child rows deleted by FK cascades are backed up. Old values of child
   rows changed by `ON DELETE SET NULL / SET DEFAULT` are kept too. Restore order: parent first, then children.
@@ -924,9 +932,11 @@ shadow to be measured. In CI that SQL comes from a PR, so:
 - The superuser connection is used only to build the shadow: schema, statistics transfer and file sizes. Objects
   (except extensions) are still created as the runner role.
 - **Protect the snapshot like code.** The shadow's definitions come from the snapshot file; whoever can change it
-  chooses the SQL run in the shadow. The rare object the runner role cannot create (e.g. a LEAKPROOF function) is
-  retried as superuser only in the throwaway Docker container. On a `--shadow-dsn` server it is reported as not
-  created instead, so a tampered snapshot cannot run superuser SQL (`COPY ... TO PROGRAM`) there. If you share the
+  chooses the SQL run in the shadow. Extensions, and the rare object the runner role cannot create (e.g. a
+  LEAKPROOF function), are created as superuser only in the throwaway Docker container. On a `--shadow-dsn` server
+  everything runs as the runner role: only extensions PostgreSQL marks trusted can be created (not `dblink`,
+  `postgres_fdw` or untrusted languages), and anything else is reported as not created. A tampered snapshot
+  cannot run superuser SQL (`COPY ... TO PROGRAM`) there. If you share the
   snapshot as a CI artifact, restrict access to it; in public repositories use `--redact '*'`. Snapshot and
   rollback files are written owner-only (0600).
 - Every statement is **cancelled from outside after 120 s**, with `pg_cancel_backend` from a superuser session.

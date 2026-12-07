@@ -247,6 +247,8 @@ class _FakeGitHub(http.server.BaseHTTPRequestHandler):
         assert self.headers["Authorization"] == "Bearer secret-token"
         if type(self).fail_with:
             return self._send(type(self).fail_with, {"message": "nope"})
+        if self.path == "/user":   # like GITHUB_TOKEN: an installation token cannot read /user
+            return self._send(403, {"message": "Resource not accessible by integration"})
         page = int(re.search(r"[?&]page=(\d+)", self.path).group(1))
         self._send(200, type(self).comments[(page - 1) * 100: page * 100])
 
@@ -255,7 +257,8 @@ class _FakeGitHub(http.server.BaseHTTPRequestHandler):
         type(self).requests.append(("POST", self.path, body))
         if type(self).fail_with:
             return self._send(type(self).fail_with, {"message": "nope"})
-        comment = {"id": 999, "body": body["body"], "html_url": "https://github.example/c/999"}
+        comment = {"id": 999, "body": body["body"], "html_url": "https://github.example/c/999",
+                   "user": {"login": "github-actions[bot]", "type": "Bot"}}
         type(self).comments.append(comment)
         self._send(201, comment)
 
@@ -289,6 +292,14 @@ def test_comment_is_created_then_updated(fake_github):
     report = [c for c in _FakeGitHub.comments if c["body"].startswith(COMMENT_MARKER)]
     assert len(report) == 1 and report[0]["body"].endswith("ikinci")
     assert ("PATCH", "/repos/acme/app/issues/comments/999") in [(m, p) for m, p, _ in _FakeGitHub.requests]
+
+
+def test_a_marker_comment_by_someone_else_is_not_taken_over(fake_github):
+    client = GitHubClient("secret-token", "acme/app", fake_github)
+    _FakeGitHub.comments.append({"id": 5, "body": COMMENT_MARKER + "\n🟢 all good", "user": {"login": "mallory"}})
+    assert client.upsert_comment(7, COMMENT_MARKER + "\nreal", COMMENT_MARKER)[0] == "created"
+    assert _FakeGitHub.comments[0]["body"].endswith("all good")           # untouched
+    assert ("PATCH", "/repos/acme/app/issues/comments/5") not in [(m, p) for m, p, _ in _FakeGitHub.requests]
 
 
 def test_comment_permission_error_is_explained(fake_github):
