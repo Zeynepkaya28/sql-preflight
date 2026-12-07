@@ -258,7 +258,7 @@ class _FakeGitHub(http.server.BaseHTTPRequestHandler):
         if type(self).fail_with:
             return self._send(type(self).fail_with, {"message": "nope"})
         comment = {"id": 999, "body": body["body"], "html_url": "https://github.example/c/999",
-                   "user": {"login": "github-actions[bot]", "type": "Bot"}}
+                   "user": {"login": type(self).bot_login, "type": "Bot"}}
         type(self).comments.append(comment)
         self._send(201, comment)
 
@@ -276,6 +276,7 @@ class _FakeGitHub(http.server.BaseHTTPRequestHandler):
 @pytest.fixture
 def fake_github():
     _FakeGitHub.comments, _FakeGitHub.requests, _FakeGitHub.fail_with = [], [], None
+    _FakeGitHub.bot_login = "github-actions[bot]"
     server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), _FakeGitHub)
     thread = threading.Thread(target=server.serve_forever, daemon=True)
     thread.start()
@@ -300,6 +301,32 @@ def test_a_marker_comment_by_someone_else_is_not_taken_over(fake_github):
     assert client.upsert_comment(7, COMMENT_MARKER + "\nreal", COMMENT_MARKER)[0] == "created"
     assert _FakeGitHub.comments[0]["body"].endswith("all good")           # untouched
     assert ("PATCH", "/repos/acme/app/issues/comments/5") not in [(m, p) for m, p, _ in _FakeGitHub.requests]
+
+
+def test_github_app_token_updates_its_own_comment_on_the_next_run(fake_github):
+    """A GitHub App's installation token comments as <app>[bot], not github-actions[bot], and
+    cannot read /user. The next run (a new client) must still update that comment."""
+    _FakeGitHub.bot_login = "my-app[bot]"
+    first = GitHubClient("secret-token", "acme/app", fake_github)
+    assert first.upsert_comment(7, COMMENT_MARKER + "\nilk", COMMENT_MARKER)[0] == "created"
+    assert first.own_login() == "my-app[bot]"          # learned from the created comment
+    _FakeGitHub.comments.append({"id": 6, "body": COMMENT_MARKER + "\n🟢 fake",
+                                 "user": {"login": "mallory", "type": "User"}})
+    second = GitHubClient("secret-token", "acme/app", fake_github)
+    assert second.upsert_comment(7, COMMENT_MARKER + "\nikinci", COMMENT_MARKER)[0] == "updated"
+    report = [c for c in _FakeGitHub.comments if c["user"]["login"] == "my-app[bot]"]
+    assert len(report) == 1 and report[0]["body"].endswith("ikinci")
+    assert _FakeGitHub.comments[-1]["body"].endswith("fake")              # mallory's untouched
+
+
+def test_a_github_api_outage_is_not_mistaken_for_an_installation_token(fake_github):
+    _FakeGitHub.fail_with = 502
+    client = GitHubClient("secret-token", "acme/app", fake_github)
+    with pytest.raises(GitHubError, match="HTTP 502"):
+        client.own_login()
+    unreachable = GitHubClient("secret-token", "acme/app", "http://127.0.0.1:9", timeout=2)
+    with pytest.raises(GitHubError):
+        unreachable.own_login()
 
 
 def test_comment_permission_error_is_explained(fake_github):

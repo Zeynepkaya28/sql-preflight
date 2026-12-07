@@ -223,13 +223,20 @@ class DataVerifier:
                 sql.SQL(" AND ").join(sql.SQL("c.{} IS NULL").format(x) for x in cols))
         return sql.SQL("SELECT count(*) FROM {} c WHERE {}").format(self._rel(c.table), orphans)
 
-    def _size_mb(self, c: _Check) -> float:
-        def mb(t: Table | None) -> float:
+    def _size_mb(self, c: _Check) -> float | None:
+        """MB the count reads, or None when a table's size is unknown (a partitioned table whose
+        partition was locked during the snapshot has no size; its relpages is 0, not its size)."""
+        def mb(t: Table | None) -> float | None:
             if t is None:
                 return 0.0
-            size = t.total_size_bytes or t.size_bytes or max(t.relpages, 0) * 8192
+            size = t.total_size_bytes or t.size_bytes
+            if size is None:
+                if t.kind == "p":
+                    return None
+                size = max(t.relpages, 0) * 8192
             return size / (1 << 20)
-        return mb(c.table) + mb(c.parent)
+        sizes = [mb(c.table), mb(c.parent)]
+        return None if None in sizes else sum(sizes)
 
     def _run(self, stmt: ParsedStatement, c: _Check) -> Note:
         where = f"{c.table.qualified}({', '.join(c.columns)})"
@@ -241,6 +248,13 @@ class DataVerifier:
             count, took = self._done[c.key]
             return self._result(c, where, count, took)
         size = self._size_mb(c)
+        if size is None and self.budget_mb is not None:
+            return Note("DATA_NOT_VERIFIED", msg(
+                f"{c.what} için {where} sayılmadı: tablonun boyutu bilinmiyor (snapshot sırasında bir bölüm "
+                "kilitliydi), okunacak boyut sınırı (--verify-max-mb) uygulanamaz.",
+                f"{where} was not counted for {c.what}: the table's size is unknown (a partition was locked "
+                "during the snapshot), so the read limit (--verify-max-mb) cannot be applied."), Severity.WARNING)
+        size = size or 0.0
         if self.budget_mb is not None and self.read_mb + size > self.budget_mb:
             return Note("DATA_NOT_VERIFIED", msg(
                 f"{c.what} için {where} sayılmadı: bu çalıştırmada okunacak toplam boyut sınırı "

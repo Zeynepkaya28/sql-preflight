@@ -59,6 +59,9 @@ def test_server_defaults():
     from preflight.shadow import ExternalShadowServer
 
     assert ExternalShadowServer("postgresql://u@h/postgres").superuser_fallback is False
+    assert ExternalShadowServer("postgresql://u@h/postgres").allowed_extensions == frozenset()
+    assert ExternalShadowServer("postgresql://u@h/postgres",
+                                allowed_extensions=["PostGIS", " "]).allowed_extensions == {"postgis"}
 
 
 # ----------------------------------------------------------------- redaction
@@ -174,9 +177,35 @@ def test_external_shadow_creates_only_trusted_extensions(shadow_server):
                 db._create(DdlStep("extension", "dblink", "CREATE EXTENSION IF NOT EXISTS dblink"))
             installed = {r[0] for r in admin.execute("SELECT extname FROM pg_extension")}
             assert "pg_trgm" in installed and "dblink" not in installed
+            # --shadow-allow-extension dblink: the user names it, so it is created as superuser
+            db.server = SimpleNamespace(runner_role=shadow_server.runner_role, superuser_fallback=False,
+                                        allowed_extensions=frozenset({"dblink"}))
+            db._create(DdlStep("extension", "dblink", "CREATE EXTENSION IF NOT EXISTS dblink"))
+            installed = {r[0] for r in admin.execute("SELECT extname FROM pg_extension")}
+            assert "dblink" in installed
     finally:
         with psycopg.connect(shadow_server.dsn("postgres"), autocommit=True) as admin:
             admin.execute(f"DROP DATABASE IF EXISTS {qi(name)} WITH (FORCE)")
+
+
+def test_verify_data_does_not_count_a_table_of_unknown_size_under_a_budget():
+    """A partitioned table whose size could not be measured must not pass the --verify-max-mb
+    check as 0 MB."""
+    from preflight.analyzers.verify_data import DataVerifier, _Check
+
+    class _NoQueries:
+        def __getattr__(self, name):
+            raise AssertionError(f"production was queried ({name})")
+
+    table = SimpleNamespace(qualified="app.ev", kind="p", size_bytes=None, total_size_bytes=None, relpages=0)
+    check = _Check("nulls", table, ["at"], "SET NOT NULL")
+    verifier = DataVerifier(_NoQueries(), budget_mb=100)
+    note = verifier._run(None, check)
+    assert note.code == "DATA_NOT_VERIFIED" and "--verify-max-mb" in note.message
+    assert verifier.read_mb == 0.0
+    # a plain table without a measured size still falls back to relpages
+    assert DataVerifier(_NoQueries())._size_mb(_Check("nulls", SimpleNamespace(
+        qualified="app.t", kind="r", size_bytes=None, total_size_bytes=None, relpages=128), ["a"], "x")) == 1.0
 
 
 def test_write_private_refuses_a_symlink(tmp_path):

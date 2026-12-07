@@ -516,6 +516,19 @@ def _constraint_details(c: ast.Constraint) -> dict[str, Any]:
     return details
 
 
+def plain_index_columns(stmt: ast.IndexStmt) -> bool:
+    """Only plain column names: no expression, COLLATE, operator class, DESC / NULLS FIRST or
+    INCLUDE. Two such indexes with the same method, columns, uniqueness and no predicate are
+    equivalent in the sense of CREATE INDEX on a partitioned table (it attaches an existing
+    equivalent partition index instead of building one)."""
+    if stmt.indexIncludingParams:
+        return False
+    return all(
+        e.name and e.expr is None and not e.collation and not e.opclass and not e.opclassopts
+        and int(e.ordering or 0) == 0 and int(e.nulls_ordering or 0) == 0
+        for e in stmt.indexParams or ())
+
+
 def _alter_subcommand(cmd: ast.AlterTableCmd) -> DdlSubcommand:
     raw = _enum_name(cmd.subtype) or "?"
     action = _ALTER_ACTION_OVERRIDES.get(raw) or _camel_to_words(raw.removeprefix("AT_"))
@@ -593,6 +606,7 @@ def _describe(stmt: ast.Node) -> tuple[str, StatementCategory, DdlInfo | None, l
                 "columns": cols,
                 "partial_predicate": _deparse(stmt.whereClause) if stmt.whereClause else None,
                 "if_not_exists": bool(stmt.if_not_exists),
+                "plain_columns": plain_index_columns(stmt),
             },
         )
         stype = "CREATE UNIQUE INDEX" if stmt.unique else "CREATE INDEX"

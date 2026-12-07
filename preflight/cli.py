@@ -117,11 +117,14 @@ def _snapshot(snapshot_path: Path | None, dsn: str | None, schemas: list[str] | 
 
 
 @contextlib.contextmanager
-def _shadow(snap, image: str, shadow_dsn: str | None = None) -> Iterator[object]:
+def _shadow(snap, image: str, shadow_dsn: str | None = None,
+            allow_extensions: list[str] | None = None) -> Iterator[object]:
     from preflight.shadow import ExternalShadowServer, ShadowDatabase, ShadowServer, ShadowServerError
 
     try:
-        with (ExternalShadowServer(shadow_dsn) if shadow_dsn else ShadowServer(image)) as server:
+        server_cm = (ExternalShadowServer(shadow_dsn, allowed_extensions=allow_extensions or ())
+                     if shadow_dsn else ShadowServer(image))
+        with server_cm as server:
             shadow = ShadowDatabase(server, snap).build()
             try:
                 yield shadow
@@ -197,6 +200,12 @@ ShadowDsnOpt = Annotated[Optional[str], typer.Option(
     "--shadow-dsn", envvar="PREFLIGHT_SHADOW_DSN",
     help=msg("Docker yerine kendi boş PostgreSQL 18 sunucunuzu gölge olarak kullan (süper kullanıcı; ortam değişkeni: PREFLIGHT_SHADOW_DSN).",
              "Use your own empty PostgreSQL 18 server as the shadow instead of Docker (superuser; environment variable: PREFLIGHT_SHADOW_DSN)."))]
+ShadowExtOpt = Annotated[Optional[list[str]], typer.Option(
+    "--shadow-allow-extension",
+    help=msg("--shadow-dsn ile: güvenilir (trusted) olmayan bu eklentiyi (ör. postgis) süper kullanıcı olarak kur. "
+             "Birden çok kez verilebilir. Yalnızca gölge sunucuyu siz yönetiyorsanız kullanın.",
+             "With --shadow-dsn: install this untrusted extension (e.g. postgis) as superuser. "
+             "Can be given more than once. Use only if you control the shadow server."))]
 JsonOpt = Annotated[bool, typer.Option("--json", help=msg("Sonucu JSON olarak yazdır.", "Print the result as JSON."))]
 
 
@@ -221,6 +230,7 @@ def check(
     ] = None,
     shadow_image: ImageOpt = "postgres:18",
     shadow_dsn: ShadowDsnOpt = None,
+    shadow_allow_extension: ShadowExtOpt = None,
     verify_data: Annotated[bool, typer.Option(
         "--verify-data",
         help=msg("Kısıtların veriye uyup uymadığını canlıda say (SET NOT NULL, PRIMARY KEY, UNIQUE, FOREIGN KEY); "
@@ -281,7 +291,7 @@ def check(
                     raise _Fail(msg("--shadow için --snapshot veya --dsn gerekir.", "--shadow needs --snapshot or --dsn."), EXIT_INPUT_ERROR)
                 from preflight.shadow import ShadowExplainSource
 
-                with _shadow(snap, shadow_image, shadow_dsn) as db:
+                with _shadow(snap, shadow_image, shadow_dsn, shadow_allow_extension) as db:
                     result = analyze_script(sql, snap, ShadowExplainSource(db), schemas, queries_sql, **options)
             elif dsn:
                 with connect_readonly(dsn) as conn:
@@ -321,6 +331,7 @@ def plan_diff(
     json_output: JsonOpt = False,
     shadow_image: ImageOpt = "postgres:18",
     shadow_dsn: ShadowDsnOpt = None,
+    shadow_allow_extension: ShadowExtOpt = None,
 ) -> None:
     """Gölge veritabanında baz plan ile yeni planı karşılaştırır ve gerilemeleri açıklar."""
     from preflight.analyzers.plan_compare import compare_migration, compare_rewrite
@@ -334,7 +345,7 @@ def plan_diff(
         snap = _snapshot(snapshot_path, dsn)
         if snap is None:
             raise _Fail(msg("Gölge veritabanı için --snapshot veya --dsn gerekir.", "The shadow database needs --snapshot or --dsn."), EXIT_INPUT_ERROR)
-        with _shadow(snap, shadow_image, shadow_dsn) as db:
+        with _shadow(snap, shadow_image, shadow_dsn, shadow_allow_extension) as db:
             if migration is not None:
                 report = compare_migration(db, queries_sql, other_sql, _search_path(search_path))
             else:
@@ -357,6 +368,7 @@ def shadow_verify(
     json_output: JsonOpt = False,
     shadow_image: ImageOpt = "postgres:18",
     shadow_dsn: ShadowDsnOpt = None,
+    shadow_allow_extension: ShadowExtOpt = None,
 ) -> None:
     """Gölge veritabanının canlıyla aynı planları üretip üretmediğini ölçer."""
     from preflight.analyzers import LiveExplainSource
@@ -367,7 +379,7 @@ def shadow_verify(
     with _errors(console):
         queries_sql, source = _read_sql(queries)
         snap = _snapshot(snapshot_path, dsn, schema or None)
-        with _shadow(snap, shadow_image, shadow_dsn) as db, connect_readonly(dsn) as conn:
+        with _shadow(snap, shadow_image, shadow_dsn, shadow_allow_extension) as db, connect_readonly(dsn) as conn:
             report = verify_shadow(db, LiveExplainSource(conn), queries_sql)
     if json_output:
         _write_stdout(dumps(plan_report_json(report, source)))
@@ -692,6 +704,7 @@ def ci(
         Optional[bool], typer.Option("--shadow/--no-shadow", help=msg("Gölge veritabanı kullan (varsayılan: yapılandırma).", "Use the shadow database (default: configuration)."))
     ] = None,
     shadow_dsn: ShadowDsnOpt = None,
+    shadow_allow_extension: ShadowExtOpt = None,
     queries: Annotated[Optional[str], typer.Option("--queries", help=msg("Kritik sorgular (.sql).", "Critical queries (.sql)."))] = None,
     fail_on: Annotated[Optional[str], typer.Option("--fail-on", help="red | yellow | never")] = None,
     json_out: Annotated[Optional[Path], typer.Option("--json-out", help=msg("JSON raporun yazılacağı dosya.", "File to write the JSON report to."))] = None,
@@ -749,7 +762,7 @@ def ci(
         if selected and snap is not None and config.shadow:
             from preflight.shadow import ShadowExplainSource
 
-            with _shadow(snap, config.shadow_image, shadow_dsn) as db:
+            with _shadow(snap, config.shadow_image, shadow_dsn, shadow_allow_extension) as db:
                 report = run_ci(selected, root, config, snap, ShadowExplainSource(db), queries_sql)
         elif selected and dsn:
             with connect_readonly(dsn) as conn:
