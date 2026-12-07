@@ -187,9 +187,12 @@ class ShadowDatabase:
         given with --shadow-dsn everything runs as the runner role: only extensions PostgreSQL marks
         trusted can be created (the role owns the database), so a tampered snapshot cannot switch on
         dblink, postgres_fdw or an untrusted language there; anything else is reported as not created.
+        The exception is an extension the user named with --shadow-allow-extension (e.g. postgis):
+        that one is created as superuser.
         https://www.postgresql.org/docs/18/sql-createextension.html"""
         fallback = getattr(self.server, "superuser_fallback", False)
-        if step.kind in _SUPERUSER_STEPS and fallback:
+        allowed = getattr(self.server, "allowed_extensions", frozenset())
+        if step.kind in _SUPERUSER_STEPS and (fallback or step.name.lower() in allowed):
             self.admin.execute(step.sql)
             return
         self.admin.execute(f"SET ROLE {qi(self.server.runner_role)}")
@@ -455,6 +458,18 @@ class ShadowDatabase:
 "them may differ from production: ") + "; ".join(self.report.failed[:5])
                 + (" ..." if len(self.report.failed) > 5 else ""),
                 Severity.WARNING))
+            exts = [f.split(":", 1)[0].removeprefix("extension ") for f in self.report.failed
+                    if f.startswith("extension ")]
+            if exts and not getattr(self.server, "superuser_fallback", False):
+                flags = " ".join(f"--shadow-allow-extension {e}" for e in exts)
+                self.report.notes.append(Note(
+                    "SHADOW_EXTENSION_NOT_ALLOWED",
+                    msg(f"Bu eklentiler --shadow-dsn sunucusunda runner rolüyle kurulamadı (trusted değiller): "
+                        f"{', '.join(exts)}. Sunucuyu siz yönetiyorsanız açıkça izin verin: {flags}",
+                        f"These extensions could not be installed with the runner role on the --shadow-dsn server "
+                        f"(they are not trusted): {', '.join(exts)}. If you control the server, allow them "
+                        f"explicitly: {flags}"),
+                    Severity.WARNING))
         if self.report.skipped:
             self.report.notes.append(Note(
                 "SHADOW_OBJECTS_SKIPPED",

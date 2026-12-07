@@ -526,9 +526,12 @@ Bu, aracın **canlıdan satır verisi okuduğu tek komuttur** (IDE modu istisnas
   anlık görüntüden gelir. Her ifade kendi savepoint'inde çalışır; bir yedek sorgusunun hatası sonraki
   ifadeleri düşürmez. İfade başına satır sınırı `--max-rows` ile belirlenir (varsayılan 10.000).
 - **Yedeğin kaçırabilecekleri.** Her yedek, betik çalışmadan önceki veriyi okur. Aynı betikte önceki bir ifade
-  bu ifadenin yedeklediği tabloyu değiştiriyorsa, onun bu ifadeye uygun hale getirdiği satırlar yedekte
-  yoktur (`ROLLBACK_EARLIER_CHANGE`). `now()`, `current_date`, `random()` ... içeren bir koşul, ifade gerçekten
-  çalıştığında başka satırlara uyar (`ROLLBACK_VOLATILE_CONDITION`). İkisi de raporlanır.
+  bu ifadenin okuduğu bir tabloyu (hedefi, FROM / USING / alt sorgudaki bir tablo ya da FK cascade ile ulaşılan
+  bir alt tablo; önceki değişiklik oraya cascade ile ulaşsa bile) değiştiriyorsa, onun bu ifadeye uygun hale
+  getirdiği satırlar yedekte yoktur (`ROLLBACK_EARLIER_CHANGE`). Satırları seçen koşulda (WHERE, WITH, FROM /
+  USING) `now()`, `current_date`, `'now'::date`, `random()`, `nextval()`, `pg_backend_pid()` ... ya da snapshot'taki
+  IMMUTABLE olmayan bir fonksiyon varsa, ifade gerçekten çalıştığında başka satırlara uyar
+  (`ROLLBACK_VOLATILE_CONDITION`). İkisi de raporlanır.
 - **Çıktı.** `rollback.sql` (geri alma betiği) ve `backup.json` (yedeklenen satırlar) üretilir. Çıktı
   dizinine `.gitignore` eklenir, dizin 0700 olur ve dosyalar yalnızca sahibine okunabilir yapılır;
   sembolik bağlantılara yazılmaz. **Betik
@@ -961,7 +964,9 @@ Fonksiyonun kapsamı dışındaki tablolar snapshot'ta `STATS_NOT_VISIBLE` uyar�
   fonksiyon) yalnızca atılabilir Docker konteynerinde superuser ile oluşturulur. `--shadow-dsn` sunucusunda
   her şey runner rolüyle çalışır: yalnızca PostgreSQL'in trusted saydığı eklentiler kurulabilir (`dblink`,
   `postgres_fdw` ya da untrusted diller kurulamaz), gerisi "oluşturulamadı" olarak raporlanır. Değiştirilmiş
-  bir snapshot o sunucuda superuser SQL'i (`COPY ... TO PROGRAM`) çalıştıramaz. Snapshot'ı CI artifact'i olarak paylaşıyorsanız erişimi kısıtlayın;
+  bir snapshot o sunucuda superuser SQL'i (`COPY ... TO PROGRAM`) çalıştıramaz. PostGIS gibi trusted olmayan
+  bir eklentiye ihtiyacınız varsa adını verin: `--shadow-allow-extension postgis` (birden çok kez verilebilir).
+  Yalnızca bu adlar superuser ile kurulur; PostgreSQL eklentinin sunucudaki kendi kurulum betiğini çalıştırır. Snapshot'ı CI artifact'i olarak paylaşıyorsanız erişimi kısıtlayın;
   herkese açık depolarda `--redact '*'` kullanın. Snapshot ve rollback dosyaları yalnızca sahibinin
   okuyabileceği izinle (0600) yazılır.
 - Her ifade **120 sn sonra dışarıdan iptal edilir.** İptal, superuser oturumundan

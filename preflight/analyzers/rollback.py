@@ -116,9 +116,48 @@ def _writable_columns(table: Table) -> list[str]:
     return [c.name for c in table.columns if not c.generated]
 
 
-_VOLATILE = re.compile(
-    r"\b(now|clock_timestamp|statement_timestamp|transaction_timestamp|timeofday|random|gen_random_uuid)\s*\("
-    r"|\b(current_timestamp|current_date|current_time|localtimestamp|localtime)\b", re.I)
+# Built-in functions whose result differs between the backup transaction and the statement's own
+# (time, randomness, sequences, session/transaction identity). now() is STABLE, not VOLATILE: stable
+# within one transaction, but the backup and the statement run in different transactions.
+# https://www.postgresql.org/docs/18/functions-datetime.html#FUNCTIONS-DATETIME-CURRENT
+# https://www.postgresql.org/docs/18/xfunc-volatility.html
+_CHANGING_BUILTINS = frozenset({
+    "now", "clock_timestamp", "statement_timestamp", "transaction_timestamp", "timeofday",
+    "random", "random_normal", "setseed", "gen_random_uuid", "uuidv4", "uuidv7",
+    "nextval", "currval", "lastval", "setval",
+    "pg_backend_pid", "txid_current", "txid_current_if_assigned", "pg_current_xact_id",
+    "pg_current_xact_id_if_assigned", "pg_current_snapshot", "txid_current_snapshot",
+    "pg_postmaster_start_time", "pg_conf_load_time", "inet_client_port", "pg_sleep",
+})
+# 'now'::timestamptz & co: special input strings resolved when the statement runs.
+# https://www.postgresql.org/docs/18/datatype-datetime.html#DATATYPE-DATETIME-SPECIAL-VALUES
+_CHANGING_LITERALS = frozenset({"now", "today", "tomorrow", "yesterday"})
+_BODY_START = re.compile(r"^(AS |BEGIN ATOMIC)", re.M)
+
+
+def _walk(node: Any):
+    """Every parse-tree node below ``node`` (inclusive)."""
+    if isinstance(node, (list, tuple)):
+        for n in node:
+            yield from _walk(n)
+    elif isinstance(node, ast.Node):
+        yield node
+        for slot in type(node).__slots__:
+            yield from _walk(getattr(node, slot, None))
+
+
+def _func_name(fc: Any) -> tuple[str | None, str]:
+    parts = [getattr(p, "sval", None) or getattr(p, "val", None) for p in fc.funcname or ()]
+    parts = [str(p).lower() for p in parts if p is not None]
+    return (parts[-2] if len(parts) > 1 else None), (parts[-1] if parts else "")
+
+
+def _is_immutable(definition: str) -> bool:
+    """pg_get_functiondef prints IMMUTABLE / STABLE in the header; VOLATILE is the default and
+    is not printed. https://www.postgresql.org/docs/18/sql-createfunction.html"""
+    m = _BODY_START.search(definition)
+    header = definition[:m.start()] if m else definition
+    return re.search(r"^\s*IMMUTABLE\b", header, re.M) is not None
 
 
 class RollbackBuilder:
@@ -148,9 +187,9 @@ class RollbackBuilder:
                 finally:
                     self.conn.execute("ROLLBACK TO SAVEPOINT pf_stmt")
                     self.conn.execute("RELEASE SAVEPOINT pf_stmt")
-                self._earlier_writes(plan, written)
+                self._earlier_writes(plan, self._tables_read(stmt, plan), written)
                 package.plans.append(plan)
-                for table in self._tables_changed(stmt):
+                for table in self._tables_changed(stmt) | {s.table for s in plan.sets}:
                     written.setdefault(table, stmt.index)
         finally:
             self.conn.execute("ROLLBACK")
@@ -163,28 +202,89 @@ class RollbackBuilder:
         return package
 
     def _tables_changed(self, stmt: ParsedStatement) -> set[str]:
+        """Tables the statement writes: its targets, their partitions, and the tables FK actions
+        reach from them (ON DELETE / ON UPDATE CASCADE, SET NULL, SET DEFAULT), at every level."""
         out = {self.resolver.qualified(m.table) for m in stmt.modifications}
         if stmt.ddl is not None and stmt.ddl.target_table is not None:
             out.add(self.resolver.qualified(stmt.ddl.target_table))
+        events = {e.upper() for m in stmt.modifications for e in (m.events or [m.operation])} \
+            | {m.operation.upper() for m in stmt.modifications} or {stmt.statement_type}
+        todo = list(out)
+        while todo:
+            table = self.resolver.table(todo.pop())
+            if table is None:
+                continue
+            reached = [t.qualified for t in self.resolver.descendants(table)]
+            for fk in self.resolver.foreign_keys_referencing(table):
+                actions = {fk.on_delete if "DELETE" in events or "TRUNCATE" in events else None,
+                           fk.on_update if "UPDATE" in events or "MERGE" in events else None}
+                if fk.enforced and actions & {"CASCADE", "SET NULL", "SET DEFAULT"}:
+                    reached.append(self.resolver.qualified(TableRef(fk.table, fk.schema)))
+            for name in reached:
+                if name not in out:
+                    out.add(name)
+                    todo.append(name)
+        return out
+
+    def _tables_read(self, stmt: ParsedStatement, plan: RollbackPlan) -> set[str]:
+        """Every table the backup queries read: the target, FROM / USING, sub-selects in WHERE and
+        WITH, and the cascaded child tables backed up with it."""
+        out = {s.table for s in plan.sets}
+        try:
+            tree = parse_sql(stmt.sql)
+        except Exception:   # noqa: BLE001 - the statement was parsed before; be safe anyway
+            return out
+        ctes = {n.ctename for n in _walk(tree) if isinstance(n, ast.CommonTableExpr)}
+        for n in _walk(tree):
+            if isinstance(n, ast.RangeVar) and not (n.schemaname is None and n.relname in ctes):
+                out.add(self.resolver.qualified(TableRef(n.relname, n.schemaname)))
         return out
 
     @staticmethod
-    def _earlier_writes(plan: RollbackPlan, written: dict[str, int]) -> None:
+    def _earlier_writes(plan: RollbackPlan, read: set[str], written: dict[str, int]) -> None:
         """The backup reads the data as it is before the whole script. When an earlier statement
-        changes a table this one backs up, rows it makes match (or stop matching) are missed."""
-        hit = sorted({(written[s.table], s.table) for s in plan.sets if s.table in written})
+        changes a table this one reads (its target, a table in FROM / USING / a sub-select, or a
+        child table a cascade reaches), the backup misses the rows that change makes match."""
+        hit = sorted({(written[t], t) for t in read if t in written})
         if not plan.supported or not hit:
             return
         where = ", ".join(f"{t} (#{i})" for i, t in hit)
         plan.notes.append(Note(
             "ROLLBACK_EARLIER_CHANGE",
-            msg(f"Betikteki önceki bir ifade de bu tabloları değiştiriyor: {where}. Yedek, betik çalışmadan önceki "
-                "veriyi okur; önceki ifadenin bu ifadeye uygun hale getirdiği satırlar yedekte YOKTUR ve geri "
-                "alınamaz. İfadeleri ayrı ayrı yedekleyip çalıştırın.",
-                f"An earlier statement of the script also changes these tables: {where}. The backup reads the "
-                "data as it is before the script runs; rows the earlier statement makes match this one are NOT "
-                "in the backup and cannot be restored. Back up and run the statements one at a time."),
+            msg(f"Betikteki önceki bir ifade, bu ifadenin okuduğu ya da yedeklediği tabloları değiştiriyor "
+                f"(FK cascade ile değişenler dahil): {where}. Yedek, betik çalışmadan önceki veriyi okur; önceki "
+                "ifadenin bu ifadeye uygun hale getirdiği satırlar yedekte YOKTUR ve geri alınamaz. İfadeleri ayrı "
+                "ayrı yedekleyip çalıştırın.",
+                f"An earlier statement of the script changes tables this statement reads or backs up (including "
+                f"changes through FK cascades): {where}. The backup reads the data as it is before the script "
+                "runs; rows the earlier statement makes match this one are NOT in the backup and cannot be "
+                "restored. Back up and run the statements one at a time."),
             Severity.WARNING))
+
+    def _changing_calls(self, nodes: list[Any]) -> list[str]:
+        """Expressions in ``nodes`` whose value can differ between the backup and the statement:
+        built-in time / random / sequence / session functions, CURRENT_DATE & co, 'now'::date &
+        co, and functions from the snapshot that are not IMMUTABLE."""
+        found: list[str] = []
+        for n in _walk(nodes):
+            if isinstance(n, ast.FuncCall):
+                schema, name = _func_name(n)
+                if schema in (None, "pg_catalog") and name in _CHANGING_BUILTINS:
+                    found.append(f"{name}()")
+                    continue
+                defs = [f for f in self.snapshot.functions
+                        if f.name.lower() == name and (schema is None or f.schema.lower() == schema)]
+                if defs and not all(_is_immutable(f.definition) for f in defs):
+                    found.append(f"{defs[0].schema}.{defs[0].name}() (VOLATILE/STABLE)")
+            elif isinstance(n, getattr(ast, "SQLValueFunction", ())):
+                op = getattr(n.op, "name", str(n.op)).upper()
+                if "TIME" in op or "DATE" in op:
+                    found.append(op.removeprefix("SVFOP_").removesuffix("_N"))
+            elif isinstance(n, ast.TypeCast) and isinstance(n.arg, ast.A_Const):
+                value = getattr(n.arg.val, "sval", None)
+                if isinstance(value, str) and value.strip().lower() in _CHANGING_LITERALS:
+                    found.append(f"'{value}'")
+        return list(dict.fromkeys(found))
 
     # ----------------------------------------------------------------- one statement
 
@@ -244,15 +344,19 @@ class RollbackBuilder:
             return refuse("ROLLBACK_QUERY_FAILED", msg(f"Yedek sorgusu çalışmadı: {str(exc).splitlines()[0]}", f"The backup query failed: {str(exc).splitlines()[0]}"))
 
         plan.supported = True
-        if _VOLATILE.search(where_sql):
+        changing = self._changing_calls(
+            [node.whereClause, node.withClause, extra])
+        if changing:
+            found = ", ".join(changing)
             plan.notes.append(Note(
                 "ROLLBACK_VOLATILE_CONDITION",
-                msg("Koşul zamana ya da rastgeleliğe bağlı (now(), current_date, random() ...): yedeğin alındığı an "
-                    "ile ifadenin çalıştığı an arasında koşula uyan satırlar değişir. Yedekte olmayan satırlar "
-                    "geri alınamaz; koşuldaki zamanı sabit bir değerle yazın.",
-                    "The condition depends on time or randomness (now(), current_date, random() ...): the rows it "
-                    "matches change between the backup and running the statement. Rows missing from the backup "
-                    "cannot be restored; write the time in the condition as a constant."),
+                msg(f"Satırları seçen koşul (WHERE / WITH / FROM-USING) her çalıştırmada farklı sonuç verebilen "
+                    f"ifadeler içeriyor: {found}. Yedeğin alındığı an ile ifadenin çalıştığı an arasında koşula "
+                    "uyan satırlar değişebilir; yedekte olmayan satırlar geri alınamaz. Bu değerleri sabit yazın.",
+                    f"The condition that selects the rows (WHERE / WITH / FROM-USING) has expressions whose result "
+                    f"can differ on every run: {found}. The rows it matches can change between the backup and "
+                    "running the statement; rows missing from the backup cannot be restored. Write these values "
+                    "as constants."),
                 Severity.WARNING))
         trigger_tables = sorted({s.table for s in plan.sets if self._has_side_effect_triggers(s.table, s.kind)})
         if trigger_tables:

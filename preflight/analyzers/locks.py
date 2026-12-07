@@ -9,7 +9,9 @@ from __future__ import annotations
 
 from preflight.i18n import msg
 
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
+
+from pglast import ast as _ast, parse_sql as _parse_sql
 
 from preflight.analyzers.impact import CascadeNode, ImpactReport
 from preflight.analyzers.lock_catalog import (
@@ -38,6 +40,23 @@ def _WORK_TR() -> dict:
     Work.SCAN: msg("tam tablo taraması", "full table scan"), Work.INDEX_BUILD: msg("indeks oluşturma", "index build"), Work.REWRITE: msg("tablo yeniden yazımı", "table rewrite"),
     Work.UNKNOWN: msg("bilinmiyor", "unknown"),
 }
+def _equivalent_index(ix, method: str, columns: list[str], unique: bool) -> bool:
+    """An existing partition index that CREATE INDEX on the parent would attach: same method,
+    plain columns in the same order, same uniqueness, no predicate, valid, not attached to
+    another parent index, and not backing a constraint."""
+    from preflight.parser.parse import plain_index_columns
+
+    if (ix.method or "").lower() != method or list(ix.columns) != columns or bool(ix.is_unique) != unique \
+            or ix.is_partial or not ix.is_valid or ix.is_inherited or ix.is_primary or ix.constraint:
+        return False
+    try:
+        stmt = _parse_sql(ix.definition)[0].stmt
+    except Exception:   # noqa: BLE001 - an unparsable definition is simply not claimed as equivalent
+        return False
+    return isinstance(stmt, _ast.IndexStmt) and plain_index_columns(stmt) \
+        and not getattr(stmt, "nulls_not_distinct", False)
+
+
 _WORK_ORDER = [Work.NONE, Work.METADATA, Work.ROWS, Work.SCAN, Work.INDEX_BUILD, Work.REWRITE]
 _SPEED_KEYS = {Work.SCAN: "scan_mb_per_s", Work.INDEX_BUILD: "index_build_mb_per_s", Work.REWRITE: "rewrite_mb_per_s"}
 
@@ -209,6 +228,7 @@ class LockAnalyzer:
                     return Work.METADATA, indexed, []
                 # the index is built on every partition, each under SHARE (pg_locks on 18.7)
                 self._to_partitions(ddl.target_table, STATEMENT_LOCKS[key], key, locks, report)
+                return Work.INDEX_BUILD, self._without_attached(indexed, ddl.options, report), []
             if ddl.options.get("concurrent"):
                 self._not_in_tx(ctx, report, "CREATE INDEX CONCURRENTLY")
                 indexed = self.resolver.table(ddl.target_table)
@@ -529,6 +549,42 @@ class LockAnalyzer:
             elif _WORK_ORDER.index(w) > _WORK_ORDER.index(work):
                 work = w
         return work, table, notes
+
+    def _without_attached(self, indexed: Table, opts: dict, report: LockReport) -> Table:
+        """CREATE INDEX on a partitioned table attaches an equivalent index a partition already
+        has instead of building one ("Each partition is first checked to determine whether an
+        equivalent index already exists, and if so, that index will become attached",
+        https://www.postgresql.org/docs/18/sql-createindex.html). The build size then leaves those
+        partitions out. Equivalence is only claimed for plain column indexes; anything less
+        certain (expressions, opclasses, predicates, constraint-backed indexes) counts as built."""
+        if not opts.get("plain_columns") or opts.get("partial_predicate") or opts.get("nulls_not_distinct") \
+                or not opts.get("columns"):
+            return indexed
+        method = (opts.get("method") or "btree").lower()
+        cols, unique = list(opts["columns"]), bool(opts.get("unique"))
+        leaves = [t for t in self.resolver.descendants(indexed) if t.kind != "p"]
+        matched = [t for t in leaves if any(_equivalent_index(ix, method, cols, unique) for ix in t.indexes)]
+        if not matched:
+            return indexed
+        names = ", ".join(t.qualified for t in matched[:5]) + (" ..." if len(matched) > 5 else "")
+        report.info("INDEX_ATTACHES_EXISTING",
+                    msg(f"{len(matched)}/{len(leaves)} bölümde eşdeğer bir indeks zaten var ({names}); PostgreSQL "
+                        "bunları yeniden oluşturmaz, yeni indekse bağlar. Süre ve kaynak tahmini kalan bölümler içindir.",
+                        f"{len(matched)}/{len(leaves)} partitions already have an equivalent index ({names}); "
+                        "PostgreSQL attaches those instead of building them. The duration and resource estimates "
+                        "cover the remaining partitions."))
+        full = sum(t.size_bytes or 0 for t in leaves)
+        skip = sum(t.size_bytes or 0 for t in matched)
+        if not full or indexed.size_bytes is None:
+            return indexed
+        frac = max(0.0, 1.0 - skip / full)
+        return replace(
+            indexed,
+            size_bytes=int(indexed.size_bytes * frac),
+            total_size_bytes=None if indexed.total_size_bytes is None else int(indexed.total_size_bytes * frac),
+            relpages=int(max(indexed.relpages, 0) * frac),
+            reltuples=indexed.reltuples * frac if indexed.reltuples > 0 else indexed.reltuples,
+        )
 
     def _to_partitions(self, ref: TableRef, rule: LockRule, reason: str, locks: _LockSet, report: LockReport) -> None:
         """Without ONLY, ALTER TABLE / TRUNCATE / DROP on a partitioned table act on every partition

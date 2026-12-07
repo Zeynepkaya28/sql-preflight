@@ -230,7 +230,7 @@ class ExternalShadowServer:
     shadow databases it owns and the role itself are dropped.
     """
 
-    def __init__(self, dsn: str) -> None:
+    def __init__(self, dsn: str, allowed_extensions=()) -> None:
         from psycopg.conninfo import conninfo_to_dict
 
         self._dsn = dsn
@@ -244,6 +244,9 @@ class ExternalShadowServer:
         # never on a server the user runs: a tampered snapshot could otherwise run superuser-only SQL
         # (COPY ... TO PROGRAM) on that host. Objects the runner role cannot create are reported.
         self.superuser_fallback = False
+        # The one exception the user asks for by name (--shadow-allow-extension postgis): CREATE EXTENSION
+        # runs the extension's own script from the server's files, as superuser, for these names only.
+        self.allowed_extensions = frozenset(e.strip().lower() for e in allowed_extensions if e.strip())
         self._started = False
 
     def start(self) -> "ExternalShadowServer":

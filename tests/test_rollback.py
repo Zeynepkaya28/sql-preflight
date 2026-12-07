@@ -233,3 +233,56 @@ def test_time_dependent_condition_is_flagged(admin_dsn, snapshot):
     assert "ROLLBACK_VOLATILE_CONDITION" in _codes(plan)
     plan = build(admin_dsn, snapshot, "DELETE FROM shop.reviews WHERE id = 249;").plans[0]
     assert "ROLLBACK_VOLATILE_CONDITION" not in _codes(plan)
+
+
+@pytestmark_pg
+def test_earlier_change_through_a_cascade_is_flagged(admin_dsn, snapshot):
+    """#1 deletes users; ON DELETE CASCADE also deletes their orders (and order items). #2 backs
+    up orders: its backup misses what #1 changes there."""
+    sql = ("DELETE FROM shop.users WHERE id = 250;\n"
+           "DELETE FROM shop.orders WHERE user_id = 251;")
+    first, second = build(admin_dsn, snapshot, sql).plans
+    assert second.supported, second.notes
+    assert "ROLLBACK_EARLIER_CHANGE" in _codes(second), second.notes
+    note = next(n for n in second.notes if n.code == "ROLLBACK_EARLIER_CHANGE")
+    assert "shop.orders" in note.message and "shop.order_items" in note.message
+
+
+@pytestmark_pg
+def test_earlier_change_to_a_table_read_in_a_subquery_is_flagged(admin_dsn, snapshot):
+    sql = ("UPDATE shop.users SET status = 'gone' WHERE id = 250;\n"
+           "DELETE FROM shop.reviews WHERE id IN (SELECT r.id FROM shop.reviews r JOIN shop.users u "
+           "ON true WHERE u.status = 'gone' AND r.id = 249);")
+    _, second = build(admin_dsn, snapshot, sql).plans
+    assert "ROLLBACK_EARLIER_CHANGE" in _codes(second), second.notes
+
+
+def test_changing_expressions_are_found_in_where_with_and_using():
+    from types import SimpleNamespace
+
+    from pglast import parse_sql
+
+    from preflight.metadata.models import Function
+
+    funcs = [
+        Function("app", "pick", "pick()", "CREATE OR REPLACE FUNCTION app.pick()\n RETURNS integer\n LANGUAGE sql\n"
+                 "AS $function$ SELECT 1 $function$"),                               # VOLATILE (default)
+        Function("app", "fixed", "fixed()", "CREATE OR REPLACE FUNCTION app.fixed()\n RETURNS integer\n LANGUAGE sql\n"
+                 " IMMUTABLE\nAS $function$ SELECT 1 $function$"),
+    ]
+    builder = RollbackBuilder(None, SimpleNamespace(functions=funcs), None)
+
+    def found(sql):
+        node = parse_sql(sql)[0].stmt
+        extra = node.usingClause if hasattr(node, "usingClause") else node.fromClause
+        return builder._changing_calls([node.whereClause, node.withClause, extra])
+
+    assert found("WITH c AS (SELECT now() AS t) DELETE FROM t USING c WHERE t.x < c.t") == ["now()"]
+    assert found("DELETE FROM t WHERE id = nextval('s')") == ["nextval()"]
+    assert found("DELETE FROM t WHERE pid = pg_catalog.pg_backend_pid()") == ["pg_backend_pid()"]
+    assert found("DELETE FROM t WHERE d < current_date") == ["CURRENT_DATE"]
+    assert found("DELETE FROM t WHERE d < 'now'::date") == ["'now'"]
+    assert found("DELETE FROM t WHERE id = app.pick()") == ["app.pick() (VOLATILE/STABLE)"]
+    assert found("DELETE FROM t WHERE id = app.fixed() AND lower(x) = 'a'") == []
+    # the new value in SET is not part of the row selection (the guard covers it)
+    assert found("UPDATE t SET d = now() WHERE id = 1") == []

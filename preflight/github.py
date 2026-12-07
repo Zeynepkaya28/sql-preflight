@@ -20,7 +20,9 @@ from typing import Any
 
 
 class GitHubError(RuntimeError):
-    pass
+    def __init__(self, message: str, status: int | None = None) -> None:
+        super().__init__(message)
+        self.status = status  # HTTP status, None when the API could not be reached
 
 
 GITHUB_ACTIONS_BOT = "github-actions[bot]"
@@ -91,37 +93,59 @@ class GitHubClient:
                 hint = (msg(" (token'ın 'pull-requests: write' izni olmayabilir; fork'tan gelen PR'larda GITHUB_TOKEN "
                         "salt-okunurdur)", " (the token may lack the 'pull-requests: write' permission; GITHUB_TOKEN is read-only for "
 "pull requests from forks)"))
-            raise GitHubError(f"GitHub API {method} {path}: HTTP {exc.code}{hint}") from exc
+            raise GitHubError(f"GitHub API {method} {path}: HTTP {exc.code}{hint}", exc.code) from exc
         except urllib.error.URLError as exc:
             raise GitHubError(msg(f"GitHub API'ye ulaşılamadı: {exc.reason}", f"Cannot reach the GitHub API: {exc.reason}")) from exc
         return json.loads(payload) if payload else None
 
-    def own_login(self) -> str:
-        """The account the token acts as. GITHUB_TOKEN cannot read /user (HTTP 403); its comments
-        are posted as github-actions[bot]."""
+    def own_login(self) -> str | None:
+        """The account the token acts as, or None for an installation token.
+
+        Installation tokens (GITHUB_TOKEN, or a GitHub App's token) cannot read /user: HTTP 403
+        (or 401). Their comments are posted by a bot account: github-actions[bot] for GITHUB_TOKEN,
+        <app-slug>[bot] for an App, which the token cannot look up. Any other failure (network,
+        5xx) is raised, not guessed: guessing wrong would post a new comment on every run.
+        https://docs.github.com/en/rest/users/users#get-the-authenticated-user"""
         if not hasattr(self, "_login"):
             try:
-                self._login = (self._request("GET", "/user") or {}).get("login") or GITHUB_ACTIONS_BOT
-            except GitHubError:
-                self._login = GITHUB_ACTIONS_BOT
+                self._login = (self._request("GET", "/user") or {}).get("login")
+            except GitHubError as exc:
+                if exc.status not in (401, 403):
+                    raise
+                self._login = None
         return self._login
+
+    @staticmethod
+    def _is_bot(user: dict[str, Any]) -> bool:
+        return user.get("type") == "Bot" and str(user.get("login") or "").endswith("[bot]")
 
     def find_comment(self, pr_number: int, marker: str) -> dict[str, Any] | None:
         """Our earlier report comment: it starts with the marker AND was written by this token's
         account. Anyone can post a comment starting with the marker; updating theirs would let
-        them edit the report afterwards (e.g. into a fake green one)."""
+        them edit the report afterwards (e.g. into a fake green one).
+
+        With an installation token the account name is unknown, so a comment by a bot account
+        (type "Bot", login "...[bot]") is accepted; people cannot post as a bot, only an App
+        installed on the repository can. github-actions[bot] is preferred when several match."""
         me = self.own_login()
+        found: list[dict[str, Any]] = []
         page = 1
         while True:
             comments = self._request(
                 "GET", f"/repos/{self.repository}/issues/{pr_number}/comments?per_page=100&page={page}")
             for comment in comments or []:
-                author = (comment.get("user") or {}).get("login")
-                if author == me and (comment.get("body") or "").startswith(marker):
+                user = comment.get("user") or {}
+                if not (comment.get("body") or "").startswith(marker):
+                    continue
+                if me is not None and user.get("login") == me:
                     return comment
+                if me is None and self._is_bot(user):
+                    found.append(comment)
             if not comments or len(comments) < 100:
-                return None
+                break
             page += 1
+        found.sort(key=lambda c: (c.get("user") or {}).get("login") != GITHUB_ACTIONS_BOT)
+        return found[0] if found else None
 
     def upsert_comment(self, pr_number: int, body: str, marker: str) -> tuple[str, str]:
         """Update the existing report comment or create one. Returns (action, html_url)."""
@@ -130,7 +154,11 @@ class GitHubClient:
             updated = self._request("PATCH", f"/repos/{self.repository}/issues/comments/{existing['id']}", {"body": body})
             return "updated", updated.get("html_url", "")
         created = self._request("POST", f"/repos/{self.repository}/issues/{pr_number}/comments", {"body": body})
-        return "created", created.get("html_url", "")
+        # The comment's author is the token's account: from now on match exactly that login.
+        login = ((created or {}).get("user") or {}).get("login")
+        if login:
+            self._login = login
+        return "created", (created or {}).get("html_url", "")
 
 
 def write_step_summary(markdown: str, env: dict[str, str] | None = None) -> bool:

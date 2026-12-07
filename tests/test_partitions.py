@@ -21,6 +21,7 @@ CREATE TABLE part.lg (id int, at date NOT NULL) PARTITION BY RANGE (at);       -
 CREATE TABLE part.lg_2025 PARTITION OF part.lg FOR VALUES FROM ('2025-01-01') TO ('2026-01-01');
 CREATE TABLE part.lg_2026 PARTITION OF part.lg FOR VALUES FROM ('2026-01-01') TO ('2027-01-01');
 CREATE TABLE part.ev_2027 (id int, at date NOT NULL, kind text);
+CREATE INDEX ev_2025_id ON part.ev_2025 (id);           -- CREATE INDEX ON part.ev (id) attaches this one
 ANALYZE part.ev, part.lg;
 """
 TEARDOWN = "DROP SCHEMA IF EXISTS part CASCADE;"
@@ -178,6 +179,25 @@ def test_parent_only_subcommands(db, snap, sql):
     real = _pg_locks(db, sql)
     locks = _locks(analyze_script(sql, snap))
     assert "part.ev_2025" not in real and "part.ev_2025" not in locks, sql
+
+
+def test_an_existing_equivalent_partition_index_is_attached_not_built(db, snap):
+    sql = "CREATE INDEX ev_id ON part.ev (id);"
+    with psycopg.connect(db) as conn:        # PostgreSQL really attaches ev_2025_id
+        conn.execute(sql)
+        parent = conn.execute("""
+            SELECT p.relname FROM pg_inherits i JOIN pg_class c ON c.oid = i.inhrelid
+            JOIN pg_class p ON p.oid = i.inhparent WHERE c.relname = 'ev_2025_id'""").fetchone()
+        conn.rollback()
+    assert parent == ("ev_id",)
+    sa = analyze_script(sql, snap).statements[0]
+    assert "INDEX_ATTACHES_EXISTING" in {n.code for n in sa.locks.notes}
+    full = analyze_script("CREATE INDEX ev_kind_x ON part.ev (kind);", snap).statements[0]
+    assert "INDEX_ATTACHES_EXISTING" not in {n.code for n in full.locks.notes}
+    assert sa.locks.duration.seconds < full.locks.duration.seconds
+    # a different column order / a unique index is not equivalent: built in full
+    for other in ("CREATE UNIQUE INDEX ev_u ON part.ev (id, at);", "CREATE INDEX ev_d ON part.ev (id DESC);"):
+        assert "INDEX_ATTACHES_EXISTING" not in {n.code for n in analyze_script(other, snap).statements[0].locks.notes}
 
 
 def test_create_index_on_only_is_instant(db, snap):

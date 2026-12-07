@@ -511,9 +511,12 @@ This is the **only command that reads row data from production** (the IDE mode e
   the same snapshot; each statement runs in its own savepoint, so one failing backup query does not drop the
   statements after it. The row limit per statement is set with `--max-rows` (default 10,000).
 - **What a backup can miss.** Every backup reads the data as it is before the script. When an earlier statement
-  of the same script changes a table this one backs up, rows it makes match are not in the backup
-  (`ROLLBACK_EARLIER_CHANGE`); a condition on `now()`, `current_date`, `random()` ... matches different rows when
-  the statement really runs (`ROLLBACK_VOLATILE_CONDITION`). Both are reported.
+  of the same script changes a table this one reads (its target, a table in FROM / USING / a sub-select, or a
+  child table reached through an FK cascade, also when the earlier change reaches it by cascade), rows it makes
+  match are not in the backup (`ROLLBACK_EARLIER_CHANGE`). A row condition (WHERE, WITH, FROM / USING) with
+  `now()`, `current_date`, `'now'::date`, `random()`, `nextval()`, `pg_backend_pid()` ... or a function from the
+  snapshot that is not IMMUTABLE matches different rows when the statement really runs
+  (`ROLLBACK_VOLATILE_CONDITION`). Both are reported.
 - **Output.** `rollback.sql` (the rollback script) and `backup.json` (the backed-up rows). A `.gitignore` is
   added to the output directory, the directory is 0700 and the files are readable by their owner only;
   symbolic links are refused. **The script is not run**; the
@@ -936,7 +939,9 @@ shadow to be measured. In CI that SQL comes from a PR, so:
   LEAKPROOF function), are created as superuser only in the throwaway Docker container. On a `--shadow-dsn` server
   everything runs as the runner role: only extensions PostgreSQL marks trusted can be created (not `dblink`,
   `postgres_fdw` or untrusted languages), and anything else is reported as not created. A tampered snapshot
-  cannot run superuser SQL (`COPY ... TO PROGRAM`) there. If you share the
+  cannot run superuser SQL (`COPY ... TO PROGRAM`) there. To install an untrusted extension you need, such
+  as PostGIS, name it: `--shadow-allow-extension postgis` (repeatable). Only those names are created as
+  superuser; PostgreSQL runs the extension's own install script from the server. If you share the
   snapshot as a CI artifact, restrict access to it; in public repositories use `--redact '*'`. Snapshot and
   rollback files are written owner-only (0600).
 - Every statement is **cancelled from outside after 120 s**, with `pg_cancel_backend` from a superuser session.
