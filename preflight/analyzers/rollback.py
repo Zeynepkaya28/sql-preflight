@@ -129,6 +129,19 @@ _CHANGING_BUILTINS = frozenset({
     "pg_current_xact_id_if_assigned", "pg_current_snapshot", "txid_current_snapshot",
     "pg_postmaster_start_time", "pg_conf_load_time", "inet_client_port", "pg_sleep",
 })
+# STABLE built-ins whose value changes from one transaction to the next: time, transaction and
+# session identity (provolatile measured on PostgreSQL 18). Every other STABLE built-in (concat,
+# format, array_to_string, date_trunc / extract / to_char of timestamptz, current_setting ...)
+# depends only on session settings such as TimeZone or DateStyle: same settings, same result.
+_CHANGING_STABLE = frozenset({
+    "now", "statement_timestamp", "transaction_timestamp",
+    "txid_current", "txid_current_if_assigned", "txid_current_snapshot",
+    "pg_current_xact_id", "pg_current_xact_id_if_assigned", "pg_current_snapshot",
+    "pg_backend_pid", "inet_client_port", "pg_postmaster_start_time", "pg_conf_load_time",
+})
+# age(x) with one argument measures from current_date (age(xid) from the current transaction ID);
+# age(a, b) is IMMUTABLE.
+_CHANGING_STABLE_ARGS = frozenset({("age", 1)})
 # 'now'::timestamptz & co: special input strings resolved when the statement runs.
 # https://www.postgresql.org/docs/18/datatype-datetime.html#DATATYPE-DATETIME-SPECIAL-VALUES
 _CHANGING_LITERALS = frozenset({"now", "today", "tomorrow", "yesterday"})
@@ -148,7 +161,8 @@ def _walk(node: Any):
 
 def _func_name(fc: Any) -> tuple[str | None, str]:
     parts = [getattr(p, "sval", None) or getattr(p, "val", None) for p in fc.funcname or ()]
-    parts = [str(p).lower() for p in parts if p is not None]
+    # the parser already folds unquoted names to lower case; a quoted "Name" keeps its case
+    parts = [str(p) for p in parts if p is not None]
     return (parts[-2] if len(parts) > 1 else None), (parts[-1] if parts else "")
 
 
@@ -204,36 +218,55 @@ class RollbackBuilder:
     def _tables_changed(self, stmt: ParsedStatement) -> set[str]:
         """Tables the statement writes: its targets, their partitions, and what FKs reach from them.
 
-        DML follows the FK actions (ON DELETE / ON UPDATE CASCADE, SET NULL, SET DEFAULT).
+        DML follows the FK actions, each with the event it makes in the child table: ON DELETE
+        CASCADE deletes there, ON DELETE SET NULL / SET DEFAULT and every ON UPDATE action update
+        there, and that update follows the ON UPDATE actions of the FKs that reference the child
+        (the RI actions are ordinary triggers; DELETE -> SET NULL -> ON UPDATE CASCADE measured on
+        PostgreSQL 18). https://www.postgresql.org/docs/18/ddl-constraints.html#DDL-CONSTRAINTS-FK
         TRUNCATE ignores them: TRUNCATE ... CASCADE empties every table that references a
         truncated one, whatever its FK action, and plain TRUNCATE touches no other table (it fails
         if one references it). https://www.postgresql.org/docs/18/sql-truncate.html"""
-        out: dict[str, bool] = {}          # table -> reached as a TRUNCATE ... CASCADE target
+        truncate = "TRUNCATE CASCADE"
+        out: dict[str, set[str]] = {}      # table -> events that reach it
+        todo: list[tuple[str, frozenset[str]]] = []
+
+        def reach(name: str, events: set[str] | frozenset[str]) -> None:
+            new = set(events) - out.setdefault(name, set())
+            if new:
+                out[name] |= new
+                todo.append((name, frozenset(new)))
+
         for m in stmt.modifications:
-            out[self.resolver.qualified(m.table)] = m.operation == "TRUNCATE" and m.cascade
+            if m.operation == "TRUNCATE":
+                reach(self.resolver.qualified(m.table), {truncate} if m.cascade else {"TRUNCATE"})
+                continue
+            # MERGE carries the events of its WHEN clauses; INSERT ... ON CONFLICT DO UPDATE adds UPDATE
+            reach(self.resolver.qualified(m.table), {e.upper() for e in (m.events or [m.operation])})
         if stmt.ddl is not None and stmt.ddl.target_table is not None:
-            out.setdefault(self.resolver.qualified(stmt.ddl.target_table), False)
-        dml = [m for m in stmt.modifications if m.operation != "TRUNCATE"]
-        events = {e.upper() for m in dml for e in (m.events or [m.operation])} | {m.operation.upper() for m in dml}
-        todo = list(out.items())
+            out.setdefault(self.resolver.qualified(stmt.ddl.target_table), set())
         while todo:
-            name, truncating = todo.pop()
+            name, events = todo.pop()
             table = self.resolver.table(name)
             if table is None:
                 continue
-            reached = [t.qualified for t in self.resolver.descendants(table)]
+            for part in self.resolver.descendants(table):
+                reach(part.qualified, events)
             for fk in self.resolver.foreign_keys_referencing(table):
-                if truncating:
-                    reached.append(self.resolver.qualified(TableRef(fk.table, fk.schema)))
+                child = self.resolver.qualified(TableRef(fk.table, fk.schema))
+                if truncate in events:
+                    reach(child, {truncate})
+                if not fk.enforced:
                     continue
-                actions = {fk.on_delete if "DELETE" in events else None,
-                           fk.on_update if "UPDATE" in events or "MERGE" in events else None}
-                if fk.enforced and actions & {"CASCADE", "SET NULL", "SET DEFAULT"}:
-                    reached.append(self.resolver.qualified(TableRef(fk.table, fk.schema)))
-            for child in reached:
-                if child not in out:
-                    out[child] = truncating
-                    todo.append((child, truncating))
+                child_events: set[str] = set()
+                if "DELETE" in events:
+                    if fk.on_delete == "CASCADE":
+                        child_events.add("DELETE")
+                    elif fk.on_delete in {"SET NULL", "SET DEFAULT"}:
+                        child_events.add("UPDATE")
+                if "UPDATE" in events and fk.on_update in {"CASCADE", "SET NULL", "SET DEFAULT"}:
+                    child_events.add("UPDATE")
+                if child_events:
+                    reach(child, child_events)
         return set(out)
 
     def _tables_read(self, stmt: ParsedStatement, plan: RollbackPlan) -> set[str]:
@@ -243,18 +276,23 @@ class RollbackBuilder:
         out = {s.table for s in plan.sets}
         views = {f"{v.schema}.{v.name}": v for v in self.snapshot.views}
         unknown: list[str] = []
-        todo = [stmt.sql]
+        todo: list[tuple[str, bool]] = [(stmt.sql, False)]     # (SQL, is a view definition)
         seen_views: set[str] = set()
         while todo:
+            sql, in_view = todo.pop()
             try:
-                tree = parse_sql(todo.pop())
+                tree = parse_sql(sql)
             except Exception:   # noqa: BLE001 - an unparsable view body is reported below
                 continue
+            # pg_get_viewdef leaves a name unqualified when the search_path of the session that took
+            # the snapshot finds it: resolve view bodies with that path, not with --search-path.
+            # (measured on PostgreSQL 18) https://www.postgresql.org/docs/18/functions-info.html
+            resolver = self._snapshot_resolver() if in_view else self.resolver
             ctes = {n.ctename for n in _walk(tree) if isinstance(n, ast.CommonTableExpr)}
             for n in _walk(tree):
                 if not isinstance(n, ast.RangeVar) or (n.schemaname is None and n.relname in ctes):
                     continue
-                name = self._relation_name(n, views)
+                name = self._relation_name(n, views, resolver)
                 out.add(name)
                 view = views.get(name)
                 if view is None or name in seen_views:
@@ -263,7 +301,7 @@ class RollbackBuilder:
                 if view.definition is None:
                     unknown.append(name)
                 else:
-                    todo.append(view.definition)
+                    todo.append((view.definition, True))
         if unknown and plan.supported:
             plan.notes.append(Note(
                 "ROLLBACK_VIEW_UNKNOWN",
@@ -274,17 +312,21 @@ class RollbackBuilder:
                 Severity.WARNING))
         return out
 
-    def _relation_name(self, rv: Any, views: dict[str, Any]) -> str:
+    def _snapshot_resolver(self) -> Resolver:
+        """A resolver with the search_path of the session that took the snapshot."""
+        if not hasattr(self, "_snap_resolver"):
+            self._snap_resolver = Resolver(self.snapshot, None)
+        return self._snap_resolver
+
+    @staticmethod
+    def _relation_name(rv: Any, views: dict[str, Any], resolver: Resolver) -> str:
         """schema.name of a table or view, following search_path for an unqualified name."""
         if rv.schemaname:
             return f"{rv.schemaname}.{rv.relname}"
-        table = self.resolver.table(TableRef(rv.relname, None))
-        if table is not None:
-            return table.qualified
-        for schema in self.resolver.search_path:
-            if f"{schema}.{rv.relname}" in views:
+        for schema in resolver.search_path:
+            if resolver.table(TableRef(rv.relname, schema)) is not None or f"{schema}.{rv.relname}" in views:
                 return f"{schema}.{rv.relname}"
-        return self.resolver.qualified(TableRef(rv.relname, None))
+        return resolver.qualified(TableRef(rv.relname, None))
 
     @staticmethod
     def _earlier_writes(plan: RollbackPlan, read: set[str], written: dict[str, int]) -> None:
@@ -317,7 +359,8 @@ class RollbackBuilder:
                 index = {}
                 for key, v in vol.items():
                     base, slash, n = key.partition("/")
-                    index.setdefault(base.lower(), {})[int(n) if slash and n.isdigit() else None] = v
+                    # exact names: a schema such as "App" keeps its case in pg_namespace and in search_path
+                    index.setdefault(base, {})[int(n) if slash and n.isdigit() else None] = v
             self._vol_index = index
         return self._vol_index
 
@@ -327,8 +370,13 @@ class RollbackBuilder:
         # https://www.postgresql.org/docs/18/runtime-config-client.html#GUC-SEARCH-PATH
         return path if "pg_catalog" in path else ["pg_catalog", *path]
 
-    def _not_immutable(self, schema: str | None, name: str, nargs: int) -> str | None:
-        """A label when the function the call resolves to is not IMMUTABLE.
+    def _not_immutable(self, schema: str | None, name: str, nargs: int) -> tuple[str, bool] | None:
+        """(label, changing) when the function the call resolves to is not IMMUTABLE.
+
+        changing is True for VOLATILE functions, for the STABLE built-ins that move with time or
+        the transaction (now(), one-argument age() ...) and for STABLE functions outside
+        pg_catalog (their body is unknown); False for the other STABLE built-ins, whose result
+        depends only on session settings (TimeZone, DateStyle ...).
 
         With pg_proc.provolatile in the snapshot (every function, pg_catalog included): an
         unqualified name is looked up along search_path, the first schema that has it wins,
@@ -345,19 +393,31 @@ class RollbackBuilder:
                     continue
                 v = overloads.get(nargs) or overloads.get(None) \
                     or max(overloads.values(), key=lambda x: rank.get(x, 2))
-                return f"{sch}.{name}() ({labels[v]})" if v in labels else None
+                if v not in labels:
+                    return None
+                changing = v == "v" or sch != "pg_catalog" or name in _CHANGING_STABLE \
+                    or (name, nargs) in _CHANGING_STABLE_ARGS
+                return f"{sch}.{name}() ({labels[v]})", changing
             return None
         defs = [f for f in self.snapshot.functions
-                if f.name.lower() == name and (schema is None or f.schema.lower() == schema)]
+                if f.name == name and (schema is None or f.schema == schema)]
         if defs and not all(_is_immutable(f.definition) for f in defs):
-            return f"{defs[0].schema}.{defs[0].name}() (VOLATILE/STABLE)"
+            return f"{defs[0].schema}.{defs[0].name}() (VOLATILE/STABLE)", True
         return None
 
     def _changing_calls(self, nodes: list[Any]) -> list[str]:
-        """Expressions in ``nodes`` whose value can differ between the backup and the statement:
-        built-in time / random / sequence / session functions, CURRENT_DATE & co, 'now'::date &
-        co, and functions from the snapshot that are not IMMUTABLE."""
+        """Expressions in ``nodes`` whose value can differ between the backup and the statement."""
+        return self._condition_calls(nodes)[0]
+
+    def _condition_calls(self, nodes: list[Any]) -> tuple[list[str], list[str]]:
+        """(changing, session) expressions in ``nodes``.
+
+        changing: values that can differ between the backup and the statement: VOLATILE
+        functions, STABLE built-ins of time / transaction / session identity, STABLE functions
+        outside pg_catalog, CURRENT_DATE & co, 'now'::date & co.
+        session: other STABLE built-ins, whose result depends only on session settings."""
         found: list[str] = []
+        session: list[str] = []
         index = self._volatility_index()
         catalog_known = index is not None and any(k.startswith("pg_catalog.") for k in index)
         for n in _walk(nodes):
@@ -367,9 +427,9 @@ class RollbackBuilder:
                 if not catalog_known and schema in (None, "pg_catalog") and name in _CHANGING_BUILTINS:
                     found.append(f"{name}()")
                     continue
-                label = self._not_immutable(schema, name, len(n.args or ()))
-                if label:
-                    found.append(label)
+                hit = self._not_immutable(schema, name, len(n.args or ()))
+                if hit:
+                    (found if hit[1] else session).append(hit[0])
             elif isinstance(n, getattr(ast, "SQLValueFunction", ())):
                 op = getattr(n.op, "name", str(n.op)).upper()
                 if "TIME" in op or "DATE" in op:
@@ -378,7 +438,7 @@ class RollbackBuilder:
                 value = getattr(n.arg.val, "sval", None)
                 if isinstance(value, str) and value.strip().lower() in _CHANGING_LITERALS:
                     found.append(f"'{value}'")
-        return list(dict.fromkeys(found))
+        return list(dict.fromkeys(found)), list(dict.fromkeys(session))
 
     # ----------------------------------------------------------------- one statement
 
@@ -438,8 +498,17 @@ class RollbackBuilder:
             return refuse("ROLLBACK_QUERY_FAILED", msg(f"Yedek sorgusu çalışmadı: {str(exc).splitlines()[0]}", f"The backup query failed: {str(exc).splitlines()[0]}"))
 
         plan.supported = True
-        changing = self._changing_calls(
+        changing, session = self._condition_calls(
             [node.whereClause, node.withClause, extra])
+        if session:
+            plan.notes.append(Note(
+                "ROLLBACK_SESSION_DEPENDENT",
+                msg(f"Satırları seçen koşuldaki {', '.join(session)} sonucu oturum ayarlarına (TimeZone, DateStyle "
+                    "...) bağlı; zamanla değişmez. Yedeği ve ifadeyi aynı ayarlarla çalıştırın.",
+                    f"The result of {', '.join(session)} in the condition that selects the rows depends on session "
+                    "settings (TimeZone, DateStyle ...), not on time. Run the backup and the statement with the "
+                    "same settings."),
+                Severity.INFO))
         if changing:
             found = ", ".join(changing)
             plan.notes.append(Note(

@@ -528,14 +528,21 @@ Bu, aracın **canlıdan satır verisi okuduğu tek komuttur** (IDE modu istisnas
 - **Yedeğin kaçırabilecekleri.** Her yedek, betik çalışmadan önceki veriyi okur. Aynı betikte önceki bir ifade
   bu ifadenin okuduğu bir tabloyu değiştiriyorsa, onun bu ifadeye uygun hale getirdiği satırlar yedekte yoktur
   (`ROLLBACK_EARLIER_CHANGE`). "Okuduğu" tablolar: hedef, FROM / USING / alt sorgulardaki tablolar, bir view'ın
-  altındaki tablolar (view'ların view'ları dahil) ve FK cascade ile ulaşılan alt tablolar. "Değiştirdiği"
-  tablolar: önceki ifadenin FK eylemleri (ON DELETE / ON UPDATE CASCADE, SET NULL, SET DEFAULT) ve FK eylemi ne
-  olursa olsun başvuran her tabloyu boşaltan `TRUNCATE ... CASCADE`. Tanımı snapshot'ta olmayan view raporlanır
-  (`ROLLBACK_VIEW_UNKNOWN`). Satırları seçen koşulda (WHERE, WITH, FROM / USING) IMMUTABLE olmayan bir fonksiyon
-  (`now()`, `age(x)`, `random()`, `nextval()`, `uuid_generate_v4()`, STABLE bir kullanıcı fonksiyonu ...) ya da
-  `current_date`, `'now'::date` varsa, ifade gerçekten çalıştığında başka satırlara uyar
-  (`ROLLBACK_VOLATILE_CONDITION`). Volatility, yerleşikler dahil her fonksiyonun argüman sayısına göre
-  `pg_proc.provolatile` değerinden gelir; şema belirtilmemiş ad `search_path`'e göre çözülür. İkisi de raporlanır.
+  altındaki tablolar (view'ların view'ları dahil; view gövdesindeki adlar, `pg_get_viewdef` onları öyle yazdığı
+  için snapshot'ı alan oturumun `search_path`'ine göre çözülür) ve FK cascade ile ulaşılan alt tablolar.
+  "Değiştirdiği" tablolar: önceki ifadenin FK eylemleri, her biri alt tabloda yarattığı olayla: ON DELETE CASCADE
+  orada siler, ON DELETE SET NULL / SET DEFAULT ve ON UPDATE eylemleri orada günceller ve bu güncelleme alt
+  tabloya başvuran FK'lerin ON UPDATE eylemleriyle sürer. `TRUNCATE ... CASCADE`, FK eylemi ne olursa olsun
+  başvuran her tabloyu boşaltır. Tanımı snapshot'ta olmayan view raporlanır (`ROLLBACK_VIEW_UNKNOWN`).
+  Satırları seçen koşulda (WHERE, WITH, FROM / USING) değeri yedek ile ifade arasında değişebilen bir ifade
+  uyarıdır (`ROLLBACK_VOLATILE_CONDITION`): VOLATILE bir fonksiyon (`random()`, `nextval()`,
+  `uuid_generate_v4()` ...), zamana ya da işlem kimliğine bağlı STABLE bir yerleşik (`now()`, tek argümanlı
+  `age()`, `txid_current()` ...), STABLE bir kullanıcı fonksiyonu, `current_date` ve benzerleri ya da
+  `'now'::date`. Diğer STABLE yerleşikler (`concat()`, `format()`, timestamptz alan `date_trunc()` /
+  `extract()` / `to_char()` ...) yalnızca TimeZone gibi oturum ayarlarına bağlıdır: bilgi notu, yedeği ve
+  ifadeyi aynı ayarlarla çalıştırmayı söyler (`ROLLBACK_SESSION_DEPENDENT`). Volatility, yerleşikler dahil her
+  fonksiyonun argüman sayısına göre `pg_proc.provolatile` değerinden gelir; şema belirtilmemiş ad
+  `search_path`'e göre, şema adları büyük/küçük harfiyle birebir çözülür.
 - **Çıktı.** `rollback.sql` (geri alma betiği) ve `backup.json` (yedeklenen satırlar) üretilir. Çıktı
   dizinine `.gitignore` eklenir, dizin 0700 olur ve dosyalar yalnızca sahibine okunabilir yapılır;
   sembolik bağlantılara yazılmaz. **Betik

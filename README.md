@@ -513,14 +513,21 @@ This is the **only command that reads row data from production** (the IDE mode e
 - **What a backup can miss.** Every backup reads the data as it is before the script. When an earlier statement
   of the same script changes a table this one reads, rows it makes match are not in the backup
   (`ROLLBACK_EARLIER_CHANGE`). "Reads" covers the target, tables in FROM / USING / sub-selects, the tables under
-  a view (views of views too), and child tables reached through FK cascades. "Changes" covers the FK actions
-  of the earlier statement (ON DELETE / ON UPDATE CASCADE, SET NULL, SET DEFAULT) and `TRUNCATE ... CASCADE`,
-  which empties every referencing table whatever its FK action. A view whose definition is missing from the
-  snapshot is reported (`ROLLBACK_VIEW_UNKNOWN`). A row condition (WHERE, WITH, FROM / USING) that calls a
-  function that is not IMMUTABLE (`now()`, `age(x)`, `random()`, `nextval()`, `uuid_generate_v4()`, a STABLE user
-  function ...), or uses `current_date` or `'now'::date`, matches different rows when the statement really runs
-  (`ROLLBACK_VOLATILE_CONDITION`). Volatility comes from `pg_proc.provolatile` of every function, built-in ones
-  included, by argument count; an unqualified name is resolved along `search_path`. Both are reported.
+  a view (views of views too; names in a view body are resolved with the `search_path` of the session that took
+  the snapshot, as `pg_get_viewdef` wrote them), and child tables reached through FK cascades. "Changes" covers
+  the FK actions of the earlier statement, each with the event it makes in the child: ON DELETE CASCADE deletes
+  there, ON DELETE SET NULL / SET DEFAULT and the ON UPDATE actions update there, and that update follows the
+  child's own referencing ON UPDATE actions. `TRUNCATE ... CASCADE` empties every referencing table whatever
+  its FK action. A view whose definition is missing from the snapshot is reported (`ROLLBACK_VIEW_UNKNOWN`).
+  A row condition (WHERE, WITH, FROM / USING) whose value can change between the backup and the statement is a
+  warning (`ROLLBACK_VOLATILE_CONDITION`): a VOLATILE function (`random()`, `nextval()`, `uuid_generate_v4()`
+  ...), a STABLE built-in of time or transaction identity (`now()`, one-argument `age()`, `txid_current()`
+  ...), a STABLE user function, `current_date` & co, or `'now'::date`. The other STABLE built-ins (`concat()`,
+  `format()`, `date_trunc()` / `extract()` / `to_char()` of timestamptz ...) depend only on session settings
+  such as TimeZone: an info note asks to run the backup and the statement with the same settings
+  (`ROLLBACK_SESSION_DEPENDENT`). Volatility comes from `pg_proc.provolatile` of every function, built-in ones
+  included, by argument count; an unqualified name is resolved along `search_path`, schema names with their
+  exact case.
 - **Output.** `rollback.sql` (the rollback script) and `backup.json` (the backed-up rows). A `.gitignore` is
   added to the output directory, the directory is 0700 and the files are readable by their owner only;
   symbolic links are refused. **The script is not run**; the

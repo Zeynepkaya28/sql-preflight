@@ -369,3 +369,99 @@ def test_a_view_is_expanded_to_the_tables_under_it(admin_dsn, snapshot):
     finally:
         with psycopg.connect(admin_dsn, autocommit=True) as conn:
             conn.execute("DROP VIEW IF EXISTS shop.v_v, shop.v_rev, shop.v_locked")
+
+
+def test_stable_builtins_that_depend_only_on_session_settings_are_a_note():
+    """provolatile as measured on PostgreSQL 18: concat / format / date_trunc(timestamptz) are STABLE
+    only because of TimeZone / DateStyle; now(), one-argument age() and txid_current() move."""
+    from types import SimpleNamespace
+
+    from pglast import parse_sql
+
+    snap = SimpleNamespace(functions=[], function_volatility={
+        "pg_catalog.date_trunc/2": "s", "pg_catalog.concat/1": "s", "pg_catalog.format/2": "s",
+        "pg_catalog.now/0": "s", "pg_catalog.age/1": "s", "pg_catalog.age/2": "i",
+        "pg_catalog.txid_current/0": "s", "pg_catalog.random/0": "v", "app.cfg/1": "s"})
+    builder = RollbackBuilder(None, snap, SimpleNamespace(search_path=["public"]))
+
+    def calls(sql):
+        return builder._condition_calls([parse_sql(sql)[0].stmt.whereClause])
+
+    assert calls("DELETE FROM events WHERE date_trunc('month', created_at) = '2024-01-01'") == \
+        ([], ["pg_catalog.date_trunc() (STABLE)"])
+    assert calls("DELETE FROM t WHERE concat(a, b) = 'x' AND format('%s', a) = 'y'") == \
+        ([], ["pg_catalog.concat() (STABLE)", "pg_catalog.format() (STABLE)"])
+    assert calls("DELETE FROM t WHERE now() > d AND age(d) > interval '1 day' AND txid_current() > 0") == \
+        (["pg_catalog.now() (STABLE)", "pg_catalog.age() (STABLE)", "pg_catalog.txid_current() (STABLE)"], [])
+    # VOLATILE built-ins and STABLE user functions stay warnings
+    assert calls("DELETE FROM t WHERE random() < 0.5 AND k = app.cfg('x')") == \
+        (["pg_catalog.random() (VOLATILE)", "app.cfg() (STABLE)"], [])
+
+
+def test_a_schema_name_with_upper_case_letters_is_found():
+    from types import SimpleNamespace
+
+    from pglast import parse_sql
+
+    snap = SimpleNamespace(functions=[], function_volatility={"pg_catalog.lower/1": "i", "App.f/1": "v"})
+    builder = RollbackBuilder(None, snap, SimpleNamespace(search_path=["App"]))
+
+    def found(sql):
+        return builder._changing_calls([parse_sql(sql)[0].stmt.whereClause])
+
+    assert found("DELETE FROM t WHERE f(x) = 1") == ["App.f() (VOLATILE)"]
+    assert found('DELETE FROM t WHERE "App".f(x) = 1') == ["App.f() (VOLATILE)"]
+    assert found("DELETE FROM t WHERE app.f(x) = 1") == []          # unquoted: the schema "app", not "App"
+
+
+def _fk_resolver(fks):
+    from types import SimpleNamespace
+
+    tables = {"public.p", "public.c", "public.g"}
+    return SimpleNamespace(
+        search_path=["public"],
+        qualified=lambda ref: f"{ref.schema or 'public'}.{ref.name}",
+        table=lambda name: SimpleNamespace(qualified=name) if name in tables else None,
+        descendants=lambda table: [],
+        foreign_keys_referencing=lambda table: [fk for fk in fks if fk.ref == table.qualified])
+
+
+def test_set_null_makes_an_update_that_follows_on_update_actions():
+    """DELETE p -> c: ON DELETE SET NULL updates c -> g: ON UPDATE CASCADE (measured on PostgreSQL 18)."""
+    from types import SimpleNamespace
+
+    def fk(table, ref, on_delete, on_update):
+        return SimpleNamespace(table=table, schema="public", ref=ref, enforced=True,
+                               on_delete=on_delete, on_update=on_update)
+
+    stmt = parse("DELETE FROM p WHERE id = 1;").statements[0]
+    chain = [fk("c", "public.p", "SET NULL", "NO ACTION"), fk("g", "public.c", "NO ACTION", "CASCADE")]
+    assert RollbackBuilder(None, None, _fk_resolver(chain))._tables_changed(stmt) == \
+        {"public.p", "public.c", "public.g"}
+    # c is updated, not deleted: g's ON DELETE CASCADE does not fire
+    no_update = [fk("c", "public.p", "SET NULL", "NO ACTION"), fk("g", "public.c", "CASCADE", "NO ACTION")]
+    assert RollbackBuilder(None, None, _fk_resolver(no_update))._tables_changed(stmt) == {"public.p", "public.c"}
+    # ON DELETE CASCADE deletes in c, so g's ON DELETE CASCADE fires
+    deletes = [fk("c", "public.p", "CASCADE", "NO ACTION"), fk("g", "public.c", "CASCADE", "NO ACTION")]
+    assert RollbackBuilder(None, None, _fk_resolver(deletes))._tables_changed(stmt) == \
+        {"public.p", "public.c", "public.g"}
+
+
+def test_view_bodies_resolve_with_the_search_path_of_the_snapshot():
+    """pg_get_viewdef leaves t unqualified because the snapshot session's search_path (public) finds
+    it; analysing with --search-path other,public must not read other.t instead."""
+    from types import SimpleNamespace
+
+    from preflight.metadata.models import View
+
+    def table(schema, name):
+        return SimpleNamespace(schema=schema, name=name, qualified=f"{schema}.{name}")
+
+    snap = SimpleNamespace(
+        tables=[table("public", "t"), table("other", "t"), table("public", "x")],
+        views=[View("public", "v", " SELECT a\n   FROM t;")],
+        settings={"search_path": {"setting": "public"}}, server=SimpleNamespace(current_user="u"))
+    builder = RollbackBuilder(None, snap, Resolver(snap, ["other", "public"]))
+    stmt = parse("DELETE FROM x WHERE id IN (SELECT a FROM public.v);").statements[0]
+    read = builder._tables_read(stmt, SimpleNamespace(sets=[], supported=True, notes=[]))
+    assert "public.t" in read and "other.t" not in read
