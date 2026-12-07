@@ -286,3 +286,23 @@ def test_changing_expressions_are_found_in_where_with_and_using():
     assert found("DELETE FROM t WHERE id = app.fixed() AND lower(x) = 'a'") == []
     # the new value in SET is not part of the row selection (the guard covers it)
     assert found("UPDATE t SET d = now() WHERE id = 1") == []
+
+
+def test_function_volatility_from_the_snapshot_covers_extension_functions():
+    """pg_proc.provolatile is captured for extension and C functions too (which the function
+    definitions leave out), so uuid_generate_v4() is flagged."""
+    from types import SimpleNamespace
+
+    from pglast import parse_sql
+
+    snap = SimpleNamespace(functions=[], function_volatility={
+        "public.uuid_generate_v4": "v", "app.cfg": "s", "app.norm": "i"})
+    builder = RollbackBuilder(None, snap, None)
+
+    def found(sql):
+        return builder._changing_calls([parse_sql(sql)[0].stmt.whereClause])
+
+    assert found("DELETE FROM t WHERE id = uuid_generate_v4()") == ["public.uuid_generate_v4() (VOLATILE)"]
+    assert found("DELETE FROM t WHERE k = app.cfg('x')") == ["app.cfg() (STABLE)"]
+    assert found("DELETE FROM t WHERE k = app.norm(x)") == []
+    assert found("DELETE FROM t WHERE k = other.cfg('x')") == []

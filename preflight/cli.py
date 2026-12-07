@@ -796,9 +796,17 @@ f" (threshold: {report.fail_on})"))
         write_outputs({"risk-level": level.value, "failed": str(report.failed).lower()})
         if comment and gh.can_comment:
             try:
-                client = GitHubClient(gh.token, gh.repository, gh.api_url)
+                client = GitHubClient(gh.token, gh.repository, gh.api_url, comment_author=gh.comment_author)
                 if report.files or client.find_comment(gh.pr_number, COMMENT_MARKER):
                     action, url = client.upsert_comment(gh.pr_number, markdown, COMMENT_MARKER)
+                    if client.ambiguous_authors:
+                        console.print(msg(
+                            f"[yellow]⚠ Birden çok bot hesabının rapor yorumu var ({', '.join(client.ambiguous_authors)}); "
+                            "hangisinin güncelleneceği tahmin edildi. Hesabı belirtin: comment-author / "
+                            "PREFLIGHT_COMMENT_AUTHOR.[/yellow]",
+                            f"[yellow]⚠ Several bot accounts have a report comment ({', '.join(client.ambiguous_authors)}); "
+                            "which one to update was guessed. Name the account: comment-author / "
+                            "PREFLIGHT_COMMENT_AUTHOR.[/yellow]"))
                     console.print(msg(f"PR yorumu {'güncellendi' if action == 'updated' else 'eklendi'}: {url}", f"PR comment {'updated' if action == 'updated' else 'added'}: {url}"))
             except GitHubError as exc:
                 # Commenting is best effort: the job summary and the exit code still carry the result.

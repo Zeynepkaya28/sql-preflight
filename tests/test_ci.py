@@ -319,6 +319,40 @@ def test_github_app_token_updates_its_own_comment_on_the_next_run(fake_github):
     assert _FakeGitHub.comments[-1]["body"].endswith("fake")              # mallory's untouched
 
 
+def test_a_named_comment_author_is_the_only_one_updated(fake_github):
+    """comment-author / PREFLIGHT_COMMENT_AUTHOR: another bot's marker comment is not touched,
+    and /user is not asked."""
+    _FakeGitHub.bot_login = "my-app[bot]"
+    _FakeGitHub.comments.append({"id": 4, "body": COMMENT_MARKER + "\nother", "user": {"login": "other-app[bot]", "type": "Bot"}})
+    client = GitHubClient("secret-token", "acme/app", fake_github, comment_author="my-app[bot]")
+    assert client.upsert_comment(7, COMMENT_MARKER + "\nilk", COMMENT_MARKER)[0] == "created"
+    again = GitHubClient("secret-token", "acme/app", fake_github, comment_author="my-app[bot]")
+    assert again.upsert_comment(7, COMMENT_MARKER + "\nikinci", COMMENT_MARKER)[0] == "updated"
+    assert _FakeGitHub.comments[0]["body"].endswith("other")
+    assert ("GET", "/user") not in [(m, p) for m, p, _ in _FakeGitHub.requests]
+
+
+def test_a_wrong_comment_author_is_reported(fake_github):
+    _FakeGitHub.bot_login = "my-app[bot]"
+    client = GitHubClient("secret-token", "acme/app", fake_github, comment_author="typo-app[bot]")
+    with pytest.raises(GitHubError, match="my-app"):
+        client.upsert_comment(7, COMMENT_MARKER + "\nx", COMMENT_MARKER)
+
+
+def test_several_bot_authors_are_reported_as_ambiguous(fake_github):
+    for i, login in enumerate(("a-app[bot]", "b-app[bot]")):
+        _FakeGitHub.comments.append({"id": 10 + i, "body": COMMENT_MARKER, "user": {"login": login, "type": "Bot"}})
+    client = GitHubClient("secret-token", "acme/app", fake_github)
+    client.find_comment(7, COMMENT_MARKER)
+    assert client.ambiguous_authors == ["a-app[bot]", "b-app[bot]"]
+
+
+def test_comment_author_comes_from_the_environment():
+    ctx = GitHubContext.from_env({"PREFLIGHT_COMMENT_AUTHOR": " my-app[bot] "})
+    assert ctx.comment_author == "my-app[bot]"
+    assert GitHubContext.from_env({"PREFLIGHT_COMMENT_AUTHOR": ""}).comment_author is None
+
+
 def test_a_github_api_outage_is_not_mistaken_for_an_installation_token(fake_github):
     _FakeGitHub.fail_with = 502
     client = GitHubClient("secret-token", "acme/app", fake_github)

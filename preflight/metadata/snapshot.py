@@ -685,6 +685,31 @@ def _functions(conn: psycopg.Connection, schemas: list[str] | None) -> list[dict
     )
 
 
+def _function_volatility(conn: psycopg.Connection) -> dict[str, str]:
+    """provolatile of every function outside the system schemas, including extension members and
+    C-language functions that ``_functions`` leaves out (e.g. uuid_generate_v4 is VOLATILE).
+    Overloads share a name: the most volatile one is kept, since a call is not matched to its
+    overload here. https://www.postgresql.org/docs/18/catalog-pg-proc.html"""
+    rows = _fetch(
+        conn,
+        f"""
+        SELECT n.nspname || '.' || p.proname AS name, p.provolatile::text AS volatility
+        FROM pg_proc p JOIN pg_namespace n ON n.oid = p.pronamespace
+        WHERE p.prokind IN ('f', 'w') AND {_SYSTEM_SCHEMA_FILTER}
+        """,
+        # every schema, not only --schema: a function in an extension's schema is called from the
+        # analyzed ones
+        {"schemas": None},
+    )
+    rank ={"i": 0, "s": 1, "v": 2}
+    out: dict[str, str] = {}
+    for r in rows:
+        name, vol = r["name"], r["volatility"]
+        if rank.get(vol, 2) >= rank.get(out.get(name, "i"), 0):
+            out[name] = vol
+    return out
+
+
 def _extended_stats(conn: psycopg.Connection, oids: list[int]) -> list[dict[str, Any]]:
     return _fetch(
         conn,
@@ -960,6 +985,7 @@ def capture(conn: psycopg.Connection, schemas: list[str] | None = None) -> Snaps
         types=types,
         sequences=[Sequence(**q) for q in _sequences(conn, schemas)],
         functions=[Function(**f) for f in _functions(conn, schemas)],
+        function_volatility=_function_volatility(conn),
         views=views,
         sequence_usage=usage,
         publications=publications,

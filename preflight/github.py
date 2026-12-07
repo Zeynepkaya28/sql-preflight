@@ -35,6 +35,9 @@ class GitHubContext:
     pr_number: int | None
     api_url: str = "https://api.github.com"
     run_url: str | None = None
+    # The account the report comment is posted as, when the token cannot tell (a GitHub App's
+    # installation token): e.g. "my-app[bot]". PREFLIGHT_COMMENT_AUTHOR / action input comment-author.
+    comment_author: str | None = None
 
     @classmethod
     def from_env(cls, env: dict[str, str] | None = None) -> "GitHubContext":
@@ -56,6 +59,7 @@ class GitHubContext:
             pr_number=int(pr) if pr else None,
             api_url=env.get("GITHUB_API_URL", "https://api.github.com").rstrip("/"),
             run_url=run_url,
+            comment_author=(env.get("PREFLIGHT_COMMENT_AUTHOR") or "").strip() or None,
         )
 
     @property
@@ -64,11 +68,19 @@ class GitHubContext:
 
 
 class GitHubClient:
-    def __init__(self, token: str, repository: str, api_url: str = "https://api.github.com", timeout: float = 20) -> None:
+    def __init__(self, token: str, repository: str, api_url: str = "https://api.github.com", timeout: float = 20,
+                 comment_author: str | None = None) -> None:
         self.token = token
         self.repository = repository
         self.api_url = api_url.rstrip("/")
         self.timeout = timeout
+        self.ambiguous_authors: list[str] = []
+        if comment_author:
+            # given by the user: only this account's comments are ever updated, no guessing
+            self._login = comment_author
+            self._author_fixed = True
+        else:
+            self._author_fixed = False
 
     def _request(self, method: str, path: str, body: dict[str, Any] | None = None) -> Any:
         data = json.dumps(body).encode("utf-8") if body is not None else None
@@ -126,7 +138,11 @@ class GitHubClient:
 
         With an installation token the account name is unknown, so a comment by a bot account
         (type "Bot", login "...[bot]") is accepted; people cannot post as a bot, only an App
-        installed on the repository can. github-actions[bot] is preferred when several match."""
+        installed on the repository can. github-actions[bot] is preferred when several match;
+        when comments of several other bots match, ``ambiguous_authors`` lists them so the caller
+        can ask for the account to be named (``comment_author``). With ``comment_author`` given,
+        only that account's comment is ever matched."""
+        self.ambiguous_authors: list[str] = []
         me = self.own_login()
         found: list[dict[str, Any]] = []
         page = 1
@@ -145,6 +161,9 @@ class GitHubClient:
                 break
             page += 1
         found.sort(key=lambda c: (c.get("user") or {}).get("login") != GITHUB_ACTIONS_BOT)
+        logins = sorted({(c.get("user") or {}).get("login") for c in found})
+        if len(logins) > 1 and GITHUB_ACTIONS_BOT not in logins:
+            self.ambiguous_authors = logins
         return found[0] if found else None
 
     def upsert_comment(self, pr_number: int, body: str, marker: str) -> tuple[str, str]:
@@ -156,6 +175,13 @@ class GitHubClient:
         created = self._request("POST", f"/repos/{self.repository}/issues/{pr_number}/comments", {"body": body})
         # The comment's author is the token's account: from now on match exactly that login.
         login = ((created or {}).get("user") or {}).get("login")
+        if login and self._author_fixed and login != self._login:
+            # the named account is not the one this token posts as: every run would add a comment
+            raise GitHubError(msg(
+                f"Yorum {login} olarak yazıldı, ama comment-author / PREFLIGHT_COMMENT_AUTHOR {self._login} "
+                f"diyor; her çalıştırmada yeni yorum açılır. Değeri {login} yapın.",
+                f"The comment was posted as {login}, but comment-author / PREFLIGHT_COMMENT_AUTHOR says "
+                f"{self._login}; every run would add a new comment. Set it to {login}."))
         if login:
             self._login = login
         return "created", (created or {}).get("html_url", "")

@@ -515,7 +515,8 @@ This is the **only command that reads row data from production** (the IDE mode e
   child table reached through an FK cascade, also when the earlier change reaches it by cascade), rows it makes
   match are not in the backup (`ROLLBACK_EARLIER_CHANGE`). A row condition (WHERE, WITH, FROM / USING) with
   `now()`, `current_date`, `'now'::date`, `random()`, `nextval()`, `pg_backend_pid()` ... or a function from the
-  snapshot that is not IMMUTABLE matches different rows when the statement really runs
+  database that is not IMMUTABLE (its `pg_proc.provolatile` is in the snapshot, extension and C functions such as
+  `uuid_generate_v4()` included) matches different rows when the statement really runs
   (`ROLLBACK_VOLATILE_CONDITION`). Both are reported.
 - **Output.** `rollback.sql` (the rollback script) and `backup.json` (the backed-up rows). A `.gitignore` is
   added to the output directory, the directory is 0700 and the files are readable by their owner only;
@@ -664,8 +665,13 @@ Complete examples:
   scheduled snapshot
 
 Inputs: `snapshot`, `files`, `base-ref`, `config`, `queries`, `fail-on`, `shadow`, `comment`, `dsn`,
-`github-token`, `python-version`, `working-directory`, `lang`. Outputs: `risk-level`, `failed`, `report-json`,
+`github-token`, `comment-author`, `python-version`, `working-directory`, `lang`. Outputs: `risk-level`, `failed`, `report-json`,
 `sarif` (files are set only when a report was produced; empty on a tool error — exit code 2 and above).
+
+**Which comment is updated:** only a report comment written by the token's own account. A GitHub App's
+installation token cannot look its account up, so a report comment by any bot account is taken then; if
+several bots have one, the run warns. Set `comment-author: my-app[bot]` (CLI: `PREFLIGHT_COMMENT_AUTHOR`) to
+update only that account's comment; a wrong name is reported as an error.
 
 **Findings on the PR diff:** when the `sarif` output is uploaded with `github/codeql-action/upload-sarif`, every
 finding appears on its line and in the repository's *Code scanning* tab. Accepted risks stay as "suppressed",

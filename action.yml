@@ -46,6 +46,10 @@ inputs:
     description: "PR yorumu için token (pull-requests: write)."
     required: false
     default: ${{ github.token }}
+  comment-author:
+    description: "github-token bir GitHub App token'ıysa, yorumun yazıldığı hesap (ör. my-app[bot]). Verilirse yalnızca bu hesabın rapor yorumu güncellenir. / The account a GitHub App token comments as."
+    required: false
+    default: ""
   python-version:
     description: "Python sürümü."
     required: false
@@ -110,6 +114,7 @@ runs:
         INPUT_COMMENT: ${{ inputs.comment }}
         PREFLIGHT_DSN: ${{ inputs.dsn }}
         GITHUB_TOKEN: ${{ inputs.github-token }}
+        PREFLIGHT_COMMENT_AUTHOR: ${{ inputs.comment-author }}
         PREFLIGHT_LANG: ${{ inputs.lang }}
       run: |
         set -euo pipefail

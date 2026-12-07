@@ -261,6 +261,25 @@ class RollbackBuilder:
                 "restored. Back up and run the statements one at a time."),
             Severity.WARNING))
 
+    def _not_immutable(self, schema: str | None, name: str) -> str | None:
+        """A label when a function outside pg_catalog that the call can resolve to is not
+        IMMUTABLE. Uses pg_proc.provolatile from the snapshot (extension and C functions
+        included); an older snapshot without it falls back to the captured definitions.
+        An unqualified name matches the function in any schema (the search_path at run time
+        is not known), so it errs toward a warning."""
+        names = {"v": "VOLATILE", "s": "STABLE"}
+        vol = getattr(self.snapshot, "function_volatility", None)
+        if vol is not None:
+            hits = sorted((k, v) for k, v in vol.items()
+                          if k.rpartition(".")[2].lower() == name
+                          and (schema is None or k.rpartition(".")[0].lower() == schema) and v in names)
+            return f"{hits[0][0]}() ({names[hits[0][1]]})" if hits else None
+        defs = [f for f in self.snapshot.functions
+                if f.name.lower() == name and (schema is None or f.schema.lower() == schema)]
+        if defs and not all(_is_immutable(f.definition) for f in defs):
+            return f"{defs[0].schema}.{defs[0].name}() (VOLATILE/STABLE)"
+        return None
+
     def _changing_calls(self, nodes: list[Any]) -> list[str]:
         """Expressions in ``nodes`` whose value can differ between the backup and the statement:
         built-in time / random / sequence / session functions, CURRENT_DATE & co, 'now'::date &
@@ -272,10 +291,9 @@ class RollbackBuilder:
                 if schema in (None, "pg_catalog") and name in _CHANGING_BUILTINS:
                     found.append(f"{name}()")
                     continue
-                defs = [f for f in self.snapshot.functions
-                        if f.name.lower() == name and (schema is None or f.schema.lower() == schema)]
-                if defs and not all(_is_immutable(f.definition) for f in defs):
-                    found.append(f"{defs[0].schema}.{defs[0].name}() (VOLATILE/STABLE)")
+                label = self._not_immutable(schema, name)
+                if label:
+                    found.append(label)
             elif isinstance(n, getattr(ast, "SQLValueFunction", ())):
                 op = getattr(n.op, "name", str(n.op)).upper()
                 if "TIME" in op or "DATE" in op:
