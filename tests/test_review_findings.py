@@ -208,6 +208,27 @@ def test_verify_data_does_not_count_a_table_of_unknown_size_under_a_budget():
         qualified="app.t", kind="r", size_bytes=None, total_size_bytes=None, relpages=128), ["a"], "x")) == 1.0
 
 
+@pytest.mark.postgres
+def test_snapshot_captures_function_volatility_of_extension_and_c_functions(admin_dsn):
+    from preflight.metadata import take_snapshot
+
+    with psycopg.connect(admin_dsn, autocommit=True) as conn:
+        conn.execute('CREATE EXTENSION IF NOT EXISTS "uuid-ossp" SCHEMA public')
+        conn.execute("CREATE SCHEMA IF NOT EXISTS volx")
+        conn.execute("CREATE OR REPLACE FUNCTION volx.f(int) RETURNS int LANGUAGE sql IMMUTABLE AS 'SELECT $1'")
+        conn.execute("CREATE OR REPLACE FUNCTION volx.f(text) RETURNS int LANGUAGE sql STABLE AS 'SELECT 1'")
+    try:
+        snap = take_snapshot(admin_dsn, schemas=["volx"])
+        vol = snap.function_volatility
+        assert vol["public.uuid_generate_v4"] == "v"          # C function of an extension
+        assert vol["volx.f"] == "s"                           # the most volatile overload
+        assert not any(k.startswith("pg_catalog.") for k in vol)
+    finally:
+        with psycopg.connect(admin_dsn, autocommit=True) as conn:
+            conn.execute("DROP SCHEMA IF EXISTS volx CASCADE")
+            conn.execute('DROP EXTENSION IF EXISTS "uuid-ossp"')
+
+
 def test_write_private_refuses_a_symlink(tmp_path):
     import os
 

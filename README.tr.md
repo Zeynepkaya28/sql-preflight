@@ -529,8 +529,9 @@ Bu, aracın **canlıdan satır verisi okuduğu tek komuttur** (IDE modu istisnas
   bu ifadenin okuduğu bir tabloyu (hedefi, FROM / USING / alt sorgudaki bir tablo ya da FK cascade ile ulaşılan
   bir alt tablo; önceki değişiklik oraya cascade ile ulaşsa bile) değiştiriyorsa, onun bu ifadeye uygun hale
   getirdiği satırlar yedekte yoktur (`ROLLBACK_EARLIER_CHANGE`). Satırları seçen koşulda (WHERE, WITH, FROM /
-  USING) `now()`, `current_date`, `'now'::date`, `random()`, `nextval()`, `pg_backend_pid()` ... ya da snapshot'taki
-  IMMUTABLE olmayan bir fonksiyon varsa, ifade gerçekten çalıştığında başka satırlara uyar
+  USING) `now()`, `current_date`, `'now'::date`, `random()`, `nextval()`, `pg_backend_pid()` ... ya da veritabanındaki
+  IMMUTABLE olmayan bir fonksiyon (snapshot her fonksiyonun `pg_proc.provolatile` değerini alır; `uuid_generate_v4()`
+  gibi eklenti ve C fonksiyonları dahil) varsa, ifade gerçekten çalıştığında başka satırlara uyar
   (`ROLLBACK_VOLATILE_CONDITION`). İkisi de raporlanır.
 - **Çıktı.** `rollback.sql` (geri alma betiği) ve `backup.json` (yedeklenen satırlar) üretilir. Çıktı
   dizinine `.gitignore` eklenir, dizin 0700 olur ve dosyalar yalnızca sahibine okunabilir yapılır;
@@ -678,8 +679,13 @@ Tam örnekler:
   zamanlanmış snapshot
 
 Girdiler: `snapshot`, `files`, `base-ref`, `config`, `queries`, `fail-on`, `shadow`, `comment`, `dsn`,
-`github-token`, `python-version`, `working-directory`, `lang`. Çıktılar: `risk-level`, `failed`, `report-json`,
+`github-token`, `comment-author`, `python-version`, `working-directory`, `lang`. Çıktılar: `risk-level`, `failed`, `report-json`,
 `sarif` (dosya yalnızca rapor üretildiyse dolu; araç hatasında — çıkış kodu 2 ve üstü — boştur).
+
+**Hangi yorum güncellenir:** yalnızca token'ın kendi hesabının yazdığı rapor yorumu. GitHub App token'ı kendi
+hesabını sorgulayamaz; o durumda herhangi bir bot hesabının rapor yorumu kabul edilir, birden çok bot varsa
+uyarı verilir. Yalnızca o hesabın yorumunun güncellenmesi için `comment-author: my-app[bot]` verin (CLI:
+`PREFLIGHT_COMMENT_AUTHOR`); yanlış ad hata olarak bildirilir.
 
 **Bulgular PR diff'inde:** `sarif` çıktısı `github/codeql-action/upload-sarif` ile yüklenince her bulgu
 ilgili satırda ve deponun *Code scanning* sekmesinde görünür. Kabul edilen riskler gerekçesiyle
