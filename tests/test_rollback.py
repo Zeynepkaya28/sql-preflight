@@ -465,3 +465,28 @@ def test_view_bodies_resolve_with_the_search_path_of_the_snapshot():
     stmt = parse("DELETE FROM x WHERE id IN (SELECT a FROM public.v);").statements[0]
     read = builder._tables_read(stmt, SimpleNamespace(sets=[], supported=True, notes=[]))
     assert "public.t" in read and "other.t" not in read
+
+
+def test_a_stable_builtin_not_known_to_depend_only_on_settings_is_a_warning():
+    """mxid_age() and pg_stat_get_*() are STABLE on PostgreSQL 18 but move with time; a STABLE
+    built-in missing from the session-settings list warns instead of passing silently."""
+    from types import SimpleNamespace
+
+    from pglast import parse_sql
+
+    snap = SimpleNamespace(functions=[], function_volatility={
+        "pg_catalog.mxid_age/1": "s", "pg_catalog.pg_stat_get_live_tuples/1": "s",
+        "pg_catalog.pg_some_future_function/0": "s", "pg_catalog.date_eq_timestamptz/2": "s",
+        "pg_catalog.jsonb_path_exists_tz/4": "s", "pg_catalog.to_char/2": "s"})
+    builder = RollbackBuilder(None, snap, SimpleNamespace(search_path=["public"]))
+
+    def calls(sql):
+        return builder._condition_calls([parse_sql(sql)[0].stmt.whereClause])
+
+    assert calls("DELETE FROM t WHERE mxid_age(relminmxid) > 1000") == (["pg_catalog.mxid_age() (STABLE)"], [])
+    assert calls("DELETE FROM t WHERE pg_stat_get_live_tuples(oid) > 0") == \
+        (["pg_catalog.pg_stat_get_live_tuples() (STABLE)"], [])
+    assert calls("DELETE FROM t WHERE pg_some_future_function() > 0") == \
+        (["pg_catalog.pg_some_future_function() (STABLE)"], [])
+    assert calls("DELETE FROM t WHERE date_eq_timestamptz(d, ts) AND to_char(ts, 'YYYY') = '2024'") == \
+        ([], ["pg_catalog.date_eq_timestamptz() (STABLE)", "pg_catalog.to_char() (STABLE)"])
