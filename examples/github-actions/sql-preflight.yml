@@ -44,7 +44,7 @@ jobs:
           fi
 
       # preflight-snapshot.yml ile AYNI commit: snapshot'ı alan ve analiz eden sürüm aynı olmalı
-      - uses: Zeynepkaya28/sql-preflight@492d4595b108efe30e79842c28e05f7fd15625ed
+      - uses: Zeynepkaya28/sql-preflight@5a0226e23ef0c27255c993cbad4e7c939f7407c6
         id: preflight
         with:
           snapshot: ${{ steps.snapshot.outputs.path }}
