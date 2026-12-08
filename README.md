@@ -343,10 +343,14 @@ statement runs:
 | `ADD FOREIGN KEY` (not `NOT VALID`) | `MATCH SIMPLE`: rows whose key is fully set and has no parent; `MATCH FULL`: also rows whose key is partly NULL |
 
 - A violation is `DATA_VIOLATES` 🔴 (the statement will fail), no violation `DATA_VERIFIED`.
-- If the script changes the counted data earlier (DML on the table or, for a foreign key, on the parent; a
-  data-changing `ALTER TABLE`; a `DO` block, ...), the count shows the data as it is now, not as the statement will
-  see it: a violation is only a warning (`DATA_VIOLATES_NOW` 🟡) and a clean count is `DATA_NOT_VERIFIED` 🟡, never
-  `DATA_VERIFIED`.
+- If the script changes the counted data earlier (DML or `TRUNCATE` on the table or, for a foreign key, on the
+  parent, including tables reached through FK cascades and `TRUNCATE ... CASCADE`; a data-changing `ALTER TABLE`;
+  a write to a table with an enabled trigger or a rule, which may write anywhere; a `DO` block, ...), the count
+  shows the data as it is now, not as the statement will see it: a violation is only a warning
+  (`DATA_VIOLATES_NOW` 🟡) and a clean count is `DATA_NOT_VERIFIED` 🟡, never `DATA_VERIFIED`.
+- A check on a column whose type the same `ALTER TABLE` changes is `DATA_NOT_VERIFIED`: PostgreSQL applies the
+  type change before adding the constraint, whatever the written order, and the cast can merge values
+  (`numeric` → `integer` rounds 1.2 and 1.4 to 1).
 - **A count holds only for the moment it was taken.** Rows written after it can break the constraint before the
   migration runs; the note says when it counted. Run the check again right before the deploy, or rely on the
   `NOT VALID` + `VALIDATE CONSTRAINT` pattern, which PostgreSQL itself checks.
@@ -539,12 +543,15 @@ This is the **only command that reads row data from production** (the IDE mode e
   automatically.
 - **UPDATE.** The old values of the changed columns are backed up. **Guard:** if the SET expressions are
   deterministic, the new values are computed too, and the rollback only applies to rows still holding them; a
-  change made in between by someone else is not overwritten.
+  change made in between by someone else is not overwritten. When `UPDATE ... FROM` matches a row with several
+  source rows that give different new values, PostgreSQL writes an unpredictable one of them: that column is
+  left out of the guard (`ROLLBACK_AMBIGUOUS_FROM`).
 - **Value format.** Values are stored in PostgreSQL's text form (`'value'::type`), the round-trip format COPY
   uses, which works for every type.
 - **Not supported** (reported with the reason): INSERT (keys cannot be known in advance; delete with
   `RETURNING`), MERGE, TRUNCATE, DDL, parameterized statements, key column updates and tables without a key
-  (identical rows cannot be matched reliably). Trigger side effects are not rolled back; the report says so.
+  (identical rows cannot be matched reliably). A unique index with a per-column COLLATE or operator class is not
+  used as the key: its equality can be finer than the column's `=`, which the rollback matches with. Trigger side effects are not rolled back; the report says so.
 
 Tests do a round trip on real PostgreSQL 18: back up → run the statement → run the script → check that every row,
 including cascade-deleted child rows, is exactly as before.

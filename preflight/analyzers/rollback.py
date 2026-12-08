@@ -28,6 +28,7 @@ import psycopg
 from pglast import ast, parse_sql
 from pglast.stream import RawStream
 
+from preflight.analyzers.changes import tables_changed
 from preflight.analyzers.resolver import Resolver
 from preflight.common import Note, Severity
 from preflight.metadata.models import Snapshot, Table
@@ -100,14 +101,30 @@ def _deterministic(node: Any) -> bool:
     return True
 
 
+def _column_equality(idx) -> bool:
+    """The index compares with the columns' own equality: no per-column COLLATE or operator
+    class in its definition. Otherwise its uniqueness may be finer than the column's "="
+    (an index COLLATE "C" on a case-insensitive nondeterministic collation allows 'A' and 'a'),
+    and the rollback's t.col = v.col would touch both rows. A definition that is unknown (the
+    table was locked during the snapshot) does not qualify either."""
+    if not idx.definition:
+        return False
+    try:
+        stmt = parse_sql(idx.definition)[0].stmt
+    except Exception:   # noqa: BLE001 - an unparsable definition does not qualify
+        return False
+    return isinstance(stmt, ast.IndexStmt) and not any(
+        getattr(e, "collation", None) or getattr(e, "opclass", None) for e in stmt.indexParams or ())
+
+
 def _key_columns(table: Table) -> list[str] | None:
     for idx in table.indexes:
-        if idx.is_primary and None not in idx.columns:
+        if idx.is_primary and None not in idx.columns and _column_equality(idx):
             return list(idx.columns)
     not_null = {c.name for c in table.columns if c.not_null}
     for idx in table.indexes:
         if idx.is_unique and idx.is_valid and not idx.is_partial and None not in idx.columns \
-                and set(idx.columns) <= not_null:
+                and set(idx.columns) <= not_null and _column_equality(idx):
             return list(idx.columns)
     return None
 
@@ -239,58 +256,11 @@ class RollbackBuilder:
         return package
 
     def _tables_changed(self, stmt: ParsedStatement) -> set[str]:
-        """Tables the statement writes: its targets, their partitions, and what FKs reach from them.
-
-        DML follows the FK actions, each with the event it makes in the child table: ON DELETE
-        CASCADE deletes there, ON DELETE SET NULL / SET DEFAULT and every ON UPDATE action update
-        there, and that update follows the ON UPDATE actions of the FKs that reference the child
-        (the RI actions are ordinary triggers; DELETE -> SET NULL -> ON UPDATE CASCADE measured on
-        PostgreSQL 18). https://www.postgresql.org/docs/18/ddl-constraints.html#DDL-CONSTRAINTS-FK
-        TRUNCATE ignores them: TRUNCATE ... CASCADE empties every table that references a
-        truncated one, whatever its FK action, and plain TRUNCATE touches no other table (it fails
-        if one references it). https://www.postgresql.org/docs/18/sql-truncate.html"""
-        truncate = "TRUNCATE CASCADE"
-        out: dict[str, set[str]] = {}      # table -> events that reach it
-        todo: list[tuple[str, frozenset[str]]] = []
-
-        def reach(name: str, events: set[str] | frozenset[str]) -> None:
-            new = set(events) - out.setdefault(name, set())
-            if new:
-                out[name] |= new
-                todo.append((name, frozenset(new)))
-
-        for m in stmt.modifications:
-            if m.operation == "TRUNCATE":
-                reach(self.resolver.qualified(m.table), {truncate} if m.cascade else {"TRUNCATE"})
-                continue
-            # MERGE carries the events of its WHEN clauses; INSERT ... ON CONFLICT DO UPDATE adds UPDATE
-            reach(self.resolver.qualified(m.table), {e.upper() for e in (m.events or [m.operation])})
+        """Tables the statement writes (changes.tables_changed) and the target of a DDL statement."""
+        out = set(tables_changed(stmt, self.resolver))
         if stmt.ddl is not None and stmt.ddl.target_table is not None:
-            out.setdefault(self.resolver.qualified(stmt.ddl.target_table), set())
-        while todo:
-            name, events = todo.pop()
-            table = self.resolver.table(name)
-            if table is None:
-                continue
-            for part in self.resolver.descendants(table):
-                reach(part.qualified, events)
-            for fk in self.resolver.foreign_keys_referencing(table):
-                child = self.resolver.qualified(TableRef(fk.table, fk.schema))
-                if truncate in events:
-                    reach(child, {truncate})
-                if not fk.enforced:
-                    continue
-                child_events: set[str] = set()
-                if "DELETE" in events:
-                    if fk.on_delete == "CASCADE":
-                        child_events.add("DELETE")
-                    elif fk.on_delete in {"SET NULL", "SET DEFAULT"}:
-                        child_events.add("UPDATE")
-                if "UPDATE" in events and fk.on_update in {"CASCADE", "SET NULL", "SET DEFAULT"}:
-                    child_events.add("UPDATE")
-                if child_events:
-                    reach(child, child_events)
-        return set(out)
+            out.add(self.resolver.qualified(stmt.ddl.target_table))
+        return out
 
     def _tables_read(self, stmt: ParsedStatement, plan: RollbackPlan) -> set[str]:
         """Every table the backup queries read: the target, FROM / USING, sub-selects in WHERE and
@@ -631,9 +601,37 @@ class RollbackBuilder:
         unguarded = [c for c in changed if c not in guarded]
         select = [f"{ref}.{qi(k)}::text" for k in keys] + [f"{ref}.{qi(c)}::text" for c in changed]
         select += [f"({_deparse(expr)})::{types[name]}::text" for name, expr in targets if name in guarded]
-        query = f"{with_sql}SELECT DISTINCT ON ({', '.join(f'{ref}.{qi(k)}' for k in keys)}) {', '.join(select)} " \
-                f"FROM {from_sql}{where_sql}"
-        plan.sets.append(BackupSet(table.qualified, "updated", keys, keys + changed, types, self._fetch(query),
+        # every joined row, not one per key: with UPDATE ... FROM a target row can match several
+        # source rows, and PostgreSQL then uses an unpredictable one of them
+        # (https://www.postgresql.org/docs/18/sql-update.html, Notes). The old values are
+        # the same in each; a new value that differs between them cannot be guarded.
+        query = f"{with_sql}SELECT {', '.join(select)} FROM {from_sql}{where_sql}"
+        fetched = self._fetch(query)
+        n_old = len(keys) + len(changed)
+        rows: dict[tuple, list[str | None]] = {}
+        new_values: dict[tuple, set[tuple]] = {}
+        for row in fetched:
+            key = tuple(row[:len(keys)])
+            rows.setdefault(key, row)
+            new_values.setdefault(key, set()).add(tuple(row[n_old:]))
+        ambiguous = [c for i, c in enumerate(guarded)
+                     if any(len({v[i] for v in values}) > 1 for values in new_values.values())]
+        if ambiguous:
+            keep = [i for i, c in enumerate(guarded) if c not in ambiguous]
+            guarded = [guarded[i] for i in keep]
+            rows = {k: r[:n_old] + [r[n_old + i] for i in keep] for k, r in rows.items()}
+            plan.notes.append(Note(
+                "ROLLBACK_AMBIGUOUS_FROM",
+                msg(f"UPDATE ... FROM bazı satırlar için birden çok kaynak satırla eşleşiyor ve {', '.join(ambiguous)} "
+                    "için farklı yeni değerler veriyor; PostgreSQL bunlardan hangisini yazacağını önceden söylemez. "
+                    "Bu kolonlar koruma (guard) dışında bırakıldı: geri alma, sonradan başkasının yaptığı "
+                    "değişikliklerin üzerine yazabilir. Eşleşmeyi tekilleştirmek için FROM / WHERE'i düzeltin.",
+                    f"UPDATE ... FROM matches some rows with several source rows that give different new values "
+                    f"for {', '.join(ambiguous)}; PostgreSQL does not say in advance which one it writes. These "
+                    "columns are left out of the guard: the rollback may overwrite later changes others make to "
+                    "them. Fix FROM / WHERE so each row matches once."),
+                Severity.WARNING))
+        plan.sets.append(BackupSet(table.qualified, "updated", keys, keys + changed, types, list(rows.values()),
                                    guard_columns=guarded, query=query))
         if unguarded:
             plan.notes.append(Note(
