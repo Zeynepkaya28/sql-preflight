@@ -118,14 +118,22 @@ def _column_equality(idx) -> bool:
 
 
 def _key_columns(table: Table) -> list[str] | None:
+    """Columns that identify a row: the primary key, else a valid, non-partial unique index on
+    NOT NULL columns. Only the index's key columns count; INCLUDE columns are stored in the
+    index but take no part in uniqueness (a non-key column "is disregarded for purposes of any
+    uniqueness or exclusion constraint enforced by the index",
+    https://www.postgresql.org/docs/18/sql-createindex.html).
+    An index whose key / INCLUDE split is unknown is not a candidate."""
     for idx in table.indexes:
-        if idx.is_primary and None not in idx.columns and _column_equality(idx):
-            return list(idx.columns)
+        keys = idx.key_columns
+        if idx.is_primary and keys and None not in keys and _column_equality(idx):
+            return list(keys)
     not_null = {c.name for c in table.columns if c.not_null}
     for idx in table.indexes:
-        if idx.is_unique and idx.is_valid and not idx.is_partial and None not in idx.columns \
-                and set(idx.columns) <= not_null and _column_equality(idx):
-            return list(idx.columns)
+        keys = idx.key_columns
+        if idx.is_unique and idx.is_valid and not idx.is_partial and keys and None not in keys \
+                and set(keys) <= not_null and _column_equality(idx):
+            return list(keys)
     return None
 
 

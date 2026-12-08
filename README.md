@@ -551,7 +551,9 @@ This is the **only command that reads row data from production** (the IDE mode e
 - **Not supported** (reported with the reason): INSERT (keys cannot be known in advance; delete with
   `RETURNING`), MERGE, TRUNCATE, DDL, parameterized statements, key column updates and tables without a key
   (identical rows cannot be matched reliably). A unique index with a per-column COLLATE or operator class is not
-  used as the key: its equality can be finer than the column's `=`, which the rollback matches with. Trigger side effects are not rolled back; the report says so.
+  used as the key: its equality can be finer than the column's `=`, which the rollback matches with. Only an
+  index's key columns identify a row; its `INCLUDE` columns are not part of the key (they may be NULL and may be
+  updated). Trigger side effects are not rolled back; the report says so.
 
 Tests do a round trip on real PostgreSQL 18: back up → run the statement → run the script → check that every row,
 including cascade-deleted child rows, is exactly as before.
@@ -871,7 +873,8 @@ The snapshot (JSON) contains: the server version, settings that affect the plann
 indexes, constraints, foreign keys (`ON DELETE` action, PG18 `NOT ENFORCED`), triggers (with the function
 source), rules, `pg_stats` rows, extended statistics definitions, and for the shadow database types, sequences,
 functions, views and partition definitions. The format is versioned (`format_version: 2`); loading an older
-snapshot asks you to take it again.
+snapshot asks you to take it again. Snapshots taken before 0.4.15 have no key column count for indexes
+(`n_key_columns`); it is then read from the index definition, and an index without one is not used as a key.
 
 **Speeds.** If `pg_stat_statements` has fewer than 3 samples for the scan speed and `track_io_timing` is on, the
 scan speed is taken from `pg_stat_io` instead: client backends' relation reads (`read_bytes` / `read_time`,

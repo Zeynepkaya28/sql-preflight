@@ -567,7 +567,8 @@ Bu, aracın **canlıdan satır verisi okuduğu tek komuttur** (IDE modu istisnas
   silin), MERGE, TRUNCATE, DDL, parametreli ifadeler, anahtar kolonu güncellemeleri ve anahtarsız tablolar
   (birebir aynı satırlar güvenle eşleştirilemez). Kolon bazında COLLATE ya da operatör sınıfı olan unique indeks
   anahtar olarak kullanılmaz: eşitliği, geri almanın eşleştirmede kullandığı kolonun `=` eşitliğinden daha ince
-  olabilir. Trigger yan etkileri geri alınmaz; bu da raporda
+  olabilir. Satırı yalnızca indeksin anahtar kolonları tanımlar; `INCLUDE` kolonları anahtara dahil değildir
+  (NULL olabilir, güncellenebilir). Trigger yan etkileri geri alınmaz; bu da raporda
   belirtilir.
 
 Testler gerçek PostgreSQL 18'de gidiş-dönüş yapar: yedek alınır → ifade çalıştırılır → betik çalıştırılır
@@ -894,7 +895,9 @@ Snapshot (JSON) şunları içerir: sunucu sürümü, planlayıcıyı etkileyen a
 (`ON DELETE` aksiyonu, PG18 `NOT ENFORCED`), trigger'lar (fonksiyon kaynağıyla), rule'lar,
 `pg_stats` satırları, genişletilmiş istatistik tanımları ve gölge veritabanı için tipler, sequence'lar,
 fonksiyonlar, view'lar ve partition tanımları. Snapshot biçimi sürümlüdür (`format_version: 2`); eski
-bir snapshot yüklenmek istenirse yeniden alınması istenir.
+bir snapshot yüklenmek istenirse yeniden alınması istenir. 0.4.15'ten önce alınan snapshot'larda indekslerin
+anahtar kolon sayısı (`n_key_columns`) yoktur; bu durumda indeks tanımından okunur, tanımı olmayan indeks anahtar
+olarak kullanılmaz.
 
 **Hızlar.** `pg_stat_statements`'ta tarama hızı için 3'ten az örnek varsa ve `track_io_timing` açıksa, tarama
 hızı `pg_stat_io`'dan alınır: client backend'lerin ilişki okumaları (`read_bytes` / `read_time`,

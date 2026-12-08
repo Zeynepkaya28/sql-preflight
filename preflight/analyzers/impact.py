@@ -388,8 +388,13 @@ f"({child.qualified}.{fk.columns[0]} n_distinct, uniform distribution).")
         for idx in child.indexes:
             if not idx.is_valid or idx.is_partial:
                 continue
-            lead = idx.columns[: len(columns)]
-            if None not in lead and set(lead) == wanted:
+            # Only key columns can be searched; INCLUDE columns are payload. An index whose
+            # key / INCLUDE split is unknown is not assumed to cover the FK.
+            keys = idx.key_columns
+            if keys is None:
+                continue
+            lead = keys[: len(columns)]
+            if len(lead) == len(columns) and None not in lead and set(lead) == wanted:
                 return True
         return False
 

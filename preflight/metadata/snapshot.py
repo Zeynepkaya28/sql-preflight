@@ -335,6 +335,7 @@ def _indexes(conn: psycopg.Connection, oids: list[int], safe: bool = False) -> l
                    LEFT JOIN pg_attribute a ON a.attrelid = i.indrelid AND a.attnum = k.attnum
                    ORDER BY k.ord
                ) AS columns,
+               i.indnkeyatts AS n_key_columns,
                i.indisunique AS is_unique,
                i.indisprimary AS is_primary,
                i.indisvalid AS is_valid,
@@ -816,6 +817,7 @@ def capture(conn: psycopg.Connection, schemas: list[str] | None = None) -> Snaps
                 definition=i["definition"],
                 method=i["method"],
                 columns=list(i["columns"]),
+                n_key_columns=i["n_key_columns"],
                 is_unique=i["is_unique"],
                 is_primary=i["is_primary"],
                 is_valid=i["is_valid"],

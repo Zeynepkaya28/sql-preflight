@@ -189,7 +189,7 @@ class DataVerifier:
                 pcols = None
                 if parent is not None:
                     pcols = sub.details.get("referenced_columns") or next(
-                        (list(i.columns) for i in parent.indexes if i.is_primary), None)
+                        (i.key_columns for i in parent.indexes if i.is_primary), None)
                 ok = (cols and parent is not None and pcols and len(pcols) == len(cols)
                       and all(c in {pc.name for pc in parent.columns} for c in pcols))
                 if match not in {"SIMPLE", "FULL"}:

@@ -12,12 +12,27 @@ from preflight.i18n import msg
 
 import json
 from dataclasses import dataclass, field
+from functools import lru_cache
 from pathlib import Path
 from typing import Any
 
 from preflight.common import InputError, Note, from_dict, to_jsonable, write_private
 
 SNAPSHOT_FORMAT_VERSION = 2
+
+
+@lru_cache(maxsize=4096)
+def _key_count_from_definition(definition: str) -> int | None:
+    """Number of key columns in a pg_get_indexdef() text, or None if it does not parse."""
+    from pglast import ast, parse_sql
+
+    try:
+        stmt = parse_sql(definition)[0].stmt
+    except Exception:   # noqa: BLE001 - an unparsable definition leaves the split unknown
+        return None
+    if not isinstance(stmt, ast.IndexStmt) or not stmt.indexParams:
+        return None
+    return len(stmt.indexParams)
 
 
 @dataclass
@@ -87,6 +102,34 @@ class Index:
     is_inherited: bool = False     # partition index attached to a parent index
     is_replica_identity: bool = False  # REPLICA IDENTITY USING INDEX this index
     stats: list[ColumnStats] = field(default_factory=list)  # expression indexes only
+    # pg_index.indnkeyatts: the first n entries of `columns` are key columns, the rest are
+    # INCLUDE (non-key) columns (https://www.postgresql.org/docs/18/catalog-pg-index.html).
+    # None in snapshots taken before this field existed; see `key_columns`.
+    n_key_columns: int | None = None
+
+    @property
+    def key_columns(self) -> list[str | None] | None:
+        """The index's key columns, without INCLUDE columns. None when they are unknown:
+        callers must then not treat the index as a key (no optimistic guess)."""
+        n = self._key_count()
+        return None if n is None else list(self.columns[:n])
+
+    @property
+    def include_columns(self) -> list[str | None] | None:
+        """The INCLUDE (non-key) columns, or None when the split is unknown."""
+        n = self._key_count()
+        return None if n is None else list(self.columns[n:])
+
+    def _key_count(self) -> int | None:
+        # The one place that decides the key / INCLUDE split. Snapshot field first; for older
+        # snapshots the definition's key list (IndexStmt.indexParams, INCLUDE is
+        # indexIncludingParams); without either the split is unknown.
+        n = self.n_key_columns
+        if n is None and self.definition:
+            n = _key_count_from_definition(self.definition)
+        if n is None or not 0 < n <= len(self.columns):
+            return None
+        return n
 
 
 @dataclass
