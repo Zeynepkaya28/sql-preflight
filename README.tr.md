@@ -357,10 +357,14 @@ sayar:
 | `ADD FOREIGN KEY` (`NOT VALID` değilse) | `MATCH SIMPLE`: anahtarı tamamen dolu ve ebeveyni olmayan satırlar; `MATCH FULL`: ayrıca anahtarı kısmen NULL olan satırlar |
 
 - İhlal varsa `DATA_VIOLATES` 🔴 (ifade hata verir), yoksa `DATA_VERIFIED`.
-- Script sayılan veriyi daha önce değiştiriyorsa (tabloda ya da yabancı anahtarda ebeveyn tabloda DML, veriyi
-  değiştiren bir `ALTER TABLE`, bir `DO` bloğu, ...) sayım verinin şimdiki halini gösterir, ifadenin göreceği halini
-  değil: ihlal yalnızca uyarıdır (`DATA_VIOLATES_NOW` 🟡), temiz sayım da `DATA_NOT_VERIFIED` 🟡 olur, asla
-  `DATA_VERIFIED` değil.
+- Script sayılan veriyi daha önce değiştiriyorsa (tabloda ya da yabancı anahtarda ebeveyn tabloda DML ya da
+  `TRUNCATE`, FK cascade ve `TRUNCATE ... CASCADE` ile ulaşılan tablolar dahil; veriyi değiştiren bir
+  `ALTER TABLE`; her yere yazabilen etkin bir trigger'ı ya da rule'u olan bir tabloya yazma; bir `DO` bloğu, ...)
+  sayım verinin şimdiki halini gösterir, ifadenin göreceği halini değil: ihlal yalnızca uyarıdır
+  (`DATA_VIOLATES_NOW` 🟡), temiz sayım da `DATA_NOT_VERIFIED` 🟡 olur, asla `DATA_VERIFIED` değil.
+- Aynı `ALTER TABLE`'ın tipini değiştirdiği bir kolondaki kontrol `DATA_NOT_VERIFIED` olur: PostgreSQL, yazılış
+  sırası ne olursa olsun tip değişikliğini kısıttan önce uygular ve dönüşüm değerleri birleştirebilir (`numeric` →
+  `integer` 1.2 ile 1.4'ü 1'e yuvarlar).
 - **Sayım yalnızca yapıldığı anı anlatır.** Sonradan yazılan satırlar, migration çalışmadan önce kısıtı bozabilir;
   not, sayımın ne zaman yapıldığını söyler. Dağıtımdan hemen önce kontrolü yeniden çalıştırın ya da PostgreSQL'in
   kendisinin kontrol ettiği `NOT VALID` + `VALIDATE CONSTRAINT` yolunu kullanın.
@@ -554,12 +558,16 @@ Bu, aracın **canlıdan satır verisi okuduğu tek komuttur** (IDE modu istisnas
   `OVERRIDING SYSTEM VALUE`, generated kolonlar için atlama otomatik yapılır.
 - **UPDATE.** Değişen kolonların eski değerleri yedeklenir. **Koruma:** SET ifadeleri deterministikse yeni
   değerler de hesaplanır. Geri alma yalnızca hâlâ bu değerde duran satırlara uygulanır; araya giren başka
-  bir değişiklik ezilmez.
+  bir değişiklik ezilmez. `UPDATE ... FROM` bir satırı farklı yeni değer veren birden çok kaynak satırla
+  eşleştirdiğinde PostgreSQL bunlardan hangisini yazacağını önceden söylemez: o kolon korumanın dışında bırakılır
+  (`ROLLBACK_AMBIGUOUS_FROM`).
 - **Değer biçimi.** Değerler PostgreSQL'in metin biçiminde (`'değer'::tip`) saklanır; bu, COPY'nin
   kullandığı gidiş-dönüş biçimidir ve her tipte çalışır.
 - **Desteklenmeyenler** (nedeniyle raporlanır): INSERT (anahtarlar önceden bilinemez; `RETURNING` ile
   silin), MERGE, TRUNCATE, DDL, parametreli ifadeler, anahtar kolonu güncellemeleri ve anahtarsız tablolar
-  (birebir aynı satırlar güvenle eşleştirilemez). Trigger yan etkileri geri alınmaz; bu da raporda
+  (birebir aynı satırlar güvenle eşleştirilemez). Kolon bazında COLLATE ya da operatör sınıfı olan unique indeks
+  anahtar olarak kullanılmaz: eşitliği, geri almanın eşleştirmede kullandığı kolonun `=` eşitliğinden daha ince
+  olabilir. Trigger yan etkileri geri alınmaz; bu da raporda
   belirtilir.
 
 Testler gerçek PostgreSQL 18'de gidiş-dönüş yapar: yedek alınır → ifade çalıştırılır → betik çalıştırılır

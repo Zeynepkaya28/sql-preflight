@@ -32,9 +32,11 @@ production. Unique indexes with a per-column COLLATE or operator class are not c
 their equality may differ from the column's own, which GROUP BY uses.
 
 The count describes the data at the moment of counting, nothing later. If the script changes
-the counted data first (DML on the table or, for a foreign key, on the parent; data-changing
-ALTER TABLE; DO / CALL ...), a violation found now is only a warning and a clean count is
-"not verified": today's data is not the data the statement will see.
+the counted data first (DML or TRUNCATE on the table or, for a foreign key, on the parent, FK
+cascades and TRUNCATE ... CASCADE included; data-changing ALTER TABLE; a write to a table with a
+trigger or rule; DO / CALL ...), a violation found now is only a warning and a clean count is
+"not verified": today's data is not the data the statement will see. A column whose type the
+same ALTER TABLE changes is not counted either: the type change runs before the constraint.
 """
 
 from __future__ import annotations
@@ -45,6 +47,7 @@ from dataclasses import dataclass
 import psycopg
 from psycopg import sql
 
+from preflight.analyzers.changes import tables_changed
 from preflight.common import Note, Severity
 from preflight.i18n import msg
 from preflight.metadata.models import Table
@@ -52,6 +55,14 @@ from preflight.parser.models import ParsedStatement, StatementCategory
 
 _DATA_CHANGING = {"AT_AlterColumnType", "AT_AddColumn", "AT_DropColumn"}
 _HARMLESS = {"SET", "RESET", "ANALYZE", "VACUUM", "LOCK", "EXPLAIN", "COMMENT", "SHOW"}
+
+
+def _writes_elsewhere(table: Table) -> bool:
+    """A trigger that fires in a normal session (enabled O / A; D is disabled, R fires only with
+    session_replication_role = replica) or a non-SELECT rule: either can write to any table.
+    https://www.postgresql.org/docs/18/sql-altertable.html#SQL-ALTERTABLE-DESC-DISABLE-ENABLE-TRIGGER"""
+    return any(t.enabled in {"O", "A"} for t in table.triggers) or \
+        any((r.event or "").upper() != "SELECT" for r in table.rules)
 
 
 @dataclass
@@ -99,23 +110,26 @@ class DataVerifier:
 
     def _remember_changes(self, stmt: ParsedStatement, resolver) -> None:
         """Statements that may change the data later checks count (so a violation found now may
-        be fixed by the script itself): DML, data-changing ALTER TABLE, TRUNCATE, and opaque
-        statements (DO, CALL, COPY ...) that could change any table."""
+        be fixed by the script itself): DML and TRUNCATE with the tables their FK cascades and
+        TRUNCATE ... CASCADE reach (changes.tables_changed), data-changing ALTER TABLE, and opaque
+        statements (DO, CALL, COPY ...) that could change any table. A trigger or rule on a
+        changed table may write anywhere: it counts as opaque too."""
         cat = stmt.category
         ddl = stmt.ddl
-        if cat is StatementCategory.DML:
-            refs = list(stmt.tables_written)
-        elif cat is StatementCategory.DDL and ddl is not None and ddl.target_table is not None and (
-                ddl.operation.startswith("TRUNCATE")
-                or any(s.raw_type in _DATA_CHANGING for s in ddl.subcommands)):
-            refs = [ddl.target_table]
-        elif cat in (StatementCategory.UTILITY, StatementCategory.OTHER) and stmt.statement_type not in _HARMLESS:
+        if cat in (StatementCategory.UTILITY, StatementCategory.OTHER) and stmt.statement_type not in _HARMLESS:
             self._opaque = self._opaque or stmt.index
             return
-        else:
-            return
-        for ref in refs:
-            self._changed.setdefault(resolver.qualified(ref), stmt.index)
+        changed = set(tables_changed(stmt, resolver))
+        if cat is StatementCategory.DML:
+            changed |= {resolver.qualified(ref) for ref in stmt.tables_written}
+        if cat is StatementCategory.DDL and ddl is not None and ddl.target_table is not None and \
+                any(s.raw_type in _DATA_CHANGING for s in ddl.subcommands):
+            changed.add(resolver.qualified(ddl.target_table))
+        for name in changed:
+            self._changed.setdefault(name, stmt.index)
+            table = resolver.table(name)
+            if table is not None and _writes_elsewhere(table):
+                self._opaque = self._opaque or stmt.index
 
     def _checks(self, stmt: ParsedStatement, resolver) -> list[_Check]:
         ddl = stmt.ddl
@@ -189,6 +203,23 @@ class DataVerifier:
             elif ctype == "CHECK" and not sub.details.get("not_valid"):
                 out.append(unsupported("CHECK", "CHECK ifadeleri canlıda çalıştırılmaz (analiz edilen SQL'den gelir)",
                                        "CHECK expressions are not run on production (they come from the analyzed SQL)"))
+        # ALTER TABLE runs its subcommands in passes, not in written order: a column type change
+        # is applied before any constraint is added, so ADD UNIQUE (x), ALTER x TYPE int checks
+        # the converted values (numeric 1.2 and 1.4 both become 1: measured on PostgreSQL 18).
+        # Today's values of a retyped column say nothing; USING or not, the cast may merge them.
+        retyped = {s.target for s in ddl.subcommands if s.raw_type == "AT_AlterColumnType"} \
+            if ddl.operation.startswith("ALTER TABLE") else set()
+        if retyped:
+            def touches(c: _Check) -> list[str]:
+                cols = set(c.columns) | (set(c.parent_columns or ()) if c.parent is table else set())
+                return sorted(cols & retyped)
+            out = [unsupported(c.what, f"aynı ALTER TABLE {', '.join(touches(c))} kolonunun tipini değiştiriyor; "
+                               "tip değişikliği kısıttan önce uygulanır ve değerleri değiştirebilir (ör. numeric → "
+                               "integer yuvarlar)",
+                               f"the same ALTER TABLE changes the type of {', '.join(touches(c))}; the type change "
+                               "is applied before the constraint and can change the values (e.g. numeric -> integer "
+                               "rounds)")
+                   if not c.unsupported and touches(c) else c for c in out]
         return out
 
     # ----------------------------------------------------------------- counting
