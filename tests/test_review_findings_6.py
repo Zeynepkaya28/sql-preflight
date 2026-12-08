@@ -15,6 +15,7 @@ from preflight.analyzers.resolver import Resolver
 from preflight.analyzers.rollback import RollbackBuilder, _key_columns
 from preflight.cli import app
 from preflight.metadata import connect_readonly, take_snapshot
+from preflight.metadata.models import Index
 from preflight.parser import parse
 
 runner = CliRunner()
@@ -126,8 +127,8 @@ def test_update_from_with_several_matches_drops_the_guard_of_that_column(admin_d
 
 
 def _table(definition, primary=False):
-    idx = SimpleNamespace(is_primary=primary, is_unique=True, is_valid=True, is_partial=False,
-                          columns=["code"], definition=definition)
+    idx = Index(name="u", definition=definition, method="btree", columns=["code"], is_unique=True,
+                is_primary=primary, is_valid=True, is_ready=True, is_partial=False, reltuples=0, relpages=0)
     return SimpleNamespace(indexes=[idx], columns=[SimpleNamespace(name="code", not_null=True)])
 
 

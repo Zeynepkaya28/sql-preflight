@@ -506,8 +506,9 @@ def _primary_key(table: Table | None) -> str | None:
     if table is None:
         return None
     for idx in table.indexes:
-        if idx.is_primary and len(idx.columns) == 1 and idx.columns[0]:
-            return idx.columns[0]
+        keys = idx.key_columns   # INCLUDE columns are not part of the key; None: unknown
+        if idx.is_primary and keys is not None and len(keys) == 1 and keys[0]:
+            return keys[0]
     return None
 
 

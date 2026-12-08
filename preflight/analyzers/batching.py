@@ -47,12 +47,14 @@ def _eq(left: ast.Node, right: ast.Node, op: str = "=") -> ast.A_Expr:
 def batch_key(table: Table) -> tuple[str, str] | None:
     """(column, type) of a single-column, NOT NULL unique key; the primary key first."""
     columns = {c.name: c for c in table.columns}
+    # key_columns: an INCLUDE column is not part of the unique key (None: split unknown, skip)
     candidates = sorted(
-        (i for i in table.indexes if i.is_valid and i.is_unique and not i.is_partial and len(i.columns) == 1
-         and i.columns[0] is not None and i.method == "btree"),
+        (i for i in table.indexes if i.is_valid and i.is_unique and not i.is_partial
+         and (keys := i.key_columns) is not None and len(keys) == 1 and keys[0] is not None
+         and i.method == "btree"),
         key=lambda i: not i.is_primary)
     for idx in candidates:
-        col = columns.get(idx.columns[0])
+        col = columns.get(idx.key_columns[0])
         if col is not None and col.not_null:
             return col.name, col.type
     return None

@@ -449,7 +449,11 @@ class LockAnalyzer:
                 # UPDATE takes FOR UPDATE on rows when it changes columns of a unique index
                 # (usable by a FK), otherwise FOR NO KEY UPDATE (docs 13.3.2 Row-Level Locks).
                 table = self.resolver.table(m.table)
-                key_cols = {c for i in (table.indexes if table else []) if i.is_unique for c in i.columns if c}
+                # Only key columns of a unique index count, not its INCLUDE columns (relcache.c
+                # leaves non-key columns out of the key-attribute set). When the split is unknown
+                # all columns are taken, which errs towards the stronger FOR UPDATE.
+                key_cols = {c for i in (table.indexes if table else []) if i.is_unique
+                            for c in (i.key_columns if i.key_columns is not None else i.columns) if c}
                 kind = "FOR UPDATE" if m.columns is None or set(m.columns) & key_cols else "FOR NO KEY UPDATE"
                 if m.operation == "MERGE" and "DELETE" in m.events:
                     kind = "FOR UPDATE"
