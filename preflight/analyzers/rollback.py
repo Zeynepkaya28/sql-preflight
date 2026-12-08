@@ -129,19 +129,42 @@ _CHANGING_BUILTINS = frozenset({
     "pg_current_xact_id_if_assigned", "pg_current_snapshot", "txid_current_snapshot",
     "pg_postmaster_start_time", "pg_conf_load_time", "inet_client_port", "pg_sleep",
 })
-# STABLE built-ins whose value changes from one transaction to the next: time, transaction and
-# session identity (provolatile measured on PostgreSQL 18). Every other STABLE built-in (concat,
-# format, array_to_string, date_trunc / extract / to_char of timestamptz, current_setting ...)
-# depends only on session settings such as TimeZone or DateStyle: same settings, same result.
-_CHANGING_STABLE = frozenset({
-    "now", "statement_timestamp", "transaction_timestamp",
-    "txid_current", "txid_current_if_assigned", "txid_current_snapshot",
-    "pg_current_xact_id", "pg_current_xact_id_if_assigned", "pg_current_snapshot",
-    "pg_backend_pid", "inet_client_port", "pg_postmaster_start_time", "pg_conf_load_time",
+# STABLE built-ins whose result depends only on session settings (TimeZone, DateStyle,
+# IntervalStyle, lc_*, extra_float_digits, default_text_search_config, search_path ...): with the
+# same settings the backup and the statement get the same result. Every other STABLE built-in is
+# taken to change between the two (now(), one-argument age() / mxid_age(), txid_current(),
+# pg_stat_get_*(), current_user, pg_backend_pid() ...): a function missing here gives a warning,
+# never a silent pass. provolatile of every name measured on PostgreSQL 18.
+_SESSION_STABLE = frozenset({
+    # text formatting and conversion
+    "concat", "concat_ws", "format", "array_to_string", "anytextcat", "textanycat", "quote_literal",
+    "quote_nullable", "length", "convert", "convert_from", "convert_to", "to_char", "to_number", "to_date",
+    "to_timestamp", "numeric", "money", "format_type", "pg_typeof", "pg_basetype", "pg_collation_for",
+    # date and time in the session time zone / date style
+    "date", "time", "timetz", "timestamp", "timestamptz", "timezone", "date_part", "extract", "date_trunc",
+    "date_add", "date_subtract", "make_timestamptz", "generate_series", "overlaps", "in_range",
+    "interval_pl_timestamptz", "timestamptz_pl_interval", "timestamptz_mi_interval",
+    # JSON / XML conversion
+    "to_json", "to_jsonb", "row_to_json", "array_to_json", "json_build_array", "json_build_object",
+    "jsonb_build_array", "jsonb_build_object", "json_populate_record", "json_populate_recordset",
+    "json_to_record", "json_to_recordset", "jsonb_populate_record", "jsonb_populate_recordset",
+    "jsonb_populate_record_valid", "jsonb_to_record", "jsonb_to_recordset", "xml", "xml_is_well_formed",
+    # text search with default_text_search_config
+    "to_tsvector", "to_tsquery", "plainto_tsquery", "phraseto_tsquery", "websearch_to_tsquery",
+    "json_to_tsvector", "jsonb_to_tsvector", "ts_headline", "ts_match_tq", "ts_match_tt", "get_current_ts_config",
+    # settings and names resolved with search_path
+    "current_setting", "current_schema", "current_schemas", "regclass", "to_regclass", "to_regcollation",
+    "to_regnamespace", "to_regoper", "to_regoperator", "to_regproc", "to_regprocedure", "to_regrole",
+    "to_regtype", "to_regtypemod", "pg_input_is_valid", "pg_input_error_info",
 })
-# age(x) with one argument measures from current_date (age(xid) from the current transaction ID);
-# age(a, b) is IMMUTABLE.
-_CHANGING_STABLE_ARGS = frozenset({("age", 1)})
+# comparisons across date / timestamp / timestamptz (session time zone) and the *_tz jsonpath functions
+_SESSION_STABLE_RE = re.compile(
+    r"^(?:(?:date|timestamp|timestamptz)_(?:eq|ne|lt|le|gt|ge|cmp)_(?:date|timestamp|timestamptz)"
+    r"|jsonb_path_\w+_tz)$")
+
+
+def _session_stable(name: str) -> bool:
+    return name in _SESSION_STABLE or _SESSION_STABLE_RE.match(name) is not None
 # 'now'::timestamptz & co: special input strings resolved when the statement runs.
 # https://www.postgresql.org/docs/18/datatype-datetime.html#DATATYPE-DATETIME-SPECIAL-VALUES
 _CHANGING_LITERALS = frozenset({"now", "today", "tomorrow", "yesterday"})
@@ -373,10 +396,10 @@ class RollbackBuilder:
     def _not_immutable(self, schema: str | None, name: str, nargs: int) -> tuple[str, bool] | None:
         """(label, changing) when the function the call resolves to is not IMMUTABLE.
 
-        changing is True for VOLATILE functions, for the STABLE built-ins that move with time or
-        the transaction (now(), one-argument age() ...) and for STABLE functions outside
-        pg_catalog (their body is unknown); False for the other STABLE built-ins, whose result
-        depends only on session settings (TimeZone, DateStyle ...).
+        changing is False only for the STABLE built-ins known to depend on session settings alone
+        (_SESSION_STABLE: concat(), date_trunc() of timestamptz ...); True for VOLATILE functions,
+        for every other STABLE built-in (now(), one-argument age() / mxid_age(), pg_stat_get_*()
+        ...) and for STABLE functions outside pg_catalog (their body is unknown).
 
         With pg_proc.provolatile in the snapshot (every function, pg_catalog included): an
         unqualified name is looked up along search_path, the first schema that has it wins,
@@ -395,8 +418,7 @@ class RollbackBuilder:
                     or max(overloads.values(), key=lambda x: rank.get(x, 2))
                 if v not in labels:
                     return None
-                changing = v == "v" or sch != "pg_catalog" or name in _CHANGING_STABLE \
-                    or (name, nargs) in _CHANGING_STABLE_ARGS
+                changing = v == "v" or sch != "pg_catalog" or not _session_stable(name)
                 return f"{sch}.{name}() ({labels[v]})", changing
             return None
         defs = [f for f in self.snapshot.functions

@@ -536,11 +536,12 @@ Bu, aracın **canlıdan satır verisi okuduğu tek komuttur** (IDE modu istisnas
   başvuran her tabloyu boşaltır. Tanımı snapshot'ta olmayan view raporlanır (`ROLLBACK_VIEW_UNKNOWN`).
   Satırları seçen koşulda (WHERE, WITH, FROM / USING) değeri yedek ile ifade arasında değişebilen bir ifade
   uyarıdır (`ROLLBACK_VOLATILE_CONDITION`): VOLATILE bir fonksiyon (`random()`, `nextval()`,
-  `uuid_generate_v4()` ...), zamana ya da işlem kimliğine bağlı STABLE bir yerleşik (`now()`, tek argümanlı
-  `age()`, `txid_current()` ...), STABLE bir kullanıcı fonksiyonu, `current_date` ve benzerleri ya da
-  `'now'::date`. Diğer STABLE yerleşikler (`concat()`, `format()`, timestamptz alan `date_trunc()` /
-  `extract()` / `to_char()` ...) yalnızca TimeZone gibi oturum ayarlarına bağlıdır: bilgi notu, yedeği ve
-  ifadeyi aynı ayarlarla çalıştırmayı söyler (`ROLLBACK_SESSION_DEPENDENT`). Volatility, yerleşikler dahil her
+  `uuid_generate_v4()` ...), STABLE bir yerleşik (`now()`, tek argümanlı `age()` / `mxid_age()`,
+  `txid_current()`, `pg_stat_get_*()`, `current_user` ...), STABLE bir kullanıcı fonksiyonu, `current_date` ve
+  benzerleri ya da `'now'::date`. Yalnızca sonucunun sadece oturum ayarlarına bağlı olduğu bilinen STABLE
+  yerleşikler (`concat()`, `format()`, timestamptz alan `date_trunc()` / `extract()` / `to_char()`,
+  `to_tsvector()` ...) uyarı yerine bilgi notu verir; not, yedeği ve ifadeyi aynı ayarlarla çalıştırmayı söyler
+  (`ROLLBACK_SESSION_DEPENDENT`). Bu listede olmayan STABLE bir yerleşik uyarıdır, asla sessizce geçmez. Volatility, yerleşikler dahil her
   fonksiyonun argüman sayısına göre `pg_proc.provolatile` değerinden gelir; şema belirtilmemiş ad
   `search_path`'e göre, şema adları büyük/küçük harfiyle birebir çözülür.
 - **Çıktı.** `rollback.sql` (geri alma betiği) ve `backup.json` (yedeklenen satırlar) üretilir. Çıktı

@@ -521,11 +521,12 @@ This is the **only command that reads row data from production** (the IDE mode e
   its FK action. A view whose definition is missing from the snapshot is reported (`ROLLBACK_VIEW_UNKNOWN`).
   A row condition (WHERE, WITH, FROM / USING) whose value can change between the backup and the statement is a
   warning (`ROLLBACK_VOLATILE_CONDITION`): a VOLATILE function (`random()`, `nextval()`, `uuid_generate_v4()`
-  ...), a STABLE built-in of time or transaction identity (`now()`, one-argument `age()`, `txid_current()`
-  ...), a STABLE user function, `current_date` & co, or `'now'::date`. The other STABLE built-ins (`concat()`,
-  `format()`, `date_trunc()` / `extract()` / `to_char()` of timestamptz ...) depend only on session settings
-  such as TimeZone: an info note asks to run the backup and the statement with the same settings
-  (`ROLLBACK_SESSION_DEPENDENT`). Volatility comes from `pg_proc.provolatile` of every function, built-in ones
+  ...), a STABLE built-in (`now()`, one-argument `age()` / `mxid_age()`, `txid_current()`, `pg_stat_get_*()`,
+  `current_user` ...), a STABLE user function, `current_date` & co, or `'now'::date`. Only the STABLE built-ins
+  known to depend on session settings alone (`concat()`, `format()`, `date_trunc()` / `extract()` / `to_char()`
+  of timestamptz, `to_tsvector()` ...) give an info note instead, asking to run the backup and the statement
+  with the same settings (`ROLLBACK_SESSION_DEPENDENT`); a STABLE built-in not on that list is a warning, never
+  a silent pass. Volatility comes from `pg_proc.provolatile` of every function, built-in ones
   included, by argument count; an unqualified name is resolved along `search_path`, schema names with their
   exact case.
 - **Output.** `rollback.sql` (the rollback script) and `backup.json` (the backed-up rows). A `.gitignore` is
