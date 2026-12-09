@@ -1,5 +1,27 @@
 # Changelog
 
+## Unreleased
+
+### Fixed
+
+- Rollback of FK cascades (`ON DELETE CASCADE / SET NULL / SET DEFAULT`). The walk kept track of the FKs it had
+  followed by constraint name only, and kept one backup set per FK. A constraint name is only unique within its
+  table. This caused:
+  - with the same FK name on two levels (`parent -> child -> grandchild`, both `fk_parent`), the lower level was
+    not backed up;
+  - a row reached through two FKs (`sender` and `receiver` -> `users`) or two paths (a diamond `a -> b -> d`,
+    `a -> c -> d`) was backed up twice: the rollback script failed on the primary key, or duplicated the row
+    in a table without a key;
+  - a self-referencing tree (`parent_id` -> the same table) was backed up one level deep only, with no warning;
+  - in a diamond, a row could be re-inserted before one of its parents, and the script failed on the FK check.
+
+  The cascade is now followed level by level until a level finds no new rows. Rows are identified by
+  `(tableoid, ctid)` within the backup's single REPEATABLE READ snapshot, each is backed up once (`via` lists every
+  FK that reaches it), and rows are re-inserted parents first. `ROLLBACK_CASCADE_DEPTH` is reported only when
+  there is something left below the limit. Rows that reference each other in a cycle get `ROLLBACK_CASCADE_CYCLE`.
+  Cascade queries use `ONLY` on regular tables as PostgreSQL's FK triggers do, so rows of inheritance children
+  are no longer backed up. A `SET NULL` backup is no longer kept for a row that the same DELETE also deletes.
+
 ## 0.4.15
 
 ### Fixed

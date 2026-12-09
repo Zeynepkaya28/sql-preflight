@@ -543,54 +543,69 @@ class RollbackBuilder:
     def _delete(self, plan, table, keys, ref, from_sql, where_sql, with_sql, types) -> None:
         cols = _writable_columns(table)
         select = ", ".join(f"{ref}.{qi(c)}::text" for c in cols)
-        query = f"{with_sql}SELECT DISTINCT {select} FROM {from_sql}{where_sql}"
-        plan.sets.append(BackupSet(
-            table.qualified, "deleted", keys, cols, types, self._fetch(query), query=query,
-            identity_always=any(c.identity == "a" for c in table.columns)))
+        # (tableoid, ctid) identifies a row within the one REPEATABLE READ snapshot every backup
+        # query runs in; tableoid because a ctid is only unique within one partition
+        query = (f"{with_sql}SELECT DISTINCT {ref}.tableoid::text, {ref}.ctid::text, {select} "
+                 f"FROM {from_sql}{where_sql}")
+        walk = _Walk(table)
+        for r in self._fetch(query):
+            walk.add((r[0], r[1]), table, r[2:], None, None)
+        self._cascade(plan, walk)
+        plan.sets.extend(walk.deleted_sets(plan, query))
+        plan.sets.extend(walk.set_null_sets())
 
-        def subquery(ref_cols: list[str]) -> str:
-            return f"({with_sql}SELECT {', '.join(f'{ref}.{qi(c)}' for c in ref_cols)} FROM {from_sql}{where_sql})"
+    def _cascade(self, plan, walk: "_Walk") -> None:
+        """Back up what ON DELETE CASCADE / SET NULL / SET DEFAULT does to the rows in ``walk``.
 
-        self._cascade(plan, table, subquery, set(), 0)
-
-    def _cascade(self, plan, parent: Table, parent_rows, seen: set[str], depth: int) -> None:
-        """``parent_rows(cols)`` returns a subquery selecting ``cols`` of the parent rows being deleted."""
-        if depth >= MAX_CASCADE_DEPTH:
-            plan.notes.append(Note("ROLLBACK_CASCADE_DEPTH",
-                                   msg(f"FK cascade {MAX_CASCADE_DEPTH} seviyeden derin; daha alt seviyeler yedeklenmedi.", f"FK cascade deeper than {MAX_CASCADE_DEPTH} levels; deeper levels were not backed up."),
-                                   Severity.WARNING))
-            return
-        for fk in self.resolver.foreign_keys_referencing(parent):
-            if not fk.enforced or fk.on_delete not in {"CASCADE", "SET NULL", "SET DEFAULT"} or fk.name in seen:
-                continue
-            child = self.resolver.table(TableRef(fk.table, fk.schema))
-            if child is None:
-                continue
-            types = {c.name: c.type for c in child.columns}
-            cond = f"({', '.join(qi(c) for c in fk.columns)}) IN {parent_rows(fk.ref_columns)}"
-            name = qn(child.schema, child.name)
-            via = f"{fk.name} (ON DELETE {fk.on_delete})"
-            if fk.on_delete == "CASCADE":
-                cols = _writable_columns(child)
-                query = f"SELECT {', '.join(qi(c) + '::text' for c in cols)} FROM {name} WHERE {cond}"
-                plan.sets.append(BackupSet(child.qualified, "deleted", _key_columns(child) or [], cols, types,
-                                           self._fetch(query), via=via, query=query,
-                                           identity_always=any(c.identity == "a" for c in child.columns)))
-
-                def child_rows(cols: list[str], _name=name, _cond=cond) -> str:
-                    return f"(SELECT {', '.join(qi(c) for c in cols)} FROM {_name} WHERE {_cond})"
-
-                self._cascade(plan, child, child_rows, seen | {fk.name}, depth + 1)
-            else:
-                keys = _key_columns(child)
-                if keys is None:
-                    plan.notes.append(Note("ROLLBACK_NO_KEY",
-                                           msg(f"{child.qualified} ({via}) anahtarsız; SET NULL geri alınamaz.", f"{child.qualified} ({via}) has no key; SET NULL cannot be rolled back."), Severity.WARNING))
-                    continue
-                cols = keys + [c for c in fk.columns if c not in keys]
-                query = f"SELECT {', '.join(qi(c) + '::text' for c in cols)} FROM {name} WHERE {cond}"
-                plan.sets.append(BackupSet(child.qualified, "set_null", keys, cols, types, self._fetch(query),
-                                           via=via, query=query))
+        Level by level, like PostgreSQL's cascade: each level reads the rows that reference the
+        rows found for the first time on the level before. A row reached again (another FK to the
+        same parent, a diamond, a cycle in a self-referencing table) is not read twice. The walk
+        stops when a level finds no new rows; past MAX_CASCADE_DEPTH levels it stops with a
+        warning, but only if there is something left to back up."""
+        frontier = walk.take_new()
+        for depth in range(MAX_CASCADE_DEPTH + 1):
+            if not frontier:
+                return
+            for parent, ids in frontier:
+                for fk in self.resolver.foreign_keys_referencing(parent):
+                    if not fk.enforced or fk.on_delete not in {"CASCADE", "SET NULL", "SET DEFAULT"}:
+                        continue
+                    child = self.resolver.table(TableRef(fk.table, fk.schema))
+                    if child is None:
+                        continue
+                    join = _join(child, parent, fk, ids)
+                    via = f"{fk.name} (ON DELETE {fk.on_delete})"
+                    if depth == MAX_CASCADE_DEPTH:
+                        rows = self._fetch(f"SELECT c.tableoid::text, c.ctid::text {join}")
+                        if fk.on_delete != "CASCADE" or any((r[0], r[1]) not in walk.found for r in rows):
+                            plan.notes.append(Note("ROLLBACK_CASCADE_DEPTH", msg(
+                                f"FK cascade {MAX_CASCADE_DEPTH} seviyeden derin; daha alt seviyeler yedeklenmedi.",
+                                f"FK cascade deeper than {MAX_CASCADE_DEPTH} levels; deeper levels were not backed up."),
+                                Severity.WARNING))
+                            return
+                        continue
+                    if fk.on_delete == "CASCADE":
+                        cols = _writable_columns(child)
+                        rows = self._fetch(
+                            f"SELECT c.tableoid::text, c.ctid::text, p.tableoid::text, p.ctid::text, "
+                            f"{', '.join(f'c.{qi(c)}::text' for c in cols)} {join}")
+                        walk.visit(child)
+                        for r in rows:
+                            walk.add((r[0], r[1]), child, r[4:], (r[2], r[3]), via)
+                        continue
+                    keys = _key_columns(child)
+                    if keys is None:
+                        note = Note("ROLLBACK_NO_KEY", msg(
+                            f"{child.qualified} ({via}) anahtarsız; SET NULL geri alınamaz.",
+                            f"{child.qualified} ({via}) has no key; SET NULL cannot be rolled back."), Severity.WARNING)
+                        if note not in plan.notes:
+                            plan.notes.append(note)
+                        continue
+                    cols = keys + [c for c in fk.columns if c not in keys]
+                    rows = self._fetch(f"SELECT c.tableoid::text, c.ctid::text, "
+                                       f"{', '.join(f'c.{qi(c)}::text' for c in cols)} {join}")
+                    walk.set_null(child, fk.name, via, keys, cols, rows)
+            frontier = walk.take_new()
 
     # ----------------------------------------------------------------- UPDATE
 
@@ -741,3 +756,138 @@ def _restore_updated(s: BackupSet) -> list[str]:
         out.append(",\n".join("  " + v for v in _values(chunk, value_types)))
         out.append(f") AS v({', '.join(qi(c) for c in value_cols)}) WHERE {match}{guard};")
     return out + [""]
+
+
+# --------------------------------------------------------------------- cascade walk
+
+RowId = tuple[str, str]   # (tableoid, ctid) as text
+
+
+def _only(table: Table) -> str:
+    # PostgreSQL's own FK triggers use ONLY on a regular table and not on a partitioned one
+    # (ri_triggers.c): an FK on an inheritance parent does not cover its children's rows.
+    return "" if table.kind == "p" else "ONLY "
+
+
+def _join(child: Table, parent: Table, fk, ids: list[RowId]) -> str:
+    """FROM ... WHERE clause joining the ``child`` rows that reference the ``parent`` rows ``ids``
+    through ``fk`` (aliases c and p). ctid = ANY lets the planner use a TID scan; the
+    (tableoid, ctid) pair is what identifies the row."""
+    on = " AND ".join(f"c.{qi(a)} = p.{qi(b)}" for a, b in zip(fk.columns, fk.ref_columns))
+    tids = "{" + ",".join(f'"{t}"' for _, t in ids) + "}"
+    pairs = ", ".join(f"({literal(o, 'oid')}, {literal(t, 'tid')})" for o, t in ids)
+    return (f"FROM {_only(child)}{qn(child.schema, child.name)} c "
+            f"JOIN {_only(parent)}{qn(parent.schema, parent.name)} p ON {on} "
+            f"WHERE p.ctid = ANY({literal(tids, 'tid[]')}) AND (p.tableoid, p.ctid) IN (VALUES {pairs})")
+
+
+@dataclass
+class _Found:
+    table: str
+    values: list[str | None]
+    vias: list[str] = field(default_factory=list)
+    parents: set[RowId] = field(default_factory=set)
+
+
+class _Walk:
+    """The rows one DELETE removes, directly and through FK cascades, each once."""
+
+    def __init__(self, root: Table) -> None:
+        self.root = root
+        self.tables: dict[str, Table] = {root.qualified: root}
+        self.found: dict[RowId, _Found] = {}
+        self._new: list[RowId] = []
+        self._nulls: dict[tuple[str, str], tuple[Table, str, list[str], list[str], dict]] = {}
+
+    def visit(self, table: Table) -> None:
+        self.tables.setdefault(table.qualified, table)
+
+    def add(self, rid: RowId, table: Table, values, parent: RowId | None, via: str | None) -> None:
+        self.visit(table)
+        f = self.found.get(rid)
+        if f is None:
+            f = self.found[rid] = _Found(table.qualified, list(values))
+            self._new.append(rid)
+        if via and via not in f.vias:
+            f.vias.append(via)
+        if parent is not None and parent != rid:
+            f.parents.add(parent)
+
+    def take_new(self) -> list[tuple[Table, list[RowId]]]:
+        """Rows found since the last call, grouped by table: the next level's parents."""
+        groups: dict[str, list[RowId]] = {}
+        for rid in self._new:
+            groups.setdefault(self.found[rid].table, []).append(rid)
+        self._new = []
+        return [(self.tables[t], ids) for t, ids in groups.items()]
+
+    def set_null(self, child: Table, fk_name: str, via: str, keys, cols, rows) -> None:
+        bucket = self._nulls.setdefault((child.qualified, fk_name), (child, via, keys, cols, {}))
+        for r in rows:
+            bucket[4].setdefault((r[0], r[1]), r[2:])
+
+    def deleted_sets(self, plan, root_query: str) -> list[BackupSet]:
+        """One set per table and level, parents before the rows that reference them: the
+        re-insert must not hit an FK check. Levels are the longest path from a row without a
+        parent in the backup (Kahn's algorithm), so a row reached by two paths of different
+        length comes after both of its parents."""
+        order = {rid: i for i, rid in enumerate(self.found)}
+        children: dict[RowId, list[RowId]] = {}
+        waiting = {rid: len(f.parents) for rid, f in self.found.items()}
+        for rid, f in self.found.items():
+            for p in f.parents:
+                children.setdefault(p, []).append(rid)
+        layers, done = [], set()
+        layer = [rid for rid in self.found if waiting[rid] == 0]
+        while layer:
+            layers.append(layer)
+            done.update(layer)
+            nxt = []
+            for rid in layer:
+                for ch in children.get(rid, ()):
+                    waiting[ch] -= 1
+                    if waiting[ch] == 0:
+                        nxt.append(ch)
+            layer = sorted(nxt, key=order.__getitem__)
+        rest = [rid for rid in self.found if rid not in done]
+        if rest:
+            layers.append(rest)
+            plan.notes.append(Note("ROLLBACK_CASCADE_CYCLE", msg(
+                f"Silinen satırların bir kısmı FK'lerle birbirine döngüsel bağlı ({len(rest)} satır); geri "
+                "ekleme sırasında FK kontrolü hata verebilir (DEFERRABLE olmayan kısıtlarda).",
+                f"Some deleted rows reference each other in a cycle through FKs ({len(rest)} rows); the "
+                "re-insert can fail the FK check (for constraints that are not DEFERRABLE)."), Severity.WARNING))
+
+        sets: list[BackupSet] = []
+        filled: set[str] = set()
+        for layer in layers:
+            groups: dict[str, list[RowId]] = {}
+            for rid in layer:
+                groups.setdefault(self.found[rid].table, []).append(rid)
+            for name, ids in groups.items():
+                vias = list(dict.fromkeys(v for rid in ids for v in self.found[rid].vias))
+                sets.append(self._set(name, [self.found[rid].values for rid in ids],
+                                      ", ".join(vias) or None, root_query))
+                filled.add(name)
+        if self.root.qualified not in filled:
+            sets.insert(0, self._set(self.root.qualified, [], None, root_query))
+        # tables the cascade looked at and found nothing to delete in: still listed in the script
+        sets += [self._set(name, [], None, root_query) for name in self.tables
+                 if name not in filled and name != self.root.qualified]
+        return sets
+
+    def _set(self, name: str, rows, via, root_query: str) -> BackupSet:
+        t = self.tables[name]
+        return BackupSet(name, "deleted", _key_columns(t) or [], _writable_columns(t),
+                         {c.name: c.type for c in t.columns}, rows, via=via,
+                         query=root_query if name == self.root.qualified and via is None else "",
+                         identity_always=any(c.identity == "a" for c in t.columns))
+
+    def set_null_sets(self) -> list[BackupSet]:
+        # a row that is also deleted comes back whole through the re-insert
+        out = []
+        for child, via, keys, cols, rows in self._nulls.values():
+            kept = [v for rid, v in rows.items() if rid not in self.found]
+            out.append(BackupSet(child.qualified, "set_null", keys, cols,
+                                 {c.name: c.type for c in child.columns}, kept, via=via))
+        return out
