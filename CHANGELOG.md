@@ -1,5 +1,20 @@
 # Changelog
 
+## Unreleased
+
+### Fixed
+
+- An unqualified function call counts as writing if any schema of `search_path` has a `VOLATILE` function of that
+  name, not only the first schema that has the name. PostgreSQL picks by argument types: `abs(uuid)` reaches a
+  user-defined `public.abs(uuid)` although `pg_catalog` comes first (measured on PG18). Applies to `--verify-data`
+  and to the rollback warnings.
+- Rollback follows rules. A `DO INSTEAD` rule on a backed-up table, for the statement's event or the restore's,
+  makes the statement not rollbackable (`ROLLBACK_RULE_INSTEAD`): it rewrites the statement and the rollback
+  script's own `INSERT` / `UPDATE`. A `DO ALSO` rule gets a warning (`ROLLBACK_RULE_SIDE_EFFECTS`). Rules the
+  script creates count too; a rule whose definition is unknown counts as `INSTEAD`.
+- `--verify-data` follows `DETACH PARTITION` (`CONCURRENTLY`, `FINALIZE`) and `NO INHERIT`: a violation counted
+  in rows the script takes away from the parent is `DATA_VIOLATES_NOW`, no longer a false `DATA_VIOLATES`.
+
 ## 0.4.18
 
 ### Fixed

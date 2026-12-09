@@ -198,6 +198,9 @@ def _session_stable(name: str) -> bool:
 # https://www.postgresql.org/docs/18/datatype-datetime.html#DATATYPE-DATETIME-SPECIAL-VALUES
 _CHANGING_LITERALS = frozenset({"now", "today", "tomorrow", "yesterday"})
 # ALTER TABLE subcommands that make a trigger fire
+# per backup set kind: (event of the statement, event of the rollback script's restore)
+_SET_EVENTS = {"deleted": ("DELETE", "INSERT"), "updated": ("UPDATE", "UPDATE"),
+               "set_null": ("UPDATE", "UPDATE"), "relinked": ("DELETE", "UPDATE")}
 _ENABLE_TRIGGER = frozenset({"AT_EnableTrig", "AT_EnableAlwaysTrig", "AT_EnableReplicaTrig",
                              "AT_EnableTrigAll", "AT_EnableTrigUser"})
 
@@ -276,6 +279,18 @@ def _null_unsafe(table: Table, types) -> dict[str, str] | None:
     return out
 
 
+def _parse_rule(sql: str) -> tuple[TableRef, str, str, bool] | None:
+    """(table, name, event, DO INSTEAD) of a CREATE RULE statement or pg_get_ruledef output."""
+    try:
+        node = parse_sql(sql)[0].stmt
+    except Exception:  # noqa: BLE001 - unparsable: the caller treats the rule as unknown
+        return None
+    if not isinstance(node, ast.RuleStmt) or node.relation is None:
+        return None
+    event = getattr(node.event, "name", str(node.event)).removeprefix("CMD_")
+    return (TableRef(node.relation.relname, node.relation.schemaname), node.rulename, event, bool(node.instead))
+
+
 def _is_immutable(definition: str) -> bool:
     return fn.declared_volatility(definition) == "i"
 
@@ -288,6 +303,7 @@ class RollbackBuilder:
         self.resolver = resolver
         self.max_rows = max_rows
         self._script_triggers: set[str] = set()   # tables that get a trigger created / enabled by the script
+        self._script_rules: dict[str, list[tuple[str, str, bool | None]]] = {}   # table -> rules the script creates
         self._redefined: set[str] = set()         # functions created or replaced by the script
 
     # ----------------------------------------------------------------- entry point
@@ -336,6 +352,41 @@ class RollbackBuilder:
             name = fn.created_function(stmt.sql)
             if name:
                 self._redefined.add(fn.split_name(name)[1])
+        if stmt.statement_type == "RULE":
+            rule = _parse_rule(stmt.sql)
+            if rule is not None:
+                ref, name, event, instead = rule
+                self._script_rules.setdefault(self.resolver.qualified(ref), []).append((name, event, instead))
+
+    def _rules(self, qualified: str) -> list[tuple[str, str, bool | None]]:
+        """(name, event, instead) of the non-SELECT rules on the table, the snapshot's and those the
+        script creates; instead is None when the definition is unknown (table locked during the
+        snapshot)."""
+        table = self.resolver.table(qualified)
+        out: list[tuple[str, str, bool | None]] = []
+        for r in table.rules if table is not None else ():
+            event = (r.event or "").upper()
+            if event == "SELECT":
+                continue
+            parsed = _parse_rule(r.definition) if r.definition else None
+            out.append((r.name, event, parsed[3] if parsed else None))
+        return out + [r for r in self._script_rules.get(qualified, []) if r[1] != "SELECT"]
+
+    def _rule_problems(self, plan: RollbackPlan) -> tuple[list[str], list[str]]:
+        """(INSTEAD, ALSO) rules that fire on the statement or on the rollback script's restore of
+        one of the backed-up tables, as "table.rule (EVENT)". A rule rewrites the statement it fires
+        on: DO INSTEAD replaces it, so the rows the backup holds are not what the statement changes
+        and the rollback's own INSERT / UPDATE does something else (measured on PostgreSQL 18;
+        https://www.postgresql.org/docs/18/rules-update.html). DO ALSO adds a statement whose writes
+        are not rolled back. A rule whose definition is unknown counts as INSTEAD."""
+        instead: list[str] = []
+        also: list[str] = []
+        for s in plan.sets:
+            events = _SET_EVENTS[s.kind]
+            for name, event, is_instead in self._rules(s.table):
+                if event in events:
+                    (also if is_instead is False else instead).append(f"{s.table}.{name} ({event})")
+        return list(dict.fromkeys(instead)), list(dict.fromkeys(also))
 
     def _tables_changed(self, stmt: ParsedStatement) -> set[str]:
         """Tables the statement writes (changes.tables_changed) and the target of a DDL statement."""
@@ -556,7 +607,28 @@ class RollbackBuilder:
             plan.sets.clear()
             return refuse("ROLLBACK_QUERY_FAILED", msg(f"Yedek sorgusu çalışmadı: {str(exc).splitlines()[0]}", f"The backup query failed: {str(exc).splitlines()[0]}"))
 
+        instead_rules, also_rules = self._rule_problems(plan)
+        if instead_rules:
+            plan.sets.clear()
+            plan.defer_constraints = False
+            return refuse("ROLLBACK_RULE_INSTEAD", msg(
+                f"Yedeklenen tablolarda ifadeyi ya da geri alma betiğinin INSERT / UPDATE'ini yeniden yazan "
+                f"DO INSTEAD rule var (ya da rule tanımı bilinmiyor): {', '.join(instead_rules)}. Yedek, ifadenin "
+                "gerçekte değiştireceği satırları göstermez ve geri alma betiği başka bir şey yapar; değişiklikten "
+                "önce tabloları pg_dump ile yedekleyin.",
+                f"The backed-up tables have DO INSTEAD rules that rewrite the statement or the rollback script's "
+                f"INSERT / UPDATE (or the rule's definition is unknown): {', '.join(instead_rules)}. The backup does "
+                "not show the rows the statement really changes, and the rollback script would do something else; "
+                "back up the tables with pg_dump before the change."))
         plan.supported = True
+        if also_rules:
+            plan.notes.append(Note(
+                "ROLLBACK_RULE_SIDE_EFFECTS",
+                msg(f"{', '.join(also_rules)} rule'u ifadeye ek bir ifade ekliyor; onun yazdıkları yedekte yoktur ve "
+                    "geri alınmaz. Geri alma betiği çalışırken aynı rule tekrar çalışır.",
+                    f"The rule(s) {', '.join(also_rules)} add a statement to the statement; what it writes is not in "
+                    "the backup and is not rolled back. The same rule runs again while the rollback script runs."),
+                Severity.WARNING))
         changing, session = self._condition_calls(
             [node.whereClause, node.withClause, extra])
         if session:
@@ -951,8 +1023,7 @@ class RollbackBuilder:
 
     def _has_side_effect_triggers(self, qualified: str, kind: str) -> bool:
         table = self.resolver.table(qualified)
-        event = {"deleted": "DELETE", "updated": "UPDATE", "set_null": "UPDATE", "relinked": "DELETE"}[kind]
-        restore_event = {"deleted": "INSERT", "updated": "UPDATE", "set_null": "UPDATE", "relinked": "UPDATE"}[kind]
+        event, restore_event = _SET_EVENTS[kind]
         return bool(table) and any(
             (event in t.events or restore_event in t.events) and t.enabled != "D" for t in table.triggers)
 
