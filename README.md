@@ -539,6 +539,9 @@ This is the **only command that reads row data from production** (the IDE mode e
   user reviews and runs it.
 - **DELETE.** The rows to be deleted and all child rows deleted by FK cascades are backed up. Old values of child
   rows changed by `ON DELETE SET NULL / SET DEFAULT` are kept too. Restore order: parent first, then children.
+  The cascade is followed level by level to the bottom, self-referencing trees included; a row reached through
+  several FKs or paths is backed up and re-inserted once, after all of its parents. Past 5 levels the backup stops
+  with a warning (`ROLLBACK_CASCADE_DEPTH`).
   `OVERRIDING SYSTEM VALUE` for `GENERATED ALWAYS` identity columns and skipping generated columns are handled
   automatically.
 - **UPDATE.** The old values of the changed columns are backed up. **Guard:** if the SET expressions are
