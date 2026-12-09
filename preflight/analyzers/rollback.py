@@ -28,6 +28,7 @@ import psycopg
 from pglast import ast, parse_sql
 from pglast.stream import RawStream
 
+from preflight.analyzers import functions as fn
 from preflight.analyzers.changes import tables_changed
 from preflight.analyzers.resolver import Resolver
 from preflight.common import Note, Severity
@@ -196,7 +197,9 @@ def _session_stable(name: str) -> bool:
 # 'now'::timestamptz & co: special input strings resolved when the statement runs.
 # https://www.postgresql.org/docs/18/datatype-datetime.html#DATATYPE-DATETIME-SPECIAL-VALUES
 _CHANGING_LITERALS = frozenset({"now", "today", "tomorrow", "yesterday"})
-_BODY_START = re.compile(r"^(AS |BEGIN ATOMIC)", re.M)
+# ALTER TABLE subcommands that make a trigger fire
+_ENABLE_TRIGGER = frozenset({"AT_EnableTrig", "AT_EnableAlwaysTrig", "AT_EnableReplicaTrig",
+                             "AT_EnableTrigAll", "AT_EnableTrigUser"})
 
 
 def _walk(node: Any):
@@ -217,12 +220,64 @@ def _func_name(fc: Any) -> tuple[str | None, str]:
     return (parts[-2] if len(parts) > 1 else None), (parts[-1] if parts else "")
 
 
+def _null_unsafe(table: Table, types) -> dict[str, str] | None:
+    """Columns where inserting a NULL (besides NOT NULL) can make the INSERT fail -> what it breaks;
+    None when the table's definitions are unknown. Measured on PostgreSQL 18:
+
+    * a CHECK constraint that mentions the column (CHECK (fk IS NOT NULL ...) rejects NULL; the
+      expression is not evaluated here, so every CHECK on the column counts);
+    * a unique index with NULLS NOT DISTINCT on the column: two NULLs conflict
+      (https://www.postgresql.org/docs/18/sql-createindex.html);
+    * a unique index or an exclusion constraint whose expression or WHERE mentions the column:
+      COALESCE(fk, 0) maps every NULL to the same value. An exclusion element that is the plain
+      column does not conflict on NULL (the operator returns NULL, not true:
+      https://www.postgresql.org/docs/18/sql-createtable.html#SQL-CREATETABLE-EXCLUDE);
+    * a domain type with NOT NULL or a CHECK constraint.
+
+    A plain unique index (NULLS DISTINCT) is no problem: NULLs never conflict there."""
+    from preflight.analyzers.functions import column_refs
+
+    out: dict[str, str] = {}
+
+    def add(cols, what: str) -> None:
+        for c in cols:
+            out.setdefault(c, what)
+
+    for con in table.constraints:
+        if con.type not in {"c", "x"} or not con.enforced:
+            continue
+        if con.definition is None:
+            return None
+        try:
+            node = parse_sql(f"ALTER TABLE x ADD CONSTRAINT y {con.definition}")[0].stmt
+        except Exception:  # noqa: BLE001 - an unparsable definition: be safe
+            return None
+        add(column_refs(node), msg(f"{con.name} CHECK kısıtını", f"the CHECK constraint {con.name}") if con.type == "c"
+            else msg(f"{con.name} exclusion kısıtını", f"the exclusion constraint {con.name}"))
+    for idx in table.indexes:
+        if not idx.is_unique:
+            continue
+        if idx.definition is None:
+            return None
+        try:
+            node = parse_sql(idx.definition)[0].stmt
+        except Exception:  # noqa: BLE001
+            return None
+        what = msg(f"{idx.name} unique indeksini", f"the unique index {idx.name}")
+        if node.nulls_not_distinct:
+            add([e.name for e in node.indexParams or () if e.name], what)
+        add(column_refs(node.indexParams) | column_refs(node.whereClause), what)
+    strict = {(t.schema, t.name) for t in types
+              if t.kind == "domain" and (t.domain_not_null or t.domain_constraints)}
+    names = {f"{s}.{n}" for s, n in strict} | {n for _, n in strict}
+    for col in table.columns:
+        if col.type.replace('"', "") in names:
+            add([col.name], msg(f"{col.type} domain kısıtını", f"the constraint of the domain {col.type}"))
+    return out
+
+
 def _is_immutable(definition: str) -> bool:
-    """pg_get_functiondef prints IMMUTABLE / STABLE in the header; VOLATILE is the default and
-    is not printed. https://www.postgresql.org/docs/18/sql-createfunction.html"""
-    m = _BODY_START.search(definition)
-    header = definition[:m.start()] if m else definition
-    return re.search(r"^\s*IMMUTABLE\b", header, re.M) is not None
+    return fn.declared_volatility(definition) == "i"
 
 
 class RollbackBuilder:
@@ -232,6 +287,8 @@ class RollbackBuilder:
         self.snapshot = snapshot
         self.resolver = resolver
         self.max_rows = max_rows
+        self._script_triggers: set[str] = set()   # tables that get a trigger created / enabled by the script
+        self._redefined: set[str] = set()         # functions created or replaced by the script
 
     # ----------------------------------------------------------------- entry point
 
@@ -256,6 +313,7 @@ class RollbackBuilder:
                 package.plans.append(plan)
                 for table in self._tables_changed(stmt) | {s.table for s in plan.sets}:
                     written.setdefault(table, stmt.index)
+                self._remember_definitions(stmt)
         finally:
             self.conn.execute("ROLLBACK")
         package.notes.append(Note(
@@ -265,6 +323,19 @@ class RollbackBuilder:
 "backup and running the statement are not in it; run the statement right after the backup."), Severity.WARNING))
         package.script = render_script(package)
         return package
+
+    def _remember_definitions(self, stmt: ParsedStatement) -> None:
+        """Triggers and functions the script itself creates: the snapshot does not know them.
+        A trigger created or enabled (ENABLE [ALWAYS | REPLICA] TRIGGER, ALL, USER) by an earlier
+        statement fires during the later statements and during the rollback script."""
+        ddl = stmt.ddl
+        if ddl is not None and ddl.target_table is not None and (
+                ddl.operation == "CREATE TRIGGER" or any(s.raw_type in _ENABLE_TRIGGER for s in ddl.subcommands)):
+            self._script_triggers.add(self.resolver.qualified(ddl.target_table))
+        if stmt.statement_type in {"CREATE FUNCTION", "CREATE PROCEDURE"}:
+            name = fn.created_function(stmt.sql)
+            if name:
+                self._redefined.add(fn.split_name(name)[1])
 
     def _tables_changed(self, stmt: ParsedStatement) -> set[str]:
         """Tables the statement writes (changes.tables_changed) and the target of a DDL statement."""
@@ -354,25 +425,12 @@ class RollbackBuilder:
             Severity.WARNING))
 
     def _volatility_index(self) -> dict[str, dict[int | None, str]] | None:
-        """snapshot.function_volatility as "schema.name" -> {argument count: volatility}.
-        Keys of snapshots from 0.4.11 have no "/N" suffix: their count is None (any)."""
         if not hasattr(self, "_vol_index"):
-            vol = getattr(self.snapshot, "function_volatility", None)
-            index: dict[str, dict[int | None, str]] | None = None
-            if vol is not None:
-                index = {}
-                for key, v in vol.items():
-                    base, slash, n = key.partition("/")
-                    # exact names: a schema such as "App" keeps its case in pg_namespace and in search_path
-                    index.setdefault(base, {})[int(n) if slash and n.isdigit() else None] = v
-            self._vol_index = index
+            self._vol_index = fn.volatility_index(self.snapshot)
         return self._vol_index
 
     def _search_path(self) -> list[str]:
-        path = list(getattr(self.resolver, "search_path", None) or ["public"])
-        # pg_catalog is searched first unless search_path names it elsewhere
-        # https://www.postgresql.org/docs/18/runtime-config-client.html#GUC-SEARCH-PATH
-        return path if "pg_catalog" in path else ["pg_catalog", *path]
+        return fn.search_path(self.resolver)
 
     def _not_immutable(self, schema: str | None, name: str, nargs: int) -> tuple[str, bool] | None:
         """(label, changing) when the function the call resolves to is not IMMUTABLE.
@@ -388,20 +446,14 @@ class RollbackBuilder:
         volatile one when none matches exactly (default / VARIADIC arguments). Older snapshots
         fall back to the captured definitions of user functions."""
         labels = {"v": "VOLATILE", "s": "STABLE"}
-        rank = {"i": 0, "s": 1, "v": 2}
         index = self._volatility_index()
         if index is not None:
-            for sch in ([schema] if schema else self._search_path()):
-                overloads = index.get(f"{sch}.{name}")
-                if not overloads:
-                    continue
-                v = overloads.get(nargs) or overloads.get(None) \
-                    or max(overloads.values(), key=lambda x: rank.get(x, 2))
-                if v not in labels:
-                    return None
-                changing = v == "v" or sch != "pg_catalog" or not _session_stable(name)
-                return f"{sch}.{name}() ({labels[v]})", changing
-            return None
+            hit = fn.lookup(index, self._search_path(), schema, name, nargs)
+            if hit is None or hit[1] not in labels:
+                return None
+            sch, v = hit
+            changing = v == "v" or sch != "pg_catalog" or not _session_stable(name)
+            return f"{sch}.{name}() ({labels[v]})", changing
         defs = [f for f in self.snapshot.functions
                 if f.name == name and (schema is None or f.schema == schema)]
         if defs and not all(_is_immutable(f.definition) for f in defs):
@@ -528,13 +580,24 @@ class RollbackBuilder:
                     "running the statement; rows missing from the backup cannot be restored. Write these values "
                     "as constants."),
                 Severity.WARNING))
-        trigger_tables = sorted({s.table for s in plan.sets if self._has_side_effect_triggers(s.table, s.kind)})
+        trigger_tables = sorted({s.table for s in plan.sets
+                                 if self._has_side_effect_triggers(s.table, s.kind) or s.table in self._script_triggers})
         if trigger_tables:
             plan.notes.append(Note(
                 "ROLLBACK_TRIGGER_SIDE_EFFECTS",
                 msg(f"{', '.join(trigger_tables)} üzerindeki trigger'ların yan etkileri (ör. audit kayıtları) geri "
                 "alınmaz; geri alma betiği çalışırken aynı trigger'lar tekrar tetiklenir.", f"Side effects of the triggers on {', '.join(trigger_tables)} (e.g. audit rows) are not "
 "rolled back; the same triggers fire again while the rollback script runs."), Severity.WARNING))
+        calls = fn.writing_calls(stmt.functions_called, self.snapshot, self._search_path(), self._redefined)
+        if calls:
+            plan.notes.append(Note(
+                "ROLLBACK_FUNCTION_SIDE_EFFECTS",
+                msg(f"İfade şu fonksiyonları çağırıyor: {', '.join(calls)}. VOLATILE (ya da volatility'si bilinmeyen) "
+                    "bir fonksiyon başka tablolara yazabilir; o yazmalar yedekte yoktur ve bu betikle geri alınmaz.",
+                    f"The statement calls these functions: {', '.join(calls)}. A VOLATILE function (or one whose "
+                    "volatility is unknown) can write to other tables; those writes are not in the backup and this "
+                    "script does not roll them back."),
+                Severity.WARNING))
         return plan
 
     def _fetch(self, sql: str) -> list[list[str | None]]:
@@ -681,10 +744,11 @@ class RollbackBuilder:
                 members = set(sub)
                 cross = [i for i in rest if edges[i][0] in members and edges[i][1] in members
                          and table_of[edges[i][0]] != table_of[edges[i][1]]]
-                breakable = [i for i in cross if self._relinkable(walk.tables[table_of[edges[i][0]]], edges[i][2])]
+                blockers = {i: self._relink_blocker(walk.tables[table_of[edges[i][0]]], edges[i][2]) for i in cross}
+                breakable = [i for i in cross if blockers[i] is None]
                 left = [i for i in rest if edges[i][0] in members and edges[i][1] in members and i not in breakable]
                 if any(len({table_of[r] for r in s}) > 1 for s in _sccs(sub, adjacency(left)) if len(s) > 1):
-                    unsolved += [edges[i][2] for i in cross if i not in breakable]
+                    unsolved += [(edges[i][2], blockers[i]) for i in cross if i not in breakable]
                     continue
                 for i in breakable:
                     removed.add(i)
@@ -695,13 +759,14 @@ class RollbackBuilder:
             return ", ".join(dict.fromkeys(_fk_label(fk) for fk in fks))
 
         if unsolved:
+            reasons = "; ".join(dict.fromkeys(f"{_fk_label(fk)}: {why}" for fk, why in unsolved))
             raise _Refusal("ROLLBACK_CASCADE_CYCLE", msg(
-                f"Silinen satırlar tablolar arası FK döngüsüyle birbirine bağlı ve döngü kırılamıyor: {labels(unsolved)} "
-                "ertelenemez (NOT DEFERRABLE) ve kolonları NOT NULL (ya da tablonun anahtarı yok). Bu satırlar hiçbir "
-                "sırayla FK kontrolüne takılmadan geri eklenemez; değişiklikten önce tabloları pg_dump ile yedekleyin.",
-                f"The deleted rows reference each other in an FK cycle across tables that cannot be broken: "
-                f"{labels(unsolved)} is not DEFERRABLE and its columns are NOT NULL (or the table has no key). No "
-                "order re-inserts these rows without failing an FK check; back up the tables with pg_dump before "
+                f"Silinen satırlar tablolar arası FK döngüsüyle birbirine bağlı ve döngü kırılamıyor. Ertelenemeyen "
+                f"(NOT DEFERRABLE) FK'ler geçici NULL ile de çözülemiyor: {reasons}. Bu satırlar hiçbir sırayla kısıt "
+                "kontrolüne takılmadan geri eklenemez; değişiklikten önce tabloları pg_dump ile yedekleyin.",
+                f"The deleted rows reference each other in an FK cycle across tables that cannot be broken. The FKs "
+                f"that are not DEFERRABLE cannot be broken with a temporary NULL either: {reasons}. No order "
+                "re-inserts these rows without failing a constraint check; back up the tables with pg_dump before "
                 "the change."))
         if any(not fk.initially_deferred for fk in deferred):
             plan.defer_constraints = True
@@ -767,14 +832,32 @@ class RollbackBuilder:
         sets += self._relink_sets(walk, nulled)
         return sets
 
-    @staticmethod
-    def _relinkable(child: Table, fk) -> bool:
-        """The FK's columns can be inserted as NULL and written back by key later."""
+    def _relink_blocker(self, child: Table, fk) -> str | None:
+        """Why the FK's columns cannot be inserted as NULL and written back by key later, or None
+        when they can."""
         cols = {c.name: c for c in child.columns}
         writable = set(_writable_columns(child))
         keys = _key_columns(child)
-        return keys is not None and all(
-            c in cols and c in writable and not cols[c].not_null and c not in keys for c in fk.columns)
+        if keys is None:
+            return msg(f"{child.qualified} tablosunun anahtarı yok", f"{child.qualified} has no key")
+        for c in fk.columns:
+            if c not in cols or c not in writable:
+                return msg(f"{c} kolonu yazılamıyor", f"column {c} cannot be written")
+            if cols[c].not_null:
+                return msg(f"{c} kolonu NOT NULL", f"column {c} is NOT NULL")
+            if c in keys:
+                return msg(f"{c} anahtar kolonu", f"column {c} is a key column")
+        unsafe = _null_unsafe(child, getattr(self.snapshot, "types", None) or [])
+        hit = [(c, unsafe[c]) for c in fk.columns if c in unsafe] if unsafe is not None else None
+        if hit is None:
+            return msg(f"{child.qualified} tablosunun kısıt / indeks tanımları snapshot'ta yok (tablo kilitliydi); "
+                       "geçici NULL'un bir kısıtı bozup bozmayacağı bilinemiyor",
+                       f"the constraint / index definitions of {child.qualified} are not in the snapshot (the table "
+                       "was locked); whether a temporary NULL breaks a constraint is unknown")
+        if hit:
+            c, what = hit[0]
+            return msg(f"{c} kolonuna geçici NULL {what} bozar", f"a temporary NULL in column {c} breaks {what}")
+        return None
 
     def _insert_set(self, walk, name, ids, nulled, root_query, single) -> BackupSet:
         t = walk.tables[name]

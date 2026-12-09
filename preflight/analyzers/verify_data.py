@@ -33,8 +33,11 @@ their equality may differ from the column's own, which GROUP BY uses.
 
 The count describes the data at the moment of counting, nothing later. If the script changes
 the counted data first (DML or TRUNCATE on the table or, for a foreign key, on the parent, FK
-cascades and TRUNCATE ... CASCADE included; data-changing ALTER TABLE; a write to a table with a
-trigger or rule; DO / CALL ...), a violation found now is only a warning and a clean count is
+cascades and TRUNCATE ... CASCADE included; data-changing ALTER TABLE; ATTACH PARTITION / INHERIT,
+which add rows to the parent; a write to a table with a trigger or rule, triggers created or
+enabled by the script included; a call of a VOLATILE user function, or one whose volatility is
+unknown, in any statement, SELECT included; SET session_replication_role, which changes the
+triggers that fire; DO / CALL ...), a violation found now is only a warning and a clean count is
 "not verified": today's data is not the data the statement will see. A column whose type the
 same ALTER TABLE changes is not counted either: the type change runs before the constraint.
 """
@@ -47,13 +50,17 @@ from dataclasses import dataclass
 import psycopg
 from psycopg import sql
 
+from preflight.analyzers import functions as fn
 from preflight.analyzers.changes import tables_changed
 from preflight.common import Note, Severity
 from preflight.i18n import msg
 from preflight.metadata.models import Table
-from preflight.parser.models import ParsedStatement, StatementCategory
+from preflight.parser.models import ParsedStatement, StatementCategory, TableRef
 
 _DATA_CHANGING = {"AT_AlterColumnType", "AT_AddColumn", "AT_DropColumn"}
+# ALTER TABLE subcommands that make a trigger fire (snapshot shows it disabled, or it is new)
+_ENABLE_TRIGGER = {"AT_EnableTrig", "AT_EnableAlwaysTrig", "AT_EnableReplicaTrig", "AT_EnableTrigAll",
+                   "AT_EnableTrigUser"}
 _HARMLESS = {"SET", "RESET", "ANALYZE", "VACUUM", "LOCK", "EXPLAIN", "COMMENT", "SHOW"}
 
 
@@ -98,6 +105,8 @@ class DataVerifier:
         self._changed: dict[str, int] = {}     # table -> first statement of the script that changes it
         self.queries_run = 0
         self._opaque: int | None = None      # first DO / CALL / ... statement
+        self._script_triggers: set[str] = set()   # tables that get a trigger created / enabled by the script
+        self._redefined: set[str] = set()         # functions created or replaced by the script
 
     # ----------------------------------------------------------------- planning
 
@@ -113,23 +122,54 @@ class DataVerifier:
         be fixed by the script itself): DML and TRUNCATE with the tables their FK cascades and
         TRUNCATE ... CASCADE reach (changes.tables_changed), data-changing ALTER TABLE, and opaque
         statements (DO, CALL, COPY ...) that could change any table. A trigger or rule on a
-        changed table may write anywhere: it counts as opaque too."""
+        changed table may write anywhere: it counts as opaque too, as do triggers the script creates
+        or enables, calls of VOLATILE user functions and SET session_replication_role."""
         cat = stmt.category
         ddl = stmt.ddl
-        if cat in (StatementCategory.UTILITY, StatementCategory.OTHER) and stmt.statement_type not in _HARMLESS:
+
+        def opaque() -> None:
             self._opaque = self._opaque or stmt.index
+
+        if cat in (StatementCategory.UTILITY, StatementCategory.OTHER) and stmt.statement_type not in _HARMLESS:
+            opaque()
             return
+        # replica: ORIGIN triggers stop, REPLICA ones fire; the snapshot's trigger states no longer
+        # say what fires. https://www.postgresql.org/docs/18/runtime-config-client.html#GUC-SESSION-REPLICATION-ROLE
+        if stmt.statement_type == "SET" and ddl is not None and (ddl.object_name or "").lower() == "session_replication_role":
+            opaque()
+        # a VOLATILE user function can write anywhere, whatever statement calls it (SELECT fn())
+        if fn.writing_calls(stmt.functions_called, resolver.snapshot, fn.search_path(resolver), self._redefined):
+            opaque()
+        if stmt.statement_type in {"CREATE FUNCTION", "CREATE PROCEDURE"}:
+            name = fn.created_function(stmt.sql)
+            if name:
+                self._redefined.add(fn.split_name(name)[1])
         changed = set(tables_changed(stmt, resolver))
         if cat is StatementCategory.DML:
             changed |= {resolver.qualified(ref) for ref in stmt.tables_written}
-        if cat is StatementCategory.DDL and ddl is not None and ddl.target_table is not None and \
-                any(s.raw_type in _DATA_CHANGING for s in ddl.subcommands):
-            changed.add(resolver.qualified(ddl.target_table))
+        if cat is StatementCategory.DDL and ddl is not None and ddl.target_table is not None:
+            target = resolver.qualified(ddl.target_table)
+            subs = ddl.subcommands if ddl.operation.startswith("ALTER TABLE") else []
+            if any(s.raw_type in _DATA_CHANGING for s in subs):
+                changed.add(target)
+            # ATTACH PARTITION / INHERIT add the child's rows to the parent and its ancestors
+            for s in subs:
+                parent = target if s.raw_type == "AT_AttachPartition" else (
+                    s.details.get("definition") if s.raw_type == "AT_AddInherit" else None)
+                seen: set[str] = set()
+                while parent and parent not in seen:
+                    seen.add(parent)
+                    p = resolver.table(parent)
+                    parent_name = p.qualified if p is not None else resolver.qualified(TableRef.parse(parent))
+                    changed.add(parent_name)
+                    parent = p.parent if p is not None else None
+            if ddl.operation == "CREATE TRIGGER" or any(s.raw_type in _ENABLE_TRIGGER for s in subs):
+                self._script_triggers.add(target)
         for name in changed:
             self._changed.setdefault(name, stmt.index)
             table = resolver.table(name)
-            if table is not None and _writes_elsewhere(table):
-                self._opaque = self._opaque or stmt.index
+            if (table is not None and _writes_elsewhere(table)) or name in self._script_triggers:
+                opaque()
 
     def _checks(self, stmt: ParsedStatement, resolver) -> list[_Check]:
         ddl = stmt.ddl
@@ -170,7 +210,15 @@ class DataVerifier:
             if sub.raw_type == "AT_SetNotNull":
                 out.append(_Check("nulls", table, [sub.target], "SET NOT NULL") if known([sub.target]) else
                            unsupported("SET NOT NULL", f"{sub.target} kolonu snapshot'ta yok", f"column {sub.target} is not in the snapshot"))
-            if sub.raw_type != "AT_AddConstraint" or sub.details.get("using_index"):
+            if sub.raw_type != "AT_AddConstraint":
+                continue
+            if sub.details.get("using_index"):
+                # PRIMARY KEY USING INDEX sets NOT NULL on the index's key columns (not on INCLUDE
+                # columns) and fails on a NULL; the index already rules out duplicates. UNIQUE USING
+                # INDEX needs no check. Measured on PostgreSQL 18;
+                # https://www.postgresql.org/docs/18/sql-altertable.html#SQL-ALTERTABLE-DESC-ADD-TABLE-CONSTRAINT-USING-INDEX
+                if sub.details.get("constraint_type") == "PRIMARY":
+                    out.extend(self._pk_using_index(table, sub.details["using_index"], unsupported))
                 continue
             ctype = sub.details.get("constraint_type")
             cols = known(sub.details.get("columns"))
@@ -221,6 +269,20 @@ class DataVerifier:
                                "rounds)")
                    if not c.unsupported and touches(c) else c for c in out]
         return out
+
+    @staticmethod
+    def _pk_using_index(table: Table, index_name: str, unsupported) -> list[_Check]:
+        what = "PRIMARY KEY USING INDEX"
+        idx = next((i for i in table.indexes if i.name == index_name), None)
+        if idx is None:
+            return [unsupported(what, f"{index_name} indeksi snapshot'ta yok", f"index {index_name} is not in the snapshot")]
+        keys = idx.key_columns
+        if keys is None or None in keys:
+            return [unsupported(what, f"{index_name} indeksinin anahtar kolonları bilinmiyor",
+                                f"the key columns of index {index_name} are unknown")]
+        cols = {c.name: c for c in table.columns}
+        nullable = [k for k in keys if k in cols and not cols[k].not_null]
+        return [_Check("nulls", table, nullable, what)] if nullable else []
 
     # ----------------------------------------------------------------- counting
 

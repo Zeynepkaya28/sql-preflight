@@ -1,5 +1,29 @@
 # Changelog
 
+## Unreleased
+
+### Fixed
+
+- `--verify-data` no longer says `DATA_VERIFIED` when the script can change the counted data out of sight. Each of
+  these now makes later counts "not verified":
+  - a call of a `VOLATILE` function outside `pg_catalog`, or of one whose volatility is unknown (not in the
+    snapshot, or created / replaced by the script), in any statement, `SELECT app.backfill();` included. `STABLE` /
+    `IMMUTABLE` functions cannot change data and are left alone;
+  - a trigger the script creates or enables (`CREATE TRIGGER`, `ENABLE [ALWAYS | REPLICA] TRIGGER`), then a write
+    to that table;
+  - `SET session_replication_role`, which changes which triggers fire;
+  - `ATTACH PARTITION` / `INHERIT`, which add the child's rows to the parent and its ancestors.
+- `--verify-data` counts NULLs for `ADD PRIMARY KEY USING INDEX`: PostgreSQL sets NOT NULL on the index's key columns
+  (not its `INCLUDE` columns) and fails on a NULL. It was skipped silently.
+- Rollback breaks an FK cycle with a temporary NULL only when nothing else on the column rejects a NULL: a CHECK
+  constraint on it, a `NULLS NOT DISTINCT` unique index, a unique index or exclusion constraint whose expression or
+  `WHERE` uses it (`coalesce(fk, 0)`), or a `NOT NULL` / CHECK domain. Otherwise the statement is not rollbackable
+  and `ROLLBACK_CASCADE_CYCLE` names the FK and what blocks it, instead of a script that fails halfway. A plain
+  exclusion element (`EXCLUDE (fk WITH =)`) does not conflict on NULL and still allows it (measured on PG18).
+- Rollback warns (`ROLLBACK_FUNCTION_SIDE_EFFECTS`) when the statement calls a `VOLATILE` user function, whose
+  writes to other tables are not in the backup; the trigger warning now covers triggers the script creates or
+  enables.
+
 ## 0.4.17
 
 ### Fixed
