@@ -97,8 +97,8 @@ that address is used.
 Sigstore-signed build provenance attestation:
 
 ```bash
-gh attestation verify sql_preflight-0.4.15-py3-none-any.whl --repo Zeynepkaya28/sql-preflight
-gh attestation verify oci://ghcr.io/zeynepkaya28/sql-preflight:0.4.15 --repo Zeynepkaya28/sql-preflight
+gh attestation verify sql_preflight-0.4.16-py3-none-any.whl --repo Zeynepkaya28/sql-preflight
+gh attestation verify oci://ghcr.io/zeynepkaya28/sql-preflight:0.4.16 --repo Zeynepkaya28/sql-preflight
 ```
 
 For development: `pip install -e ".[dev]"`.
@@ -596,7 +596,7 @@ With [pre-commit](https://pre-commit.com), staged migrations are checked before 
 # .pre-commit-config.yaml
 repos:
   - repo: https://github.com/Zeynepkaya28/sql-preflight
-    rev: v0.4.15
+    rev: v0.4.16
     hooks:
       - id: sql-preflight
         args: [--snapshot, snapshot.json]   # optional; without a snapshot only parsing is done
@@ -708,7 +708,7 @@ check. Findings appear in the MR's **Code Quality** section (`ci --codequality-o
 attached as an artifact. The shadow database runs in the `docker:dind` service: with
 `DOCKER_HOST=tcp://docker:2375` the tool reaches the container at the `docker` address.
 
-**Versions:** `@v0` follows the latest 0.x release; use `@v0.4.15` for a specific release, or a commit SHA for the
+**Versions:** `@v0` follows the latest 0.x release; use `@v0.4.16` for a specific release, or a commit SHA for the
 strictest security.
 
 **Security design**
@@ -876,7 +876,7 @@ The snapshot (JSON) contains: the server version, settings that affect the plann
 indexes, constraints, foreign keys (`ON DELETE` action, PG18 `NOT ENFORCED`), triggers (with the function
 source), rules, `pg_stats` rows, extended statistics definitions, and for the shadow database types, sequences,
 functions, views and partition definitions. The format is versioned (`format_version: 2`); loading an older
-snapshot asks you to take it again. Snapshots taken before 0.4.15 have no key column count for indexes
+snapshot asks you to take it again. Snapshots taken with 0.4.14 or earlier have no key column count for indexes
 (`n_key_columns`); it is then read from the index definition, and an index without one is not used as a key.
 
 **Speeds.** If `pg_stat_statements` has fewer than 3 samples for the scan speed and `track_io_timing` is on, the
