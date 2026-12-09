@@ -1,5 +1,22 @@
 # Changelog
 
+## Unreleased
+
+### Fixed
+
+- Rollback re-insert order and FK cycles. The order only followed the cascade path, so a NO ACTION / RESTRICT FK
+  between two deleted rows (`items.shipment_id -> shipments`, both deleted with their order) could put the
+  referencing row first; a cycle of rows was written in split INSERTs with no deferral and a warning that
+  described the wrong case. Now:
+  - the order follows every enforced FK between deleted rows (NOT ENFORCED FKs are left out);
+  - a cycle within one table is written as one INSERT, not split into 500-row chunks;
+  - a cycle across tables defers its DEFERRABLE FKs (`SET CONSTRAINTS ALL DEFERRED`; by name would fail as a
+    whole if a same-named constraint in the schema is not deferrable), then inserts the remaining FK columns as
+    NULL and writes them back with an UPDATE;
+  - if the cycle still cannot be broken (NOT DEFERRABLE and NOT NULL), the statement is marked as not
+    rollbackable with `ROLLBACK_CASCADE_CYCLE` naming the FK, instead of producing a script that fails. Resolved
+    cycles get an info note (`ROLLBACK_FK_DEFERRED`, `ROLLBACK_FK_ONE_STATEMENT`, `ROLLBACK_FK_RELINKED`).
+
 ## 0.4.16
 
 ### Fixed

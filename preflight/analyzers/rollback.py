@@ -61,6 +61,8 @@ class BackupSet:
     via: str | None = None            # FK that causes this set (cascade)
     query: str = ""
     identity_always: bool = False
+    # deleted: rows that reference each other in a cycle; one INSERT, not split into _CHUNK rows
+    single_statement: bool = False
 
 
 @dataclass
@@ -72,6 +74,7 @@ class RollbackPlan:
     supported: bool
     sets: list[BackupSet] = field(default_factory=list)
     notes: list[Note] = field(default_factory=list)
+    defer_constraints: bool = False   # the script needs SET CONSTRAINTS ALL DEFERRED
 
     @property
     def row_count(self) -> int:
@@ -490,6 +493,10 @@ class RollbackBuilder:
                 self._delete(plan, table, keys, ref, from_sql, where_sql, with_sql, types)
             else:
                 self._update(plan, node, table, keys, ref, from_sql, where_sql, with_sql, types)
+        except _Refusal as exc:
+            plan.sets.clear()
+            plan.defer_constraints = False
+            return refuse(exc.code, exc.message)
         except RollbackError as exc:
             plan.sets.clear()
             return refuse("ROLLBACK_TOO_LARGE", str(exc))
@@ -549,9 +556,9 @@ class RollbackBuilder:
                  f"FROM {from_sql}{where_sql}")
         walk = _Walk(table)
         for r in self._fetch(query):
-            walk.add((r[0], r[1]), table, r[2:], None, None)
+            walk.add((r[0], r[1]), table, r[2:], None)
         self._cascade(plan, walk)
-        plan.sets.extend(walk.deleted_sets(plan, query))
+        plan.sets.extend(self._insert_sets(plan, walk, query))
         plan.sets.extend(walk.set_null_sets())
 
     def _cascade(self, plan, walk: "_Walk") -> None:
@@ -587,11 +594,11 @@ class RollbackBuilder:
                     if fk.on_delete == "CASCADE":
                         cols = _writable_columns(child)
                         rows = self._fetch(
-                            f"SELECT c.tableoid::text, c.ctid::text, p.tableoid::text, p.ctid::text, "
+                            f"SELECT c.tableoid::text, c.ctid::text, "
                             f"{', '.join(f'c.{qi(c)}::text' for c in cols)} {join}")
                         walk.visit(child)
                         for r in rows:
-                            walk.add((r[0], r[1]), child, r[4:], (r[2], r[3]), via)
+                            walk.add((r[0], r[1]), child, r[2:], via)
                         continue
                     keys = _key_columns(child)
                     if keys is None:
@@ -606,6 +613,199 @@ class RollbackBuilder:
                                        f"{', '.join(f'c.{qi(c)}::text' for c in cols)} {join}")
                     walk.set_null(child, fk.name, via, keys, cols, rows)
             frontier = walk.take_new()
+
+    def _fk_edges(self, walk: "_Walk") -> list[tuple[RowId, RowId, Any]]:
+        """(row, referenced row, FK) for every enforced FK between two rows the DELETE removes,
+        cascade or not: the re-insert has to put the referenced row first. NOT ENFORCED FKs are
+        never checked (https://www.postgresql.org/docs/18/sql-createtable.html) and add nothing."""
+        groups = walk.by_table()
+        edges = []
+        for name, ids in groups.items():
+            child = walk.tables[name]
+            for fk in self.resolver.foreign_keys_from(child):
+                if not fk.enforced:
+                    continue
+                parent = self.resolver.table(TableRef(fk.ref_table, fk.ref_schema))
+                if parent is None or parent.qualified not in groups:
+                    continue
+                rows = self.conn.execute(
+                    f"SELECT c.tableoid::text, c.ctid::text, p.tableoid::text, p.ctid::text "
+                    f"{_join(child, parent, fk, groups[parent.qualified])} AND {_ids('c', ids)}").fetchall()
+                for r in rows:
+                    a, b = (r[0], r[1]), (r[2], r[3])
+                    if a != b:   # a row that references itself is checked after its own INSERT
+                        edges.append((a, b, fk))
+        return edges
+
+    def _insert_sets(self, plan, walk: "_Walk", root_query: str) -> list[BackupSet]:
+        """The deleted rows as INSERT sets in an order no FK check fails on.
+
+        FK checks run at the end of each statement (DEFERRABLE INITIALLY DEFERRED ones at COMMIT),
+        not per row, so rows that reference each other only need to be in the same statement, or
+        to have their check deferred. Rows are layered parents first (Kahn's algorithm). A cycle
+        within one table is written as one INSERT. A cycle across tables is broken by deferring its
+        DEFERRABLE FKs (SET CONSTRAINTS ALL DEFERRED), then by inserting the remaining FK columns as
+        NULL and writing them back with an UPDATE after every insert; if a column is NOT NULL the
+        statement is not rolled back at all instead of producing a script that fails."""
+        edges = self._fk_edges(walk)
+        nodes = list(walk.found)
+        order = {rid: i for i, rid in enumerate(nodes)}
+        table_of = {rid: f.table for rid, f in walk.found.items()}
+
+        def adjacency(idx):
+            adj: dict[RowId, list[RowId]] = {}
+            for i in idx:
+                adj.setdefault(edges[i][0], []).append(edges[i][1])
+            return adj
+
+        removed: set[int] = set()
+        nulled: dict[RowId, list] = {}
+        deferred, one_insert, relinked, unsolved = [], [], [], []
+        for comp in _sccs(nodes, adjacency(range(len(edges)))):
+            if len(comp) < 2:
+                continue
+            members = set(comp)
+            inner = [i for i, (a, b, _) in enumerate(edges) if a in members and b in members]
+            if len({table_of[r] for r in comp}) == 1:
+                one_insert += [edges[i][2] for i in inner]
+                continue
+            for i in inner:
+                if edges[i][2].deferrable:
+                    removed.add(i)
+                    deferred.append(edges[i][2])
+            rest = [i for i in inner if i not in removed]
+            for sub in _sccs(comp, adjacency(rest)):
+                if len(sub) < 2 or len({table_of[r] for r in sub}) == 1:
+                    one_insert += [edges[i][2] for i in rest if edges[i][0] in sub and edges[i][1] in sub]
+                    continue
+                members = set(sub)
+                cross = [i for i in rest if edges[i][0] in members and edges[i][1] in members
+                         and table_of[edges[i][0]] != table_of[edges[i][1]]]
+                breakable = [i for i in cross if self._relinkable(walk.tables[table_of[edges[i][0]]], edges[i][2])]
+                left = [i for i in rest if edges[i][0] in members and edges[i][1] in members and i not in breakable]
+                if any(len({table_of[r] for r in s}) > 1 for s in _sccs(sub, adjacency(left)) if len(s) > 1):
+                    unsolved += [edges[i][2] for i in cross if i not in breakable]
+                    continue
+                for i in breakable:
+                    removed.add(i)
+                    nulled.setdefault(edges[i][0], []).append(edges[i][2])
+                    relinked.append(edges[i][2])
+
+        def labels(fks) -> str:
+            return ", ".join(dict.fromkeys(_fk_label(fk) for fk in fks))
+
+        if unsolved:
+            raise _Refusal("ROLLBACK_CASCADE_CYCLE", msg(
+                f"Silinen satırlar tablolar arası FK döngüsüyle birbirine bağlı ve döngü kırılamıyor: {labels(unsolved)} "
+                "ertelenemez (NOT DEFERRABLE) ve kolonları NOT NULL (ya da tablonun anahtarı yok). Bu satırlar hiçbir "
+                "sırayla FK kontrolüne takılmadan geri eklenemez; değişiklikten önce tabloları pg_dump ile yedekleyin.",
+                f"The deleted rows reference each other in an FK cycle across tables that cannot be broken: "
+                f"{labels(unsolved)} is not DEFERRABLE and its columns are NOT NULL (or the table has no key). No "
+                "order re-inserts these rows without failing an FK check; back up the tables with pg_dump before "
+                "the change."))
+        if any(not fk.initially_deferred for fk in deferred):
+            plan.defer_constraints = True
+        if deferred:
+            how = (msg(" (betikte SET CONSTRAINTS ALL DEFERRED ile)", " (by SET CONSTRAINTS ALL DEFERRED in the script)")
+                   if plan.defer_constraints else msg(" (INITIALLY DEFERRED)", " (INITIALLY DEFERRED)"))
+            plan.notes.append(Note("ROLLBACK_FK_DEFERRED", msg(
+                f"Silinen satırlar FK döngüsüyle birbirine bağlı; döngüdeki ertelenebilir FK'ler ({labels(deferred)}) "
+                f"COMMIT'te kontrol ediliyor{how}.",
+                f"The deleted rows reference each other in an FK cycle; the deferrable FKs in it ({labels(deferred)}) "
+                f"are checked at COMMIT{how}."), Severity.INFO))
+        if relinked:
+            plan.notes.append(Note("ROLLBACK_FK_RELINKED", msg(
+                f"Tablolar arası FK döngüsü: {labels(relinked)} kolonları önce NULL olarak ekleniyor ve bütün "
+                "eklemelerden sonra bir UPDATE ile gerçek değerine getiriliyor.",
+                f"FK cycle across tables: the columns of {labels(relinked)} are inserted as NULL first and set to "
+                "their real values with an UPDATE after every insert."), Severity.INFO))
+        if one_insert:
+            plan.notes.append(Note("ROLLBACK_FK_ONE_STATEMENT", msg(
+                f"Aynı tablodaki satırlar FK ile döngüsel bağlı ({labels(one_insert)}); FK kontrolü ifadenin sonunda "
+                "yapıldığı için bu satırlar bölünmeden tek INSERT ile ekleniyor.",
+                f"Rows of one table reference each other in a cycle ({labels(one_insert)}); the FK check runs at the "
+                "end of the statement, so these rows are inserted by a single, unsplit INSERT."), Severity.INFO))
+
+        # what is left is a DAG of single rows and single-table cycles: layer it
+        units = _sccs(nodes, adjacency(i for i in range(len(edges)) if i not in removed))
+        unit_of = {rid: u for u, comp in enumerate(units) for rid in comp}
+        key = [min(order[r] for r in comp) for comp in units]
+        parents: dict[int, set[int]] = {u: set() for u in range(len(units))}
+        for i, (a, b, _) in enumerate(edges):
+            if i not in removed and unit_of[a] != unit_of[b]:
+                parents[unit_of[a]].add(unit_of[b])
+        children: dict[int, list[int]] = {}
+        for u, ps in parents.items():
+            for p in ps:
+                children.setdefault(p, []).append(u)
+        waiting = {u: len(ps) for u, ps in parents.items()}
+        layer = sorted((u for u in waiting if waiting[u] == 0), key=key.__getitem__)
+        sets: list[BackupSet] = []
+        filled: set[str] = set()
+        while layer:
+            groups: dict[str, tuple[list[RowId], bool]] = {}
+            for u in layer:
+                rows, single = groups.get(table_of[units[u][0]], ([], False))
+                rows += sorted(units[u], key=order.__getitem__)
+                groups[table_of[units[u][0]]] = (rows, single or len(units[u]) > 1)
+            for name, (ids, single) in groups.items():
+                sets.append(self._insert_set(walk, name, ids, nulled, root_query, single))
+                filled.add(name)
+            nxt = []
+            for u in layer:
+                for c in children.get(u, ()):
+                    waiting[c] -= 1
+                    if waiting[c] == 0:
+                        nxt.append(c)
+            layer = sorted(nxt, key=key.__getitem__)
+
+        if walk.root.qualified not in filled:
+            sets.insert(0, self._insert_set(walk, walk.root.qualified, [], nulled, root_query, False))
+        # tables the cascade looked at and found nothing to delete in: still listed in the script
+        sets += [self._insert_set(walk, name, [], nulled, root_query, False) for name in walk.tables
+                 if name not in filled and name != walk.root.qualified]
+        sets += self._relink_sets(walk, nulled)
+        return sets
+
+    @staticmethod
+    def _relinkable(child: Table, fk) -> bool:
+        """The FK's columns can be inserted as NULL and written back by key later."""
+        cols = {c.name: c for c in child.columns}
+        writable = set(_writable_columns(child))
+        keys = _key_columns(child)
+        return keys is not None and all(
+            c in cols and c in writable and not cols[c].not_null and c not in keys for c in fk.columns)
+
+    def _insert_set(self, walk, name, ids, nulled, root_query, single) -> BackupSet:
+        t = walk.tables[name]
+        cols = _writable_columns(t)
+        rows = []
+        for rid in ids:
+            values = list(walk.found[rid].values)
+            for fk in nulled.get(rid, ()):
+                for c in fk.columns:
+                    values[cols.index(c)] = None
+            rows.append(values)
+        via = ", ".join(dict.fromkeys(v for rid in ids for v in walk.found[rid].vias)) or None
+        return BackupSet(name, "deleted", _key_columns(t) or [], cols, {c.name: c.type for c in t.columns}, rows,
+                         via=via, query=root_query if name == walk.root.qualified and via is None else "",
+                         identity_always=any(c.identity == "a" for c in t.columns), single_statement=single)
+
+    def _relink_sets(self, walk, nulled) -> list[BackupSet]:
+        """UPDATEs that write back the FK values inserted as NULL, one set per FK."""
+        by_fk: dict[tuple, tuple[Any, list[RowId]]] = {}
+        for rid, fks in nulled.items():
+            for fk in fks:
+                by_fk.setdefault((fk.schema, fk.table, fk.name), (fk, []))[1].append(rid)
+        out = []
+        for fk, ids in by_fk.values():
+            t = walk.tables[walk.found[ids[0]].table]
+            cols, keys = _writable_columns(t), _key_columns(t)
+            picked = keys + [c for c in fk.columns if c not in keys]
+            rows = [[walk.found[r].values[cols.index(c)] for c in picked] for r in ids]
+            out.append(BackupSet(t.qualified, "relinked", keys, picked, {c.name: c.type for c in t.columns},
+                                 rows, via=f"{fk.name}"))
+        return out
 
     # ----------------------------------------------------------------- UPDATE
 
@@ -668,8 +868,8 @@ class RollbackBuilder:
 
     def _has_side_effect_triggers(self, qualified: str, kind: str) -> bool:
         table = self.resolver.table(qualified)
-        event = {"deleted": "DELETE", "updated": "UPDATE", "set_null": "UPDATE"}[kind]
-        restore_event = {"deleted": "INSERT", "updated": "UPDATE", "set_null": "UPDATE"}[kind]
+        event = {"deleted": "DELETE", "updated": "UPDATE", "set_null": "UPDATE", "relinked": "DELETE"}[kind]
+        restore_event = {"deleted": "INSERT", "updated": "UPDATE", "set_null": "UPDATE", "relinked": "UPDATE"}[kind]
         return bool(table) and any(
             (event in t.events or restore_event in t.events) and t.enabled != "D" for t in table.triggers)
 
@@ -707,13 +907,22 @@ def render_script(package: RollbackPackage) -> str:
     if not supported:
         out.append(msg("-- Geri alınabilecek ifade yok.", "-- No statement can be rolled back."))
         return "\n".join(out) + "\n"
-    out += ["", "BEGIN;", "SET LOCAL lock_timeout = '5s';", ""]
+    out += ["", "BEGIN;", "SET LOCAL lock_timeout = '5s';"]
+    if any(p.defer_constraints for p in supported):
+        out += [msg("-- Silinen satırlar arasında ertelenebilir FK döngüsü var: DEFERRABLE kısıtlar COMMIT'te kontrol "
+                    "edilir. ALL, çünkü SET CONSTRAINTS ad ile verildiğinde şemadaki aynı adlı ertelenemez bir kısıt "
+                    "bütün komutu hataya düşürür; ertelenemez kısıtlar bundan etkilenmez.",
+                    "-- The deleted rows contain a cycle of deferrable FKs: DEFERRABLE constraints are checked at "
+                    "COMMIT. ALL, because SET CONSTRAINTS by name fails as a whole if a constraint of the same name "
+                    "in the schema is not deferrable; constraints that are not deferrable are unaffected."),
+                "SET CONSTRAINTS ALL DEFERRED;"]
+    out.append("")
     for plan in reversed(supported):  # undo the last statement first
         out.append(msg(f"-- ---- #{plan.statement_index} {plan.statement_type} geri alınıyor ----", f"-- ---- rolling back #{plan.statement_index} {plan.statement_type} ----"))
         sets = plan.sets
         for s in [s for s in sets if s.kind == "deleted"]:
             out += _restore_deleted(s)
-        for s in [s for s in sets if s.kind in {"set_null", "updated"}]:
+        for s in [s for s in sets if s.kind in {"relinked", "set_null", "updated"}]:
             out += _restore_updated(s)
     out += ["COMMIT;", ""]
     return "\n".join(out)
@@ -726,8 +935,9 @@ def _restore_deleted(s: BackupSet) -> list[str]:
     cols = ", ".join(qi(c) for c in s.columns)
     override = " OVERRIDING SYSTEM VALUE" if s.identity_always else ""
     out = [msg(f"-- {s.table}: {len(s.rows)} silinen satır geri ekleniyor", f"-- {s.table}: re-inserting {len(s.rows)} deleted rows") + (f" (cascade: {s.via})" if s.via else "")]
-    for i in range(0, len(s.rows), _CHUNK):
-        chunk = s.rows[i:i + _CHUNK]
+    step = max(len(s.rows), 1) if s.single_statement else _CHUNK
+    for i in range(0, len(s.rows), step):
+        chunk = s.rows[i:i + step]
         out.append(f"INSERT INTO {qn(schema, name)} ({cols}){override} VALUES")
         out.append(",\n".join("  " + v for v in _values(chunk, [s.types[c] for c in s.columns])) + ";")
     return out + [""]
@@ -743,7 +953,9 @@ def _restore_updated(s: BackupSet) -> list[str]:
     sets = ", ".join(f"{qi(c)} = v.{qi(c)}" for c in changed)
     match = " AND ".join(f"t.{qi(k)} = v.{qi(k)}" for k in s.key_columns)
     guard = "".join(f" AND t.{qi(c)} IS NOT DISTINCT FROM v.{qi('__new_' + c)}" for c in s.guard_columns)
-    label = msg("SET NULL ile değişen FK değerleri", "FK values changed by SET NULL") if s.kind == "set_null" else msg("güncellenen satırların eski değerleri", "old values of the updated rows")
+    label = {"set_null": msg("SET NULL ile değişen FK değerleri", "FK values changed by SET NULL"),
+             "relinked": msg("NULL olarak eklenen FK değerleri", "FK values inserted as NULL")}.get(
+        s.kind, msg("güncellenen satırların eski değerleri", "old values of the updated rows"))
     out = [msg(f"-- {s.table}: {len(s.rows)} satırın {label} geri yükleniyor", f"-- {s.table}: restoring the {label} of {len(s.rows)} rows")
            + (f" (cascade: {s.via})" if s.via else "")]
     if s.guard_columns:
@@ -769,16 +981,75 @@ def _only(table: Table) -> str:
     return "" if table.kind == "p" else "ONLY "
 
 
-def _join(child: Table, parent: Table, fk, ids: list[RowId]) -> str:
-    """FROM ... WHERE clause joining the ``child`` rows that reference the ``parent`` rows ``ids``
-    through ``fk`` (aliases c and p). ctid = ANY lets the planner use a TID scan; the
-    (tableoid, ctid) pair is what identifies the row."""
-    on = " AND ".join(f"c.{qi(a)} = p.{qi(b)}" for a, b in zip(fk.columns, fk.ref_columns))
+def _ids(alias: str, ids: list[RowId]) -> str:
+    """Condition selecting the rows ``ids`` of ``alias``. ctid = ANY lets the planner use a TID
+    scan; the (tableoid, ctid) pair is what identifies the row."""
     tids = "{" + ",".join(f'"{t}"' for _, t in ids) + "}"
     pairs = ", ".join(f"({literal(o, 'oid')}, {literal(t, 'tid')})" for o, t in ids)
+    return f"{alias}.ctid = ANY({literal(tids, 'tid[]')}) AND ({alias}.tableoid, {alias}.ctid) IN (VALUES {pairs})"
+
+
+def _join(child: Table, parent: Table, fk, ids: list[RowId]) -> str:
+    """FROM ... WHERE clause joining the ``child`` rows that reference the ``parent`` rows ``ids``
+    through ``fk`` (aliases c and p)."""
+    on = " AND ".join(f"c.{qi(a)} = p.{qi(b)}" for a, b in zip(fk.columns, fk.ref_columns))
     return (f"FROM {_only(child)}{qn(child.schema, child.name)} c "
-            f"JOIN {_only(parent)}{qn(parent.schema, parent.name)} p ON {on} "
-            f"WHERE p.ctid = ANY({literal(tids, 'tid[]')}) AND (p.tableoid, p.ctid) IN (VALUES {pairs})")
+            f"JOIN {_only(parent)}{qn(parent.schema, parent.name)} p ON {on} WHERE {_ids('p', ids)}")
+
+
+def _fk_label(fk) -> str:
+    return f"{fk.name} ({fk.schema}.{fk.table})"
+
+
+def _sccs(nodes: list, adj: dict) -> list[list]:
+    """Strongly connected components (Tarjan, iterative: a backup can hold thousands of rows).
+    ``adj`` maps a node to the nodes it points to; nodes outside ``nodes`` are ignored."""
+    inside = set(nodes)
+    index: dict = {}
+    low: dict = {}
+    stack: list = []
+    on: set = set()
+    out: list[list] = []
+    for root in nodes:
+        if root in index:
+            continue
+        index[root] = low[root] = len(index)
+        stack.append(root)
+        on.add(root)
+        work = [(root, iter(adj.get(root, ())))]
+        while work:
+            v, it = work[-1]
+            for w in it:
+                if w not in inside:
+                    continue
+                if w not in index:
+                    index[w] = low[w] = len(index)
+                    stack.append(w)
+                    on.add(w)
+                    work.append((w, iter(adj.get(w, ()))))
+                    break
+                if w in on:
+                    low[v] = min(low[v], index[w])
+            else:
+                work.pop()
+                if work:
+                    low[work[-1][0]] = min(low[work[-1][0]], low[v])
+                if low[v] == index[v]:
+                    comp = []
+                    while True:
+                        w = stack.pop()
+                        on.discard(w)
+                        comp.append(w)
+                        if w == v:
+                            break
+                    out.append(comp)
+    return out
+
+
+class _Refusal(Exception):
+    def __init__(self, code: str, message: str) -> None:
+        super().__init__(message)
+        self.code, self.message = code, message
 
 
 @dataclass
@@ -786,7 +1057,6 @@ class _Found:
     table: str
     values: list[str | None]
     vias: list[str] = field(default_factory=list)
-    parents: set[RowId] = field(default_factory=set)
 
 
 class _Walk:
@@ -802,7 +1072,7 @@ class _Walk:
     def visit(self, table: Table) -> None:
         self.tables.setdefault(table.qualified, table)
 
-    def add(self, rid: RowId, table: Table, values, parent: RowId | None, via: str | None) -> None:
+    def add(self, rid: RowId, table: Table, values, via: str | None) -> None:
         self.visit(table)
         f = self.found.get(rid)
         if f is None:
@@ -810,8 +1080,6 @@ class _Walk:
             self._new.append(rid)
         if via and via not in f.vias:
             f.vias.append(via)
-        if parent is not None and parent != rid:
-            f.parents.add(parent)
 
     def take_new(self) -> list[tuple[Table, list[RowId]]]:
         """Rows found since the last call, grouped by table: the next level's parents."""
@@ -821,67 +1089,16 @@ class _Walk:
         self._new = []
         return [(self.tables[t], ids) for t, ids in groups.items()]
 
+    def by_table(self) -> dict[str, list[RowId]]:
+        groups: dict[str, list[RowId]] = {}
+        for rid, f in self.found.items():
+            groups.setdefault(f.table, []).append(rid)
+        return groups
+
     def set_null(self, child: Table, fk_name: str, via: str, keys, cols, rows) -> None:
         bucket = self._nulls.setdefault((child.qualified, fk_name), (child, via, keys, cols, {}))
         for r in rows:
             bucket[4].setdefault((r[0], r[1]), r[2:])
-
-    def deleted_sets(self, plan, root_query: str) -> list[BackupSet]:
-        """One set per table and level, parents before the rows that reference them: the
-        re-insert must not hit an FK check. Levels are the longest path from a row without a
-        parent in the backup (Kahn's algorithm), so a row reached by two paths of different
-        length comes after both of its parents."""
-        order = {rid: i for i, rid in enumerate(self.found)}
-        children: dict[RowId, list[RowId]] = {}
-        waiting = {rid: len(f.parents) for rid, f in self.found.items()}
-        for rid, f in self.found.items():
-            for p in f.parents:
-                children.setdefault(p, []).append(rid)
-        layers, done = [], set()
-        layer = [rid for rid in self.found if waiting[rid] == 0]
-        while layer:
-            layers.append(layer)
-            done.update(layer)
-            nxt = []
-            for rid in layer:
-                for ch in children.get(rid, ()):
-                    waiting[ch] -= 1
-                    if waiting[ch] == 0:
-                        nxt.append(ch)
-            layer = sorted(nxt, key=order.__getitem__)
-        rest = [rid for rid in self.found if rid not in done]
-        if rest:
-            layers.append(rest)
-            plan.notes.append(Note("ROLLBACK_CASCADE_CYCLE", msg(
-                f"Silinen satırların bir kısmı FK'lerle birbirine döngüsel bağlı ({len(rest)} satır); geri "
-                "ekleme sırasında FK kontrolü hata verebilir (DEFERRABLE olmayan kısıtlarda).",
-                f"Some deleted rows reference each other in a cycle through FKs ({len(rest)} rows); the "
-                "re-insert can fail the FK check (for constraints that are not DEFERRABLE)."), Severity.WARNING))
-
-        sets: list[BackupSet] = []
-        filled: set[str] = set()
-        for layer in layers:
-            groups: dict[str, list[RowId]] = {}
-            for rid in layer:
-                groups.setdefault(self.found[rid].table, []).append(rid)
-            for name, ids in groups.items():
-                vias = list(dict.fromkeys(v for rid in ids for v in self.found[rid].vias))
-                sets.append(self._set(name, [self.found[rid].values for rid in ids],
-                                      ", ".join(vias) or None, root_query))
-                filled.add(name)
-        if self.root.qualified not in filled:
-            sets.insert(0, self._set(self.root.qualified, [], None, root_query))
-        # tables the cascade looked at and found nothing to delete in: still listed in the script
-        sets += [self._set(name, [], None, root_query) for name in self.tables
-                 if name not in filled and name != self.root.qualified]
-        return sets
-
-    def _set(self, name: str, rows, via, root_query: str) -> BackupSet:
-        t = self.tables[name]
-        return BackupSet(name, "deleted", _key_columns(t) or [], _writable_columns(t),
-                         {c.name: c.type for c in t.columns}, rows, via=via,
-                         query=root_query if name == self.root.qualified and via is None else "",
-                         identity_always=any(c.identity == "a" for c in t.columns))
 
     def set_null_sets(self) -> list[BackupSet]:
         # a row that is also deleted comes back whole through the re-insert

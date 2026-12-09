@@ -555,8 +555,11 @@ Bu, aracın **canlıdan satır verisi okuduğu tek komuttur** (IDE modu istisnas
 - **DELETE.** Silinecek satırlar ve FK ile cascade silinecek tüm alt tablo satırları yedeklenir.
   `ON DELETE SET NULL / SET DEFAULT` ile değişecek alt satırların eski değerleri de saklanır. Geri yükleme
   sırası önce ana tablo, sonra alt tablolardır. Cascade, kendine referans veren ağaçlar dahil seviye seviye en
-  dibe kadar izlenir; birden çok FK ya da yoldan ulaşılan satır bir kez yedeklenir ve bütün ebeveynlerinden sonra
-  bir kez geri eklenir. 5 seviyeden derinde yedek uyarıyla durur (`ROLLBACK_CASCADE_DEPTH`).
+  dibe kadar izlenir; birden çok FK ya da yoldan ulaşılan satır bir kez yedeklenir ve herhangi bir enforced FK ile
+  işaret ettiği bütün silinen satırlardan sonra bir kez geri eklenir. Birbirine döngüsel bağlı satırlar tek
+  INSERT'te tutulur (tek tablo), ya da döngünün DEFERRABLE FK'leri ertelenir, ya da NULL olabilen FK kolonları önce
+  NULL eklenip UPDATE ile geri yazılır; bunların hiçbiriyle kırılamayan döngüde ifade geri alınamaz olarak
+  işaretlenir (`ROLLBACK_CASCADE_CYCLE`). 5 seviyeden derinde yedek uyarıyla durur (`ROLLBACK_CASCADE_DEPTH`).
   `GENERATED ALWAYS` kimlik kolonları için
   `OVERRIDING SYSTEM VALUE`, generated kolonlar için atlama otomatik yapılır.
 - **UPDATE.** Değişen kolonların eski değerleri yedeklenir. **Koruma:** SET ifadeleri deterministikse yeni
