@@ -540,7 +540,10 @@ This is the **only command that reads row data from production** (the IDE mode e
 - **DELETE.** The rows to be deleted and all child rows deleted by FK cascades are backed up. Old values of child
   rows changed by `ON DELETE SET NULL / SET DEFAULT` are kept too. Restore order: parent first, then children.
   The cascade is followed level by level to the bottom, self-referencing trees included; a row reached through
-  several FKs or paths is backed up and re-inserted once, after all of its parents. Past 5 levels the backup stops
+  several FKs or paths is backed up and re-inserted once, after every deleted row it references through any
+  enforced FK. Rows referencing each other in a cycle are kept in one INSERT (one table), or the cycle's
+  DEFERRABLE FKs are deferred, or its nullable FK columns are inserted as NULL and written back by an UPDATE;
+  a cycle none of these breaks makes the statement not rollbackable (`ROLLBACK_CASCADE_CYCLE`). Past 5 levels the backup stops
   with a warning (`ROLLBACK_CASCADE_DEPTH`).
   `OVERRIDING SYSTEM VALUE` for `GENERATED ALWAYS` identity columns and skipping generated columns are handled
   automatically.
