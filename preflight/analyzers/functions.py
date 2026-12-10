@@ -7,6 +7,12 @@ resolved as PostgreSQL resolves it: an unqualified name along search_path, pg_ca
 unless search_path names it elsewhere
 (https://www.postgresql.org/docs/18/runtime-config-client.html#GUC-SEARCH-PATH).
 
+PostgreSQL picks among same-named functions by argument types first: abs(uuid) goes to a
+user-defined public.abs(uuid) although pg_catalog comes first in search_path, because pg_catalog
+has no abs(uuid) (measured on PostgreSQL 18; https://www.postgresql.org/docs/18/typeconv-func.html).
+The argument types are not known here, so an unqualified call takes the most volatile function
+of that name in any schema of search_path, a user schema over pg_catalog on a tie.
+
 Built-in (pg_catalog) functions are taken not to write to user tables, VOLATILE ones included
 (nextval(), random(), set_config() ...). Everything else that is VOLATILE, or whose volatility
 is unknown (not in the snapshot, created or replaced earlier in the script), may write
@@ -69,16 +75,23 @@ def search_path(resolver) -> list[str]:
 
 def lookup(index: dict[str, dict[int | None, str]], path: list[str], schema: str | None, name: str,
            nargs: int | None = None) -> tuple[str, str] | None:
-    """(schema, provolatile) of the function a call resolves to, or None when no schema has it.
-    The overload with ``nargs`` arguments is used, or the most volatile one when none matches
-    exactly (default / VARIADIC arguments) or the count is not known."""
+    """(schema, provolatile) of the function a call may resolve to, or None when no schema has it.
+
+    In each schema the overload with ``nargs`` arguments is used, or the most volatile one when
+    none matches exactly (default / VARIADIC arguments) or the count is not known. A qualified
+    call looks in its schema only. An unqualified one may reach any schema of search_path
+    (argument types decide, not the order alone): the most volatile candidate wins, a user
+    schema over pg_catalog on a tie."""
+    found: list[tuple[str, str]] = []
     for sch in ([schema] if schema else path):
         overloads = index.get(f"{sch}.{name}")
         if overloads:
             v = (overloads.get(nargs) if nargs is not None else None) or overloads.get(None) \
                 or max(overloads.values(), key=lambda x: _RANK.get(x, 2))
-            return sch, v
-    return None
+            found.append((sch, v))
+    if not found:
+        return None
+    return max(found, key=lambda c: (_RANK.get(c[1], 2), c[0] != "pg_catalog"))
 
 
 def split_name(qualified: str) -> tuple[str | None, str]:

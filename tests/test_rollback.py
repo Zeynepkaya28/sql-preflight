@@ -315,8 +315,11 @@ def test_function_volatility_from_the_snapshot_covers_extension_functions():
     # an unqualified name follows search_path (pg_catalog first): other.lower is not on it
     assert found("DELETE FROM t WHERE lower(x) = 'a'") == []
     assert found("DELETE FROM t WHERE other.lower(x) = 'a'") == ["other.lower() (VOLATILE)"]
+    # with other on search_path, argument types (not known here) may pick other.lower over the
+    # built-in, as abs(uuid) picks a user public.abs(uuid): the more volatile candidate counts
     on_path = RollbackBuilder(None, snap, SimpleNamespace(search_path=["other", "public"]))
-    assert on_path._changing_calls([parse_sql("DELETE FROM t WHERE lower(x) = 'a'")[0].stmt.whereClause]) == []
+    assert on_path._changing_calls([parse_sql("DELETE FROM t WHERE lower(x) = 'a'")[0].stmt.whereClause]) == \
+        ["other.lower() (VOLATILE)"]
 
 
 def test_snapshot_from_0_4_11_without_catalog_volatility_still_flags_builtins():
