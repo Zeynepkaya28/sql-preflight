@@ -116,13 +116,21 @@ def test_every_spelling_of_replica_counts(admin_dsn, ft, on):
     "RESET ALL;",
     "SET session_replication_role TO DEFAULT;",
     "SET session_replication_role = origin;",
-    "SET LOCAL session_replication_role = 'local';",
+    "SET session_replication_role = 'local';",
 ])
 def test_replica_role_ends(admin_dsn, ft, off):
     sql = f"SET session_replication_role = replica;\n{off}\nDELETE FROM ft.p WHERE id = 1;"
     plan = _build(admin_dsn, sql).plans[0]
     assert plan.supported, [n.message for n in plan.notes]
     assert {s.table for s in plan.sets} == {"ft.p", "ft.c"}
+
+
+@pytest.mark.parametrize("value", ["origin", "'local'", "DEFAULT"])
+def test_set_local_does_not_end_replica(admin_dsn, ft, value):
+    """SET LOCAL ends with its transaction: after its COMMIT the session is in replica again."""
+    sql = (f"SET session_replication_role = replica;\nBEGIN;\nSET LOCAL session_replication_role = {value};\n"
+           "COMMIT;\nDELETE FROM ft.p WHERE id = 1;")
+    assert not _build(admin_dsn, sql).plans[0].supported
 
 
 def test_delete_without_fk_actions_is_supported_in_replica_mode(admin_dsn, ft):

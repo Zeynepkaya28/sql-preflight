@@ -24,6 +24,7 @@ from preflight.i18n import msg
 
 import datetime as dt
 import re
+from collections.abc import Collection
 from dataclasses import dataclass, field
 from typing import Any
 
@@ -391,6 +392,12 @@ class RollbackBuilder:
             if self._replica_from is None:
                 self._replica_from = stmt.index
         elif value in {None, "origin", "local"}:    # None: SET ... TO DEFAULT
+            # SET LOCAL lasts until the end of the transaction (and does nothing outside one); the
+            # statements after its COMMIT run with the session / role / database value again. The
+            # script's transaction boundaries are not tracked, so SET LOCAL never turns replica off
+            # (https://www.postgresql.org/docs/18/sql-set.html)
+            if ddl.options.get("local"):
+                return
             self._replica_from = None
             self._explicit_role = value is not None
 
@@ -471,6 +478,25 @@ class RollbackBuilder:
                 if event in events:
                     (also if is_instead is False else instead).append(f"{s.table}.{name} ({event})")
         return list(dict.fromkeys(instead)), list(dict.fromkeys(also))
+
+    def _instead_rules(self, qualified: str, events: tuple[str, ...]) -> list[str]:
+        """DO INSTEAD rules (or rules of unknown definition) on the table for these events, as
+        "table.rule (EVENT)". Checked before the backup queries run, so a plan that will be refused
+        reads no rows from production; ``_rule_problems`` checks the finished plan again."""
+        return [f"{qualified}.{name} ({event})" for name, event, is_instead in self._rules(qualified)
+                if event in events and is_instead is not False]
+
+    @staticmethod
+    def _instead_refusal(rules: list[str]) -> _Refusal:
+        return _Refusal("ROLLBACK_RULE_INSTEAD", msg(
+            f"Yedeklenen tablolarda ifadeyi ya da geri alma betiğinin INSERT / UPDATE'ini yeniden yazan "
+            f"DO INSTEAD rule var (ya da rule tanımı bilinmiyor): {', '.join(rules)}. Yedek, ifadenin "
+            "gerçekte değiştireceği satırları göstermez ve geri alma betiği başka bir şey yapar; değişiklikten "
+            "önce tabloları pg_dump ile yedekleyin.",
+            f"The backed-up tables have DO INSTEAD rules that rewrite the statement or the rollback script's "
+            f"INSERT / UPDATE (or the rule's definition is unknown): {', '.join(rules)}. The backup does "
+            "not show the rows the statement really changes, and the rollback script would do something else; "
+            "back up the tables with pg_dump before the change."))
 
     def _tables_changed(self, stmt: ParsedStatement) -> set[str]:
         """Tables the statement writes (changes.tables_changed) and the target of a DDL statement."""
@@ -676,6 +702,13 @@ class RollbackBuilder:
         with_sql = f"{_deparse(node.withClause)} " if node.withClause is not None else ""
         types = {c.name: c.type for c in table.columns}
 
+        # a DO INSTEAD rule on the target refuses the plan: decide it before reading any rows
+        root_rules = self._instead_rules(
+            table.qualified, _SET_EVENTS["deleted" if isinstance(node, ast.DeleteStmt) else "updated"])
+        if root_rules:
+            exc = self._instead_refusal(root_rules)
+            return refuse(exc.code, exc.message)
+
         try:
             if isinstance(node, ast.DeleteStmt):
                 self._delete(plan, table, keys, ref, from_sql, where_sql, with_sql, types)
@@ -706,15 +739,8 @@ class RollbackBuilder:
         if instead_rules:
             plan.sets.clear()
             plan.defer_constraints = False
-            return refuse("ROLLBACK_RULE_INSTEAD", msg(
-                f"Yedeklenen tablolarda ifadeyi ya da geri alma betiğinin INSERT / UPDATE'ini yeniden yazan "
-                f"DO INSTEAD rule var (ya da rule tanımı bilinmiyor): {', '.join(instead_rules)}. Yedek, ifadenin "
-                "gerçekte değiştireceği satırları göstermez ve geri alma betiği başka bir şey yapar; değişiklikten "
-                "önce tabloları pg_dump ile yedekleyin.",
-                f"The backed-up tables have DO INSTEAD rules that rewrite the statement or the rollback script's "
-                f"INSERT / UPDATE (or the rule's definition is unknown): {', '.join(instead_rules)}. The backup does "
-                "not show the rows the statement really changes, and the rollback script would do something else; "
-                "back up the tables with pg_dump before the change."))
+            exc = self._instead_refusal(instead_rules)
+            return refuse(exc.code, exc.message)
         plan.supported = True
         if also_rules:
             plan.notes.append(Note(
@@ -780,11 +806,16 @@ class RollbackBuilder:
                 Severity.WARNING))
         return plan
 
-    def _fetch(self, sql: str) -> list[list[str | None]]:
-        left = self.max_rows - getattr(self, "_rows_read", 0)
-        rows = self.conn.execute(f"{sql} LIMIT {max(left, 0) + 1}").fetchall()
-        self._rows_read = getattr(self, "_rows_read", 0) + len(rows)
-        if len(rows) > left:
+    def _fetch(self, sql: str, known: Collection[RowId] = frozenset()) -> list[list[str | None]]:
+        """Rows of ``sql``, counted against --max-rows. ``known``: (tableoid, ctid) of rows already
+        backed up; the query's first two columns are a row's (tableoid, ctid). A known row reached
+        again (a second FK, a diamond, a cycle) is not counted twice. The LIMIT leaves room for every
+        known row, so a cut-off result still has more than ``left`` new rows and is refused."""
+        left = max(self.max_rows - getattr(self, "_rows_read", 0), 0)
+        rows = self.conn.execute(f"{sql} LIMIT {left + len(known) + 1}").fetchall()
+        new = sum(1 for r in rows if (r[0], r[1]) not in known) if known else len(rows)
+        self._rows_read = getattr(self, "_rows_read", 0) + new
+        if new > left:
             raise RollbackError(msg(f"Yedeklenecek satır sayısı {self.max_rows:,} sınırını aşıyor (--max-rows). "
                                 "Bu kadar büyük değişiklikler için pg_dump ile tablo yedeği alın.", f"The number of rows to back up exceeds the limit of {self.max_rows:,} (--max-rows). "
 "For changes this large, back up the table with pg_dump."))
@@ -836,10 +867,15 @@ class RollbackBuilder:
                     child = self.resolver.table(TableRef(fk.table, fk.schema))
                     if child is None:
                         continue
+                    # a DO INSTEAD rule on the child refuses the plan: decide it before reading its rows
+                    child_rules = self._instead_rules(
+                        child.qualified, _SET_EVENTS["deleted" if fk.on_delete == "CASCADE" else "set_null"])
+                    if child_rules:
+                        raise self._instead_refusal(child_rules)
                     join = _join(child, parent, fk, ids)
                     via = f"{fk.name} (ON DELETE {fk.on_delete})"
                     if depth == MAX_CASCADE_DEPTH:
-                        rows = self._fetch(f"SELECT c.tableoid::text, c.ctid::text {join}")
+                        rows = self._fetch(f"SELECT c.tableoid::text, c.ctid::text {join}", known=walk.found)
                         if fk.on_delete != "CASCADE" or any((r[0], r[1]) not in walk.found for r in rows):
                             plan.notes.append(Note("ROLLBACK_CASCADE_DEPTH", msg(
                                 f"FK cascade {MAX_CASCADE_DEPTH} seviyeden derin; daha alt seviyeler yedeklenmedi.",
@@ -851,7 +887,7 @@ class RollbackBuilder:
                         cols = _writable_columns(child)
                         rows = self._fetch(
                             f"SELECT c.tableoid::text, c.ctid::text, "
-                            f"{', '.join(f'c.{qi(c)}::text' for c in cols)} {join}")
+                            f"{', '.join(f'c.{qi(c)}::text' for c in cols)} {join}", known=walk.found)
                         walk.visit(child)
                         for r in rows:
                             walk.add((r[0], r[1]), child, r[2:], via)
@@ -879,7 +915,8 @@ class RollbackBuilder:
                         if note not in plan.notes:
                             plan.notes.append(note)
                     rows = self._fetch(f"SELECT c.tableoid::text, c.ctid::text, "
-                                       f"{', '.join([f'c.{qi(c)}::text' for c in cols] + new_values)} {join}")
+                                       f"{', '.join([f'c.{qi(c)}::text' for c in cols] + new_values)} {join}",
+                                       known=walk.found)
                     walk.set_null(child, fk.name, via, keys, cols, rows, guard)
             frontier = walk.take_new()
 

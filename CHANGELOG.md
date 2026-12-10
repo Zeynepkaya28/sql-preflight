@@ -1,5 +1,19 @@
 # Changelog
 
+## Unreleased
+
+### Fixed
+
+- `SET LOCAL session_replication_role = origin` (or `local` / `DEFAULT`) no longer turns the replica state off for
+  rollback. `SET LOCAL` ends with its transaction and does nothing outside one; after its `COMMIT` the session,
+  role or database value (`replica`) is back and FK actions do not fire. Only a plain `SET`, `RESET` or `RESET
+  ALL` ends it now, as before.
+- A `DO INSTEAD` rule on the target table, or on a table an FK cascade reaches, refuses the rollback plan before
+  any backup query reads rows from production (the plan was refused only after the rows were read). The check on
+  the finished plan stays.
+- `--max-rows` counts a row reached again through a second FK, a diamond or a cycle once: the cascade backup
+  queries skip rows already backed up when they count, so the limit was no longer reached early.
+
 ## 0.4.19
 
 ### Fixed
