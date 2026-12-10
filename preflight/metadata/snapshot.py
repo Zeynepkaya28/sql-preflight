@@ -376,6 +376,13 @@ def _constraints(
 
 def _foreign_keys(conn: psycopg.Connection, oids: list[int], version_num: int) -> list[dict[str, Any]]:
     enforced = "con.conenforced" if version_num >= 180000 else "true"
+    # ON DELETE SET NULL / SET DEFAULT (col, ...): PG15+
+    # https://www.postgresql.org/docs/18/catalog-pg-constraint.html
+    delete_set = """CASE WHEN cardinality(con.confdelsetcols) > 0 THEN
+               ARRAY(SELECT a.attname
+                       FROM unnest(con.confdelsetcols) WITH ORDINALITY AS k(attnum, ord)
+                       JOIN pg_attribute a ON a.attrelid = con.conrelid AND a.attnum = k.attnum
+                      ORDER BY k.ord) END""" if version_num >= 150000 else "NULL::text[]"
     return _fetch(
         conn,
         f"""
@@ -394,7 +401,14 @@ def _foreign_keys(conn: psycopg.Connection, oids: list[int], version_num: int) -
                con.condeferrable AS deferrable, con.condeferred AS initially_deferred,
                con.convalidated AS validated, {enforced} AS enforced,
                con.conparentid <> 0 AS is_inherited,
-               pg_get_constraintdef(con.oid) AS definition
+               pg_get_constraintdef(con.oid) AS definition,
+               {delete_set} AS delete_set_columns,
+               -- the FK's internal ON DELETE trigger on the referenced table (tgtype bit 8 =
+               -- DELETE); DISABLE TRIGGER ALL on that table sets it to D, and it does not fire
+               (SELECT bool_and(t.tgenabled IN ('O', 'A'))
+                  FROM pg_trigger t
+                 WHERE t.tgconstraint = con.oid AND t.tgrelid = con.confrelid AND t.tgisinternal
+                   AND (t.tgtype::int & 8) <> 0) AS delete_trigger_enabled
         FROM pg_constraint con
         JOIN pg_class c ON c.oid = con.conrelid
         JOIN pg_namespace n ON n.oid = c.relnamespace

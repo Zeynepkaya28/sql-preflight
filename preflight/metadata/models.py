@@ -237,6 +237,13 @@ class ForeignKey:
     enforced: bool
     is_inherited: bool   # partition-level clone of a parent's FK (conparentid <> 0)
     definition: str
+    # ON DELETE SET NULL / SET DEFAULT (col, ...) (PG15+, pg_constraint.confdelsetcols): the only
+    # columns the action changes. None: all FK columns (no column list, or an older snapshot).
+    delete_set_columns: list[str] | None = None
+    # Whether the internal trigger on the referenced table that carries out ON DELETE fires in a
+    # normal session (tgenabled O or A; ALTER TABLE ... DISABLE TRIGGER ALL sets D). None: not
+    # captured (older snapshot).
+    delete_trigger_enabled: bool | None = None
 
 
 @dataclass
