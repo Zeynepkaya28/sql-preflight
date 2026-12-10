@@ -58,7 +58,7 @@ class BackupSet:
     columns: list[str]
     types: dict[str, str]
     rows: list[list[str | None]] = field(default_factory=list)
-    guard_columns: list[str] = field(default_factory=list)   # updated: columns protected by the guard
+    guard_columns: list[str] = field(default_factory=list)   # updated / set_null: columns protected by the guard
     via: str | None = None            # FK that causes this set (cascade)
     query: str = ""
     identity_always: bool = False
@@ -200,6 +200,13 @@ _CHANGING_LITERALS = frozenset({"now", "today", "tomorrow", "yesterday"})
 # ALTER TABLE subcommands that make a trigger fire
 _ENABLE_TRIGGER = frozenset({"AT_EnableTrig", "AT_EnableAlwaysTrig", "AT_EnableReplicaTrig",
                              "AT_EnableTrigAll", "AT_EnableTrigUser"})
+# FK actions (ON DELETE CASCADE / SET NULL / SET DEFAULT) are carried out by internal triggers on the
+# referenced table. DISABLE TRIGGER ALL turns them off too, DISABLE TRIGGER USER does not
+# (https://www.postgresql.org/docs/18/sql-altertable.html, DISABLE/ENABLE TRIGGER). Measured on PG18:
+# after DISABLE TRIGGER ALL on the parent, deleting a parent row leaves its ON DELETE CASCADE
+# children in place.
+_DISABLE_ALL = frozenset({"AT_DisableTrigAll"})
+_ENABLE_ALL = frozenset({"AT_EnableTrigAll"})
 
 
 def _walk(node: Any):
@@ -289,6 +296,14 @@ class RollbackBuilder:
         self.max_rows = max_rows
         self._script_triggers: set[str] = set()   # tables that get a trigger created / enabled by the script
         self._redefined: set[str] = set()         # functions created or replaced by the script
+        # FK triggers that do not fire while the script runs. session_replication_role = replica
+        # fires only REPLICA / ALWAYS triggers, never the FK ones
+        # (https://www.postgresql.org/docs/18/runtime-config-client.html#GUC-SESSION-REPLICATION-ROLE).
+        # SET LOCAL ends with its transaction; COMMITs are not followed, the state ends only
+        # with RESET / SET ... TO DEFAULT / origin / local (conservative).
+        self._replica_from: int | None = None     # statement that set replica
+        self._fk_off: dict[str, int] = {}         # table -> statement that ran DISABLE TRIGGER ALL on it
+        self._fk_on: set[str] = set()             # tables the script ran ENABLE TRIGGER ALL on
 
     # ----------------------------------------------------------------- entry point
 
@@ -299,7 +314,10 @@ class RollbackBuilder:
         written: dict[str, int] = {}   # table -> first earlier statement of the script that changes it
         try:
             for stmt in statements:
-                if stmt.category is StatementCategory.TRANSACTION or stmt.statement_type in {"SET", "RESET"}:
+                if stmt.statement_type in {"SET", "RESET"}:
+                    self._track_replication_role(stmt)
+                    continue
+                if stmt.category is StatementCategory.TRANSACTION:
                     continue
                 # each statement in its own savepoint: a failed backup query must not abort the
                 # transaction for the statements after it (all of them still read one snapshot)
@@ -324,6 +342,39 @@ class RollbackBuilder:
         package.script = render_script(package)
         return package
 
+    def _track_replication_role(self, stmt: ParsedStatement) -> None:
+        ddl = stmt.ddl
+        if ddl is None:
+            return
+        name = (ddl.object_name or "").lower()
+        if stmt.statement_type == "RESET":
+            if name in {"", "all", "session_replication_role"}:   # RESET ALL has no name
+                self._replica_from = None
+            return
+        if name != "session_replication_role":
+            return
+        value = ddl.options.get("value")
+        value = value.strip().strip("'\"").lower() if value is not None else None
+        if value == "replica":
+            if self._replica_from is None:
+                self._replica_from = stmt.index
+        elif value in {None, "origin", "local"}:    # None: SET ... TO DEFAULT
+            self._replica_from = None
+
+    def _fk_triggers_off(self, parent: Table, fk) -> str | None:
+        """Why the FK's ON DELETE action may not run when the statement runs, or None."""
+        if self._replica_from is not None:
+            return msg(f"#{self._replica_from} SET session_replication_role = replica",
+                       f"#{self._replica_from} SET session_replication_role = replica")
+        if parent.qualified in self._fk_off:
+            i = self._fk_off[parent.qualified]
+            return msg(f"#{i} ALTER TABLE {parent.qualified} DISABLE TRIGGER ALL",
+                       f"#{i} ALTER TABLE {parent.qualified} DISABLE TRIGGER ALL")
+        if getattr(fk, "delete_trigger_enabled", None) is False and parent.qualified not in self._fk_on:
+            return msg(f"{parent.qualified} üzerindeki FK trigger'ı canlıda kapalı (DISABLE TRIGGER ALL)",
+                       f"the FK trigger on {parent.qualified} is disabled in the live database (DISABLE TRIGGER ALL)")
+        return None
+
     def _remember_definitions(self, stmt: ParsedStatement) -> None:
         """Triggers and functions the script itself creates: the snapshot does not know them.
         A trigger created or enabled (ENABLE [ALWAYS | REPLICA] TRIGGER, ALL, USER) by an earlier
@@ -332,6 +383,17 @@ class RollbackBuilder:
         if ddl is not None and ddl.target_table is not None and (
                 ddl.operation == "CREATE TRIGGER" or any(s.raw_type in _ENABLE_TRIGGER for s in ddl.subcommands)):
             self._script_triggers.add(self.resolver.qualified(ddl.target_table))
+        if ddl is not None and ddl.target_table is not None:
+            target = self.resolver.qualified(ddl.target_table)
+            for s in ddl.subcommands:
+                # DISABLE TRIGGER "RI_ConstraintTrigger_..." names an FK trigger itself (superuser)
+                if s.raw_type in _DISABLE_ALL or (
+                        s.raw_type == "AT_DisableTrig" and (s.target or "").startswith("RI_ConstraintTrigger")):
+                    self._fk_off[target] = stmt.index
+                    self._fk_on.discard(target)
+                elif s.raw_type in _ENABLE_ALL:
+                    self._fk_off.pop(target, None)
+                    self._fk_on.add(target)
         if stmt.statement_type in {"CREATE FUNCTION", "CREATE PROCEDURE"}:
             name = fn.created_function(stmt.sql)
             if name:
@@ -640,6 +702,17 @@ class RollbackBuilder:
                 for fk in self.resolver.foreign_keys_referencing(parent):
                     if not fk.enforced or fk.on_delete not in {"CASCADE", "SET NULL", "SET DEFAULT"}:
                         continue
+                    off = self._fk_triggers_off(parent, fk)
+                    if off:
+                        raise _Refusal("ROLLBACK_FK_TRIGGERS_OFF", msg(
+                            f"{_fk_label(fk)} (ON DELETE {fk.on_delete}) eylemini yapan FK trigger'ı ifade "
+                            f"çalışırken çalışmayabilir: {off}. Alt satırlar değişmeden kalır ama yedekte "
+                            "değişmiş görünür; geri alma betiği anahtar çakışmasıyla durur ya da satırları "
+                            "çoğaltır. Betik üretilmedi; değişiklikten önce tabloları pg_dump ile yedekleyin.",
+                            f"The FK trigger that carries out {_fk_label(fk)} (ON DELETE {fk.on_delete}) may not "
+                            f"fire when the statement runs: {off}. The child rows stay as they are but the backup "
+                            "shows them changed; the rollback script would stop on a key conflict or duplicate "
+                            "rows. No script was generated; back up the tables with pg_dump before the change."))
                     child = self.resolver.table(TableRef(fk.table, fk.schema))
                     if child is None:
                         continue
@@ -671,11 +744,53 @@ class RollbackBuilder:
                         if note not in plan.notes:
                             plan.notes.append(note)
                         continue
-                    cols = keys + [c for c in fk.columns if c not in keys]
+                    # ON DELETE SET NULL (col, ...) changes only those columns (PG15+)
+                    changed = [c for c in _delete_set_columns(fk) if c not in keys]
+                    cols = keys + changed
+                    guard, new_values, unguarded = self._set_null_guard(child, fk, changed)
+                    if unguarded:
+                        note = Note("ROLLBACK_PARTIAL_GUARD", msg(
+                            f"{child.qualified} ({via}): {', '.join(unguarded)} kolon(lar)ının varsayılan değeri "
+                            "önceden hesaplanamıyor (fonksiyon / alt sorgu); geri alma bu kolonlarda sonradan "
+                            "başkasının yaptığı değişikliklerin üzerine yazabilir.",
+                            f"{child.qualified} ({via}): the default of column(s) {', '.join(unguarded)} cannot be "
+                            "computed in advance (function / subquery); the rollback may overwrite later changes "
+                            "others make to these columns."), Severity.WARNING)
+                        if note not in plan.notes:
+                            plan.notes.append(note)
                     rows = self._fetch(f"SELECT c.tableoid::text, c.ctid::text, "
-                                       f"{', '.join(f'c.{qi(c)}::text' for c in cols)} {join}")
-                    walk.set_null(child, fk.name, via, keys, cols, rows)
+                                       f"{', '.join([f'c.{qi(c)}::text' for c in cols] + new_values)} {join}")
+                    walk.set_null(child, fk.name, via, keys, cols, rows, guard)
             frontier = walk.take_new()
+
+    def _set_null_guard(self, child: Table, fk, changed: list[str]) -> tuple[list[str], list[str], list[str]]:
+        """(guarded columns, SELECT expressions of the value the FK action writes to each of them,
+        unguarded columns). SET NULL writes NULL. SET DEFAULT writes the column default (NULL if
+        there is none); a default with a function call or a subquery (now(), nextval()) cannot be
+        computed in advance and is not guarded, nor is one whose text is unknown."""
+        if fk.on_delete == "SET NULL":
+            return changed, ["NULL::text"] * len(changed), []
+        columns = {c.name: c for c in child.columns}
+        guard, values, unguarded = [], [], []
+        for name in changed:
+            col = columns.get(name)
+            if col is None:
+                unguarded.append(name)
+                continue
+            if not col.has_default and col.default is None:
+                guard.append(name)
+                values.append("NULL::text")
+                continue
+            try:
+                expr = parse_sql(f"SELECT {col.default}")[0].stmt.targetList[0].val if col.default else None
+            except Exception:   # noqa: BLE001 - an unparsable default is not guarded
+                expr = None
+            if expr is None or not _deterministic(expr):
+                unguarded.append(name)
+                continue
+            guard.append(name)
+            values.append(f"({col.default})::{col.type}::text")
+        return guard, values, unguarded
 
     def _fk_edges(self, walk: "_Walk") -> list[tuple[RowId, RowId, Any]]:
         """(row, referenced row, FK) for every enforced FK between two rows the DELETE removes,
@@ -1080,6 +1195,24 @@ def _join(child: Table, parent: Table, fk, ids: list[RowId]) -> str:
             f"JOIN {_only(parent)}{qn(parent.schema, parent.name)} p ON {on} WHERE {_ids('p', ids)}")
 
 
+_SET_COLUMNS = re.compile(r"ON DELETE SET (?:NULL|DEFAULT) \(([^)]*)\)")
+
+
+def _delete_set_columns(fk) -> list[str]:
+    """The FK columns ON DELETE SET NULL / SET DEFAULT changes: the (col, ...) list (PG15+), else all
+    of them. A snapshot taken before delete_set_columns existed still has the list in the
+    constraint definition (pg_get_constraintdef prints it)."""
+    cols = getattr(fk, "delete_set_columns", None)
+    if cols:
+        return list(cols)
+    m = _SET_COLUMNS.search(getattr(fk, "definition", None) or "")
+    if m:
+        named = [c.strip().strip('"') for c in m.group(1).split(",") if c.strip()]
+        if named and all(c in fk.columns for c in named):
+            return named
+    return list(fk.columns)
+
+
 def _fk_label(fk) -> str:
     return f"{fk.name} ({fk.schema}.{fk.table})"
 
@@ -1150,7 +1283,7 @@ class _Walk:
         self.tables: dict[str, Table] = {root.qualified: root}
         self.found: dict[RowId, _Found] = {}
         self._new: list[RowId] = []
-        self._nulls: dict[tuple[str, str], tuple[Table, str, list[str], list[str], dict]] = {}
+        self._nulls: dict[tuple[str, str], tuple[Table, str, list[str], list[str], dict, list[str]]] = {}
 
     def visit(self, table: Table) -> None:
         self.tables.setdefault(table.qualified, table)
@@ -1178,16 +1311,18 @@ class _Walk:
             groups.setdefault(f.table, []).append(rid)
         return groups
 
-    def set_null(self, child: Table, fk_name: str, via: str, keys, cols, rows) -> None:
-        bucket = self._nulls.setdefault((child.qualified, fk_name), (child, via, keys, cols, {}))
+    def set_null(self, child: Table, fk_name: str, via: str, keys, cols, rows, guard=()) -> None:
+        """rows: (tableoid, ctid, *cols, *value the FK action writes to each guard column)."""
+        bucket = self._nulls.setdefault((child.qualified, fk_name), (child, via, keys, cols, {}, list(guard)))
         for r in rows:
             bucket[4].setdefault((r[0], r[1]), r[2:])
 
     def set_null_sets(self) -> list[BackupSet]:
         # a row that is also deleted comes back whole through the re-insert
         out = []
-        for child, via, keys, cols, rows in self._nulls.values():
+        for child, via, keys, cols, rows, guard in self._nulls.values():
             kept = [v for rid, v in rows.items() if rid not in self.found]
+            # guard: only rows whose FK columns still hold what the action wrote are restored
             out.append(BackupSet(child.qualified, "set_null", keys, cols,
-                                 {c.name: c.type for c in child.columns}, kept, via=via))
+                                 {c.name: c.type for c in child.columns}, kept, guard_columns=guard, via=via))
         return out
