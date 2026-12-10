@@ -542,7 +542,12 @@ This is the **only command that reads row data from production** (the IDE mode e
   symbolic links are refused. **The script is not run**; the
   user reviews and runs it.
 - **DELETE.** The rows to be deleted and all child rows deleted by FK cascades are backed up. Old values of child
-  rows changed by `ON DELETE SET NULL / SET DEFAULT` are kept too. Restore order: parent first, then children.
+  rows changed by `ON DELETE SET NULL / SET DEFAULT` are kept too: only the columns the action changes
+  (`SET NULL (col, ...)` included), restored only where they still hold the value the action wrote (NULL, or a
+  default without function calls; other defaults get a `ROLLBACK_PARTIAL_GUARD` warning). If the FK triggers may
+  not fire when the statement runs (`session_replication_role = replica`, `DISABLE TRIGGER ALL` on the parent,
+  in the script or already in the live database), a DELETE with FK actions is not rollbackable
+  (`ROLLBACK_FK_TRIGGERS_OFF`). Restore order: parent first, then children.
   The cascade is followed level by level to the bottom, self-referencing trees included; a row reached through
   several FKs or paths is backed up and re-inserted once, after every deleted row it references through any
   enforced FK. Rows referencing each other in a cycle are kept in one INSERT (one table), or the cycle's

@@ -559,7 +559,12 @@ Bu, aracın **canlıdan satır verisi okuduğu tek komuttur** (IDE modu istisnas
   sembolik bağlantılara yazılmaz. **Betik
   çalıştırılmaz**; kullanıcı inceleyip çalıştırır.
 - **DELETE.** Silinecek satırlar ve FK ile cascade silinecek tüm alt tablo satırları yedeklenir.
-  `ON DELETE SET NULL / SET DEFAULT` ile değişecek alt satırların eski değerleri de saklanır. Geri yükleme
+  `ON DELETE SET NULL / SET DEFAULT` ile değişecek alt satırların eski değerleri de saklanır: yalnızca eylemin
+  değiştirdiği kolonlar (`SET NULL (kolon, ...)` dahil) ve yalnızca hâlâ eylemin yazdığı değerde olan satırlarda
+  geri yüklenir (NULL ya da fonksiyon çağrısı içermeyen varsayılan; diğer varsayılanlar için
+  `ROLLBACK_PARTIAL_GUARD` uyarısı). İfade çalışırken FK trigger'ları çalışmayabilecekse
+  (`session_replication_role = replica`, ebeveynde `DISABLE TRIGGER ALL`, betikte ya da canlıda zaten), FK eylemi
+  olan DELETE geri alınamaz olarak işaretlenir (`ROLLBACK_FK_TRIGGERS_OFF`). Geri yükleme
   sırası önce ana tablo, sonra alt tablolardır. Cascade, kendine referans veren ağaçlar dahil seviye seviye en
   dibe kadar izlenir; birden çok FK ya da yoldan ulaşılan satır bir kez yedeklenir ve herhangi bir enforced FK ile
   işaret ettiği bütün silinen satırlardan sonra bir kez geri eklenir. Birbirine döngüsel bağlı satırlar tek

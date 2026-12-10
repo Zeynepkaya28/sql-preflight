@@ -14,6 +14,19 @@
   script creates count too; a rule whose definition is unknown counts as `INSTEAD`.
 - `--verify-data` follows `DETACH PARTITION` (`CONCURRENTLY`, `FINALIZE`) and `NO INHERIT`: a violation counted
   in rows the script takes away from the parent is `DATA_VIOLATES_NOW`, no longer a false `DATA_VIOLATES`.
+- Rollback no longer assumes FK actions run when their triggers do not. After `SET [LOCAL]
+  session_replication_role = replica`, or `ALTER TABLE <parent> DISABLE TRIGGER ALL` (in the script, or already
+  in the live database: the snapshot now records whether each FK's ON DELETE trigger is enabled), a DELETE that
+  reaches an ON DELETE CASCADE / SET NULL / SET DEFAULT is not rollbackable (`ROLLBACK_FK_TRIGGERS_OFF`). Such
+  backups showed child rows deleted that PostgreSQL leaves in place, and the script failed on a key conflict or
+  duplicated rows. `RESET`, `SET ... TO DEFAULT`, `origin` / `local` and `ENABLE TRIGGER ALL` end the state;
+  `DISABLE TRIGGER USER` does not start it. COMMITs are not followed: `SET LOCAL` counts until one of those.
+- `ON DELETE SET NULL / SET DEFAULT` restores touch only the columns the action changes: `SET NULL (col, ...)`
+  (PG15+, `pg_constraint.confdelsetcols`, new optional snapshot field `delete_set_columns`; older snapshots read
+  the list from the constraint definition) no longer writes back the other FK columns. The restore is guarded:
+  a row is restored only while its columns still hold what the action wrote (NULL, or a default without function
+  calls), so a later change by someone else is not overwritten. A default such as `now()` / `nextval()` is not
+  guarded and gets `ROLLBACK_PARTIAL_GUARD`. `SNAPSHOT_FORMAT_VERSION` is unchanged.
 
 ## 0.4.18
 
