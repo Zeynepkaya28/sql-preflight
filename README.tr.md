@@ -99,8 +99,8 @@ kullanılır.
 derleme kaydı taşır:
 
 ```bash
-gh attestation verify sql_preflight-0.4.18-py3-none-any.whl --repo Zeynepkaya28/sql-preflight
-gh attestation verify oci://ghcr.io/zeynepkaya28/sql-preflight:0.4.18 --repo Zeynepkaya28/sql-preflight
+gh attestation verify sql_preflight-0.4.19-py3-none-any.whl --repo Zeynepkaya28/sql-preflight
+gh attestation verify oci://ghcr.io/zeynepkaya28/sql-preflight:0.4.19 --repo Zeynepkaya28/sql-preflight
 ```
 
 Geliştirme için: `pip install -e ".[dev]"`.
@@ -636,7 +636,7 @@ preflight ci --base-ref origin/main --snapshot snapshot.json --json-out r.json -
 # .pre-commit-config.yaml
 repos:
   - repo: https://github.com/Zeynepkaya28/sql-preflight
-    rev: v0.4.18
+    rev: v0.4.19
     hooks:
       - id: sql-preflight
         args: [--snapshot, snapshot.json]   # isteğe bağlı; snapshot olmadan yalnızca ayrıştırma yapılır
@@ -748,7 +748,7 @@ kontrolü. Bulgular MR'daki **Code Quality** bölümünde görünür (`ci --code
 artifact olarak eklenir. Gölge veritabanı `docker:dind` servisinde çalışır: `DOCKER_HOST=tcp://docker:2375`
 verildiğinde araç container'a `docker` adresinden bağlanır.
 
-**Sürümler:** `@v0` en son 0.x sürümünü izler; belirli bir sürüm için `@v0.4.18`, en sıkı güvenlik için
+**Sürümler:** `@v0` en son 0.x sürümünü izler; belirli bir sürüm için `@v0.4.19`, en sıkı güvenlik için
 bir commit SHA'sı kullanın.
 
 **Güvenlik tasarımı**
