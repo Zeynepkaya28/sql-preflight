@@ -345,10 +345,11 @@ statement runs:
 - A violation is `DATA_VIOLATES` 🔴 (the statement will fail), no violation `DATA_VERIFIED`.
 - If the script changes the counted data earlier (DML or `TRUNCATE` on the table or, for a foreign key, on the
   parent, including tables reached through FK cascades and `TRUNCATE ... CASCADE`; a data-changing `ALTER TABLE`;
-  `ATTACH PARTITION` / `INHERIT`, which add rows to the parent; a write to a table with an enabled trigger or a
+  `ATTACH` / `DETACH PARTITION` and `INHERIT` / `NO INHERIT`, which add rows to the parent or take them away; a write to a table with an enabled trigger or a
   rule, which may write anywhere, triggers the script creates or enables included; a call of a `VOLATILE`
   function outside `pg_catalog`, or of one whose volatility is unknown, in any statement, `SELECT fn()`
-  included; `SET session_replication_role`; a `DO` block, ...), the count
+  included (an unqualified name counts if any schema of `search_path` has a `VOLATILE` function of that name:
+  argument types, which are not known here, can pick it over the built-in); `SET session_replication_role`; a `DO` block, ...), the count
   shows the data as it is now, not as the statement will see it: a violation is only a warning
   (`DATA_VIOLATES_NOW` 🟡) and a clean count is `DATA_NOT_VERIFIED` 🟡, never `DATA_VERIFIED`.
 - A check on a column whose type the same `ALTER TABLE` changes is `DATA_NOT_VERIFIED`: PostgreSQL applies the
@@ -568,7 +569,9 @@ This is the **only command that reads row data from production** (the IDE mode e
   used as the key: its equality can be finer than the column's `=`, which the rollback matches with. Only an
   index's key columns identify a row; its `INCLUDE` columns are not part of the key (they may be NULL and may be
   updated). Side effects of triggers (those the script creates included) and of `VOLATILE` functions the
-  statement calls are not rolled back; the report says so. A cycle is broken with a temporary NULL only when no
+  statement calls are not rolled back; the report says so, and for `DO ALSO` rules too. A `DO INSTEAD` rule
+  on a backed-up table makes the statement not rollbackable (`ROLLBACK_RULE_INSTEAD`): it rewrites the
+  statement and the rollback script's own `INSERT` / `UPDATE`. A cycle is broken with a temporary NULL only when no
   CHECK constraint, `NULLS NOT DISTINCT` unique index, unique / exclusion expression or `NOT NULL` domain on the
   column would reject it.
 

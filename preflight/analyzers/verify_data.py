@@ -33,8 +33,8 @@ their equality may differ from the column's own, which GROUP BY uses.
 
 The count describes the data at the moment of counting, nothing later. If the script changes
 the counted data first (DML or TRUNCATE on the table or, for a foreign key, on the parent, FK
-cascades and TRUNCATE ... CASCADE included; data-changing ALTER TABLE; ATTACH PARTITION / INHERIT,
-which add rows to the parent; a write to a table with a trigger or rule, triggers created or
+cascades and TRUNCATE ... CASCADE included; data-changing ALTER TABLE; ATTACH / DETACH PARTITION
+and INHERIT / NO INHERIT, which add rows to the parent or take them away; a write to a table with a trigger or rule, triggers created or
 enabled by the script included; a call of a VOLATILE user function, or one whose volatility is
 unknown, in any statement, SELECT included; SET session_replication_role, which changes the
 triggers that fire; DO / CALL ...), a violation found now is only a warning and a clean count is
@@ -58,6 +58,10 @@ from preflight.metadata.models import Table
 from preflight.parser.models import ParsedStatement, StatementCategory, TableRef
 
 _DATA_CHANGING = {"AT_AlterColumnType", "AT_AddColumn", "AT_DropColumn"}
+# ALTER TABLE subcommands that change the rows a parent table holds (target = the parent, or the
+# parent named in the subcommand)
+_PARTITION_CMDS = {"AT_AttachPartition", "AT_DetachPartition", "AT_DetachPartitionFinalize"}
+_INHERIT_CMDS = {"AT_AddInherit", "AT_DropInherit"}
 # ALTER TABLE subcommands that make a trigger fire (snapshot shows it disabled, or it is new)
 _ENABLE_TRIGGER = {"AT_EnableTrig", "AT_EnableAlwaysTrig", "AT_EnableReplicaTrig", "AT_EnableTrigAll",
                    "AT_EnableTrigUser"}
@@ -152,10 +156,12 @@ class DataVerifier:
             subs = ddl.subcommands if ddl.operation.startswith("ALTER TABLE") else []
             if any(s.raw_type in _DATA_CHANGING for s in subs):
                 changed.add(target)
-            # ATTACH PARTITION / INHERIT add the child's rows to the parent and its ancestors
+            # ATTACH PARTITION / INHERIT add the child's rows to the parent and its ancestors;
+            # DETACH PARTITION (CONCURRENTLY, FINALIZE) / NO INHERIT take them away: counted now,
+            # the parent still has them, so a violation found there may be gone (measured on PG18)
             for s in subs:
-                parent = target if s.raw_type == "AT_AttachPartition" else (
-                    s.details.get("definition") if s.raw_type == "AT_AddInherit" else None)
+                parent = target if s.raw_type in _PARTITION_CMDS else (
+                    s.details.get("definition") if s.raw_type in _INHERIT_CMDS else None)
                 seen: set[str] = set()
                 while parent and parent not in seen:
                     seen.add(parent)

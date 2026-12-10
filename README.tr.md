@@ -359,9 +359,12 @@ sayar:
 - İhlal varsa `DATA_VIOLATES` 🔴 (ifade hata verir), yoksa `DATA_VERIFIED`.
 - Script sayılan veriyi daha önce değiştiriyorsa (tabloda ya da yabancı anahtarda ebeveyn tabloda DML ya da
   `TRUNCATE`, FK cascade ve `TRUNCATE ... CASCADE` ile ulaşılan tablolar dahil; veriyi değiştiren bir
-  `ALTER TABLE`; ebeveyne satır ekleyen `ATTACH PARTITION` / `INHERIT`; her yere yazabilen etkin bir trigger'ı
+  `ALTER TABLE`; ebeveyne satır ekleyen ya da ebeveynden satır çıkaran `ATTACH` / `DETACH PARTITION` ve
+  `INHERIT` / `NO INHERIT`; her yere yazabilen etkin bir trigger'ı
   ya da rule'u olan bir tabloya yazma, script'in oluşturduğu ya da açtığı trigger'lar dahil; herhangi bir ifadede,
-  `SELECT fn()` dahil, `pg_catalog` dışındaki `VOLATILE` ya da volatility'si bilinmeyen bir fonksiyonun çağrılması;
+  `SELECT fn()` dahil, `pg_catalog` dışındaki `VOLATILE` ya da volatility'si bilinmeyen bir fonksiyonun çağrılması
+  (şemasız bir ad, `search_path`'teki herhangi bir şemada o adla `VOLATILE` bir fonksiyon varsa sayılır: burada
+  bilinmeyen argüman tipleri onu yerleşik fonksiyona tercih ettirebilir);
   `SET session_replication_role`; bir `DO` bloğu, ...)
   sayım verinin şimdiki halini gösterir, ifadenin göreceği halini değil: ihlal yalnızca uyarıdır
   (`DATA_VIOLATES_NOW` 🟡), temiz sayım da `DATA_NOT_VERIFIED` 🟡 olur, asla `DATA_VERIFIED` değil.
@@ -583,7 +586,9 @@ Bu, aracın **canlıdan satır verisi okuduğu tek komuttur** (IDE modu istisnas
   anahtar olarak kullanılmaz: eşitliği, geri almanın eşleştirmede kullandığı kolonun `=` eşitliğinden daha ince
   olabilir. Satırı yalnızca indeksin anahtar kolonları tanımlar; `INCLUDE` kolonları anahtara dahil değildir
   (NULL olabilir, güncellenebilir). Trigger'ların (script'in oluşturdukları dahil) ve ifadenin çağırdığı `VOLATILE`
-  fonksiyonların yan etkileri geri alınmaz; bu da raporda belirtilir. Döngü geçici NULL ile yalnızca kolonda bunu
+  fonksiyonların yan etkileri geri alınmaz; bu da raporda belirtilir, `DO ALSO` rule'lar için de. Yedeklenen bir
+  tabloda `DO INSTEAD` rule varsa ifade geri alınamaz olarak işaretlenir (`ROLLBACK_RULE_INSTEAD`): rule ifadeyi
+  de geri alma betiğinin kendi `INSERT` / `UPDATE`'ini de yeniden yazar. Döngü geçici NULL ile yalnızca kolonda bunu
   reddedecek bir CHECK kısıtı, `NULLS NOT DISTINCT` unique indeks, ifade içeren unique / exclusion tanımı ya da
   `NOT NULL` domain yoksa kırılır.
 
