@@ -4,7 +4,10 @@ This is the ONLY component that reads row data from production (allowed by the p
 rules for IDE mode). Safeguards:
 * read-only connection; all backup queries run in one REPEATABLE READ READ ONLY
   transaction, so parent and cascaded child rows come from the same snapshot;
-* a row limit (``max_rows``) per backup query - beyond it the plan is refused;
+* a row limit (``max_rows``) per statement, all its backup queries together (cascade levels
+  included) - beyond it the plan is refused;
+* ``row_security = off``: a row-level security policy that would hide rows from the backup makes
+  the query fail instead, and the plan is refused;
 * the generated script is never executed by the tool; the user reviews and runs it.
 
 Values are read as text (``col::text``) and written back as ``'value'::type`` - the same
@@ -304,6 +307,15 @@ class RollbackBuilder:
         self._replica_from: int | None = None     # statement that set replica
         self._fk_off: dict[str, int] = {}         # table -> statement that ran DISABLE TRIGGER ALL on it
         self._fk_on: set[str] = set()             # tables the script ran ENABLE TRIGGER ALL on
+        # session_replication_role given by ALTER DATABASE / ALTER ROLE ... SET: a session starts with
+        # it (RESET and SET ... TO DEFAULT return to it). The tool cannot know which role runs the
+        # migration, nor options a client passes (PGOPTIONS); the README says so.
+        settings = getattr(snapshot, "replication_role_settings", None) or []
+        self._db_replica = any(s.get("role") is None and str(s.get("value", "")).lower() == "replica"
+                               for s in settings)
+        self._role_replica = sorted({s["role"] for s in settings
+                                     if s.get("role") and str(s.get("value", "")).lower() == "replica"})
+        self._explicit_role = False   # the script set origin / local itself
 
     # ----------------------------------------------------------------- entry point
 
@@ -311,6 +323,9 @@ class RollbackBuilder:
         package = RollbackPackage(created_at=dt.datetime.now(dt.timezone.utc).isoformat(),
                                   database=self.snapshot.server.database)
         self.conn.execute("BEGIN ISOLATION LEVEL REPEATABLE READ READ ONLY")
+        # with RLS on, rows a policy hides would be left out of the backup without an error
+        # https://www.postgresql.org/docs/18/runtime-config-client.html#GUC-ROW-SECURITY
+        self.conn.execute("SET LOCAL row_security = off")
         written: dict[str, int] = {}   # table -> first earlier statement of the script that changes it
         try:
             for stmt in statements:
@@ -350,6 +365,7 @@ class RollbackBuilder:
         if stmt.statement_type == "RESET":
             if name in {"", "all", "session_replication_role"}:   # RESET ALL has no name
                 self._replica_from = None
+                self._explicit_role = False   # back to the role / database default
             return
         if name != "session_replication_role":
             return
@@ -360,6 +376,7 @@ class RollbackBuilder:
                 self._replica_from = stmt.index
         elif value in {None, "origin", "local"}:    # None: SET ... TO DEFAULT
             self._replica_from = None
+            self._explicit_role = value is not None
 
     def _fk_triggers_off(self, parent: Table, fk) -> str | None:
         """Why the FK's ON DELETE action may not run when the statement runs, or None."""
@@ -370,6 +387,11 @@ class RollbackBuilder:
             i = self._fk_off[parent.qualified]
             return msg(f"#{i} ALTER TABLE {parent.qualified} DISABLE TRIGGER ALL",
                        f"#{i} ALTER TABLE {parent.qualified} DISABLE TRIGGER ALL")
+        if self._db_replica and not self._explicit_role:
+            return msg("veritabanı için ALTER DATABASE ... SET session_replication_role = replica verilmiş; "
+                       "her oturum replica modunda başlar",
+                       "ALTER DATABASE ... SET session_replication_role = replica is set for the database; every "
+                       "session starts in replica mode")
         if getattr(fk, "delete_trigger_enabled", None) is False and parent.qualified not in self._fk_on:
             return msg(f"{parent.qualified} üzerindeki FK trigger'ı canlıda kapalı (DISABLE TRIGGER ALL)",
                        f"the FK trigger on {parent.qualified} is disabled in the live database (DISABLE TRIGGER ALL)")
@@ -561,6 +583,7 @@ class RollbackBuilder:
 
     def _plan(self, stmt: ParsedStatement) -> RollbackPlan:
         plan = RollbackPlan(stmt.index, stmt.statement_type, stmt.line, stmt.sql, supported=False)
+        self._rows_read = 0   # --max-rows counts every backup query of the statement together
 
         def refuse(code: str, message: str) -> RollbackPlan:
             plan.notes.append(Note(code, message, Severity.WARNING))
@@ -616,6 +639,16 @@ class RollbackBuilder:
             return refuse("ROLLBACK_TOO_LARGE", str(exc))
         except psycopg.Error as exc:
             plan.sets.clear()
+            if getattr(exc, "sqlstate", None) == "42501" and "row-level security" in str(exc):
+                return refuse("ROLLBACK_RLS", msg(
+                    f"Yedek sorgusu bir row-level security politikasına takıldı: {str(exc).splitlines()[0]}. "
+                    "Okuyan rol tablonun sahibi değil ve BYPASSRLS yetkisi yok; politikanın gizlediği satırlar "
+                    "yedeğe girmezdi. Betik üretilmedi; BYPASSRLS yetkisi olan bir rolle tekrar deneyin ya da "
+                    "değişiklikten önce tabloyu pg_dump ile yedekleyin.",
+                    f"The backup query hit a row-level security policy: {str(exc).splitlines()[0]}. The reading "
+                    "role is not the table owner and has no BYPASSRLS; rows the policy hides would be missing "
+                    "from the backup. No script was generated; try again with a role that has BYPASSRLS, or "
+                    "back up the table with pg_dump before the change."))
             return refuse("ROLLBACK_QUERY_FAILED", msg(f"Yedek sorgusu çalışmadı: {str(exc).splitlines()[0]}", f"The backup query failed: {str(exc).splitlines()[0]}"))
 
         plan.supported = True
@@ -642,6 +675,19 @@ class RollbackBuilder:
                     "running the statement; rows missing from the backup cannot be restored. Write these values "
                     "as constants."),
                 Severity.WARNING))
+        if self._role_replica and not self._explicit_role and any(s.via for s in plan.sets):
+            roles = ", ".join(self._role_replica)
+            plan.notes.append(Note(
+                "ROLLBACK_REPLICA_ROLE_SETTING",
+                msg(f"Şu roller için ALTER ROLE ... SET session_replication_role = replica verilmiş: {roles}. "
+                    "Betik bu rollerden biriyle çalışırsa FK cascade / SET NULL eylemleri çalışmaz ve bu geri "
+                    "alma betiği yanlış olur. Betiğin başına SET session_replication_role = origin yazın ya da "
+                    "başka bir rolle çalıştırın.",
+                    f"ALTER ROLE ... SET session_replication_role = replica is set for these roles: {roles}. If "
+                    "the script runs as one of them, the FK cascade / SET NULL actions do not fire and this "
+                    "rollback script is wrong. Put SET session_replication_role = origin at the top of the "
+                    "script, or run it as another role."),
+                Severity.WARNING))
         trigger_tables = sorted({s.table for s in plan.sets
                                  if self._has_side_effect_triggers(s.table, s.kind) or s.table in self._script_triggers})
         if trigger_tables:
@@ -663,8 +709,10 @@ class RollbackBuilder:
         return plan
 
     def _fetch(self, sql: str) -> list[list[str | None]]:
-        rows = self.conn.execute(f"{sql} LIMIT {self.max_rows + 1}").fetchall()
-        if len(rows) > self.max_rows:
+        left = self.max_rows - getattr(self, "_rows_read", 0)
+        rows = self.conn.execute(f"{sql} LIMIT {max(left, 0) + 1}").fetchall()
+        self._rows_read = getattr(self, "_rows_read", 0) + len(rows)
+        if len(rows) > left:
             raise RollbackError(msg(f"Yedeklenecek satır sayısı {self.max_rows:,} sınırını aşıyor (--max-rows). "
                                 "Bu kadar büyük değişiklikler için pg_dump ile tablo yedeği alın.", f"The number of rows to back up exceeds the limit of {self.max_rows:,} (--max-rows). "
 "For changes this large, back up the table with pg_dump."))
@@ -972,6 +1020,20 @@ class RollbackBuilder:
         if hit:
             c, what = hit[0]
             return msg(f"{c} kolonuna geçici NULL {what} bozar", f"a temporary NULL in column {c} breaks {what}")
+        # a BEFORE ROW trigger on INSERT / UPDATE can reject the NULL or change the values the
+        # script writes; a trigger the script itself creates or enables is unknown, so it counts
+        triggers = [t.name for t in child.triggers if t.timing == "BEFORE" and t.level == "ROW"
+                    and t.enabled != "D" and {"INSERT", "UPDATE"} & set(t.events)]
+        if triggers:
+            return msg(f"{child.qualified} üzerinde BEFORE INSERT / UPDATE satır trigger'ı var "
+                       f"({', '.join(triggers)}); geçici NULL'u reddedebilir ya da değiştirebilir",
+                       f"{child.qualified} has a BEFORE INSERT / UPDATE row trigger ({', '.join(triggers)}); it "
+                       "can reject or change the temporary NULL")
+        if child.qualified in self._script_triggers:
+            return msg(f"betik {child.qualified} üzerinde trigger oluşturuyor ya da etkinleştiriyor; geçici "
+                       "NULL'u reddedip reddetmeyeceği bilinemiyor",
+                       f"the script creates or enables a trigger on {child.qualified}; whether it rejects the "
+                       "temporary NULL is unknown")
         return None
 
     def _insert_set(self, walk, name, ids, nulled, root_query, single) -> BackupSet:

@@ -334,7 +334,8 @@ estimated from statistics instead:
 #### Counting on production (`--verify-data`)
 
 Statistics are a sample. To know for sure, `check --dsn ... --verify-data` counts it on production before the
-statement runs:
+statement runs (with `row_security = off`: if a row-level security policy would hide rows from the reading role,
+the count fails and says so instead of coming out low; give the role `BYPASSRLS` or run it as the table owner):
 
 | Statement | Counted |
 |---|---|
@@ -516,7 +517,10 @@ This is the **only command that reads row data from production** (the IDE mode e
 - **Confirmation and limit.** It asks before reading (`--yes` skips this). The connection is read-only. The
   whole backup is taken in a single `REPEATABLE READ READ ONLY` transaction, so parent and child rows come from
   the same snapshot; each statement runs in its own savepoint, so one failing backup query does not drop the
-  statements after it. The row limit per statement is set with `--max-rows` (default 10,000).
+  statements after it. The row limit per statement (all its backup queries together, cascade levels included)
+  is set with `--max-rows` (default 10,000). The backup runs with `row_security = off`: a row-level security
+  policy that would hide rows from the reading role refuses the plan (`ROLLBACK_RLS`) instead of leaving them
+  out of the backup.
 - **What a backup can miss.** Every backup reads the data as it is before the script. When an earlier statement
   of the same script changes a table this one reads, rows it makes match are not in the backup
   (`ROLLBACK_EARLIER_CHANGE`). "Reads" covers the target, tables in FROM / USING / sub-selects, the tables under
@@ -546,7 +550,11 @@ This is the **only command that reads row data from production** (the IDE mode e
   default without function calls; other defaults get a `ROLLBACK_PARTIAL_GUARD` warning). If the FK triggers may
   not fire when the statement runs (`session_replication_role = replica`, `DISABLE TRIGGER ALL` on the parent,
   in the script or already in the live database), a DELETE with FK actions is not rollbackable
-  (`ROLLBACK_FK_TRIGGERS_OFF`). Restore order: parent first, then children.
+  (`ROLLBACK_FK_TRIGGERS_OFF`). `ALTER DATABASE ... SET session_replication_role = replica` counts the same way
+  unless the script sets `origin` itself; the same setting for single roles (`ALTER ROLE ... SET`) gives a
+  warning (`ROLLBACK_REPLICA_ROLE_SETTING`), since which role runs the migration is not known. A setting the
+  client passes (`PGOPTIONS='-c session_replication_role=replica'`) cannot be seen at all: do not run a
+  migration with FK actions that way. Restore order: parent first, then children.
   The cascade is followed level by level to the bottom, self-referencing trees included; a row reached through
   several FKs or paths is backed up and re-inserted once, after every deleted row it references through any
   enforced FK. Rows referencing each other in a cycle are kept in one INSERT (one table), or the cycle's

@@ -700,6 +700,26 @@ def _functions(conn: psycopg.Connection, schemas: list[str] | None) -> list[dict
     )
 
 
+def _replication_role_settings(conn: psycopg.Connection) -> list[dict[str, Any]]:
+    """session_replication_role set per role / database (ALTER ROLE ... [IN DATABASE] SET,
+    ALTER DATABASE ... SET) for the current database. pg_db_role_setting is readable without
+    special rights (measured on PG18 with a plain role).
+    https://www.postgresql.org/docs/18/catalog-pg-db-role-setting.html"""
+    return _fetch(
+        conn,
+        """
+        SELECT r.rolname AS role, s.setdatabase = 0 AS all_databases,
+               split_part(c, '=', 2) AS value
+        FROM pg_db_role_setting s
+        LEFT JOIN pg_roles r ON r.oid = s.setrole
+        CROSS JOIN LATERAL unnest(s.setconfig) AS c
+        WHERE s.setdatabase IN (0, (SELECT oid FROM pg_database WHERE datname = current_database()))
+          AND lower(split_part(c, '=', 1)) = 'session_replication_role'
+        ORDER BY r.rolname NULLS FIRST
+        """,
+    )
+
+
 def _function_volatility(conn: psycopg.Connection) -> dict[str, str]:
     """provolatile of every function, pg_catalog included, extension members and C-language
     functions too (``_functions`` leaves those out; e.g. uuid_generate_v4 is VOLATILE, one-argument
@@ -1004,6 +1024,7 @@ def capture(conn: psycopg.Connection, schemas: list[str] | None = None) -> Snaps
         sequences=[Sequence(**q) for q in _sequences(conn, schemas)],
         functions=[Function(**f) for f in _functions(conn, schemas)],
         function_volatility=_function_volatility(conn),
+        replication_role_settings=_replication_role_settings(conn),
         views=views,
         sequence_usage=usage,
         publications=publications,
