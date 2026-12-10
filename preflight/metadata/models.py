@@ -373,6 +373,10 @@ class Snapshot:
     # taken: {"values": {"scan_mb_per_s": ...}, "samples": {"scan_mb_per_s": 4, ...}}; None when
     # not measured (older snapshot, pg_stat_statements missing, or too few samples)
     throughput: dict[str, Any] | None = None
+    # session_replication_role given with ALTER ROLE / ALTER DATABASE ... SET (pg_db_role_setting) for
+    # this database: {"role": name or None (all roles), "all_databases": bool, "value": ...}. A
+    # session of such a role starts with it. None: not captured (older snapshot).
+    replication_role_settings: list[dict[str, Any]] | None = None
     notes: list[Note] = field(default_factory=list)
 
     def table(self, name: str, schema: str | None = None) -> Table | None:

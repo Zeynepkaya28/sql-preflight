@@ -348,7 +348,8 @@ istatistiklerden tahmin edilir:
 #### Canlıda saymak (`--verify-data`)
 
 İstatistikler bir örneklemdir. Kesin cevap için `check --dsn ... --verify-data`, ifade çalışmadan önce canlıda
-sayar:
+sayar (`row_security = off` ile: bir row-level security politikası okuyan rolden satır gizleyecekse sayım eksik çıkmak
+yerine hata verir ve bunu söyler; role `BYPASSRLS` verin ya da tablo sahibiyle çalıştırın):
 
 | İfade | Sayılan |
 |---|---|
@@ -534,7 +535,9 @@ Bu, aracın **canlıdan satır verisi okuduğu tek komuttur** (IDE modu istisnas
 - **Onay ve sınır.** Okumadan önce onay istenir (`--yes` ile atlanır). Bağlantı salt-okunurdur. Tüm yedek
   tek bir `REPEATABLE READ READ ONLY` transaction'ında alınır, böylece ana ve alt tablo satırları aynı
   anlık görüntüden gelir. Her ifade kendi savepoint'inde çalışır; bir yedek sorgusunun hatası sonraki
-  ifadeleri düşürmez. İfade başına satır sınırı `--max-rows` ile belirlenir (varsayılan 10.000).
+  ifadeleri düşürmez. İfade başına satır sınırı (cascade seviyeleri dahil tüm yedek sorguları toplamı) `--max-rows`
+  ile belirlenir (varsayılan 10.000). Yedek `row_security = off` ile alınır: okuyan rolden satır gizleyecek bir
+  row-level security politikası, satırları yedeğin dışında bırakmak yerine planı reddettirir (`ROLLBACK_RLS`).
 - **Yedeğin kaçırabilecekleri.** Her yedek, betik çalışmadan önceki veriyi okur. Aynı betikte önceki bir ifade
   bu ifadenin okuduğu bir tabloyu değiştiriyorsa, onun bu ifadeye uygun hale getirdiği satırlar yedekte yoktur
   (`ROLLBACK_EARLIER_CHANGE`). "Okuduğu" tablolar: hedef, FROM / USING / alt sorgulardaki tablolar, bir view'ın
@@ -564,7 +567,11 @@ Bu, aracın **canlıdan satır verisi okuduğu tek komuttur** (IDE modu istisnas
   geri yüklenir (NULL ya da fonksiyon çağrısı içermeyen varsayılan; diğer varsayılanlar için
   `ROLLBACK_PARTIAL_GUARD` uyarısı). İfade çalışırken FK trigger'ları çalışmayabilecekse
   (`session_replication_role = replica`, ebeveynde `DISABLE TRIGGER ALL`, betikte ya da canlıda zaten), FK eylemi
-  olan DELETE geri alınamaz olarak işaretlenir (`ROLLBACK_FK_TRIGGERS_OFF`). Geri yükleme
+  olan DELETE geri alınamaz olarak işaretlenir (`ROLLBACK_FK_TRIGGERS_OFF`). Betik kendisi `origin` yazmadıkça
+  `ALTER DATABASE ... SET session_replication_role = replica` da aynı sayılır; aynı ayar tek tek roller için
+  (`ALTER ROLE ... SET`) verilmişse, migration'ı hangi rolün çalıştıracağı bilinmediğinden uyarı verilir
+  (`ROLLBACK_REPLICA_ROLE_SETTING`). İstemcinin verdiği ayar (`PGOPTIONS='-c session_replication_role=replica'`)
+  hiç görülemez: FK eylemi olan bir migration'ı bu şekilde çalıştırmayın. Geri yükleme
   sırası önce ana tablo, sonra alt tablolardır. Cascade, kendine referans veren ağaçlar dahil seviye seviye en
   dibe kadar izlenir; birden çok FK ya da yoldan ulaşılan satır bir kez yedeklenir ve herhangi bir enforced FK ile
   işaret ettiği bütün silinen satırlardan sonra bir kez geri eklenir. Birbirine döngüsel bağlı satırlar tek

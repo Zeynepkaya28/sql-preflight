@@ -368,12 +368,21 @@ class DataVerifier:
                 self.conn.execute(sql.SQL("SET LOCAL lock_timeout = {}").format(sql.Literal(f"{self.lock_timeout_ms}ms")))
                 self.conn.execute(sql.SQL("SET LOCAL statement_timeout = {}").format(
                     sql.Literal(f"{int(self.statement_timeout_s * 1000)}ms")))
+                # a row-level security policy would hide rows from the count without an error;
+                # with row_security off the query fails instead (unless the role bypasses RLS)
+                # https://www.postgresql.org/docs/18/runtime-config-client.html#GUC-ROW-SECURITY
+                self.conn.execute("SET LOCAL row_security = off")
                 count = int(self.conn.execute(self._query(c)).fetchone()[0])
             self.queries_run += 1
         except psycopg.Error as exc:
             reason = msg("zaman aşımı", "timed out") if isinstance(exc, psycopg.errors.QueryCanceled) else (
                 msg("tablo meşgul (kilit beklenmedi)", "table busy (did not wait for the lock)")
-                if isinstance(exc, psycopg.errors.LockNotAvailable) else str(exc).splitlines()[0])
+                if isinstance(exc, psycopg.errors.LockNotAvailable) else (
+                    msg("tabloda row-level security politikası var ve okuyan rol onu aşamıyor (sahibi değil, "
+                        "BYPASSRLS yok); satırların bir kısmı görünmezdi",
+                        "the table has a row-level security policy the reading role does not bypass (not the "
+                        "owner, no BYPASSRLS); some rows would be hidden")
+                    if _rls_error(exc) else str(exc).splitlines()[0]))
             return Note("DATA_NOT_VERIFIED", msg(
                 f"{c.what} için {where} canlıda sayılamadı: {reason}.",
                 f"{where} could not be counted on production for {c.what}: {reason}."), Severity.WARNING)
@@ -428,3 +437,8 @@ class DataVerifier:
 
 
 __all__ = ["DataVerifier"]
+
+
+def _rls_error(exc: Exception) -> bool:
+    """'query would be affected by row-level security policy' (42501, row_security = off)."""
+    return getattr(exc, "sqlstate", None) == "42501" and "row-level security" in str(exc)

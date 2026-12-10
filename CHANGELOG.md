@@ -4,6 +4,19 @@
 
 ### Fixed
 
+- Row-level security no longer hides rows from the rollback backup or the `--verify-data` counts. Both read with
+  `row_security = off`: if a policy would filter rows for the reading role (not the owner, no `BYPASSRLS`), the
+  query fails instead. Rollback refuses the plan (`ROLLBACK_RLS`); `--verify-data` says `DATA_NOT_VERIFIED`
+  with the reason, no longer a false `DATA_VERIFIED`.
+- `--max-rows` is a limit per statement, as documented: all backup queries of a statement count together
+  (cascade levels, FKs and parent groups were each allowed the full limit).
+- A temporary NULL is not used to break an FK cycle in a table with an enabled `BEFORE INSERT / UPDATE` row
+  trigger, or one the script creates or enables: the trigger can reject or change it and stop the rollback
+  script half-way. Another FK of the cycle is used, or the plan is refused.
+- The snapshot records `session_replication_role` set with `ALTER DATABASE / ALTER ROLE ... SET`
+  (`pg_db_role_setting`, new optional field `replication_role_settings`). A database-wide `replica` refuses
+  rollbacks of DELETEs with FK actions unless the script sets `origin` itself; a per-role one gives
+  `ROLLBACK_REPLICA_ROLE_SETTING`. Settings a client passes (`PGOPTIONS`) cannot be seen; the README says so.
 - An unqualified function call counts as writing if any schema of `search_path` has a `VOLATILE` function of that
   name, not only the first schema that has the name. PostgreSQL picks by argument types: `abs(uuid)` reaches a
   user-defined `public.abs(uuid)` although `pg_catalog` comes first (measured on PG18). Applies to `--verify-data`
