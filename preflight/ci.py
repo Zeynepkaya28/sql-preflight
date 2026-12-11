@@ -18,6 +18,7 @@ import re
 import subprocess
 from dataclasses import dataclass, field
 from pathlib import Path
+from collections.abc import Collection
 from typing import Any
 
 from preflight.analyzers.estimates import EstimateSource
@@ -154,18 +155,24 @@ GENERATE_HIDDEN_ENV = frozenset({
 })
 
 
-def _generate_env() -> dict[str, str]:
-    return {k: v for k, v in os.environ.items() if k.upper() not in GENERATE_HIDDEN_ENV}
+def _generate_env(hidden_names: Collection[str] = (), hidden_values: Collection[str] = ()) -> dict[str, str]:
+    """The environment of a [[generate]] command: without GENERATE_HIDDEN_ENV, the variables named in
+    ``hidden_names`` (``ci --dsn-env NAME``) and any variable whose value is one of ``hidden_values``
+    (the production and shadow DSNs this run uses, whatever variable holds them, e.g. DATABASE_URL)."""
+    names = GENERATE_HIDDEN_ENV | {n.upper() for n in hidden_names if n}
+    values = {v.strip() for v in hidden_values if v and v.strip()}
+    return {k: v for k, v in os.environ.items() if k.upper() not in names and v.strip() not in values}
 
 
-def generated_sql(rel: str, root: Path, config: Config) -> tuple[str, str] | None:
+def generated_sql(rel: str, root: Path, config: Config, hidden_names: Collection[str] = (),
+                  hidden_values: Collection[str] = ()) -> tuple[str, str] | None:
     """(sql, generator name) when a [[generate]] rule matches ``rel``; None for plain SQL files.
 
     A ``section`` rule keeps the up part of the file in-process (preflight.migration_tools); a
     file without the tool's markers falls through to the next rule or to plain SQL. A
     ``command`` rule runs without a shell in the repository root; its arguments are filled from
     the named groups of ``match`` and ``content``, ``defaults``, and {path} / {stem} / {parent}. The command does not see the production DSN or
-    the CI tokens (GENERATE_HIDDEN_ENV)."""
+    the CI tokens (see _generate_env)."""
     for gen in config.generate:
         m = gen.pattern().search(rel)
         if m is None:
@@ -199,7 +206,8 @@ def generated_sql(rel: str, root: Path, config: Config) -> tuple[str, str] | Non
             raise CiError(msg(f"[[generate]] {gen.name}: komut doldurulamadı ({exc}).", f"[[generate]] {gen.name}: could not fill in the command ({exc}).")) from exc
         try:
             proc = subprocess.run(argv, cwd=root, capture_output=True, text=True, encoding="utf-8",
-                                  timeout=GENERATE_TIMEOUT_S, env=_generate_env())
+                                  timeout=GENERATE_TIMEOUT_S,
+                                  env=_generate_env(hidden_names, hidden_values))
         except FileNotFoundError as exc:
             raise CiError(msg(f"[[generate]] {gen.name}: '{argv[0]}' bulunamadı.", f"[[generate]] {gen.name}: '{argv[0]}' not found.")) from exc
         except subprocess.TimeoutExpired as exc:
@@ -239,6 +247,8 @@ def run_ci(
     snapshot: Snapshot | None,
     source: EstimateSource | None,
     queries_sql: str | None = None,
+    hidden_env_names: Collection[str] = (),
+    hidden_env_values: Collection[str] = (),
 ) -> CiReport:
     report = CiReport(fail_on=config.fail_on, config_source=config.source,
                       estimate_source=source.name if source else None)
@@ -276,7 +286,7 @@ def run_ci(
         path = root / rel
         generator = None
         try:
-            generated = generated_sql(rel, root, config)
+            generated = generated_sql(rel, root, config, hidden_env_names, hidden_env_values)
             if generated is not None:
                 sql, generator = generated
             else:

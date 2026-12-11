@@ -759,16 +759,20 @@ def ci(
         queries_sql = _read_sql(str(root / config.queries))[0] if config.queries and selected else None
         snap = _snapshot(snapshot_path, dsn) if selected else None
 
+        # [[generate]] commands come from the PR: they get neither the variable --dsn-env names nor any
+        # variable that holds this run's production or shadow DSN
+        hidden = {"hidden_env_names": [dsn_env] if dsn_env else [],
+                  "hidden_env_values": [v for v in (dsn, shadow_dsn) if v]}
         if selected and snap is not None and config.shadow:
             from preflight.shadow import ShadowExplainSource
 
             with _shadow(snap, config.shadow_image, shadow_dsn, shadow_allow_extension) as db:
-                report = run_ci(selected, root, config, snap, ShadowExplainSource(db), queries_sql)
+                report = run_ci(selected, root, config, snap, ShadowExplainSource(db), queries_sql, **hidden)
         elif selected and dsn:
             with connect_readonly(dsn) as conn:
-                report = run_ci(selected, root, config, snap, LiveExplainSource(conn), queries_sql)
+                report = run_ci(selected, root, config, snap, LiveExplainSource(conn), queries_sql, **hidden)
         else:
-            report = run_ci(selected, root, config, snap, None, queries_sql)
+            report = run_ci(selected, root, config, snap, None, queries_sql, **hidden)
 
     gh = GitHubContext.from_env() if github else None
     markdown = render(report, run_url=gh.run_url if gh else None)

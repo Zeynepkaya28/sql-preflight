@@ -12,7 +12,12 @@ production instead, before the statement would run:
   columns are all non-NULL and have no parent; a row with any NULL key column is not checked.
   ``MATCH FULL``: additionally rows where some but not all key columns are NULL
   (https://www.postgresql.org/docs/18/sql-createtable.html#SQL-CREATETABLE-PARMS-REFERENCES);
-* ``VALIDATE CONSTRAINT`` of a NOT VALID foreign key: the same, with the key from the snapshot.
+* ``VALIDATE CONSTRAINT`` of a NOT VALID foreign key: the same, with the key from the snapshot;
+* ``ADD CONSTRAINT name NOT NULL col`` (PostgreSQL 18): rows where the column is NULL.
+
+``CREATE UNIQUE INDEX ... ON ONLY`` a partitioned table checks no data (``DATA_NO_CHECK``). EXCLUDE
+constraints, constraint types not listed here and ALTER DOMAIN constraints are reported as
+``DATA_NOT_VERIFIED``.
 
 Traditional inheritance: a FOREIGN KEY, UNIQUE and PRIMARY KEY on a regular table cover its own rows
 only, so they are counted with ONLY (see ``_only``); NOT NULL reaches the children.
@@ -53,6 +58,7 @@ import time
 from dataclasses import dataclass
 
 import psycopg
+from pglast import ast, parse_sql
 from psycopg import sql
 
 from preflight.analyzers import functions as fn
@@ -92,6 +98,7 @@ class _Check:
     match_full: bool = False          # FOREIGN KEY ... MATCH FULL
     nulls_not_distinct: bool = False  # UNIQUE NULLS NOT DISTINCT
     unsupported: str | None = None    # why it cannot be counted (reported, not run)
+    no_check: str | None = None       # why the statement checks no data (reported as INFO, not run)
     # count the table's own rows only (FROM ONLY), not those of its inheritance children: see _only
     only: bool = False
 
@@ -132,7 +139,7 @@ class DataVerifier:
     # ----------------------------------------------------------------- planning
 
     def __call__(self, stmt: ParsedStatement, resolver) -> list[Note]:
-        notes: list[Note] = []
+        notes: list[Note] = self._domain_notes(stmt)
         for check in self._checks(stmt, resolver):
             notes.append(self._run(stmt, check))
         self._remember_changes(stmt, resolver)
@@ -213,7 +220,17 @@ class DataVerifier:
         out: list[_Check] = []
         if ddl.operation == "CREATE INDEX" and ddl.options.get("unique"):
             cols = known(ddl.options.get("columns"))
-            if ddl.options.get("partial_predicate"):
+            if table.kind == "p" and ddl.target_table.only:
+                # ON ONLY: the index is created in the catalog only, invalid, and reads no rows; each
+                # partition's index (CREATE UNIQUE INDEX CONCURRENTLY, then ALTER INDEX ... ATTACH
+                # PARTITION) checks the data. Measured on PostgreSQL 18 with a value repeated across
+                # partitions: the statement succeeds. https://www.postgresql.org/docs/18/sql-createindex.html
+                out.append(_Check("info", table, [], "CREATE UNIQUE INDEX ON ONLY", no_check=msg(
+                    "ON ONLY indeks veri kontrol etmez (geçersiz olarak oluşur); kontrol her bölümün indeksi "
+                    "oluşturulurken yapılır",
+                    "an ON ONLY index checks no data (it is created invalid); each partition's index checks it "
+                    "when it is built")))
+            elif ddl.options.get("partial_predicate"):
                 out.append(unsupported("CREATE UNIQUE INDEX", "kısmi (WHERE) unique indeks sayılmaz",
                                        "a partial (WHERE) unique index is not counted"))
             elif not cols:
@@ -251,6 +268,29 @@ class DataVerifier:
                 continue
             ctype = sub.details.get("constraint_type")
             cols = known(sub.details.get("columns"))
+            if ctype == "NOTNULL":
+                # PostgreSQL 18: ADD CONSTRAINT name NOT NULL col checks the data like SET NOT NULL
+                # (NOT VALID: no check). It reaches the inheritance children; unlike SET NOT NULL,
+                # ALTER TABLE ONLY fails whatever the data while a child lacks the constraint, so the
+                # children are always counted (measured on PostgreSQL 18).
+                # https://www.postgresql.org/docs/18/sql-altertable.html#SQL-ALTERTABLE-DESC-ADD-TABLE-CONSTRAINT
+                if sub.details.get("not_valid"):
+                    continue
+                out.append(_Check("nulls", table, cols, "ADD CONSTRAINT NOT NULL") if cols else
+                           unsupported("ADD CONSTRAINT NOT NULL", "kolon snapshot'ta yok", "the column is not in the snapshot"))
+                continue
+            if ctype == "EXCLUSION":
+                out.append(unsupported("EXCLUDE", "EXCLUDE kısıtları canlıda sayılmaz (operatörleri analiz edilen "
+                                       "SQL'den gelir); PostgreSQL mevcut satırları kontrol eder, çakışma varsa hata verir",
+                                       "EXCLUDE constraints are not counted on production (their operators come "
+                                       "from the analyzed SQL); PostgreSQL checks the existing rows and fails on a "
+                                       "conflict"))
+                continue
+            if ctype not in {"PRIMARY", "UNIQUE", "FOREIGN", "CHECK"}:
+                if not sub.details.get("not_valid"):
+                    out.append(unsupported(f"ADD CONSTRAINT ({ctype})", f"{ctype} türü kısıtlar sayılmaz",
+                                           f"constraints of type {ctype} are not counted"))
+                continue
             if ctype in {"PRIMARY", "UNIQUE"}:
                 what = "PRIMARY KEY" if ctype == "PRIMARY" else "UNIQUE"
                 if not cols:
@@ -299,8 +339,38 @@ class DataVerifier:
                                f"the same ALTER TABLE changes the type of {', '.join(touches(c))}; the type change "
                                "is applied before the constraint and can change the values (e.g. numeric -> integer "
                                "rounds)")
-                   if not c.unsupported and touches(c) else c for c in out]
+                   if not c.unsupported and not c.no_check and touches(c) else c for c in out]
         return out
+
+    @staticmethod
+    def _domain_notes(stmt: ParsedStatement) -> list[Note]:
+        """ALTER DOMAIN ... ADD CONSTRAINT (not NOT VALID), VALIDATE CONSTRAINT and SET NOT NULL check
+        every row of every column of the domain and fail on a violation (measured on PostgreSQL 18).
+        Not counted: the CHECK expression comes from the analyzed SQL, and the snapshot does not say
+        which columns use the domain. https://www.postgresql.org/docs/18/sql-alterdomain.html"""
+        if stmt.statement_type != "ALTER DOMAIN":
+            return []
+        try:
+            node = parse_sql(stmt.sql)[0].stmt
+        except Exception:      # the statement was parsed before; a failure here is not expected
+            node = None
+        if not isinstance(node, ast.AlterDomainStmt):
+            return []
+        name = ".".join(getattr(n, "sval", "?") for n in node.typeName or ())
+        if node.subtype == "C" and node.def_ is not None and not node.def_.skip_validation:
+            what = "ADD CONSTRAINT"
+        elif node.subtype == "V":
+            what = f"VALIDATE CONSTRAINT {node.name}"
+        elif node.subtype == "O":
+            what = "SET NOT NULL"
+        else:
+            return []
+        return [Note("DATA_NOT_VERIFIED", msg(
+            f"ALTER DOMAIN {name} {what} canlıda doğrulanmadı: domain kısıtları sayılmaz. İfade domain'i kullanan "
+            "bütün kolonların bütün satırlarını kontrol eder, ihlal varsa hata verir.",
+            f"ALTER DOMAIN {name} {what} was not verified on production: domain constraints are not counted. The "
+            "statement checks every row of every column that uses the domain and fails on a violation."),
+            Severity.WARNING)]
 
     @staticmethod
     def _validate(table: Table, name: str | None, resolver, unsupported) -> list[_Check]:
@@ -400,6 +470,9 @@ class DataVerifier:
 
     def _run(self, stmt: ParsedStatement, c: _Check) -> Note:
         where = f"{c.table.qualified}({', '.join(c.columns)})"
+        if c.no_check:
+            return Note("DATA_NO_CHECK", msg(f"{c.what} ({c.table.qualified}): {c.no_check}.",
+                                             f"{c.what} ({c.table.qualified}): {c.no_check}."), Severity.INFO)
         if c.unsupported:
             return Note("DATA_NOT_VERIFIED", msg(
                 f"{c.what} ({c.table.qualified}) canlıda doğrulanmadı: {c.unsupported}.",
