@@ -1,5 +1,20 @@
 # Changelog
 
+## Unreleased
+
+### Added
+
+- `--verify-data` counts `VALIDATE CONSTRAINT` of a `NOT VALID` `NOT NULL` constraint (PostgreSQL 18's way to add
+  NOT NULL without a long lock): NULLs in the column named in the snapshot's constraint definition, the
+  inheritance children included. It was `DATA_NOT_VERIFIED`.
+
+### Fixed
+
+- `[[generate]]` commands no longer get libpq's `PGPASSWORD`, `PGPASSFILE`, `PGSERVICEFILE`, `PGSSLKEY` and
+  `PGSSLPASSWORD`, nor a variable that holds the run's production or shadow DSN written another way
+  (`postgres://` instead of `postgresql://`, extra parameters, `key=value` form): the same server, port,
+  database and user is enough.
+
 ## 0.4.22
 
 ### Fixed

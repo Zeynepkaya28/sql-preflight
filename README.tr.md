@@ -358,6 +358,7 @@ yerine hata verir ve bunu söyler; role `BYPASSRLS` verin ya da tablo sahibiyle 
 | `ADD FOREIGN KEY` (`NOT VALID` değilse) | `MATCH SIMPLE`: anahtarı tamamen dolu ve ebeveyni olmayan satırlar; `MATCH FULL`: ayrıca anahtarı kısmen NULL olan satırlar |
 | `NOT VALID` bir yabancı anahtarın `VALIDATE CONSTRAINT`'i | aynısı; anahtarın kolonları, ebeveyni ve `MATCH` türü snapshot'tan |
 | `ADD CONSTRAINT ad NOT NULL kolon` (PostgreSQL 18, `NOT VALID` değilse) | kolonun NULL olduğu satırlar, kalıtım alt tablolarınınkiler dahil |
+| `NOT VALID` bir `NOT NULL` kısıtının `VALIDATE CONSTRAINT`'i | aynısı; kolon snapshot'taki kısıt tanımından |
 
 Geleneksel kalıtım (`CREATE TABLE ... INHERITS`) PostgreSQL'in kontrol ettiği gibi sayılır: yabancı anahtar ebeveyn
 tabloyu `ONLY` ile okur (yalnızca bir alt tabloda bulunan anahtar yok sayılır) ve yalnızca kendi tablosunun
@@ -395,8 +396,8 @@ veriyi her bölümün indeksi oluşturulurken kontrol eder.
 - Sessizce geçmez: CHECK kısıtları, ifade ya da kısmi unique indeksler (analiz edilen script'teki ifadeleri canlıda
   çalıştırmak gerekirdi), kolon başına `COLLATE` ya da operatör sınıfı olan unique indeksler (eşitlikleri kolonun
   kendisinden farklı olabilir), `MATCH PARTIAL` ve snapshot'ta bulunmayan kolonlar `DATA_NOT_VERIFIED` 🟡 olarak
-  raporlanır; `EXCLUDE` kısıtları (operatörleri analiz edilen SQL'den gelir), diğer her kısıt türü, CHECK ya da
-  `NOT NULL` kısıtının ya da snapshot'ta olmayan (script'te daha önce eklenen) bir kısıtın `VALIDATE CONSTRAINT`'i
+  raporlanır; `EXCLUDE` kısıtları (operatörleri analiz edilen SQL'den gelir), diğer her kısıt türü, CHECK
+  kısıtının ya da snapshot'ta olmayan (script'te daha önce eklenen) bir kısıtın `VALIDATE CONSTRAINT`'i
   ve domain'i kullanan bütün kolonları kontrol eden domain kısıtları (`NOT VALID` olmayan `ALTER DOMAIN ... ADD
   CONSTRAINT`, `VALIDATE CONSTRAINT`, `SET NOT NULL`) de öyle. Testler her cevabı PostgreSQL'in ifadeyle
   gerçekten yaptığıyla karşılaştırır.
@@ -681,8 +682,10 @@ Bilinmeyen ayarlar hata verir; böylece yazım hataları sessizce yok sayılmaz.
 - **command** kuralları bir komutu kabuksuz olarak depo kökünde çalıştırır; standart çıktısındaki SQL analiz
   edilir. Komut hata verirse dosya 🔴 olarak raporlanır, atlanmaz. Satır numaraları üretilen SQL'e aittir
   (`GENERATED_SQL` notu). Komut canlının DSN'ini ve CI token'larını görmez (`PREFLIGHT_DSN`,
-  `PREFLIGHT_SHADOW_DSN`, `GITHUB_TOKEN`, `GH_TOKEN`, `ACTIONS_*_TOKEN`); `ci --dsn-env`'in verdiği değişkeni ve
-  değeri çalıştırmanın canlı ya da gölge DSN'i olan hiçbir değişkeni de görmez (ör. `DATABASE_URL`): PR'daki
+  `PREFLIGHT_SHADOW_DSN`, `GITHUB_TOKEN`, `GH_TOKEN`, `ACTIONS_*_TOKEN`); libpq'nun `PGPASSWORD`, `PGPASSFILE`,
+  `PGSERVICEFILE`, `PGSSLKEY`, `PGSSLPASSWORD` değişkenlerini, `ci --dsn-env`'in verdiği değişkeni ve çalıştırmanın
+  canlı ya da gölge sunucusuna, veritabanına ve kullanıcısına giden bağlantı dizesini tutan hiçbir değişkeni de
+  görmez (ör. `DATABASE_URL`; `postgres://` ya da `postgresql://` URI'si ya da `key=value` biçiminde): PR'daki
   `.preflight.toml`'dan gelir, çoğu zaman PR'ın kendi kodunu import eder ve yalnızca SQL yazdırması gerekir.
   İşin diğer değişkenleri (ör. bulut kimlik bilgileri) aktarılır: üreticinin ihtiyaç duymadığı secret'ları `ci`'ı
   çalıştıran işe vermeyin.

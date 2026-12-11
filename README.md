@@ -344,6 +344,7 @@ the count fails and says so instead of coming out low; give the role `BYPASSRLS`
 | `ADD FOREIGN KEY` (not `NOT VALID`) | `MATCH SIMPLE`: rows whose key is fully set and has no parent; `MATCH FULL`: also rows whose key is partly NULL |
 | `VALIDATE CONSTRAINT` of a `NOT VALID` foreign key | the same, with the key's columns, parent and `MATCH` type from the snapshot |
 | `ADD CONSTRAINT name NOT NULL col` (PostgreSQL 18, not `NOT VALID`) | rows where the column is NULL, the inheritance children's included |
+| `VALIDATE CONSTRAINT` of a `NOT VALID` `NOT NULL` constraint | the same, with the column from the snapshot's constraint definition |
 
 Traditional inheritance (`CREATE TABLE ... INHERITS`) is counted the way PostgreSQL checks it: a foreign key reads
 the parent table with `ONLY` (a key found only in a child table is missing) and checks only the referencing
@@ -380,7 +381,7 @@ partition's index checks the data when it is built.
   the analyzed script on production), unique indexes with a per-column `COLLATE` or operator class (their equality
   may differ from the column's own), `MATCH PARTIAL` and columns missing from the snapshot are reported as
   `DATA_NOT_VERIFIED` 🟡, and so are `EXCLUDE` constraints (their operators come from the analyzed SQL), any other
-  constraint type, `VALIDATE CONSTRAINT` of a CHECK or `NOT NULL` constraint or of one the snapshot does not have
+  constraint type, `VALIDATE CONSTRAINT` of a CHECK constraint or of one the snapshot does not have
   (added earlier in the script), and domain constraints (`ALTER DOMAIN ... ADD CONSTRAINT` not `NOT VALID`,
   `VALIDATE CONSTRAINT`, `SET NOT NULL`), which check every column that uses the domain. Tests compare every
   answer with what PostgreSQL itself does with the statement.
@@ -666,9 +667,10 @@ turns the changed file into the SQL that will run:
 - **command** rules run a command without a shell in the repository root; the SQL on its standard output is
   analyzed. If the command fails, the file is reported as 🔴, never skipped. Line numbers refer to the generated
   SQL (`GENERATED_SQL` note). The command does not get the production DSN or the CI tokens
-  (`PREFLIGHT_DSN`, `PREFLIGHT_SHADOW_DSN`, `GITHUB_TOKEN`, `GH_TOKEN`, `ACTIONS_*_TOKEN`), nor the variable
-  `ci --dsn-env` names, nor any variable whose value is the production or shadow DSN of the run (e.g.
-  `DATABASE_URL`): it comes from the PR's `.preflight.toml` and usually imports the PR's own code, and it only
+  (`PREFLIGHT_DSN`, `PREFLIGHT_SHADOW_DSN`, `GITHUB_TOKEN`, `GH_TOKEN`, `ACTIONS_*_TOKEN`), nor libpq's
+  `PGPASSWORD`, `PGPASSFILE`, `PGSERVICEFILE`, `PGSSLKEY`, `PGSSLPASSWORD`, nor the variable `ci --dsn-env` names,
+  nor any variable that holds a connection string to the run's production or shadow server, database and user
+  (e.g. `DATABASE_URL`, written as a URI with `postgres://` or `postgresql://` or as `key=value`): it comes from the PR's `.preflight.toml` and usually imports the PR's own code, and it only
   needs to print SQL. Other variables of the job (cloud credentials, for example) are passed on: keep secrets
   the generator does not need out of the job that runs `ci`.
 - **section** rules (dbmate, goose) keep only the forward ("up") part of a file that also holds the rollback, so
