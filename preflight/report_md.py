@@ -130,20 +130,20 @@ def render(report: CiReport, *, run_url: str | None = None) -> str:
                 continue
             details.append(_statement_details(f.path, sa))
     if details:
-        lines += [msg("### Ayrıntılar", "### Details"), "", *details]
+        details.insert(0, msg("### Ayrıntılar", "### Details") + "\n")
 
+    tail: list[str] = []
     limits = [n for n in report.notes + report.plan_notes if n.severity is not Severity.INFO]
     if limits:
-        lines += [msg("### Analiz notları", "### Analysis notes"), ""]
-        lines += [f"- ⚠️ {text(n.message)}" for n in limits]
-        lines.append("")
+        tail += [msg("### Analiz notları", "### Analysis notes"), ""]
+        tail += [f"- ⚠️ {text(n.message)}" for n in limits]
+        tail.append("")
 
     footer = f"<sub>sql-preflight {__version__} · PostgreSQL 18"
     if run_url:
         footer += msg(f" · [tam rapor (JSON)]({run_url})", f" · [full report (JSON)]({run_url})")
     footer += msg(" · Risk skoru yapılan analizlerin kapsamıyla sınırlıdır; tek başına güvenlik onayı değildir.</sub>", " · The risk score is limited to the scope of the analyses performed; on its own it is not a safety approval.</sub>")
-    body = "\n".join(lines + ["---", footer])
-    return _truncate(body, footer)
+    return _assemble(lines, details, tail, footer)
 
 
 def _statement_details(path: str, sa) -> str:
@@ -175,10 +175,31 @@ f"{text(stmt.statement_type)}</summary>"), "", code_block(stmt.sql), ""]
     return "\n".join(parts)
 
 
-def _truncate(body: str, footer: str) -> str:
+def _assemble(head: list[str], details: list[str], tail: list[str], footer: str) -> str:
+    """The comment, shortened to GitHub's limit by whole parts, never inside one: the summary
+    (``head``, which has no code blocks), then as many per-statement ``details`` blocks as fit,
+    then the analysis notes (``tail``). Cutting by searching the text for <details> could land
+    inside a SQL code block that contains that string."""
+    body = "\n".join(head + details + tail + ["---", footer])
     if len(body) <= MAX_COMMENT_CHARS:
         return body
-    cut = body[: MAX_COMMENT_CHARS - len(footer) - 200]
-    if "<details>" in cut[cut.rfind("</details>"):]:
-        cut = cut[: cut.rfind("<details>")]
-    return cut + msg("\n\n> ✂️ Rapor GitHub yorum sınırı nedeniyle kısaltıldı; tamamı JSON çıktısında.\n\n---\n", "\n\n> ✂️ The report was shortened because of GitHub's comment size limit; the full report is in the JSON output.\n\n---\n") + footer
+    note = msg("\n\n> ✂️ Rapor GitHub yorum sınırı nedeniyle kısaltıldı; tamamı JSON çıktısında.\n\n---\n",
+               "\n\n> ✂️ The report was shortened because of GitHub's comment size limit; the full report is in "
+               "the JSON output.\n\n---\n")
+    budget = MAX_COMMENT_CHARS - len(footer) - len(note)
+    out = "\n".join(head)
+    if len(out) > budget:
+        # the summary alone is too long: cut it at a line (it has no code blocks to break)
+        out = out[:budget]
+        return out[:max(out.rfind("\n"), 0)] + note + footer
+    rest = "\n".join(tail)
+    if rest and len(out) + 1 + len(rest) > budget:
+        rest = ""
+    room = budget - (len(rest) + 1 if rest else 0)
+    for part in details:
+        if len(out) + 1 + len(part) > room:
+            break
+        out += "\n" + part
+    if rest:
+        out += "\n" + rest
+    return out + note + footer
