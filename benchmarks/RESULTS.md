@@ -82,6 +82,10 @@ The three statements the rules got wrong (`numeric(15,2) → numeric(16,2)`, `va
 what PostgreSQL really does. The errors are on the safe side: the rules overstate the risk, they do not hide it.
 Still, they show why the shadow should be the default.
 
+**Fixed after this run.** The rules now compare the snapshot's column type with the new type and know which
+type changes PostgreSQL 18 makes without a rewrite (see CHANGELOG, Unreleased). Rerun at SF 0.1 after the fix:
+rules **13 / 13**, M3, M10 and M13 now `metadata`. The SF 1 tables above are from the earlier run.
+
 ### 4. Duration estimates are too cautious: 3–15× too high
 
 | Kind of work | Default speed | Measured (median) | Ratio |

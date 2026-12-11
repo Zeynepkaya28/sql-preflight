@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+from typing import Any
+
 from preflight.metadata.models import ForeignKey, Index, Snapshot, Table
 from preflight.parser.models import TableRef
 
@@ -37,6 +39,9 @@ class Resolver:
         for t in snapshot.tables:
             self._by_name.setdefault(t.name, []).append(t)
         self.created_in_script: set[str] = set()
+        # tables whose columns an earlier statement changed (type, add, drop, rename) or that it
+        # dropped: the snapshot's column types no longer describe them
+        self.reshaped_in_script: set[str] = set()
 
     def table(self, ref: TableRef | str) -> Table | None:
         if isinstance(ref, str):
@@ -59,6 +64,32 @@ class Resolver:
 
     def is_created_in_script(self, ref: TableRef) -> bool:
         return self.qualified(ref) in self.created_in_script or ref.qualified in self.created_in_script
+
+    def column_type(self, ref: TableRef | None, column: str | None) -> str | None:
+        """The column's type in the snapshot (format_type), or None when the snapshot may no longer
+        describe it: the table is created, dropped or has its columns changed earlier in the script."""
+        if ref is None or not column or self.is_created_in_script(ref):
+            return None
+        if self.qualified(ref) in self.reshaped_in_script or ref.qualified in self.reshaped_in_script:
+            return None
+        table = self.table(ref)
+        col = next((c for c in table.columns if c.name == column), None) if table is not None else None
+        return col.type if col is not None else None
+
+    def note_reshape(self, stmt: Any) -> None:
+        """Called after every statement is analyzed: remember tables whose columns it changes."""
+        ddl = getattr(stmt, "ddl", None)
+        if ddl is None:
+            return
+        refs = []
+        if ddl.operation.startswith("ALTER") and ddl.target_table is not None and (
+                ddl.operation.endswith(" RENAME") or ddl.operation.endswith(" SET SCHEMA")
+                or any(s.raw_type in {"AT_AlterColumnType", "AT_AddColumn", "AT_DropColumn"} for s in ddl.subcommands)):
+            refs.append(ddl.target_table)
+        if ddl.operation == "DROP TABLE":
+            refs.extend(stmt.tables_written)
+        for ref in refs:
+            self.reshaped_in_script.add(self.qualified(ref))
 
     def index(self, ref: TableRef | str) -> tuple[Table, Index] | None:
         """Find an index by (optionally qualified) name; returns (owner table, index)."""

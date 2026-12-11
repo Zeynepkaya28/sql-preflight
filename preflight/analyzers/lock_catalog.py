@@ -215,12 +215,82 @@ _KNOWN_NONVOLATILE_FUNCS = {
 _SERIAL_TYPES = {"serial", "bigserial", "smallserial", "serial4", "serial8", "serial2"}
 
 
-def alter_subcommand_work(raw_type: str, details: dict[str, Any]) -> tuple[Work, str | None]:
+# ALTER COLUMN TYPE without a rewrite. PostgreSQL 18 docs: "if the USING clause does not change the
+# column contents and the old type is either binary coercible to the new type or an unconstrained
+# domain over the new type, a table rewrite is not needed"; length / precision coercions that cannot
+# change a value are skipped too (https://www.postgresql.org/docs/18/sql-altertable.html, Notes).
+# Measured on PostgreSQL 18.7 (relfilenode of the table and of an index on the column, before and
+# after): no rewrite and no index rebuild for varchar(n) -> varchar(m >= n) / varchar / text,
+# varchar <-> text, numeric(p,s) -> numeric(q >= p, s) / numeric, and timestamp / timestamptz / time /
+# timetz / interval / bit varying to a precision or length that is not smaller (or none). A rewrite
+# for a smaller length or precision, another numeric scale, a limit on an unlimited type
+# (text -> varchar(n), numeric -> numeric(p,s)), char(n), int -> bigint, a USING expression that
+# changes the value, and timestamp -> timestamptz unless TimeZone is UTC.
+_TYPE_ALIASES = {
+    "varchar": "character varying", "character varying": "character varying", "text": "text",
+    "numeric": "numeric", "decimal": "numeric",
+    "timestamp": "timestamp without time zone", "timestamp without time zone": "timestamp without time zone",
+    "timestamptz": "timestamp with time zone", "timestamp with time zone": "timestamp with time zone",
+    "time": "time without time zone", "time without time zone": "time without time zone",
+    "timetz": "time with time zone", "time with time zone": "time with time zone",
+    "interval": "interval", "varbit": "bit varying", "bit varying": "bit varying",
+    "int": "integer", "int4": "integer", "integer": "integer", "int8": "bigint", "bigint": "bigint",
+    "int2": "smallint", "smallint": "smallint", "bool": "boolean", "boolean": "boolean",
+}
+_PRECISION_TYPES = {"timestamp without time zone", "timestamp with time zone", "time without time zone",
+                    "time with time zone", "interval", "bit varying"}
+_TYPE_RE = re.compile(r"^(?:pg_catalog\.)?([a-z][a-z0-9 ]*?)\s*(?:\(\s*(\d+)\s*(?:,\s*(\d+)\s*)?\))?"
+                      r"((?:\s+with(?:out)?\s+time\s+zone)?)$")
+
+
+def _type_parts(text: str | None) -> tuple[str, tuple[int, ...] | None] | None:
+    """('character varying', (20,)) for 'varchar(20)' or 'character varying(20)' (format_type);
+    None for anything this rule does not know (arrays, domains, quoted or qualified names)."""
+    m = _TYPE_RE.match((text or "").strip().lower())
+    if m is None:
+        return None
+    name = " ".join((m.group(1) + m.group(4)).split())
+    base = _TYPE_ALIASES.get(name)
+    if base is None:
+        return None
+    mods = tuple(int(g) for g in m.group(2, 3) if g is not None) or None
+    return base, mods
+
+
+def type_change_keeps_rows(old_type: str | None, new_type: str | None) -> bool:
+    """True when ALTER COLUMN TYPE from ``old_type`` (pg format_type) to ``new_type`` rewrites
+    neither the table nor the column's indexes on PostgreSQL 18 (measured, see above). False
+    whenever unsure: a rewrite predicted too often is a cautious answer, a missing one is not."""
+    old, new = _type_parts(old_type), _type_parts(new_type)
+    if old is None or new is None:
+        return False
+    if old == new:
+        return True
+    (ob, om), (nb, nm) = old, new
+    if {ob, nb} <= {"character varying", "text"}:
+        if nb == "text" or nm is None:      # to text or unlimited varchar
+            return True
+        return ob == "character varying" and om is not None and nm[0] >= om[0]
+    if ob != nb:
+        return False
+    if nm is None:                          # dropping the limit
+        return True
+    if om is None:                          # adding a limit to an unlimited type
+        return False
+    if ob == "numeric":
+        (op, os_), (np_, ns) = (om + (0,))[:2], (nm + (0,))[:2]
+        return ns == os_ and np_ >= op
+    return ob in _PRECISION_TYPES and nm[0] >= om[0]
+
+
+def alter_subcommand_work(raw_type: str, details: dict[str, Any],
+                          old_type: str | None = None) -> tuple[Work, str | None]:
     """Physical work done by an ALTER TABLE subcommand, with an optional caveat.
 
     This is a first approximation used for lock-duration estimates; phase 4's
     migration analyzer refines it (binary-coercible type changes, existing CHECK
-    constraints that make SET NOT NULL skip the scan, ...).
+    constraints that make SET NOT NULL skip the scan, ...). ``old_type`` is the column's
+    type in the snapshot, for ALTER COLUMN TYPE; None when unknown or changed earlier in the script.
     """
     if raw_type == "AT_AddColumn":
         ctype = (details.get("type") or "").lower()
@@ -248,6 +318,9 @@ def alter_subcommand_work(raw_type: str, details: dict[str, Any]) -> tuple[Work,
             return Work.SCAN, msg("DEFAULT olmadan NOT NULL kolon, tablo boş değilse hata verir.", "A NOT NULL column without DEFAULT fails if the table is not empty.")
         return Work.METADATA, None
     if raw_type == "AT_AlterColumnType":
+        if not details.get("using") and not details.get("collate") \
+                and type_change_keeps_rows(old_type, details.get("type")):
+            return Work.METADATA, None
         return Work.REWRITE, (
             msg("Tip değişikliği genellikle tabloyu ve indeksleri yeniden yazar; bazı değişiklikler "
             "(ör. varchar(n) büyütme, varchar → text) yazmaz. Kesin sonuç için --shadow ile ölçün.", "A type change usually rewrites the table and its indexes; some changes do not "

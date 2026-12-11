@@ -306,6 +306,7 @@ def run_ci(
                                  Severity.WARNING))
 
     created: set[str] = set()
+    reshaped: set[str] = set()
     for rel in files:
         path = root / rel
         generator = None
@@ -322,7 +323,8 @@ def run_ci(
             report.files.append(FileResult(rel, error=msg(f"Dosya okunamadı: {exc}", f"Could not read the file: {exc}")))
             continue
         analysis = analyze_script(sql, snapshot, source, config.search_path, None, config.thresholds,
-                                  accepted=config.ignore, created_tables=created, throughput=config.throughput)
+                                  accepted=config.ignore, created_tables=created, throughput=config.throughput,
+                                  reshaped_tables=reshaped)
         if generator is not None:
             if any(g.name == generator and g.section for g in config.generate):
                 text = msg(f"Yalnızca migration'ın ileri (up) bölümü analiz edildi ([[generate]] {generator}); geri alma (down) "
