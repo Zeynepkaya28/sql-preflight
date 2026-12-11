@@ -301,7 +301,14 @@ determined:
   `numeric(10,2)→numeric(12,2)` do not rewrite; `int→bigint` and a scale change do. Simple SQL functions are
   inlined, so a DEFAULT may not cause a rewrite even when marked VOLATILE. With a suitable `CHECK (x IS NOT
   NULL)`, `SET NOT NULL` skips the scan.
-- **Without `--shadow` it is estimated by rules**, and the report says `estimated by rules`.
+- **Without `--shadow` it is estimated by rules**, and the report says `estimated by rules`. For
+  `ALTER COLUMN TYPE` the rules compare the column's type in the snapshot with the new one and know the
+  changes PostgreSQL 18 makes without touching the table or its indexes (measured): `varchar(n)` to a longer
+  `varchar`, `varchar` or `text`; `text` to `varchar`; `numeric(p,s)` to `numeric(q,s)` with `q ≥ p` or to
+  `numeric`; and `timestamp`, `timestamptz`, `time`, `timetz`, `interval`, `bit varying` to a precision or
+  length that is not smaller. Everything else counts as a rewrite: a `USING` expression, `COLLATE`, a
+  domain or array type, `timestamp → timestamptz` (no rewrite only when `TimeZone` is UTC), and any column
+  whose table an earlier statement of the script changes (type, add, drop, rename).
 - The lock duration estimate uses the measured work.
 
 Findings and **safe alternatives**. Alternative SQL is produced by transforming the statement's parse tree and

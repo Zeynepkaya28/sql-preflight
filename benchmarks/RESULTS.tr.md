@@ -81,6 +81,11 @@ Kuralların yanıldığı üç ifade (`numeric(15,2) → numeric(16,2)`, `varcha
 yazar" diyor, gölge ölçümü ise PostgreSQL'in gerçek davranışını görüyor. Hatalar güvenli yönde: kurallar
 riski abartıyor, gizlemiyor. Yine de gölgenin neden varsayılan olması gerektiğini gösteriyorlar.
 
+**Bu çalışmadan sonra düzeltildi.** Kurallar artık kolonun snapshot'taki tipini yeni tiple karşılaştırıyor ve
+PostgreSQL 18'in hangi tip değişikliklerini yeniden yazmadan yaptığını biliyor (bkz. CHANGELOG, Unreleased).
+Düzeltmeden sonra SF 0.1'de yeniden çalıştırıldı: kurallar **13 / 13**; M3, M10 ve M13 artık `metadata`.
+Yukarıdaki SF 1 tabloları önceki çalışmaya aittir.
+
 ### 4. Süre tahminleri fazla temkinli: 3–15 kat fazla
 
 | İş türü | Varsayılan hız | Ölçülen (medyan) | Oran |

@@ -97,6 +97,7 @@ def analyze_script(
     created_tables: set[str] | None = None,
     throughput: Throughput | None = None,
     data_verifier: Any = None,
+    reshaped_tables: set[str] | None = None,
 ) -> ScriptAnalysis:
     """Analyze a script.
 
@@ -130,6 +131,8 @@ def analyze_script(
     resolver = Resolver(snapshot, search_path)
     if created_tables is not None:  # shared across the files of one CI run
         resolver.created_in_script = created_tables
+    if reshaped_tables is not None:
+        resolver.reshaped_in_script = reshaped_tables
     impact_analyzer = ImpactAnalyzer(resolver, source)
     lock_analyzer = LockAnalyzer(resolver, throughput)
     migration_analyzer = MigrationAnalyzer(resolver)
@@ -236,6 +239,7 @@ def analyze_script(
 
         sa.locks = lock_analyzer.analyze(stmt, sa.impact, ctx, measured_work(stmt, effects, resolver))
         sa.migration = migration_analyzer.analyze(stmt, sa.locks, effects, lock_timeout_set=ctx.lock_timeout_set)
+        resolver.note_reshape(stmt)
         _batch_suggestion(sa, resolver, thresholds, ctx)
         sa.notes.extend(sequence_analyzer.analyze(stmt))
         sa.notes.extend(replication_analyzer.analyze(stmt))

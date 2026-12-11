@@ -1,5 +1,16 @@
 # Changelog
 
+## Unreleased
+
+### Fixed
+
+- Without `--shadow`, `ALTER COLUMN TYPE` was always estimated as a table rewrite. The rules now compare the
+  snapshot's column type with the new one and know the changes PostgreSQL 18 makes without a rewrite
+  (measured): longer `varchar`, `varchar` ↔ `text`, more `numeric` precision with the same scale, more
+  precision for `timestamp` / `time` / `interval`, longer `bit varying`, or dropping the limit. The benchmark's
+  three misses (M3, M10, M13) are now right. `USING`, `COLLATE`, domains, arrays and columns of a table the
+  script changed earlier still count as a rewrite.
+
 ## 0.4.23
 
 ### Added

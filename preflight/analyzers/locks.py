@@ -545,7 +545,9 @@ class LockAnalyzer:
                                          "(\"cannot detach partitions concurrently when a default partition exists\")."))
                 else:
                     locks.add(sub.target, STATEMENT_LOCKS["DETACH PARTITION"], msg("DETACH PARTITION (ayrılan bölüm)", "DETACH PARTITION (detached partition)"))
-            w, caveat = alter_subcommand_work(sub.raw_type, sub.details)
+            old_type = self.resolver.column_type(ddl.target_table, sub.target) \
+                if sub.raw_type == "AT_AlterColumnType" else None
+            w, caveat = alter_subcommand_work(sub.raw_type, sub.details, old_type)
             if caveat:
                 notes.append(f"{sub.action}" + (f" {sub.target}" if sub.target else "") + f": {caveat}")
             if w is Work.UNKNOWN:

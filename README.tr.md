@@ -316,6 +316,14 @@ belirlenir:
   Basit SQL fonksiyonları inline edildiği için VOLATILE işaretli olsalar bile DEFAULT'ta yeniden yazıma yol
   açmayabilir. Uygun bir `CHECK (x IS NOT NULL)` varsa `SET NOT NULL` taramayı atlar.
 - **`--shadow` yoksa kurallarla tahmin edilir** ve rapor bunu `kurallarla tahmin` olarak belirtir.
+  `ALTER COLUMN TYPE` için kurallar, kolonun snapshot'taki tipini yeni tiple karşılaştırır ve PostgreSQL 18'in
+  tabloya ve indekslerine dokunmadan yaptığı değişiklikleri bilir (ölçüldü): `varchar(n)`'den daha uzun bir
+  `varchar`'a, `varchar`'a ya da `text`'e; `text`'ten `varchar`'a; `numeric(p,s)`'den `q ≥ p` olan
+  `numeric(q,s)`'ye ya da `numeric`'e; `timestamp`, `timestamptz`, `time`, `timetz`, `interval`, `bit varying`
+  için küçülmeyen bir hassasiyete ya da uzunluğa. Geri kalan her şey yeniden yazım sayılır: `USING` ifadesi,
+  `COLLATE`, domain ya da dizi tipi, `timestamp → timestamptz` (yalnızca `TimeZone` UTC ise yeniden yazmaz) ve
+  script'in daha önceki bir ifadesinin kolonlarını değiştirdiği (tip, ekleme, silme, yeniden adlandırma) bir
+  tablodaki kolon.
 - Kilit süresi tahmini ölçülen işe göre hesaplanır.
 
 Bulgular ve **güvenli alternatifler**. Alternatif SQL'ler, ifadenin parse ağacı dönüştürülüp PostgreSQL'in

@@ -297,7 +297,7 @@ class MigrationAnalyzer:
                 self._unique_using_index(report, sub, tname)
             elif raw == "AT_SetNotNull" and (not measured or tname in report.scanned):
                 self._set_not_null(report, sub, tname)
-            elif raw == "AT_AlterColumnType" and (rewrite or not measured):
+            elif raw == "AT_AlterColumnType" and (rewrite if measured else self._static_type_rewrite(sub, ddl)):
                 self._type_change(report, sub, table, tname, measured)
             elif raw == "AT_AddColumn" and (rewrite or (not measured and self._static_add_column_rewrite(sub))):
                 self._add_column_rewrite(report, sub, table, tname)
@@ -431,6 +431,12 @@ f"(some widenings, e.g. growing varchar(n), do not; {why})."))
                                    msg("Uzun ACCESS EXCLUSIVE kilit yerine yalnızca kısa yeniden adlandırma kilitleri alınır. "
                                    "Kolonu kullanan indeks, kısıt ve view'ları yeni kolon için yeniden oluşturmayı unutmayın.", "Only short rename locks are taken instead of a long ACCESS EXCLUSIVE lock. "
 "Remember to recreate indexes, constraints and views that use the column for the new column.")))
+
+    def _static_type_rewrite(self, sub: DdlSubcommand, ddl: Any) -> bool:
+        from preflight.analyzers.lock_catalog import alter_subcommand_work
+
+        old_type = self.resolver.column_type(ddl.target_table, sub.target)
+        return alter_subcommand_work(sub.raw_type, sub.details, old_type)[0] is Work.REWRITE
 
     @staticmethod
     def _static_add_column_rewrite(sub: DdlSubcommand) -> bool:
