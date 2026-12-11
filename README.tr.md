@@ -357,12 +357,15 @@ yerine hata verir ve bunu söyler; role `BYPASSRLS` verin ya da tablo sahibiyle 
 | `ADD PRIMARY KEY`, `ADD UNIQUE`, `CREATE UNIQUE INDEX` | birden çok kez geçen anahtar değerleri; `NULLS NOT DISTINCT` ile tekrar eden NULL'lar da |
 | `ADD FOREIGN KEY` (`NOT VALID` değilse) | `MATCH SIMPLE`: anahtarı tamamen dolu ve ebeveyni olmayan satırlar; `MATCH FULL`: ayrıca anahtarı kısmen NULL olan satırlar |
 | `NOT VALID` bir yabancı anahtarın `VALIDATE CONSTRAINT`'i | aynısı; anahtarın kolonları, ebeveyni ve `MATCH` türü snapshot'tan |
+| `ADD CONSTRAINT ad NOT NULL kolon` (PostgreSQL 18, `NOT VALID` değilse) | kolonun NULL olduğu satırlar, kalıtım alt tablolarınınkiler dahil |
 
 Geleneksel kalıtım (`CREATE TABLE ... INHERITS`) PostgreSQL'in kontrol ettiği gibi sayılır: yabancı anahtar ebeveyn
 tabloyu `ONLY` ile okur (yalnızca bir alt tabloda bulunan anahtar yok sayılır) ve yalnızca kendi tablosunun
 satırlarını kontrol eder; alt tabloda tekrar eden bir `UNIQUE` / `PRIMARY KEY` değeri tekrar sayılmaz. `SET NOT
 NULL` ve birincil anahtarın `NOT NULL`'u alt tablolara da uygulanır, bu yüzden onların satırları da sayılır;
-ifade `ALTER TABLE ONLY` ise sayılmaz. Bölümlü tablonun kısıtları bölümlerini de kapsar.
+ifade `ALTER TABLE ONLY` ise sayılmaz. Bölümlü tablonun kısıtları bölümlerini de kapsar. Bölümlü tabloda
+`CREATE UNIQUE INDEX ... ON ONLY` satır okumayan, geçersiz bir indeks oluşturur: sayılmaz (`DATA_NO_CHECK`, bilgi);
+veriyi her bölümün indeksi oluşturulurken kontrol eder.
 
 - İhlal varsa `DATA_VIOLATES` 🔴 (ifade hata verir), yoksa `DATA_VERIFIED`.
 - Script sayılan veriyi daha önce değiştiriyorsa (tabloda ya da yabancı anahtarda ebeveyn tabloda DML ya da
@@ -392,8 +395,11 @@ ifade `ALTER TABLE ONLY` ise sayılmaz. Bölümlü tablonun kısıtları bölüm
 - Sessizce geçmez: CHECK kısıtları, ifade ya da kısmi unique indeksler (analiz edilen script'teki ifadeleri canlıda
   çalıştırmak gerekirdi), kolon başına `COLLATE` ya da operatör sınıfı olan unique indeksler (eşitlikleri kolonun
   kendisinden farklı olabilir), `MATCH PARTIAL` ve snapshot'ta bulunmayan kolonlar `DATA_NOT_VERIFIED` 🟡 olarak
-  raporlanır; CHECK ya da `NOT NULL` kısıtının ya da snapshot'ta olmayan (script'te daha önce eklenen) bir kısıtın
-  `VALIDATE CONSTRAINT`'i de öyle. Testler her cevabı PostgreSQL'in ifadeyle gerçekten yaptığıyla karşılaştırır.
+  raporlanır; `EXCLUDE` kısıtları (operatörleri analiz edilen SQL'den gelir), diğer her kısıt türü, CHECK ya da
+  `NOT NULL` kısıtının ya da snapshot'ta olmayan (script'te daha önce eklenen) bir kısıtın `VALIDATE CONSTRAINT`'i
+  ve domain'i kullanan bütün kolonları kontrol eden domain kısıtları (`NOT VALID` olmayan `ALTER DOMAIN ... ADD
+  CONSTRAINT`, `VALIDATE CONSTRAINT`, `SET NOT NULL`) de öyle. Testler her cevabı PostgreSQL'in ifadeyle
+  gerçekten yaptığıyla karşılaştırır.
 - En az yetkili rol sayamaz (tablolarda `SELECT` yetkisi yoktur): tabloları okuyabilen bir rol kullanın.
 
 ### Sequence taşması (integer anahtarlar)
@@ -675,8 +681,11 @@ Bilinmeyen ayarlar hata verir; böylece yazım hataları sessizce yok sayılmaz.
 - **command** kuralları bir komutu kabuksuz olarak depo kökünde çalıştırır; standart çıktısındaki SQL analiz
   edilir. Komut hata verirse dosya 🔴 olarak raporlanır, atlanmaz. Satır numaraları üretilen SQL'e aittir
   (`GENERATED_SQL` notu). Komut canlının DSN'ini ve CI token'larını görmez (`PREFLIGHT_DSN`,
-  `PREFLIGHT_SHADOW_DSN`, `GITHUB_TOKEN`, `GH_TOKEN`, `ACTIONS_*_TOKEN`): PR'daki `.preflight.toml`'dan gelir,
-  çoğu zaman PR'ın kendi kodunu import eder ve yalnızca SQL yazdırması gerekir.
+  `PREFLIGHT_SHADOW_DSN`, `GITHUB_TOKEN`, `GH_TOKEN`, `ACTIONS_*_TOKEN`); `ci --dsn-env`'in verdiği değişkeni ve
+  değeri çalıştırmanın canlı ya da gölge DSN'i olan hiçbir değişkeni de görmez (ör. `DATABASE_URL`): PR'daki
+  `.preflight.toml`'dan gelir, çoğu zaman PR'ın kendi kodunu import eder ve yalnızca SQL yazdırması gerekir.
+  İşin diğer değişkenleri (ör. bulut kimlik bilgileri) aktarılır: üreticinin ihtiyaç duymadığı secret'ları `ci`'ı
+  çalıştıran işe vermeyin.
 - **section** kuralları (dbmate, goose) geri almayı da içeren bir dosyanın yalnızca ileri ("up") bölümünü alır;
   böylece geri alma bölümündeki `DROP`'lar risk olarak raporlanmaz. Satır numaraları dosyanınkilerle aynı kalır.
   Aracın kendi transaction'ı korunur (`BEGIN` … `COMMIT`), dosya bunu kapatmadıkça (`transaction:false`,

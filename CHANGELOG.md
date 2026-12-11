@@ -1,5 +1,22 @@
 # Changelog
 
+## Unreleased
+
+### Fixed
+
+- `--verify-data` no longer passes these silently:
+  - `ADD CONSTRAINT name NOT NULL col` (PostgreSQL 18) is counted like `SET NOT NULL`, the inheritance
+    children included (`ALTER TABLE ONLY` fails while a child lacks the constraint, whatever the data).
+  - `ADD CONSTRAINT ... EXCLUDE` and any other constraint type get `DATA_NOT_VERIFIED`.
+  - `ALTER DOMAIN ... ADD CONSTRAINT` (not `NOT VALID`), `VALIDATE CONSTRAINT` and `SET NOT NULL`, which check
+    every column of the domain, get `DATA_NOT_VERIFIED`.
+- `CREATE UNIQUE INDEX ... ON ONLY` a partitioned table is no longer counted: the index is created invalid and
+  reads no rows, so a value repeated across partitions gave a 🔴 `DATA_VIOLATES` for a statement that succeeds
+  (the first step of the `ON ONLY` + `CONCURRENTLY` + `ATTACH PARTITION` method). It now gets an info note
+  (`DATA_NO_CHECK`).
+- `[[generate]]` commands no longer get the variable `ci --dsn-env` names, nor any variable whose value is the
+  run's production or shadow DSN (e.g. `DATABASE_URL`).
+
 ## 0.4.21
 
 ### Fixed
