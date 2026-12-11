@@ -402,7 +402,17 @@ class DataVerifier:
                                 f"constraint {name} is not in the snapshot (is it added earlier in the script?)")]
         if con.validated:
             return []
-        kind = {"c": "CHECK", "n": "NOT NULL"}.get(con.type, con.type)
+        if con.type == "n":
+            # PostgreSQL 18: ADD CONSTRAINT nn NOT NULL col NOT VALID, then VALIDATE CONSTRAINT nn.
+            # The column is in the definition ('NOT NULL "Odd col" NOT VALID'). VALIDATE checks the
+            # inheritance children too; with ONLY it fails while a child's copy is not valid, so
+            # the children are always counted (measured on PostgreSQL 18).
+            column = _not_null_column(con.definition)
+            if column is None or column not in {c.name for c in table.columns}:
+                return [unsupported(f"{what} {name}", "NOT NULL kısıtının kolonu snapshot'ta bulunamadı",
+                                    "the column of the NOT NULL constraint is not in the snapshot")]
+            return [_Check("nulls", table, [column], f"{what} {name}")]
+        kind = {"c": "CHECK"}.get(con.type, con.type)
         return [unsupported(f"{what} {name}", f"{kind} kısıtı için VALIDATE sayılmaz",
                             f"VALIDATE of a {kind} constraint is not counted")]
 
@@ -571,6 +581,19 @@ class DataVerifier:
 
 
 __all__ = ["DataVerifier"]
+
+
+_NOT_NULL_DEF = re.compile(r'^NOT NULL ("(?:[^"]|"")+"|[^\s"]+)')
+
+
+def _not_null_column(definition: str | None) -> str | None:
+    """The column of a NOT NULL constraint from pg_get_constraintdef ('NOT NULL col [NOT VALID]',
+    a quoted identifier when needed); None when the definition is unknown or not of that form."""
+    m = _NOT_NULL_DEF.match(definition or "")
+    if m is None:
+        return None
+    ident = m.group(1)
+    return ident[1:-1].replace('""', '"') if ident.startswith('"') else ident
 
 
 def _rls_error(exc: Exception) -> bool:

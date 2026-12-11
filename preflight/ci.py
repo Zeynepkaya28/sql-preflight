@@ -152,16 +152,40 @@ GENERATE_TIMEOUT_S = 120
 GENERATE_HIDDEN_ENV = frozenset({
     "PREFLIGHT_DSN", "PREFLIGHT_SHADOW_DSN", "GITHUB_TOKEN", "GH_TOKEN",
     "ACTIONS_RUNTIME_TOKEN", "ACTIONS_ID_TOKEN_REQUEST_TOKEN", "ACTIONS_ID_TOKEN_REQUEST_URL",
+    # libpq reads these when the DSN leaves them out: a password-less DSN with PGPASSWORD is common
+    # in CI (https://www.postgresql.org/docs/18/libpq-envars.html)
+    "PGPASSWORD", "PGPASSFILE", "PGSERVICEFILE", "PGSSLKEY", "PGSSLPASSWORD",
 })
+
+
+def _server_of(value: str) -> tuple | None:
+    """(host, port, dbname, user) of a connection string, URI or key=value; None if it is not one.
+    postgres:// and postgresql://, extra parameters or another order are the same server."""
+    v = value.strip()
+    if not (v.startswith(("postgres://", "postgresql://")) or ("=" in v and ("host=" in v or "dbname=" in v))):
+        return None
+    try:
+        from psycopg.conninfo import conninfo_to_dict
+
+        d = conninfo_to_dict(v)
+    except Exception:
+        return None
+    return (d.get("host"), str(d.get("port") or "5432"), d.get("dbname"), d.get("user"))
 
 
 def _generate_env(hidden_names: Collection[str] = (), hidden_values: Collection[str] = ()) -> dict[str, str]:
     """The environment of a [[generate]] command: without GENERATE_HIDDEN_ENV, the variables named in
     ``hidden_names`` (``ci --dsn-env NAME``) and any variable whose value is one of ``hidden_values``
-    (the production and shadow DSNs this run uses, whatever variable holds them, e.g. DATABASE_URL)."""
+    (the production and shadow DSNs this run uses, whatever variable holds them, e.g. DATABASE_URL),
+    or a connection string to the same server, database and user written another way."""
     names = GENERATE_HIDDEN_ENV | {n.upper() for n in hidden_names if n}
     values = {v.strip() for v in hidden_values if v and v.strip()}
-    return {k: v for k, v in os.environ.items() if k.upper() not in names and v.strip() not in values}
+    servers = {s for s in map(_server_of, values) if s is not None}
+
+    def hidden(k: str, v: str) -> bool:
+        return k.upper() in names or v.strip() in values or (bool(servers) and _server_of(v) in servers)
+
+    return {k: v for k, v in os.environ.items() if not hidden(k, v)}
 
 
 def generated_sql(rel: str, root: Path, config: Config, hidden_names: Collection[str] = (),
