@@ -356,6 +356,13 @@ yerine hata verir ve bunu söyler; role `BYPASSRLS` verin ya da tablo sahibiyle 
 | `SET NOT NULL`, `ADD PRIMARY KEY` | kolonun NULL olduğu satırlar |
 | `ADD PRIMARY KEY`, `ADD UNIQUE`, `CREATE UNIQUE INDEX` | birden çok kez geçen anahtar değerleri; `NULLS NOT DISTINCT` ile tekrar eden NULL'lar da |
 | `ADD FOREIGN KEY` (`NOT VALID` değilse) | `MATCH SIMPLE`: anahtarı tamamen dolu ve ebeveyni olmayan satırlar; `MATCH FULL`: ayrıca anahtarı kısmen NULL olan satırlar |
+| `NOT VALID` bir yabancı anahtarın `VALIDATE CONSTRAINT`'i | aynısı; anahtarın kolonları, ebeveyni ve `MATCH` türü snapshot'tan |
+
+Geleneksel kalıtım (`CREATE TABLE ... INHERITS`) PostgreSQL'in kontrol ettiği gibi sayılır: yabancı anahtar ebeveyn
+tabloyu `ONLY` ile okur (yalnızca bir alt tabloda bulunan anahtar yok sayılır) ve yalnızca kendi tablosunun
+satırlarını kontrol eder; alt tabloda tekrar eden bir `UNIQUE` / `PRIMARY KEY` değeri tekrar sayılmaz. `SET NOT
+NULL` ve birincil anahtarın `NOT NULL`'u alt tablolara da uygulanır, bu yüzden onların satırları da sayılır;
+ifade `ALTER TABLE ONLY` ise sayılmaz. Bölümlü tablonun kısıtları bölümlerini de kapsar.
 
 - İhlal varsa `DATA_VIOLATES` 🔴 (ifade hata verir), yoksa `DATA_VERIFIED`.
 - Script sayılan veriyi daha önce değiştiriyorsa (tabloda ya da yabancı anahtarda ebeveyn tabloda DML ya da
@@ -385,7 +392,8 @@ yerine hata verir ve bunu söyler; role `BYPASSRLS` verin ya da tablo sahibiyle 
 - Sessizce geçmez: CHECK kısıtları, ifade ya da kısmi unique indeksler (analiz edilen script'teki ifadeleri canlıda
   çalıştırmak gerekirdi), kolon başına `COLLATE` ya da operatör sınıfı olan unique indeksler (eşitlikleri kolonun
   kendisinden farklı olabilir), `MATCH PARTIAL` ve snapshot'ta bulunmayan kolonlar `DATA_NOT_VERIFIED` 🟡 olarak
-  raporlanır. Testler her cevabı PostgreSQL'in ifadeyle gerçekten yaptığıyla karşılaştırır.
+  raporlanır; CHECK ya da `NOT NULL` kısıtının ya da snapshot'ta olmayan (script'te daha önce eklenen) bir kısıtın
+  `VALIDATE CONSTRAINT`'i de öyle. Testler her cevabı PostgreSQL'in ifadeyle gerçekten yaptığıyla karşılaştırır.
 - En az yetkili rol sayamaz (tablolarda `SELECT` yetkisi yoktur): tabloları okuyabilen bir rol kullanın.
 
 ### Sequence taşması (integer anahtarlar)
@@ -595,7 +603,11 @@ Bu, aracın **canlıdan satır verisi okuduğu tek komuttur** (IDE modu istisnas
   (NULL olabilir, güncellenebilir). Trigger'ların (script'in oluşturdukları dahil) ve ifadenin çağırdığı `VOLATILE`
   fonksiyonların yan etkileri geri alınmaz; bu da raporda belirtilir, `DO ALSO` rule'lar için de. Yedeklenen bir
   tabloda `DO INSTEAD` rule varsa ifade geri alınamaz olarak işaretlenir (`ROLLBACK_RULE_INSTEAD`): rule ifadeyi
-  de geri alma betiğinin kendi `INSERT` / `UPDATE`'ini de yeniden yazar. Döngü geçici NULL ile yalnızca kolonda bunu
+  de geri alma betiğinin kendi `INSERT` / `UPDATE`'ini de yeniden yazar. Kalıtım (`CREATE TABLE ... INHERITS`) alt
+  tabloları olan bir tabloda `ONLY`'siz `DELETE` / `UPDATE` alt tabloların satırlarını da değiştirir ve geri
+  alınamaz olarak işaretlenir (`ROLLBACK_INHERITANCE`): bu satırlar ebeveyne, alt tablolara özgü kolonları
+  olmadan geri eklenirdi. İfadeyi `ONLY` ile yazın; anahtar tablo başına tekil olduğu için betiğin `UPDATE`'leri
+  de `ONLY` kullanır. Bölümlü tablolar etkilenmez. Döngü geçici NULL ile yalnızca kolonda bunu
   reddedecek bir CHECK kısıtı, `NULLS NOT DISTINCT` unique indeks, ifade içeren unique / exclusion tanımı ya da
   `NOT NULL` domain yoksa kırılır.
 
@@ -662,7 +674,9 @@ Bilinmeyen ayarlar hata verir; böylece yazım hataları sessizce yok sayılmaz.
 
 - **command** kuralları bir komutu kabuksuz olarak depo kökünde çalıştırır; standart çıktısındaki SQL analiz
   edilir. Komut hata verirse dosya 🔴 olarak raporlanır, atlanmaz. Satır numaraları üretilen SQL'e aittir
-  (`GENERATED_SQL` notu).
+  (`GENERATED_SQL` notu). Komut canlının DSN'ini ve CI token'larını görmez (`PREFLIGHT_DSN`,
+  `PREFLIGHT_SHADOW_DSN`, `GITHUB_TOKEN`, `GH_TOKEN`, `ACTIONS_*_TOKEN`): PR'daki `.preflight.toml`'dan gelir,
+  çoğu zaman PR'ın kendi kodunu import eder ve yalnızca SQL yazdırması gerekir.
 - **section** kuralları (dbmate, goose) geri almayı da içeren bir dosyanın yalnızca ileri ("up") bölümünü alır;
   böylece geri alma bölümündeki `DROP`'lar risk olarak raporlanmaz. Satır numaraları dosyanınkilerle aynı kalır.
   Aracın kendi transaction'ı korunur (`BEGIN` … `COMMIT`), dosya bunu kapatmadıkça (`transaction:false`,

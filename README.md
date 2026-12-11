@@ -342,6 +342,13 @@ the count fails and says so instead of coming out low; give the role `BYPASSRLS`
 | `SET NOT NULL`, `ADD PRIMARY KEY` | rows where the column is NULL |
 | `ADD PRIMARY KEY`, `ADD UNIQUE`, `CREATE UNIQUE INDEX` | key values that occur more than once; with `NULLS NOT DISTINCT`, repeated NULLs too |
 | `ADD FOREIGN KEY` (not `NOT VALID`) | `MATCH SIMPLE`: rows whose key is fully set and has no parent; `MATCH FULL`: also rows whose key is partly NULL |
+| `VALIDATE CONSTRAINT` of a `NOT VALID` foreign key | the same, with the key's columns, parent and `MATCH` type from the snapshot |
+
+Traditional inheritance (`CREATE TABLE ... INHERITS`) is counted the way PostgreSQL checks it: a foreign key reads
+the parent table with `ONLY` (a key found only in a child table is missing) and checks only the referencing
+table's own rows; a `UNIQUE` / `PRIMARY KEY` value repeated in a child table is no duplicate. `SET NOT NULL` and
+a primary key's `NOT NULL` reach the children, so their rows are counted, unless the statement says
+`ALTER TABLE ONLY`. A partitioned table's constraints cover its partitions.
 
 - A violation is `DATA_VIOLATES` 🔴 (the statement will fail), no violation `DATA_VERIFIED`.
 - If the script changes the counted data earlier (DML or `TRUNCATE` on the table or, for a foreign key, on the
@@ -369,7 +376,9 @@ the count fails and says so instead of coming out low; give the role `BYPASSRLS`
 - Never a silent pass: CHECK constraints, expression or partial unique indexes (they would run expressions from
   the analyzed script on production), unique indexes with a per-column `COLLATE` or operator class (their equality
   may differ from the column's own), `MATCH PARTIAL` and columns missing from the snapshot are reported as
-  `DATA_NOT_VERIFIED` 🟡. Tests compare every answer with what PostgreSQL itself does with the statement.
+  `DATA_NOT_VERIFIED` 🟡, and so is `VALIDATE CONSTRAINT` of a CHECK or `NOT NULL` constraint or of one the
+  snapshot does not have (added earlier in the script). Tests compare every answer with what PostgreSQL itself
+  does with the statement.
 - The least-privilege role cannot count (it has no `SELECT` on tables): use a role that can read them.
 
 ### Sequence overflow (integer keys)
@@ -579,7 +588,11 @@ This is the **only command that reads row data from production** (the IDE mode e
   updated). Side effects of triggers (those the script creates included) and of `VOLATILE` functions the
   statement calls are not rolled back; the report says so, and for `DO ALSO` rules too. A `DO INSTEAD` rule
   on a backed-up table makes the statement not rollbackable (`ROLLBACK_RULE_INSTEAD`): it rewrites the
-  statement and the rollback script's own `INSERT` / `UPDATE`. A cycle is broken with a temporary NULL only when no
+  statement and the rollback script's own `INSERT` / `UPDATE`. A `DELETE` / `UPDATE` without `ONLY` on a table
+  with inheritance children (`CREATE TABLE ... INHERITS`) changes the children's rows too and is not
+  rollbackable (`ROLLBACK_INHERITANCE`): their rows would come back in the parent without the children's own
+  columns. Write it with `ONLY`; the script's `UPDATE`s use `ONLY` as well, since a key is unique per table, not
+  across the hierarchy. Partitioned tables are not affected. A cycle is broken with a temporary NULL only when no
   CHECK constraint, `NULLS NOT DISTINCT` unique index, unique / exclusion expression or `NOT NULL` domain on the
   column would reject it.
 
@@ -647,7 +660,9 @@ turns the changed file into the SQL that will run:
 
 - **command** rules run a command without a shell in the repository root; the SQL on its standard output is
   analyzed. If the command fails, the file is reported as 🔴, never skipped. Line numbers refer to the generated
-  SQL (`GENERATED_SQL` note).
+  SQL (`GENERATED_SQL` note). The command does not get the production DSN or the CI tokens
+  (`PREFLIGHT_DSN`, `PREFLIGHT_SHADOW_DSN`, `GITHUB_TOKEN`, `GH_TOKEN`, `ACTIONS_*_TOKEN`): it comes from the
+  PR's `.preflight.toml` and usually imports the PR's own code, and it only needs to print SQL.
 - **section** rules (dbmate, goose) keep only the forward ("up") part of a file that also holds the rollback, so
   the rollback's `DROP` statements are not reported as risks. Line numbers stay those of the file. The tool's
   own transaction is kept (`BEGIN` … `COMMIT`), unless the file turns it off (`transaction:false`,

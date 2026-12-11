@@ -13,6 +13,7 @@ from __future__ import annotations
 from preflight.i18n import msg
 
 import datetime as dt
+import os
 import re
 import subprocess
 from dataclasses import dataclass, field
@@ -143,6 +144,18 @@ def discover_files(config: Config, root: Path, explicit: list[str] | None = None
 
 
 GENERATE_TIMEOUT_S = 120
+# Environment variables a [[generate]] command does not get: the production DSN, the shadow
+# server's DSN and the tokens of the CI job. The commands come from the PR's .preflight.toml and
+# usually import the project's own code (manage.py sqlmigrate imports the PR's migrations);
+# they only need to print SQL, not to reach production or GitHub.
+GENERATE_HIDDEN_ENV = frozenset({
+    "PREFLIGHT_DSN", "PREFLIGHT_SHADOW_DSN", "GITHUB_TOKEN", "GH_TOKEN",
+    "ACTIONS_RUNTIME_TOKEN", "ACTIONS_ID_TOKEN_REQUEST_TOKEN", "ACTIONS_ID_TOKEN_REQUEST_URL",
+})
+
+
+def _generate_env() -> dict[str, str]:
+    return {k: v for k, v in os.environ.items() if k.upper() not in GENERATE_HIDDEN_ENV}
 
 
 def generated_sql(rel: str, root: Path, config: Config) -> tuple[str, str] | None:
@@ -151,7 +164,8 @@ def generated_sql(rel: str, root: Path, config: Config) -> tuple[str, str] | Non
     A ``section`` rule keeps the up part of the file in-process (preflight.migration_tools); a
     file without the tool's markers falls through to the next rule or to plain SQL. A
     ``command`` rule runs without a shell in the repository root; its arguments are filled from
-    the named groups of ``match`` and ``content``, ``defaults``, and {path} / {stem} / {parent}."""
+    the named groups of ``match`` and ``content``, ``defaults``, and {path} / {stem} / {parent}. The command does not see the production DSN or
+    the CI tokens (GENERATE_HIDDEN_ENV)."""
     for gen in config.generate:
         m = gen.pattern().search(rel)
         if m is None:
@@ -185,7 +199,7 @@ def generated_sql(rel: str, root: Path, config: Config) -> tuple[str, str] | Non
             raise CiError(msg(f"[[generate]] {gen.name}: komut doldurulamadı ({exc}).", f"[[generate]] {gen.name}: could not fill in the command ({exc}).")) from exc
         try:
             proc = subprocess.run(argv, cwd=root, capture_output=True, text=True, encoding="utf-8",
-                                  timeout=GENERATE_TIMEOUT_S)
+                                  timeout=GENERATE_TIMEOUT_S, env=_generate_env())
         except FileNotFoundError as exc:
             raise CiError(msg(f"[[generate]] {gen.name}: '{argv[0]}' bulunamadı.", f"[[generate]] {gen.name}: '{argv[0]}' not found.")) from exc
         except subprocess.TimeoutExpired as exc:

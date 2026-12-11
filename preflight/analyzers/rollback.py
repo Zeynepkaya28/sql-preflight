@@ -68,6 +68,10 @@ class BackupSet:
     identity_always: bool = False
     # deleted: rows that reference each other in a cycle; one INSERT, not split into _CHUNK rows
     single_statement: bool = False
+    # updated / set_null / relinked: UPDATE ONLY, so a row of an inheritance child with the same
+    # key is not changed (a key is unique per table, not across the hierarchy). False for a
+    # partitioned table, where ONLY would match no rows.
+    only: bool = False
 
 
 @dataclass
@@ -702,6 +706,22 @@ class RollbackBuilder:
         with_sql = f"{_deparse(node.withClause)} " if node.withClause is not None else ""
         types = {c.name: c.type for c in table.columns}
 
+        # Without ONLY, DELETE / UPDATE on a regular table also changes the rows of its inheritance
+        # children (CREATE TABLE ... INHERITS). Their rows would be backed up as the parent's, with
+        # the parent's columns only, and put back into the parent; refused before reading rows.
+        # A partitioned table is fine: an INSERT into it is routed to the right partition.
+        # https://www.postgresql.org/docs/18/ddl-inherit.html
+        if table.kind == "r" and node.relation.inh is not False and self._has_children(table):
+            return refuse("ROLLBACK_INHERITANCE", msg(
+                f"{table.qualified} tablosunun kalıtım (INHERITS) alt tabloları var ve ifade ONLY olmadan yazılmış: "
+                "alt tabloların satırları da değişir. Yedek bu satırları ana tabloya geri ekler ve alt tablolara "
+                f"özgü kolonları kaybeder. İfadeyi 'ONLY {table.qualified}' ile yazıp alt tabloları ayrı ayrı "
+                "işleyin ya da değişiklikten önce tabloları pg_dump ile yedekleyin.",
+                f"{table.qualified} has inheritance (INHERITS) children and the statement is written without "
+                "ONLY: the children's rows change too. The backup would put those rows back into the parent and "
+                f"lose the children's own columns. Write the statement with 'ONLY {table.qualified}' and handle "
+                "the children one by one, or back up the tables with pg_dump before the change."))
+
         # a DO INSTEAD rule on the target refuses the plan: decide it before reading any rows
         root_rules = self._instead_rules(
             table.qualified, _SET_EVENTS["deleted" if isinstance(node, ast.DeleteStmt) else "updated"])
@@ -805,6 +825,15 @@ class RollbackBuilder:
                     "script does not roll them back."),
                 Severity.WARNING))
         return plan
+
+    def _has_children(self, table: Table) -> bool:
+        """Whether the table has inheritance children: the snapshot (tables of other schemas may
+        be missing there), then production's catalog (pg_inherits; no row data)."""
+        if any(t.parent == table.qualified for t in self.resolver.snapshot.tables):
+            return True
+        row = self.conn.execute("SELECT EXISTS (SELECT 1 FROM pg_inherits WHERE inhparent = to_regclass(%s))",
+                                (f"{qi(table.schema)}.{qi(table.name)}",)).fetchone()
+        return bool(row and row[0])
 
     def _fetch(self, sql: str, known: Collection[RowId] = frozenset()) -> list[list[str | None]]:
         """Rows of ``sql``, counted against --max-rows. ``known``: (tableoid, ctid) of rows already
@@ -1173,7 +1202,7 @@ class RollbackBuilder:
             picked = keys + [c for c in fk.columns if c not in keys]
             rows = [[walk.found[r].values[cols.index(c)] for c in picked] for r in ids]
             out.append(BackupSet(t.qualified, "relinked", keys, picked, {c.name: c.type for c in t.columns},
-                                 rows, via=f"{fk.name}"))
+                                 rows, via=f"{fk.name}", only=t.kind != "p"))
         return out
 
     # ----------------------------------------------------------------- UPDATE
@@ -1224,7 +1253,7 @@ class RollbackBuilder:
                     "them. Fix FROM / WHERE so each row matches once."),
                 Severity.WARNING))
         plan.sets.append(BackupSet(table.qualified, "updated", keys, keys + changed, types, list(rows.values()),
-                                   guard_columns=guarded, query=query))
+                                   guard_columns=guarded, query=query, only=table.kind != "p"))
         if unguarded:
             plan.notes.append(Note(
                 "ROLLBACK_PARTIAL_GUARD",
@@ -1332,7 +1361,7 @@ def _restore_updated(s: BackupSet) -> list[str]:
 "are rolled back (a later change by someone else is not overwritten)."))
     for i in range(0, len(s.rows), _CHUNK):
         chunk = s.rows[i:i + _CHUNK]
-        out.append(f"UPDATE {qn(schema, name)} AS t SET {sets} FROM (VALUES")
+        out.append(f"UPDATE {'ONLY ' if s.only else ''}{qn(schema, name)} AS t SET {sets} FROM (VALUES")
         out.append(",\n".join("  " + v for v in _values(chunk, value_types)))
         out.append(f") AS v({', '.join(qi(c) for c in value_cols)}) WHERE {match}{guard};")
     return out + [""]
@@ -1494,5 +1523,6 @@ class _Walk:
             kept = [v for rid, v in rows.items() if rid not in self.found]
             # guard: only rows whose FK columns still hold what the action wrote are restored
             out.append(BackupSet(child.qualified, "set_null", keys, cols,
-                                 {c.name: c.type for c in child.columns}, kept, guard_columns=guard, via=via))
+                                 {c.name: c.type for c in child.columns}, kept, guard_columns=guard, via=via,
+                                 only=child.kind != "p"))
         return out

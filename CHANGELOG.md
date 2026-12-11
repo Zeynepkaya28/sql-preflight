@@ -1,5 +1,29 @@
 # Changelog
 
+## Unreleased
+
+### Fixed
+
+- `--verify-data` counts traditional inheritance (`CREATE TABLE ... INHERITS`) the way PostgreSQL checks it. A
+  foreign key's parent is read with `ONLY`, so a key found only in a child table is now an orphan instead of a
+  false `DATA_VERIFIED`; the referencing table's own rows, and a `UNIQUE` / `PRIMARY KEY` / `CREATE UNIQUE INDEX`
+  on a parent, are counted with `ONLY` too, so a child's rows no longer give a `DATA_VIOLATES` that cannot
+  happen. `SET NOT NULL` still counts the children, except with `ALTER TABLE ONLY`.
+- Rollback refuses a `DELETE` / `UPDATE` without `ONLY` on a table with inheritance children
+  (`ROLLBACK_INHERITANCE`), before reading rows: the children's rows were backed up as the parent's, with the
+  parent's columns only, and the script put them back into the parent. Children are found in the snapshot and
+  in `pg_inherits`. The script's `UPDATE`s now use `ONLY` on regular tables, so a child's row with the same key
+  is left alone.
+- `[[generate]]` commands no longer get `PREFLIGHT_DSN`, `PREFLIGHT_SHADOW_DSN`, `GITHUB_TOKEN`, `GH_TOKEN` or the
+  `ACTIONS_*_TOKEN` variables.
+- The PR comment is shortened between whole sections (summary, per-statement details, analysis notes), not by
+  searching the text for `<details>`, which a SQL comment could contain. The analysis notes are kept.
+
+### Added
+
+- `--verify-data` counts the orphans of `VALIDATE CONSTRAINT` on a `NOT VALID` foreign key, with the key from
+  the snapshot; `VALIDATE` of other constraints is `DATA_NOT_VERIFIED` instead of passing silently.
+
 ## 0.4.20
 
 ### Fixed

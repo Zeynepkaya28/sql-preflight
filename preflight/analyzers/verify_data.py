@@ -11,7 +11,11 @@ production instead, before the statement would run:
 * ``ADD FOREIGN KEY`` (validated): rows that violate it. ``MATCH SIMPLE`` (default): rows whose key
   columns are all non-NULL and have no parent; a row with any NULL key column is not checked.
   ``MATCH FULL``: additionally rows where some but not all key columns are NULL
-  (https://www.postgresql.org/docs/18/sql-createtable.html#SQL-CREATETABLE-PARMS-REFERENCES).
+  (https://www.postgresql.org/docs/18/sql-createtable.html#SQL-CREATETABLE-PARMS-REFERENCES);
+* ``VALIDATE CONSTRAINT`` of a NOT VALID foreign key: the same, with the key from the snapshot.
+
+Traditional inheritance: a FOREIGN KEY, UNIQUE and PRIMARY KEY on a regular table cover its own rows
+only, so they are counted with ONLY (see ``_only``); NOT NULL reaches the children.
 
 This is the second, explicit exception to "no row data is read from production": the queries
 return **numbers only** (``count(*)``), never row values. They are built only from table and
@@ -44,6 +48,7 @@ same ALTER TABLE changes is not counted either: the type change runs before the 
 
 from __future__ import annotations
 
+import re
 import time
 from dataclasses import dataclass
 
@@ -87,12 +92,24 @@ class _Check:
     match_full: bool = False          # FOREIGN KEY ... MATCH FULL
     nulls_not_distinct: bool = False  # UNIQUE NULLS NOT DISTINCT
     unsupported: str | None = None    # why it cannot be counted (reported, not run)
+    # count the table's own rows only (FROM ONLY), not those of its inheritance children: see _only
+    only: bool = False
 
     @property
     def key(self) -> tuple:
         return (self.kind, self.table.qualified, tuple(self.columns),
                 self.parent.qualified if self.parent else None, tuple(self.parent_columns or ()),
-                self.match_full, self.nulls_not_distinct)
+                self.match_full, self.nulls_not_distinct, self.only)
+
+
+def _only(table: Table) -> bool:
+    """Whether a constraint on ``table`` covers only the table's own rows. On a regular table
+    (traditional inheritance) a UNIQUE / PRIMARY KEY index and a FOREIGN KEY belong to the table
+    alone: PostgreSQL's FK check reads the referenced table with ONLY and validates only the
+    referencing table's own rows (ri_triggers.c), and a key value repeated in a child table is no
+    duplicate. A partitioned table's constraint covers its partitions. Measured on PostgreSQL 18;
+    https://www.postgresql.org/docs/18/ddl-inherit.html#DDL-INHERIT-CAVEATS"""
+    return table.kind != "p"
 
 
 class DataVerifier:
@@ -211,11 +228,17 @@ class DataVerifier:
                                        "from the column's own"))
             else:
                 out.append(_Check("duplicates", table, cols, "CREATE UNIQUE INDEX",
-                                  nulls_not_distinct=bool(ddl.options.get("nulls_not_distinct"))))
+                                  nulls_not_distinct=bool(ddl.options.get("nulls_not_distinct")), only=_only(table)))
         for sub in ddl.subcommands if ddl.operation.startswith("ALTER TABLE") else []:
             if sub.raw_type == "AT_SetNotNull":
-                out.append(_Check("nulls", table, [sub.target], "SET NOT NULL") if known([sub.target]) else
+                # SET NOT NULL recurses to inheritance children; ALTER TABLE ONLY sets it on the
+                # parent alone and does not look at the children's rows (measured on PostgreSQL 18)
+                out.append(_Check("nulls", table, [sub.target], "SET NOT NULL",
+                                  only=bool(ddl.target_table.only) and table.kind != "p") if known([sub.target]) else
                            unsupported("SET NOT NULL", f"{sub.target} kolonu snapshot'ta yok", f"column {sub.target} is not in the snapshot"))
+            if sub.raw_type == "AT_ValidateConstraint":
+                out.extend(self._validate(table, sub.target, resolver, unsupported))
+                continue
             if sub.raw_type != "AT_AddConstraint":
                 continue
             if sub.details.get("using_index"):
@@ -235,8 +258,11 @@ class DataVerifier:
                     continue
                 if ctype == "PRIMARY":
                     out.append(_Check("nulls", table, cols, what))
+                # the PRIMARY KEY's NOT NULL reaches the inheritance children (counted on all rows),
+                # its uniqueness does not (counted on the table's own rows)
                 out.append(_Check("duplicates", table, cols, what,
-                                  nulls_not_distinct=ctype == "UNIQUE" and bool(sub.details.get("nulls_not_distinct"))))
+                                  nulls_not_distinct=ctype == "UNIQUE" and bool(sub.details.get("nulls_not_distinct")),
+                                  only=_only(table)))
             elif ctype == "FOREIGN" and not sub.details.get("not_valid"):
                 match = sub.details.get("match") or "SIMPLE"
                 parent = resolver.table(sub.details.get("references") or "")
@@ -253,7 +279,7 @@ class DataVerifier:
                                            "the columns or the parent table are not in the snapshot"))
                 else:
                     out.append(_Check("orphans", table, cols, "FOREIGN KEY", parent, list(pcols),
-                                      match_full=match == "FULL"))
+                                      match_full=match == "FULL", only=_only(table)))
             elif ctype == "CHECK" and not sub.details.get("not_valid"):
                 out.append(unsupported("CHECK", "CHECK ifadeleri canlıda çalıştırılmaz (analiz edilen SQL'den gelir)",
                                        "CHECK expressions are not run on production (they come from the analyzed SQL)"))
@@ -277,6 +303,40 @@ class DataVerifier:
         return out
 
     @staticmethod
+    def _validate(table: Table, name: str | None, resolver, unsupported) -> list[_Check]:
+        """VALIDATE CONSTRAINT: a NOT VALID foreign key from the snapshot is counted like ADD FOREIGN
+        KEY, with its columns, referenced table and MATCH type from production's catalog. Other
+        constraints (CHECK, NOT NULL NOT VALID) and constraints the snapshot does not have (added
+        earlier in the script) get a note. VALIDATE itself takes only a SHARE UPDATE EXCLUSIVE lock
+        and fails safely; the count says in advance whether it will.
+        https://www.postgresql.org/docs/18/sql-altertable.html#SQL-ALTERTABLE-DESC-VALIDATE-CONSTRAINT"""
+        what = "VALIDATE CONSTRAINT"
+        fk = next((f for f in resolver.foreign_keys_from(table) if f.name == name), None)
+        if fk is not None:
+            if fk.validated:
+                return []      # already valid: VALIDATE does nothing
+            parent = resolver.table(f"{fk.ref_schema}.{fk.ref_table}")
+            columns = {c.name for c in table.columns}
+            if parent is None or not fk.columns or not all(c in columns for c in fk.columns) \
+                    or not all(c in {pc.name for pc in parent.columns} for c in fk.ref_columns):
+                return [unsupported(what, f"{name} kısıtının kolonları ya da ebeveyn tablosu snapshot'ta bulunamadı",
+                                    f"the columns or the parent table of {name} are not in the snapshot")]
+            match = re.search(r"\bMATCH (FULL|PARTIAL)\b", fk.definition or "")
+            if match and match.group(1) == "PARTIAL":
+                return [unsupported(what, "MATCH PARTIAL sayılmaz", "MATCH PARTIAL is not counted")]
+            return [_Check("orphans", table, list(fk.columns), f"{what} {name}", parent, list(fk.ref_columns),
+                           match_full=bool(match), only=_only(table))]
+        con = next((c for c in table.constraints if c.name == name), None)
+        if con is None:
+            return [unsupported(what, f"{name} kısıtı snapshot'ta yok (script'te daha önce mi ekleniyor?)",
+                                f"constraint {name} is not in the snapshot (is it added earlier in the script?)")]
+        if con.validated:
+            return []
+        kind = {"c": "CHECK", "n": "NOT NULL"}.get(con.type, con.type)
+        return [unsupported(f"{what} {name}", f"{kind} kısıtı için VALIDATE sayılmaz",
+                            f"VALIDATE of a {kind} constraint is not counted")]
+
+    @staticmethod
     def _pk_using_index(table: Table, index_name: str, unsupported) -> list[_Check]:
         what = "PRIMARY KEY USING INDEX"
         idx = next((i for i in table.indexes if i.name == index_name), None)
@@ -293,34 +353,35 @@ class DataVerifier:
     # ----------------------------------------------------------------- counting
 
     @staticmethod
-    def _rel(t: Table) -> sql.Composable:
-        return sql.SQL("{}.{}").format(sql.Identifier(t.schema), sql.Identifier(t.name))
+    def _rel(t: Table, only: bool = False) -> sql.Composable:
+        return sql.SQL("{}{}.{}").format(sql.SQL("ONLY " if only else ""), sql.Identifier(t.schema),
+                                         sql.Identifier(t.name))
 
     def _query(self, c: _Check) -> sql.Composable:
         cols = [sql.Identifier(x) for x in c.columns]
         not_null = sql.SQL(" AND ").join(sql.SQL("{} IS NOT NULL").format(x) for x in cols)
         if c.kind == "nulls":
             any_null = sql.SQL(" OR ").join(sql.SQL("{} IS NULL").format(x) for x in cols)
-            return sql.SQL("SELECT count(*) FROM {} WHERE {}").format(self._rel(c.table), any_null)
+            return sql.SQL("SELECT count(*) FROM {} WHERE {}").format(self._rel(c.table, c.only), any_null)
         if c.kind == "duplicates":
             # number of key values that occur more than once. NULLs are distinct by default, so rows
             # with a NULL key column cannot conflict; with NULLS NOT DISTINCT they are equal, and
             # GROUP BY also treats NULLs as equal, so every row is grouped.
             where = sql.SQL("") if c.nulls_not_distinct else sql.SQL(" WHERE {}").format(not_null)
             return sql.SQL("SELECT count(*) FROM (SELECT 1 FROM {}{} GROUP BY {} HAVING count(*) > 1) d").format(
-                self._rel(c.table), where, sql.SQL(", ").join(cols))
+                self._rel(c.table, c.only), where, sql.SQL(", ").join(cols))
         match = sql.SQL(" AND ").join(
             sql.SQL("p.{} = c.{}").format(sql.Identifier(p), x) for p, x in zip(c.parent_columns, cols))
         child_not_null = sql.SQL(" AND ").join(sql.SQL("c.{} IS NOT NULL").format(x) for x in cols)
         orphans = sql.SQL("({} AND NOT EXISTS (SELECT 1 FROM {} p WHERE {}))").format(
-            child_not_null, self._rel(c.parent), match)
+            child_not_null, self._rel(c.parent, _only(c.parent)), match)
         if c.match_full and len(cols) > 1:
             # MATCH FULL: some but not all key columns NULL is a violation too
             child_any_null = sql.SQL(" OR ").join(sql.SQL("c.{} IS NULL").format(x) for x in cols)
             orphans = sql.SQL("({} OR (({}) AND NOT ({})))").format(
                 orphans, child_any_null,
                 sql.SQL(" AND ").join(sql.SQL("c.{} IS NULL").format(x) for x in cols))
-        return sql.SQL("SELECT count(*) FROM {} c WHERE {}").format(self._rel(c.table), orphans)
+        return sql.SQL("SELECT count(*) FROM {} c WHERE {}").format(self._rel(c.table, c.only), orphans)
 
     def _size_mb(self, c: _Check) -> float | None:
         """MB the count reads, or None when a table's size is unknown (a partitioned table whose
