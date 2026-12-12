@@ -1,5 +1,13 @@
 # Changelog
 
+## Unreleased
+
+### Tests
+
+- The lock conflict table copied from the PostgreSQL docs is now measured on PostgreSQL 18: every one of the 64
+  pairs of modes is taken in two sessions (`LOCK TABLE ... NOWAIT`), and the `pg_locks` name of each mode is
+  checked against the mapping `preflight gate` uses. All 64 pairs match the table.
+
 ## 0.4.32
 
 ### Added
