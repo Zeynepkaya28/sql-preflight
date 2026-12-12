@@ -187,6 +187,9 @@ def _lock_rows(grid: Table, locks: LockReport) -> None:
             msg("anlık", "instant") if d.seconds == 0 else
             msg(f"en çok ~{fmt_seconds(d.seconds)} (varsayılan hızlarla üst sınır)",
                 f"at most ~{fmt_seconds(d.seconds)} (upper bound, default speeds)") if d.default_speed else
+            msg(f"beklenen ~{fmt_seconds(d.expected_seconds)}, temkinli ~{fmt_seconds(d.seconds)}",
+                f"expected ~{fmt_seconds(d.expected_seconds)}, cautious ~{fmt_seconds(d.seconds)}")
+            if d.expected_seconds is not None and d.expected_seconds < d.seconds else
             f"~{fmt_seconds(d.seconds)}")
         line = Text(f"{value}  ")
         line.append_text(_confidence(d.confidence))

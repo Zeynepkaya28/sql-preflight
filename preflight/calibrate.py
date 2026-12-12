@@ -61,6 +61,8 @@ class Sample:
 class CalibrationReport:
     samples: list[Sample] = field(default_factory=list)
     suggested: dict[str, float] = field(default_factory=dict)
+    # the median rate itself (suggested = median * safety_factor): the typical speed
+    medians: dict[str, float] = field(default_factory=dict)
     defaults: dict[str, float] = field(default_factory=dict)
     safety_factor: float = SAFETY_FACTOR
     notes: list[Note] = field(default_factory=list)
@@ -164,7 +166,8 @@ def calibrate(conn: psycopg.Connection, snapshot: Snapshot, safety_factor: float
     for key in report.defaults:
         rates = [s.rate for s in report.samples if s.field == key]
         if rates:
-            report.suggested[key] = statistics.median(rates) * safety_factor
+            report.medians[key] = statistics.median(rates)
+            report.suggested[key] = report.medians[key] * safety_factor
     if hidden:
         report.notes.append(Note(
             "WORKLOAD_HIDDEN", msg(f"{hidden} girdinin sorgu metni yetki nedeniyle görünmüyor. En az yetkili rol için "

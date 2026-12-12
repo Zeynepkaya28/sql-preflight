@@ -76,3 +76,15 @@ def test_a_speed_from_one_past_run_is_used_with_a_further_margin(one_run):
     assert snap.throughput["values"]["index_build_mb_per_s"] == pytest.approx(expected, rel=0.05)
     note = next(n for n in snap.notes if n.code == "THROUGHPUT_MEASURED")
     assert "index_build_mb_per_s" in note.message and ("1-2" in note.message)
+
+
+@pytest.mark.postgres
+def test_the_snapshot_keeps_the_median_speed_too(one_run):
+    # the cautious value is 50% of the median, and 50% again with one or two past runs
+    dsn = one_run.dsn("postgres")
+    snap = take_snapshot(dsn, schemas=["public"])
+    with psycopg.connect(dsn) as conn:
+        report = calibrate(conn, take_snapshot(dsn, schemas=["public"], measure_throughput=False))
+    typical = snap.throughput["typical"]["index_build_mb_per_s"]
+    assert typical == pytest.approx(report.medians["index_build_mb_per_s"], rel=0.05)
+    assert typical == pytest.approx(snap.throughput["values"]["index_build_mb_per_s"] * 4, rel=0.05)

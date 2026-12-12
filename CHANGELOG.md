@@ -1,5 +1,14 @@
 # Changelog
 
+## Unreleased
+
+### Added
+
+- With speeds measured on production, lock durations now show an expected figure next to the cautious one
+  (`expected ~4 s, cautious ~15 s`). The snapshot keeps the median speeds (`throughput.typical`, a new optional
+  key; the snapshot format version is unchanged), and the expected figure uses them without the margins. The
+  risk level still uses the cautious figure. The benchmark records both (`expected_seconds`).
+
 ## 0.4.31
 
 ### Fixed
