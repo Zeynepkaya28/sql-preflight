@@ -96,8 +96,15 @@ def _rows(conn: psycopg.Connection) -> list[tuple] | None:
     return conn.execute(_SQL.format(schema=schema)).fetchall()
 
 
+def _normalized(query: str) -> str:
+    return " ".join(query.split()).rstrip(";").lower()
+
+
 def calibrate(conn: psycopg.Connection, snapshot: Snapshot, safety_factor: float = SAFETY_FACTOR,
-              min_table_mb: float = MIN_TABLE_MB) -> CalibrationReport:
+              min_table_mb: float = MIN_TABLE_MB, exclude: set[str] | None = None) -> CalibrationReport:
+    """``exclude``: query texts whose past runs are left out (compared ignoring case and spacing). The
+    benchmark predicts each statement from the history of all the others (leave-one-out)."""
+    excluded = {_normalized(q) for q in exclude or ()}
     report = CalibrationReport(safety_factor=safety_factor, defaults={
         "scan_mb_per_s": DEFAULT_THROUGHPUT.scan_mb_per_s,
         "index_build_mb_per_s": DEFAULT_THROUGHPUT.index_build_mb_per_s,
@@ -117,6 +124,8 @@ def calibrate(conn: psycopg.Connection, snapshot: Snapshot, safety_factor: float
     resolver = Resolver(snapshot)
     hidden = small = concurrent = 0
     for query, calls, total_rows, min_ms, mean_ms in rows:
+        if excluded and _normalized(query) in excluded:
+            continue
         if query == _HIDDEN:
             hidden += 1
             continue

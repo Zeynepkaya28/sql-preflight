@@ -633,8 +633,25 @@ class LockAnalyzer:
             seconds = total / rate * (1 + 0.5 * row_triggers)
             basis = (msg(f"~{total:,.0f} satır / {rate:,.0f} satır/sn ({self.throughput.label_for('dml_rows_per_s')})", f"~{total:,.0f} rows / {rate:,.0f} rows/s ({self.throughput.label_for('dml_rows_per_s')})")
                      + (msg(f", {row_triggers} satır seviyesi trigger", f", {row_triggers} row-level triggers") if row_triggers else ""))
-            return DurationEstimate(seconds, work.value, basis, "low",
-                                    default_speed=self.throughput.is_default("dml_rows_per_s"))
+            default_speed = self.throughput.is_default("dml_rows_per_s")
+            # finding the rows: each table the plan reads sequentially is read in full. Without this a
+            # statement that changes few rows found by scanning a large table was estimated far too low
+            # (benchmark D10: 0.19 s estimated, 0.90 s real with calibrated speeds).
+            scanned_mb = 0.0
+            for relation in impact.seq_scanned:
+                schema, _, name = relation.rpartition(".")
+                t = self.resolver.table(TableRef(name=name, schema=schema or None))
+                if t is not None and t.size_bytes:
+                    scanned_mb += t.size_bytes / 1024 / 1024
+            if scanned_mb:
+                scan_rate = self.throughput.scan_mb_per_s
+                seconds += scanned_mb / scan_rate
+                basis += msg(f" + tam tarama {scanned_mb:,.1f} MB / {scan_rate:,.0f} MB/sn "
+                             f"({self.throughput.label_for('scan_mb_per_s')})",
+                             f" + full scan {scanned_mb:,.1f} MB / {scan_rate:,.0f} MB/s "
+                             f"({self.throughput.label_for('scan_mb_per_s')})")
+                default_speed = default_speed or self.throughput.is_default("scan_mb_per_s")
+            return DurationEstimate(seconds, work.value, basis, "low", default_speed=default_speed)
         if work is Work.UNKNOWN or table is None:
             return DurationEstimate(None, work.value, msg("Tablo boyutu veya yapılacak iş bilinmiyor.", "The table size or the work to be done is unknown."), "unknown")
         size = table.total_size_bytes if work is Work.REWRITE and table.total_size_bytes else table.size_bytes

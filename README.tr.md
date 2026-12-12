@@ -46,7 +46,8 @@ etkisini canlı veriye dokunmadan simüle eden araç.
   canlıda sayılabilir.
 - Süre tahminleri yerleşik varsayılanlarla güvenli yönde ama 3–15 kat fazla. Bu yüzden snapshot, mümkünse
   canlının kendi hızlarını `pg_stat_statements`'tan ölçer (orada yeterli örnek yoksa tarama hızını
-  `pg_stat_io`'dan) ve tahminler bu hızlarla yapılır.
+  `pg_stat_io`'dan) ve tahminler bu hızlarla yapılır. Benchmark'ta bu, DML tahmininin medyanını gerçek
+  sürenin 5,7 katından 2,3 katına indirdi (DDL 6,0 → 4,2 kat).
 
 Yalnızca **PostgreSQL 18** desteklenir.
 
@@ -228,7 +229,8 @@ içerir. Örnekler:
   kilitleri için kilit kuyruğu uyarısı verilir. `CREATE INDEX CONCURRENTLY` transaction
   içindeyse, `LOCK TABLE` dışındaysa hata olarak raporlanır.
 - **Süre tahmini kabadır** (`confidence: low`). DDL için tablo boyutu bir throughput değerine bölünür,
-  DML için satır sayısı bir satır/sn değerine bölünür. Varsayılanlar bilerek temkinlidir: tarama
+  DML için satır sayısı bir satır/sn değerine bölünür; satırları bulmak için planın sıralı taradığı her
+  tablonun tam okunması da eklenir. Varsayılanlar bilerek temkinlidir: tarama
   150 MB/sn, indeks 50 MB/sn, yeniden yazım 40 MB/sn, DML 20.000 satır/sn. Benchmark'ta
   ([benchmarks/RESULTS.tr.md](benchmarks/RESULTS.tr.md)) gerçek süreler bu varsayımlara göre 3–15 kat daha kısa
   çıktı; ölçüm sıcak önbellekte ve eşzamanlı yük olmadan yapıldı. Bu yüzden varsayılan bir hızla hesaplanan süre
@@ -246,7 +248,8 @@ içerir. Örnekler:
 
   **Otomatik ölçülür.** `pg_stat_statements` kuruluysa `preflight snapshot` (ve `--dsn`), bu hızları canlının
   geçmişteki `CREATE INDEX` / `ALTER TABLE` / büyük DML ifadelerinden `preflight calibrate` (aşağıda) ile aynı
-  yöntemle ölçer ve snapshot'a yazar. Bir hız ancak en az 3 örnekle, medyanın yarısı olarak kullanılır.
+  yöntemle ölçer ve snapshot'a yazar. En az 3 örnekli bir hız medyanın yarısı olarak kullanılır; yalnızca 1-2
+  çalışmadan ölçülen hız (DDL'de sık görülür) medyanın dörtte biri olarak.
   Öncelik sırası: ayarlıysa `.preflight.toml` içindeki `[throughput]`, yoksa ölçülen hızlar, o da yoksa
   yukarıdaki varsayılanlar. Raporlarda her süre tahminin hangisine dayandığı yazar: `(canlıdan ölçüldü)`,
   `(.preflight.toml [throughput])` ya da `(varsayılan)`. `python benchmarks/run_benchmark.py --sf 1` de

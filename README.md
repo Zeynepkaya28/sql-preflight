@@ -42,7 +42,8 @@ PostgreSQL database, without touching production data.
   them on production with `check --verify-data`.
 - Duration estimates with the built-in defaults are on the safe side but 3–15× too high. A snapshot therefore
   measures production's own speeds from `pg_stat_statements` when it can (and the scan speed from
-  `pg_stat_io` when that has too few samples), and estimates use those.
+  `pg_stat_io` when that has too few samples), and estimates use those. In the benchmark this brought the
+  median DML estimate from 5.7× to 2.3× the real duration (DDL 6.0× → 4.2×).
 
 Only **PostgreSQL 18** is supported.
 
@@ -219,7 +220,8 @@ Every entry in `notes` has a machine-readable `code` and a `message` in the sele
   EXCLUSIVE locks. `CREATE INDEX CONCURRENTLY` inside a transaction and `LOCK TABLE` outside one are reported as
   errors.
 - **Duration estimates are rough** (`confidence: low`). For DDL the table size is divided by a throughput value,
-  for DML the row count by a rows/s value. The defaults are deliberately conservative: scan 150 MB/s, index
+  for DML the row count by a rows/s value, plus a full read of every table the plan scans sequentially to
+  find the rows. The defaults are deliberately conservative: scan 150 MB/s, index
   50 MB/s, rewrite 40 MB/s, DML 20,000 rows/s. In the benchmark real durations were 3–15× shorter (measured
   with a warm cache and no concurrent load). A duration computed with a default speed is therefore shown as an
   upper bound (`at most ~…`), and the lock risk reason says so and how to give production's speeds; the risk
@@ -235,8 +237,8 @@ Every entry in `notes` has a machine-readable `code` and a `message` in the sele
 
   **Measured automatically.** When `pg_stat_statements` is installed, `preflight snapshot` (and `--dsn`)
   measures these speeds from production's past `CREATE INDEX` / `ALTER TABLE` / large DML, the same way as
-  `preflight calibrate` (below), and stores them in the snapshot. A speed is used only with at least 3 samples,
-  at half the median rate. The order is: `[throughput]` in `.preflight.toml` if set, else the measured speeds,
+  `preflight calibrate` (below), and stores them in the snapshot. A speed with at least 3 samples is used at
+  half the median rate; one measured from only 1 or 2 runs (common for DDL) at a quarter of it. The order is: `[throughput]` in `.preflight.toml` if set, else the measured speeds,
   else the defaults above. Reports state which one each duration rests on: `(measured on production)`,
   `(.preflight.toml [throughput])` or `(default)`. `python benchmarks/run_benchmark.py --sf 1` also prints a
   suggested section. `check`, `ci` and the VS Code extension read the same file. With the least-privilege role,

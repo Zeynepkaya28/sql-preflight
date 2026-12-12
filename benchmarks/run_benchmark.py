@@ -12,6 +12,10 @@ Steps (two disposable PostgreSQL 18 containers: "production" and the shadow serv
 5. DDL: predicted work (measured in a fresh shadow database / rules only), lock and
    duration, then the statement really runs in production in a rolled-back transaction
    and its work is classified from relfilenodes and scan counters.
+6. Calibrated durations: production runs with pg_stat_statements, so after steps 4-5 its
+   history holds every statement. Each statement's duration is predicted again with speeds
+   calibrated (preflight.calibrate, as a snapshot applies them) from the history of all the
+   *other* statements - leave-one-out, so no statement sees its own run.
 
 Order matters: predictions use pristine data; DDL runs before DML (every DDL is rolled
 back, so no table grows); after each DML the table is VACUUMed to remove dead tuples.
@@ -40,12 +44,15 @@ sys.path.insert(0, str(Path(__file__).resolve().parent))
 from preflight.analyzers import LiveExplainSource, analyze_script  # noqa: E402
 from preflight.analyzers.lock_catalog import DML_ROWS_PER_S, THROUGHPUT_MB_PER_S, Work  # noqa: E402
 from preflight.analyzers.plan_diff import same_shape  # noqa: E402
+from preflight.calibrate import MIN_AUTO_SAMPLES, calibrate as calibrate_history  # noqa: E402
+from preflight.metadata.snapshot import FEW_SAMPLES_FACTOR  # noqa: E402
 from preflight.metadata import connect_readonly, take_snapshot  # noqa: E402
 from preflight.shadow import ShadowDatabase, ShadowExplainSource, ShadowServer  # noqa: E402
 from workload import DDL, DML, QUERIES  # noqa: E402
 
 PROD_ARGS = ["-c", "shared_buffers=1GB", "-c", "maintenance_work_mem=512MB", "-c", "max_wal_size=8GB",
-             "-c", "autovacuum=off", "-c", "max_connections=50"]
+             "-c", "autovacuum=off", "-c", "max_connections=50",
+             "-c", "shared_preload_libraries=pg_stat_statements"]
 _LOCK_NAMES = {
     "AccessShareLock": "ACCESS SHARE", "RowShareLock": "ROW SHARE", "RowExclusiveLock": "ROW EXCLUSIVE",
     "ShareUpdateExclusiveLock": "SHARE UPDATE EXCLUSIVE", "ShareLock": "SHARE",
@@ -222,6 +229,24 @@ def ddl_actuals(dsn: str) -> dict[str, dict[str, Any]]:
 # ----------------------------------------------------------------- report
 
 
+def calibrated_durations(dsn: str, snapshot) -> dict[str, float | None]:
+    """Each statement's duration predicted with speeds calibrated from the other statements' runs."""
+    out: dict[str, float | None] = {}
+    with psycopg.connect(dsn) as conn, connect_readonly(dsn) as ro:
+        for sid, sql, dml in [*((w.id, w.sql, True) for w in DML), *((d.id, d.sql, False) for d in DDL)]:
+            report = calibrate_history(conn, snapshot, exclude={sql})
+            counts = {k: sum(1 for s in report.samples if s.field == k) for k in report.suggested}
+            values = {k: v if counts[k] >= MIN_AUTO_SAMPLES else v * FEW_SAMPLES_FACTOR
+                      for k, v in report.suggested.items() if counts[k]}
+            snapshot.throughput = {"values": values, "samples": counts} if values else None
+            try:
+                s = analyze_script(sql, snapshot, LiveExplainSource(ro) if dml else None).statements[0]
+            finally:
+                snapshot.throughput = None
+            out[sid] = s.locks.duration.seconds if s.locks and s.locks.duration else None
+    return out
+
+
 def calibrate(snapshot, ddl_pred, ddl_act, dml_pred, dml_act) -> dict[str, Any]:
     sizes = {t.qualified: t for t in snapshot.tables}
     per_work: dict[str, list[float]] = {}
@@ -266,25 +291,32 @@ def write_markdown(path: Path, r: dict[str, Any]) -> None:
 
     L += ["", "## DML: tahmin edilen ve gerçekleşen satırlar", "",
           "| # | Durum | Gerçek | Gölge tahmini | q-error | Canlı EXPLAIN | q-error | Cascade tahmin / gerçek | "
-          "Süre tahmin / gerçek (sn) | Risk |",
+          "Süre tahmin / kalibre / gerçek (sn) | Risk |",
           "|---|---|---:|---:|---:|---:|---:|---:|---:|:---:|"]
     for d in r["dml"]:
         casc = f"{fmt(d['pred']['cascade_rows'], 0)} / {fmt(d['actual']['cascade_rows'])}" if d["cascade"] else "—"
         L.append(f"| {d['id']} | {d['note']} | {fmt(d['actual']['rows'])} | {fmt(d['pred']['shadow_rows'], 0)} | "
                  f"{fmt(d['q_shadow'], 2)} | {fmt(d['pred']['live_rows'], 0)} | {fmt(d['q_live'], 2)} | {casc} | "
-                 f"{fmt(d['pred']['seconds'], 2)} / {fmt(d['actual']['seconds'], 2)} | {d['pred']['risk']} |")
+                 f"{fmt(d['pred']['seconds'], 2)} / {fmt(d.get('calibrated_seconds'), 2)} / "
+                 f"{fmt(d['actual']['seconds'], 2)} | {d['pred']['risk']} |")
     s = r["summary"]
     L += ["", "| Ölçüt | n | Medyan | p90 | En kötü | 2× içinde | 10× içinde |", "|---|---:|---:|---:|---:|---:|---:|"]
     for key, label in [("dml_q_shadow", "DML satır (gölge)"), ("dml_q_live", "DML satır (canlı EXPLAIN)"),
                        ("cascade_q", "Cascade satır"), ("planner_q", "Planlayıcı (EXPLAIN ANALYZE)"),
-                       ("dml_seconds_ratio", "DML süre oranı"), ("ddl_seconds_ratio", "DDL süre oranı")]:
+                       ("dml_seconds_ratio", "DML süre oranı"), ("ddl_seconds_ratio", "DDL süre oranı"),
+                       ("dml_calibrated_ratio", "DML süre oranı (kalibre)"),
+                       ("ddl_calibrated_ratio", "DDL süre oranı (kalibre)")]:
         v = s[key]
         if v.get("n"):
             L.append(f"| {label} | {v['n']} | {v['median']:.2f} | {v['p90']:.2f} | {v['max']:.2f} | "
                      f"{v['within_2x']:.0%} | {v['within_10x']:.0%} |")
 
+    under = s.get("calibrated_under", [])
+    L += ["", "Süre oranı: tahmin ile gerçeğin büyüğünün küçüğüne oranı. Kalibre: her ifade, diğer ifadelerin "
+              "pg_stat_statements geçmişinden ölçülen hızlarla tahmin edildi (kendi çalışması hariç). "
+              f"Kalibre tahminin gerçeğin altında kaldığı ifadeler: {', '.join(under) if under else 'yok'}."]
     L += ["", "## DDL: yapılan iş, kilit ve süre", "",
-          "| # | İfade | Gerçek iş | Gölge ölçümü | Kurallar | Kilit tahmin / gerçek | Süre tahmin / gerçek (sn) | Risk |",
+          "| # | İfade | Gerçek iş | Gölge ölçümü | Kurallar | Kilit tahmin / gerçek | Süre tahmin / kalibre / gerçek (sn) | Risk |",
           "|---|---|---|---|---|---|---:|:---:|"]
     for d in r["ddl"]:
         ok_s = "✅" if d["pred"]["work_shadow"] == d["actual"]["work"] else "❌"
@@ -292,7 +324,8 @@ def write_markdown(path: Path, r: dict[str, Any]) -> None:
         ok_l = "✅" if d["pred"]["lock"] == d["actual"]["lock"] else "❌"
         L.append(f"| {d['id']} | `{d['sql']}` | {d['actual']['work']} | {ok_s} {d['pred']['work_shadow']} | "
                  f"{ok_r} {d['pred']['work_rules']} | {ok_l} {d['pred']['lock']} / {d['actual']['lock']} | "
-                 f"{fmt(d['pred']['seconds'], 2)} / {fmt(d['actual']['seconds'], 2)} | {d['pred']['risk']} |")
+                 f"{fmt(d['pred']['seconds'], 2)} / {fmt(d.get('calibrated_seconds'), 2)} / "
+                 f"{fmt(d['actual']['seconds'], 2)} | {d['pred']['risk']} |")
     L += ["", f"Gölge ölçümü doğruluğu: **{s['ddl_work_shadow_accuracy']:.0%}** · kurallar: "
               f"**{s['ddl_work_rules_accuracy']:.0%}** · kilit seviyesi: **{s['ddl_lock_accuracy']:.0%}**"]
 
@@ -357,8 +390,13 @@ def main() -> None:
         dml_pred = dml_predictions(dsn, snapshot, shadow)
         shadow.drop()
         ddl_pred = ddl_predictions(shadow_server, snapshot)
+        with psycopg.connect(dsn, autocommit=True) as c:
+            c.execute("CREATE EXTENSION IF NOT EXISTS pg_stat_statements")
+            c.execute("SELECT pg_stat_statements_reset()")
         ddl_act = ddl_actuals(dsn)
         dml_act = dml_actuals(dsn)
+        log("calibrated durations (leave-one-out) …")
+        calibrated = calibrated_durations(dsn, snapshot)
 
     result["dml"] = [{
         "id": w.id, "sql": w.sql, "note": w.note, "cascade": w.cascade,
@@ -366,15 +404,28 @@ def main() -> None:
         "q_shadow": q_error(dml_pred[w.id]["shadow_rows"], dml_act[w.id]["rows"]),
         "q_live": q_error(dml_pred[w.id]["live_rows"], dml_act[w.id]["rows"]),
         "q_cascade": q_error(dml_pred[w.id]["cascade_rows"], dml_act[w.id]["cascade_rows"]) if w.cascade else None,
+        "calibrated_seconds": calibrated.get(w.id),
     } for w in DML]
-    result["ddl"] = [{"id": d.id, "sql": d.sql, "expected": d.expected, "pred": ddl_pred[d.id], "actual": ddl_act[d.id]}
-                     for d in DDL]
+    result["ddl"] = [{"id": d.id, "sql": d.sql, "expected": d.expected, "pred": ddl_pred[d.id], "actual": ddl_act[d.id],
+                      "calibrated_seconds": calibrated.get(d.id)} for d in DDL]
     ratio = lambda p, a: (max(p, 1e-3) / max(a, 1e-3)) if p is not None and a else None  # noqa: E731
     dml_ratios = [max(x, 1 / x) for x in (ratio(d["pred"]["seconds"], d["actual"]["seconds"]) for d in result["dml"])
                   if x]
     ddl_ratios = [max(x, 1 / x) for x in (ratio(d["pred"]["seconds"], d["actual"]["seconds"]) for d in result["ddl"]
                                           if d["actual"]["work"] != "metadata") if x]
+    def ratios(items, key, skip_metadata=False):
+        return [max(x, 1 / x) for x in (ratio(i[key] if key == "calibrated_seconds" else i["pred"]["seconds"],
+                                              i["actual"]["seconds"]) for i in items
+                                        if not (skip_metadata and i["actual"]["work"] == "metadata")) if x]
+
+    measurable = [i for i in [*result["dml"], *result["ddl"]] if i["actual"]["seconds"] >= 0.01
+                  and i.get("calibrated_seconds") is not None and i["actual"].get("work") != "metadata"]
     result["summary"] = {
+        "dml_calibrated_ratio": summary(ratios(result["dml"], "calibrated_seconds")),
+        "ddl_calibrated_ratio": summary(ratios(result["ddl"], "calibrated_seconds", skip_metadata=True)),
+        # below the real duration (10 ms and longer statements; shorter ones are fixed costs)
+        "calibrated_under": [i["id"] for i in measurable if i["calibrated_seconds"] < i["actual"]["seconds"]],
+        "default_under": [i["id"] for i in measurable if (i["pred"]["seconds"] or 0) < i["actual"]["seconds"]],
         "dml_q_shadow": summary([d["q_shadow"] for d in result["dml"]]),
         "dml_q_live": summary([d["q_live"] for d in result["dml"]]),
         "cascade_q": summary([d["q_cascade"] for d in result["dml"] if d["q_cascade"] is not None]),

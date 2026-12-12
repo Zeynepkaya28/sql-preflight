@@ -104,6 +104,9 @@ class ImpactReport:
     estimate_source: str | None = None
     notes: list[Note] = field(default_factory=list)
     complete: bool = True
+    # tables the plan reads with a sequential scan (relation names as EXPLAIN gives them): finding
+    # the rows costs a full read of each, on top of changing them (locks._duration)
+    seq_scanned: list[str] = field(default_factory=list)
 
     def warn(self, code: str, message: str, *, incomplete: bool = True) -> None:
         if not any(n.code == code and n.message == message for n in self.notes):
@@ -192,6 +195,10 @@ class ImpactAnalyzer:
 
         plan, generic = self._plan(stmt, report)
         where_cols = [c for cond in stmt.where for c in cond.columns]
+        if plan is not None:
+            for s in plan.scans:
+                if s.node_type.endswith("Seq Scan") and s.relation not in report.seq_scanned:
+                    report.seq_scanned.append(s.relation)
 
         if stmt.category is StatementCategory.QUERY and not stmt.modifications:
             report.read_estimate = self._read_estimate(stmt, plan, generic, where_cols)
