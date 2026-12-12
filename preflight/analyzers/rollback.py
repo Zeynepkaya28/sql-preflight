@@ -1211,13 +1211,13 @@ class RollbackBuilder:
         targets = []
         for rt in node.targetList or ():
             if not isinstance(rt, ast.ResTarget) or rt.indirection or isinstance(rt.val, ast.MultiAssignRef):
-                raise RollbackError(msg("Çoklu atama veya dizi/alan elemanı güncellemesi (a[1] = ..., (a, b) = ...) "
+                raise _Refusal("ROLLBACK_UNSUPPORTED", msg("Çoklu atama veya dizi/alan elemanı güncellemesi (a[1] = ..., (a, b) = ...) "
                                     "desteklenmiyor.", "Multiple assignment or updates of array/field elements (a[1] = ..., (a, b) = ...) "
 "are not supported."))
             targets.append((rt.name, rt.val))
         changed = [name for name, _ in targets]
         if set(changed) & set(keys):
-            raise RollbackError(msg("Anahtar kolonu güncelleniyor; eski ve yeni anahtar eşlemesi olmadan geri alınamaz.", "A key column is updated; without a mapping of old to new keys it cannot be rolled back."))
+            raise _Refusal("ROLLBACK_KEY_UPDATE", msg("Anahtar kolonu güncelleniyor; eski ve yeni anahtar eşlemesi olmadan geri alınamaz.", "A key column is updated; without a mapping of old to new keys it cannot be rolled back."))
         guarded = [name for name, expr in targets if _deterministic(expr) and not isinstance(expr, ast.SetToDefault)]
         unguarded = [c for c in changed if c not in guarded]
         select = [f"{ref}.{qi(k)}::text" for k in keys] + [f"{ref}.{qi(c)}::text" for c in changed]

@@ -1,5 +1,21 @@
 # Changelog
 
+## Unreleased
+
+### Fixed
+
+- Rollback: an `UPDATE` of a key column was refused as `ROLLBACK_TOO_LARGE` (the message was right, the code
+  said "too many rows"). It is now `ROLLBACK_KEY_UPDATE`; a multiple assignment or an array / field element
+  update is `ROLLBACK_UNSUPPORTED`. `ROLLBACK_TOO_LARGE` is only the `--max-rows` limit.
+
+### Added
+
+- Randomized tests on fixed seeds compare `--verify-data` and the rollback script with PostgreSQL 18:
+  random tables (plain, inheritance, partitioned; FK actions CASCADE / SET NULL / SET DEFAULT / NO ACTION /
+  RESTRICT), random rows and random statements. A verified count must not fail on data, a violation must fail,
+  nothing may pass silently, and a rollback claimed exact must restore every row. `PREFLIGHT_FUZZ_SEEDS` raises
+  the number of seeds (60 by default; 500 and 1,000 were run for this release).
+
 ## 0.4.25
 
 ### Changed

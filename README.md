@@ -393,7 +393,9 @@ partition's index checks the data when it is built.
   constraint type, `VALIDATE CONSTRAINT` of a CHECK constraint or of one the snapshot does not have
   (added earlier in the script), and domain constraints (`ALTER DOMAIN ... ADD CONSTRAINT` not `NOT VALID`,
   `VALIDATE CONSTRAINT`, `SET NOT NULL`), which check every column that uses the domain. Tests compare every
-  answer with what PostgreSQL itself does with the statement.
+  answer with what PostgreSQL itself does with the statement, and a randomized test
+  (`tests/test_randomized_verify_data.py`) does the same for random tables (plain, with an inheritance child,
+  partitioned), random data and random constraints, on fixed seeds.
 - The least-privilege role cannot count (it has no `SELECT` on tables): use a role that can read them.
 
 ### Sequence overflow (integer keys)
@@ -596,7 +598,7 @@ This is the **only command that reads row data from production** (the IDE mode e
 - **Value format.** Values are stored in PostgreSQL's text form (`'value'::type`), the round-trip format COPY
   uses, which works for every type.
 - **Not supported** (reported with the reason): INSERT (keys cannot be known in advance; delete with
-  `RETURNING`), MERGE, TRUNCATE, DDL, parameterized statements, key column updates and tables without a key
+  `RETURNING`), MERGE, TRUNCATE, DDL, parameterized statements, key column updates (`ROLLBACK_KEY_UPDATE`) and tables without a key
   (identical rows cannot be matched reliably). A unique index with a per-column COLLATE or operator class is not
   used as the key: its equality can be finer than the column's `=`, which the rollback matches with. Only an
   index's key columns identify a row; its `INCLUDE` columns are not part of the key (they may be NULL and may be
