@@ -34,7 +34,8 @@ PostgreSQL database, without touching production data.
   stalled exactly as long as the DDL held its lock. An open transaction in front of a metadata-only DDL stalled
   them 3.0 s without `lock_timeout` and 0.56 s with it ([details](benchmarks/RESULTS.md#skewed-data-and-concurrent-load)).
 - Row estimates: median q-error 1.05, worst 4.5; the worst case was correlated columns, where the planner
-  itself is wrong.
+  itself is wrong. On real data (the public Olist e-commerce dataset) the median was 1.07, and each of the four
+  estimates off by 2× or more carried a note saying why ([details](benchmarks/RESULTS.md#real-data-olist-e-commerce)).
 - The work a DDL statement does was identified correctly 13/13 with the shadow (10/13 with rules only);
   lock levels 13/13.
 - A passing shadow run does not prove the statement succeeds on production data: the shadow tables are

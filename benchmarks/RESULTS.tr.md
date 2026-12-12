@@ -191,12 +191,44 @@ değiştiren `ADD COLUMN` başladı.
 - Zaman aşımıyla kesinti sınırlı kaldı; ifade yeniden denenebilir.
 - Araç bu ifade için tam olarak bu riski bildiriyor: `LOCK_TIMEOUT_MISSING` ve `LOCK_QUEUE` 🟡.
 
+## Gerçek veri: Olist e-ticaret
+
+Aynı benchmark gerçek veriyle: herkese açık
+[Olist Brazilian E-Commerce](https://www.kaggle.com/datasets/olistbr/brazilian-ecommerce) veri seti (CC BY-NC-SA
+4.0; 9 tablo, 1,6 milyon satır, 190 MB; gerçek verideki çarpıklık, ilişkili kolonlar, NULL'lar ve serbest
+metinle birlikte). Veri bu depoda yok; Kaggle'dan indirip CSV dosyalarını bir klasöre açın ve
+`python benchmarks/run_benchmark.py --dataset olist --data-dir <klasör>` çalıştırın. Şema
+([olist_schema.sql](olist_schema.sql)) ile 14 DML, 14 DDL ve 7 sorgu ([olist_workload.py](olist_workload.py))
+bizim: bu mağazayı işleten bir ekibin yazacağı türden migration'lar ve veri düzeltmeleri. Tüm sonuçlar:
+[results/olist.md](results/olist.md).
+
+| Ölçüt | Sonuç |
+|---|---|
+| Gölgede ve canlıda aynı plan | 7/7 |
+| DML satır, medyan q-error | 1,07 (en kötü 4,23; %79'u 2 kat içinde) |
+| DDL işi (gölge / kurallar) ve kilit seviyesi | 14/14, 14/14, 14/14 |
+| Cascade satırları (D2, D10, D13) | 1.821 / 1.815 · 2.722 / 1.862 · 3 / 5 |
+| Süre, medyan oran: varsayılan → kalibre | DML 12,1 → 2,6 kat, DDL 6,6 → 2,9 kat; hiçbir kalibre tahmin gerçeğin altında değil |
+
+- **Dört büyük satır hatasının dördü de planlayıcının, araç her birini işaretliyor.** D8 (`state = 'SP' AND
+  city = 'sao paulo'`: şehir eyaleti belirliyor) ve D9 (`payment_type = 'voucher' AND installments = 1`)
+  2,4 ve 2,0 kat düşük, D5 (`review_score = 1 AND message IS NULL`) 2,5 kat yüksek tahmin edildi; üçü de
+  `CORRELATED_PREDICATES` aldı. D7 (`delivered > estimated`, planlayıcının sabit 1/3'ü) 4,2 kat yüksekti ve
+  `COLUMN_COMPARISON_ESTIMATE` aldı. Güven seviyeleri `high` kaldı: güven istatistiklerin ne kadar taze
+  olduğunu, notlar koşulun türünü anlatır.
+- **Cascade, ebeveyn başına ortalama çocuk satır sayısından tahmin ediliyor.** D13, ortalaması yaklaşık 3 iken
+  5 çocuk satırı olan tek bir siparişi siliyor; 3 tahmin edildi. D10 `unavailable` siparişlerin müşterilerini
+  siliyor; bu siparişlerin kalemi yok, bunu bir ortalama bilemez, tahmin 1,5 kat yüksek çıktı.
+- **Buradaki süreler milisaniye düzeyinde** (en büyük tablo 68 MB), bu yüzden süre oranları TPC-H'dekinden
+  daha gürültülü; ama aynı yönü gösteriyor: varsayılanlar bu makinede çok temkinli, `pg_stat_statements`
+  ile kalibre edilen hızlar tahmini yaklaşık 3 kat içine getiriyor.
+
 ## Sınırlar
 
 - **Veri dbgen değil ve üniform.** Gerçek veritabanlarında eğik dağılımlar ve ilişkili kolonlar daha sık
   görülür. D7, bu durumda hatanın planlayıcının hatası kadar büyüyebileceğini gösteriyor. Araç planlayıcıyı
   düzeltmiyor; yalnızca onun tahminini canlıya dokunmadan alıyor. Çarpık ve ilişkili veri ayrıca ölçüldü
-  (yukarıda), ama tek bir sentetik veri setinde.
+  (yukarıda) ve bir de gerçek veri setinde (Olist), ama o küçük (190 MB).
 - **Tek makine ve sıcak önbellek.** TPC-H süre ölçümleri eşzamanlı yük ve soğuk önbellek içermiyor.
   Yukarıdaki yük benchmark'ı 8 hafif iş parçacığı kullandı, gerçek bir canlı iş yükü değil; yoğun G/Ç
   rekabeti DDL'in kendisini yavaşlatır, bu ölçülmedi.
