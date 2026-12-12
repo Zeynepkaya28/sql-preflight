@@ -97,8 +97,8 @@ that address is used.
 Sigstore-signed build provenance attestation:
 
 ```bash
-gh attestation verify sql_preflight-0.4.24-py3-none-any.whl --repo Zeynepkaya28/sql-preflight
-gh attestation verify oci://ghcr.io/zeynepkaya28/sql-preflight:0.4.24 --repo Zeynepkaya28/sql-preflight
+gh attestation verify sql_preflight-0.4.25-py3-none-any.whl --repo Zeynepkaya28/sql-preflight
+gh attestation verify oci://ghcr.io/zeynepkaya28/sql-preflight:0.4.25 --repo Zeynepkaya28/sql-preflight
 ```
 
 For development: `pip install -e ".[dev]"`.
@@ -649,7 +649,7 @@ With [pre-commit](https://pre-commit.com), staged migrations are checked before 
 # .pre-commit-config.yaml
 repos:
   - repo: https://github.com/Zeynepkaya28/sql-preflight
-    rev: v0.4.24
+    rev: v0.4.25
     hooks:
       - id: sql-preflight
         args: [--snapshot, snapshot.json]   # optional; without a snapshot only parsing is done
@@ -767,7 +767,7 @@ check. Findings appear in the MR's **Code Quality** section (`ci --codequality-o
 attached as an artifact. The shadow database runs in the `docker:dind` service: with
 `DOCKER_HOST=tcp://docker:2375` the tool reaches the container at the `docker` address.
 
-**Versions:** `@v0` follows the latest 0.x release; use `@v0.4.24` for a specific release, or a commit SHA for the
+**Versions:** `@v0` follows the latest 0.x release; use `@v0.4.25` for a specific release, or a commit SHA for the
 strictest security.
 
 **Security design**
