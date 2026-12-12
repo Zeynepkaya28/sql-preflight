@@ -291,12 +291,14 @@ def _merge_block_locks(block: TransactionBlock, sa: StatementAnalysis) -> None:
 def _finish_block(block: TransactionBlock, result: ScriptAnalysis) -> None:
     by_index = {sa.statement.index: sa for sa in result.statements}
     seconds: float | None = 0.0
+    upper = False
     for idx in block.statements:
         d = by_index[idx].locks.duration if by_index[idx].locks else None
         if d is None or d.seconds is None:
             seconds = None
             break
         seconds += d.seconds
+        upper = upper or (d.default_speed and d.seconds > 0)
     block.estimated_seconds = seconds
     block.locks.sort(key=lambda l: (-l.level, l.table))
     for lock in block.locks:
@@ -306,7 +308,9 @@ def _finish_block(block: TransactionBlock, result: ScriptAnalysis) -> None:
         first_idx = int(first.split()[0].lstrip("#"))
         later = [i for i in block.statements if i > first_idx]
         if later:
-            span = f"~{fmt_seconds(seconds)}" if seconds is not None else msg("süresi bilinmiyor", "duration unknown")
+            span = msg("süresi bilinmiyor", "duration unknown") if seconds is None else (
+                msg(f"en çok ~{fmt_seconds(seconds)} (varsayılan hızlarla üst sınır)",
+                    f"at most ~{fmt_seconds(seconds)} (upper bound, default speeds)") if upper else f"~{fmt_seconds(seconds)}")
             block.notes.append(Note(
                 "LOCK_HELD_ACROSS_STATEMENTS",
                 msg(f"{lock.table}: {lock.mode} kilidi {first}'de alınıp transaction sonuna kadar "

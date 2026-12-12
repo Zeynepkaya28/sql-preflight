@@ -84,6 +84,9 @@ class DurationEstimate:
     work: str
     basis: str
     confidence: str = "low"
+    # computed with a built-in speed: those are deliberately slow (the benchmark measured 4-16x faster
+    # on its machine, benchmarks/RESULTS.md), so the value is an upper bound rather than an estimate
+    default_speed: bool = False
 
 
 @dataclass
@@ -630,7 +633,8 @@ class LockAnalyzer:
             seconds = total / rate * (1 + 0.5 * row_triggers)
             basis = (msg(f"~{total:,.0f} satır / {rate:,.0f} satır/sn ({self.throughput.label_for('dml_rows_per_s')})", f"~{total:,.0f} rows / {rate:,.0f} rows/s ({self.throughput.label_for('dml_rows_per_s')})")
                      + (msg(f", {row_triggers} satır seviyesi trigger", f", {row_triggers} row-level triggers") if row_triggers else ""))
-            return DurationEstimate(seconds, work.value, basis, "low")
+            return DurationEstimate(seconds, work.value, basis, "low",
+                                    default_speed=self.throughput.is_default("dml_rows_per_s"))
         if work is Work.UNKNOWN or table is None:
             return DurationEstimate(None, work.value, msg("Tablo boyutu veya yapılacak iş bilinmiyor.", "The table size or the work to be done is unknown."), "unknown")
         size = table.total_size_bytes if work is Work.REWRITE and table.total_size_bytes else table.size_bytes
@@ -644,6 +648,7 @@ class LockAnalyzer:
             seconds, work.value,
             msg(f"{label}: {size / 1024 / 1024:,.1f} MB / {mbps:,.0f} MB/sn ({source})", f"{label}: {size / 1024 / 1024:,.1f} MB / {mbps:,.0f} MB/s ({source})"),
             "low",
+            default_speed=self.throughput.is_default(_SPEED_KEYS[work]),
         )
 
     def _resources(self, stmt: ParsedStatement, work: Work, table: Table | None, impact: ImpactReport | None,

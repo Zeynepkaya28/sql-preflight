@@ -184,7 +184,10 @@ def _lock_rows(grid: Table, locks: LockReport) -> None:
     if locks.duration is not None:
         d = locks.duration
         value = msg("bilinmiyor", "unknown") if d.seconds is None else (
-            msg("anlık", "instant") if d.seconds == 0 else f"~{fmt_seconds(d.seconds)}")
+            msg("anlık", "instant") if d.seconds == 0 else
+            msg(f"en çok ~{fmt_seconds(d.seconds)} (varsayılan hızlarla üst sınır)",
+                f"at most ~{fmt_seconds(d.seconds)} (upper bound, default speeds)") if d.default_speed else
+            f"~{fmt_seconds(d.seconds)}")
         line = Text(f"{value}  ")
         line.append_text(_confidence(d.confidence))
         line.append(f"  {d.basis}", style="dim")

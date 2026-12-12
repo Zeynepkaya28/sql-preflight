@@ -216,7 +216,9 @@ içerir. Örnekler:
   DML için satır sayısı bir satır/sn değerine bölünür. Varsayılanlar bilerek temkinlidir: tarama
   150 MB/sn, indeks 50 MB/sn, yeniden yazım 40 MB/sn, DML 20.000 satır/sn. Benchmark'ta
   ([benchmarks/RESULTS.tr.md](benchmarks/RESULTS.tr.md)) gerçek süreler bu varsayımlara göre 3–15 kat daha kısa
-  çıktı; ölçüm sıcak önbellekte ve eşzamanlı yük olmadan yapıldı. Kendi donanımınız için
+  çıktı; ölçüm sıcak önbellekte ve eşzamanlı yük olmadan yapıldı. Bu yüzden varsayılan bir hızla hesaplanan süre
+  üst sınır olarak gösterilir (`en çok ~…`); kilit riskinin gerekçesi de bunu ve canlının hızlarının nasıl
+  verileceğini söyler. Risk seviyesi değişmez. Kendi donanımınız için
   `.preflight.toml` içinde ayarlayın:
 
   ```toml
