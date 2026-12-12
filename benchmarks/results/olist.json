@@ -1,0 +1,977 @@
+{
+  "sf": null,
+  "title": "Olist (Kaggle) gerçek e-ticaret verisi",
+  "date": "2026-12-12",
+  "env": {
+    "cpus": 16,
+    "memory_gb": 15.472850799560547,
+    "host": "Windows-11-10.0.26300-SP0"
+  },
+  "timings": {
+    "snapshot": 0.17692209999950137,
+    "shadow_build": 5.596310000000813
+  },
+  "load": {
+    "seconds": 5.902200000000448,
+    "server_version": "18.7 (Debian 18.7-1.pgdg13+5)",
+    "tables": [
+      {
+        "table": "geolocation",
+        "rows": 1000163,
+        "heap_bytes": 70844416,
+        "total_bytes": 70893568
+      },
+      {
+        "table": "orders",
+        "rows": 99441,
+        "heap_bytes": 15073280,
+        "total_bytes": 30867456
+      },
+      {
+        "table": "order_items",
+        "rows": 112650,
+        "heap_bytes": 19005440,
+        "total_bytes": 25714688
+      },
+      {
+        "table": "order_reviews",
+        "rows": 99224,
+        "heap_bytes": 14745600,
+        "total_bytes": 22765568
+      },
+      {
+        "table": "customers",
+        "rows": 99441,
+        "heap_bytes": 12255232,
+        "total_bytes": 20152320
+      },
+      {
+        "table": "order_payments",
+        "rows": 103886,
+        "heap_bytes": 9699328,
+        "total_bytes": 17833984
+      },
+      {
+        "table": "products",
+        "rows": 32951,
+        "heap_bytes": 3579904,
+        "total_bytes": 6225920
+      },
+      {
+        "table": "sellers",
+        "rows": 3095,
+        "heap_bytes": 270336,
+        "total_bytes": 573440
+      },
+      {
+        "table": "category_translation",
+        "rows": 71,
+        "heap_bytes": 8192,
+        "total_bytes": 65536
+      }
+    ]
+  },
+  "shadow_report": {
+    "failed": [],
+    "stats_problems": []
+  },
+  "plans": [
+    {
+      "id": "Q1",
+      "same_plan": true,
+      "prod_rows": 10,
+      "shadow_rows": 10,
+      "prod_cost": 5768.03,
+      "shadow_cost": 5768.03,
+      "actual_rows": 10.0,
+      "planner_q_error": 1.0,
+      "seconds": 0.045034999999188585
+    },
+    {
+      "id": "Q2",
+      "same_plan": true,
+      "prod_rows": 27,
+      "shadow_rows": 27,
+      "prod_cost": 6334.77,
+      "shadow_cost": 6334.77,
+      "actual_rows": 27.0,
+      "planner_q_error": 1.0,
+      "seconds": 0.016143400000146357
+    },
+    {
+      "id": "Q3",
+      "same_plan": true,
+      "prod_rows": 20,
+      "shadow_rows": 20,
+      "prod_cost": 8752.98,
+      "shadow_cost": 8752.98,
+      "actual_rows": 20.0,
+      "planner_q_error": 1.0,
+      "seconds": 0.038990799999737646
+    },
+    {
+      "id": "Q4",
+      "same_plan": true,
+      "prod_rows": 5,
+      "shadow_rows": 5,
+      "prod_cost": 6090.56,
+      "shadow_cost": 6090.56,
+      "actual_rows": 5.0,
+      "planner_q_error": 1.0,
+      "seconds": 0.025234000000637025
+    },
+    {
+      "id": "Q5",
+      "same_plan": true,
+      "prod_rows": 10,
+      "shadow_rows": 10,
+      "prod_cost": 6390.28,
+      "shadow_cost": 6390.28,
+      "actual_rows": 10.0,
+      "planner_q_error": 1.0,
+      "seconds": 0.026073299999552546
+    },
+    {
+      "id": "P1",
+      "same_plan": true,
+      "prod_rows": 1,
+      "shadow_rows": 1,
+      "prod_cost": 8.44,
+      "shadow_cost": 8.19,
+      "actual_rows": 1.0,
+      "planner_q_error": 1.0,
+      "seconds": 0.001317000002018176
+    },
+    {
+      "id": "P2",
+      "same_plan": true,
+      "prod_rows": 75,
+      "shadow_rows": 75,
+      "prod_cost": 14864.68,
+      "shadow_cost": 14864.68,
+      "actual_rows": 235.0,
+      "planner_q_error": 3.1333333333333333,
+      "seconds": 0.025478700001258403
+    }
+  ],
+  "dml": [
+    {
+      "id": "D1",
+      "sql": "UPDATE olist.orders SET order_status = 'archived' WHERE order_purchase_timestamp < '2017-06-01'",
+      "note": "tarih aralığı (histogram)",
+      "cascade": null,
+      "pred": {
+        "shadow_rows": 11694.0,
+        "live_rows": 11694.0,
+        "confidence": "high",
+        "cascade_rows": 0.0,
+        "seconds": 0.6805333333333333,
+        "risk": "yellow",
+        "notes": [
+          "TARGET_SEQ_SCAN"
+        ]
+      },
+      "actual": {
+        "rows": 11695,
+        "cascade_rows": null,
+        "seconds": 0.08993850000115344
+      },
+      "q_shadow": 1.000085513938772,
+      "q_live": 1.000085513938772,
+      "q_cascade": null,
+      "calibrated_seconds": 0.13941883120789378
+    },
+    {
+      "id": "D2",
+      "sql": "DELETE FROM olist.orders WHERE order_status = 'canceled'",
+      "note": "MCV + üç tabloya cascade",
+      "cascade": [
+        "olist.order_items",
+        "olist.order_payments",
+        "olist.order_reviews"
+      ],
+      "pred": {
+        "shadow_rows": 537.0,
+        "live_rows": 537.0,
+        "confidence": "high",
+        "cascade_rows": 1820.9643186450849,
+        "seconds": 0.21373154926558757,
+        "risk": "green",
+        "notes": [
+          "TARGET_SEQ_SCAN"
+        ]
+      },
+      "actual": {
+        "rows": 625,
+        "cascade_rows": 1815,
+        "seconds": 0.016951400000834838
+      },
+      "q_shadow": 1.1638733705772812,
+      "q_live": 1.1638733705772812,
+      "q_cascade": 1.0032861259752535,
+      "calibrated_seconds": 0.04854041853270793
+    },
+    {
+      "id": "D3",
+      "sql": "UPDATE olist.order_items SET freight_value = freight_value * 1.1 WHERE seller_id = '6560211a19b47992c3666cc44a7e94c0'",
+      "note": "çarpık eşitlik (en çok satan satıcı)",
+      "cascade": null,
+      "pred": {
+        "shadow_rows": 2028.0,
+        "live_rows": 2028.0,
+        "confidence": "high",
+        "cascade_rows": 0.0,
+        "seconds": 0.22223333333333334,
+        "risk": "green",
+        "notes": [
+          "TARGET_SEQ_SCAN"
+        ]
+      },
+      "actual": {
+        "rows": 2033,
+        "cascade_rows": null,
+        "seconds": 0.01674009999987902
+      },
+      "q_shadow": 1.002465483234714,
+      "q_live": 1.002465483234714,
+      "q_cascade": null,
+      "calibrated_seconds": 0.05200352877883177
+    },
+    {
+      "id": "D4",
+      "sql": "UPDATE olist.customers SET customer_city = upper(customer_city) WHERE customer_state = 'SP'",
+      "note": "büyük MCV (%42)",
+      "cascade": null,
+      "pred": {
+        "shadow_rows": 41682.0,
+        "live_rows": 41682.0,
+        "confidence": "high",
+        "cascade_rows": 0.0,
+        "seconds": 2.1620166666666667,
+        "risk": "yellow",
+        "notes": [
+          "TARGET_SEQ_SCAN"
+        ]
+      },
+      "actual": {
+        "rows": 41746,
+        "cascade_rows": null,
+        "seconds": 0.18099740000252496
+      },
+      "q_shadow": 1.0015354349599348,
+      "q_live": 1.0015354349599348,
+      "q_cascade": null,
+      "calibrated_seconds": 0.4265428786638093
+    },
+    {
+      "id": "D5",
+      "sql": "DELETE FROM olist.order_reviews WHERE review_score = 1 AND review_comment_message IS NULL",
+      "note": "MCV + NULL oranı",
+      "cascade": null,
+      "pred": {
+        "shadow_rows": 6809.0,
+        "live_rows": 6809.0,
+        "confidence": "medium",
+        "cascade_rows": 0.0,
+        "seconds": 0.4342,
+        "risk": "green",
+        "notes": [
+          "CORRELATED_PREDICATES",
+          "TARGET_SEQ_SCAN"
+        ]
+      },
+      "actual": {
+        "rows": 2679,
+        "cascade_rows": null,
+        "seconds": 0.007595799997943686
+      },
+      "q_shadow": 2.5416200074654722,
+      "q_live": 2.5416200074654722,
+      "q_cascade": null,
+      "calibrated_seconds": 0.09131123421031563
+    },
+    {
+      "id": "D6",
+      "sql": "UPDATE olist.products SET product_category_name = 'outros' WHERE product_category_name IS NULL",
+      "note": "IS NULL (null_frac)",
+      "cascade": null,
+      "pred": {
+        "shadow_rows": 612.0,
+        "live_rows": 612.0,
+        "confidence": "high",
+        "cascade_rows": 0.0,
+        "seconds": 0.05336041666666667,
+        "risk": "green",
+        "notes": [
+          "TARGET_SEQ_SCAN"
+        ]
+      },
+      "actual": {
+        "rows": 610,
+        "cascade_rows": null,
+        "seconds": 0.005036099999415455
+      },
+      "q_shadow": 1.0032786885245901,
+      "q_live": 1.0032786885245901,
+      "q_cascade": null,
+      "calibrated_seconds": 0.012034364566085302
+    },
+    {
+      "id": "D7",
+      "sql": "UPDATE olist.orders SET order_status = 'late' WHERE order_delivered_customer_date > order_estimated_delivery_date",
+      "note": "iki kolon karşılaştırması (varsayılan seçicilik)",
+      "cascade": null,
+      "pred": {
+        "shadow_rows": 33147.0,
+        "live_rows": 33147.0,
+        "confidence": "high",
+        "cascade_rows": 0.0,
+        "seconds": 1.7531833333333335,
+        "risk": "yellow",
+        "notes": [
+          "COLUMN_COMPARISON_ESTIMATE",
+          "TARGET_SEQ_SCAN"
+        ]
+      },
+      "actual": {
+        "rows": 7827,
+        "cascade_rows": null,
+        "seconds": 0.06508630000098492
+      },
+      "q_shadow": 4.234955921809123,
+      "q_live": 4.234955921809123,
+      "q_cascade": null,
+      "calibrated_seconds": 0.34824564524999907
+    },
+    {
+      "id": "D8",
+      "sql": "DELETE FROM olist.geolocation WHERE geolocation_state = 'SP' AND geolocation_city = 'sao paulo'",
+      "note": "ilişkili kolonlar (şehir → eyalet)",
+      "cascade": null,
+      "pred": {
+        "shadow_rows": 53675.0,
+        "live_rows": 53675.0,
+        "confidence": "high",
+        "cascade_rows": 0.0,
+        "seconds": 3.1341666666666663,
+        "risk": "yellow",
+        "notes": [
+          "CORRELATED_PREDICATES",
+          "TARGET_SEQ_SCAN"
+        ]
+      },
+      "actual": {
+        "rows": 135799,
+        "cascade_rows": null,
+        "seconds": 0.07160800000201561
+      },
+      "q_shadow": 2.530023288309269,
+      "q_live": 2.530023288309269,
+      "q_cascade": null,
+      "calibrated_seconds": 0.6456920455921885
+    },
+    {
+      "id": "D9",
+      "sql": "UPDATE olist.order_payments SET payment_value = 0 WHERE payment_type = 'voucher' AND payment_installments = 1",
+      "note": "ilişkili kolonlar (tip → taksit)",
+      "cascade": null,
+      "pred": {
+        "shadow_rows": 2974.0,
+        "live_rows": 2974.0,
+        "confidence": "high",
+        "cascade_rows": 0.0,
+        "seconds": 0.21036666666666667,
+        "risk": "green",
+        "notes": [
+          "CORRELATED_PREDICATES",
+          "TARGET_SEQ_SCAN"
+        ]
+      },
+      "actual": {
+        "rows": 5775,
+        "cascade_rows": null,
+        "seconds": 0.031000099999801023
+      },
+      "q_shadow": 1.9418291862811028,
+      "q_live": 1.9418291862811028,
+      "q_cascade": null,
+      "calibrated_seconds": 0.046806442756383834
+    },
+    {
+      "id": "D10",
+      "sql": "DELETE FROM olist.customers WHERE customer_id IN (SELECT customer_id FROM olist.orders WHERE order_status = 'unavailable')",
+      "note": "IN (alt sorgu) + iki seviyeli cascade",
+      "cascade": [
+        "olist.orders",
+        "olist.order_items",
+        "olist.order_payments",
+        "olist.order_reviews"
+      ],
+      "pred": {
+        "shadow_rows": 620.0,
+        "live_rows": 620.0,
+        "confidence": "high",
+        "cascade_rows": 2722.4169042084777,
+        "seconds": 0.3408708452104239,
+        "risk": "green",
+        "notes": [
+          "TARGET_SEQ_SCAN"
+        ]
+      },
+      "actual": {
+        "rows": 609,
+        "cascade_rows": 1862,
+        "seconds": 0.027090100000350503
+      },
+      "q_shadow": 1.0180623973727423,
+      "q_live": 1.0180623973727423,
+      "q_cascade": 1.4620928594030493,
+      "calibrated_seconds": 0.07892708753426415
+    },
+    {
+      "id": "D11",
+      "sql": "UPDATE olist.order_reviews SET review_comment_title = NULL WHERE review_comment_message LIKE '%entrega%'",
+      "note": "LIKE '%…' serbest metinde",
+      "cascade": null,
+      "pred": {
+        "shadow_rows": 5824.0,
+        "live_rows": 5824.0,
+        "confidence": "medium",
+        "cascade_rows": 0.0,
+        "seconds": 0.38495,
+        "risk": "green",
+        "notes": [
+          "TARGET_SEQ_SCAN"
+        ]
+      },
+      "actual": {
+        "rows": 5486,
+        "cascade_rows": null,
+        "seconds": 0.03659160000097472
+      },
+      "q_shadow": 1.061611374407583,
+      "q_live": 1.061611374407583,
+      "q_cascade": null,
+      "calibrated_seconds": 0.08172309214014019
+    },
+    {
+      "id": "D12",
+      "sql": "UPDATE olist.order_items oi SET price = price * 0.9 FROM olist.products p WHERE p.product_id = oi.product_id AND p.product_category_name = 'cama_mesa_banho'",
+      "note": "join'li UPDATE",
+      "cascade": null,
+      "pred": {
+        "shadow_rows": 10379.0,
+        "live_rows": 10379.0,
+        "confidence": "high",
+        "cascade_rows": 0.0,
+        "seconds": 0.66254375,
+        "risk": "yellow",
+        "notes": [
+          "TARGET_SEQ_SCAN"
+        ]
+      },
+      "actual": {
+        "rows": 11115,
+        "cascade_rows": null,
+        "seconds": 0.06262659999993048
+      },
+      "q_shadow": 1.0709124193082185,
+      "q_live": 1.0709124193082185,
+      "q_cascade": null,
+      "calibrated_seconds": 0.13937051413789953
+    },
+    {
+      "id": "D13",
+      "sql": "DELETE FROM olist.orders WHERE order_id = 'e481f51cbdc54678b7cc49136f2d6af7'",
+      "note": "birincil anahtar + küçük cascade",
+      "cascade": [
+        "olist.order_items",
+        "olist.order_payments",
+        "olist.order_reviews"
+      ],
+      "pred": {
+        "shadow_rows": 1.0,
+        "live_rows": 1.0,
+        "confidence": "high",
+        "cascade_rows": 3.0,
+        "seconds": 0.0002,
+        "risk": "green",
+        "notes": []
+      },
+      "actual": {
+        "rows": 1,
+        "cascade_rows": 5,
+        "seconds": 0.0012480000004870817
+      },
+      "q_shadow": 1.0,
+      "q_live": 1.0,
+      "q_cascade": 1.6666666666666667,
+      "calibrated_seconds": 3.893661754385965e-05
+    },
+    {
+      "id": "D14",
+      "sql": "UPDATE olist.order_items SET price = round(price) WHERE price > 1000",
+      "note": "histogram kuyruğu",
+      "cascade": null,
+      "pred": {
+        "shadow_rows": 992.0,
+        "live_rows": 992.0,
+        "confidence": "high",
+        "cascade_rows": 0.0,
+        "seconds": 0.17043333333333333,
+        "risk": "green",
+        "notes": [
+          "TARGET_SEQ_SCAN"
+        ]
+      },
+      "actual": {
+        "rows": 844,
+        "cascade_rows": null,
+        "seconds": 0.013949799998954404
+      },
+      "q_shadow": 1.1753554502369667,
+      "q_live": 1.1753554502369667,
+      "q_cascade": null,
+      "calibrated_seconds": 0.04191894483497212
+    }
+  ],
+  "ddl": [
+    {
+      "id": "M1",
+      "sql": "ALTER TABLE olist.orders ADD COLUMN channel text DEFAULT 'web'",
+      "expected": "metadata",
+      "pred": {
+        "work_shadow": "metadata",
+        "work_source": "shadow",
+        "work_rules": "metadata",
+        "lock": "ACCESS EXCLUSIVE",
+        "seconds": 0.0,
+        "risk": "yellow",
+        "findings": [
+          "LOCK_TIMEOUT_MISSING"
+        ]
+      },
+      "actual": {
+        "work": "metadata",
+        "lock": "ACCESS EXCLUSIVE",
+        "seconds": 0.0019280999986222014,
+        "scanned": []
+      },
+      "calibrated_seconds": 0.0
+    },
+    {
+      "id": "M2",
+      "sql": "ALTER TABLE olist.order_items ADD COLUMN id uuid DEFAULT gen_random_uuid()",
+      "expected": "rewrite",
+      "pred": {
+        "work_shadow": "rewrite",
+        "work_source": "shadow",
+        "work_rules": "rewrite",
+        "lock": "ACCESS EXCLUSIVE",
+        "seconds": 0.6130859375,
+        "risk": "yellow",
+        "findings": [
+          "ADD_COLUMN_REWRITE",
+          "TABLE_REWRITE",
+          "LOCK_TIMEOUT_MISSING"
+        ]
+      },
+      "actual": {
+        "work": "rewrite",
+        "lock": "ACCESS EXCLUSIVE",
+        "seconds": 0.18083259999912116,
+        "scanned": [
+          "olist.order_items"
+        ]
+      },
+      "calibrated_seconds": 0.4922870202671754
+    },
+    {
+      "id": "M3",
+      "sql": "ALTER TABLE olist.order_items ALTER COLUMN price TYPE numeric(12,2)",
+      "expected": "metadata",
+      "pred": {
+        "work_shadow": "metadata",
+        "work_source": "shadow",
+        "work_rules": "metadata",
+        "lock": "ACCESS EXCLUSIVE",
+        "seconds": 0.0,
+        "risk": "yellow",
+        "findings": [
+          "LOCK_TIMEOUT_MISSING"
+        ]
+      },
+      "actual": {
+        "work": "metadata",
+        "lock": "ACCESS EXCLUSIVE",
+        "seconds": 0.000941999998758547,
+        "scanned": []
+      },
+      "calibrated_seconds": 0.0
+    },
+    {
+      "id": "M4",
+      "sql": "ALTER TABLE olist.order_payments ALTER COLUMN payment_installments TYPE bigint",
+      "expected": "rewrite",
+      "pred": {
+        "work_shadow": "rewrite",
+        "work_source": "shadow",
+        "work_rules": "rewrite",
+        "lock": "ACCESS EXCLUSIVE",
+        "seconds": 0.4251953125,
+        "risk": "yellow",
+        "findings": [
+          "TYPE_CHANGE_REWRITE",
+          "TABLE_REWRITE",
+          "LOCK_TIMEOUT_MISSING"
+        ]
+      },
+      "actual": {
+        "work": "rewrite",
+        "lock": "ACCESS EXCLUSIVE",
+        "seconds": 0.11418219999904977,
+        "scanned": [
+          "olist.order_payments"
+        ]
+      },
+      "calibrated_seconds": 0.3551736589532063
+    },
+    {
+      "id": "M5",
+      "sql": "CREATE INDEX geolocation_zip ON olist.geolocation (geolocation_zip_code_prefix)",
+      "expected": "index_build",
+      "pred": {
+        "work_shadow": "index_build",
+        "work_source": "shadow",
+        "work_rules": "index_build",
+        "lock": "SHARE",
+        "seconds": 1.35125,
+        "risk": "yellow",
+        "findings": [
+          "INDEX_NOT_CONCURRENT"
+        ]
+      },
+      "actual": {
+        "work": "index_build",
+        "lock": "SHARE",
+        "seconds": 0.1337520000015502,
+        "scanned": [
+          "olist.geolocation"
+        ]
+      },
+      "calibrated_seconds": 0.6931754450344827
+    },
+    {
+      "id": "M6",
+      "sql": "ALTER TABLE olist.products ADD CONSTRAINT weight_pos CHECK (product_weight_g >= 0)",
+      "expected": "scan",
+      "pred": {
+        "work_shadow": "scan",
+        "work_source": "shadow",
+        "work_rules": "scan",
+        "lock": "ACCESS EXCLUSIVE",
+        "seconds": 0.02276041666666667,
+        "risk": "yellow",
+        "findings": [
+          "CHECK_VALIDATION_SCAN",
+          "LOCK_TIMEOUT_MISSING"
+        ]
+      },
+      "actual": {
+        "work": "scan",
+        "lock": "ACCESS EXCLUSIVE",
+        "seconds": 0.0035869999992428347,
+        "scanned": [
+          "olist.products"
+        ]
+      },
+      "calibrated_seconds": 0.006077062081874776
+    },
+    {
+      "id": "M7",
+      "sql": "ALTER TABLE olist.customers ALTER COLUMN customer_city SET NOT NULL",
+      "expected": "scan",
+      "pred": {
+        "work_shadow": "scan",
+        "work_source": "shadow",
+        "work_rules": "scan",
+        "lock": "ACCESS EXCLUSIVE",
+        "seconds": 0.07791666666666666,
+        "risk": "yellow",
+        "findings": [
+          "NOT_NULL_SCAN",
+          "LOCK_TIMEOUT_MISSING"
+        ]
+      },
+      "actual": {
+        "work": "scan",
+        "lock": "ACCESS EXCLUSIVE",
+        "seconds": 0.004690800000389572,
+        "scanned": [
+          "olist.customers"
+        ]
+      },
+      "calibrated_seconds": 0.0364185956275862
+    },
+    {
+      "id": "M8",
+      "sql": "ALTER TABLE olist.order_items ADD CONSTRAINT order_items_product_fk FOREIGN KEY (product_id) REFERENCES olist.products",
+      "expected": "scan",
+      "pred": {
+        "work_shadow": "scan",
+        "work_source": "shadow",
+        "work_rules": "scan",
+        "lock": "SHARE ROW EXCLUSIVE",
+        "seconds": 0.12083333333333333,
+        "risk": "yellow",
+        "findings": [
+          "FK_VALIDATION_SCAN"
+        ]
+      },
+      "actual": {
+        "work": "scan",
+        "lock": "SHARE ROW EXCLUSIVE",
+        "seconds": 0.016468099998746766,
+        "scanned": [
+          "olist.products",
+          "olist.order_items"
+        ]
+      },
+      "calibrated_seconds": 0.02258092598930481
+    },
+    {
+      "id": "M9",
+      "sql": "ALTER TABLE olist.order_reviews ADD CONSTRAINT score_range CHECK (review_score BETWEEN 1 AND 5) NOT VALID",
+      "expected": "metadata",
+      "pred": {
+        "work_shadow": "metadata",
+        "work_source": "shadow",
+        "work_rules": "metadata",
+        "lock": "ACCESS EXCLUSIVE",
+        "seconds": 0.0,
+        "risk": "yellow",
+        "findings": [
+          "LOCK_TIMEOUT_MISSING"
+        ]
+      },
+      "actual": {
+        "work": "metadata",
+        "lock": "ACCESS EXCLUSIVE",
+        "seconds": 0.000891399999090936,
+        "scanned": []
+      },
+      "calibrated_seconds": 0.0
+    },
+    {
+      "id": "M10",
+      "sql": "ALTER TABLE olist.customers ALTER COLUMN customer_city TYPE varchar(128)",
+      "expected": "metadata",
+      "pred": {
+        "work_shadow": "metadata",
+        "work_source": "shadow",
+        "work_rules": "metadata",
+        "lock": "ACCESS EXCLUSIVE",
+        "seconds": 0.0,
+        "risk": "yellow",
+        "findings": [
+          "LOCK_TIMEOUT_MISSING"
+        ]
+      },
+      "actual": {
+        "work": "metadata",
+        "lock": "ACCESS EXCLUSIVE",
+        "seconds": 0.0008818000023893546,
+        "scanned": []
+      },
+      "calibrated_seconds": 0.0
+    },
+    {
+      "id": "M11",
+      "sql": "ALTER TABLE olist.order_reviews ADD CONSTRAINT score_nn NOT NULL review_score NOT VALID",
+      "expected": "metadata",
+      "pred": {
+        "work_shadow": "metadata",
+        "work_source": "shadow",
+        "work_rules": "metadata",
+        "lock": "ACCESS EXCLUSIVE",
+        "seconds": 0.0,
+        "risk": "yellow",
+        "findings": [
+          "LOCK_TIMEOUT_MISSING"
+        ]
+      },
+      "actual": {
+        "work": "metadata",
+        "lock": "ACCESS EXCLUSIVE",
+        "seconds": 0.0008341999964613933,
+        "scanned": []
+      },
+      "calibrated_seconds": 0.0
+    },
+    {
+      "id": "M12",
+      "sql": "CLUSTER olist.order_payments USING order_payments_pkey",
+      "expected": "rewrite",
+      "pred": {
+        "work_shadow": "rewrite",
+        "work_source": "shadow",
+        "work_rules": "rewrite",
+        "lock": "ACCESS EXCLUSIVE",
+        "seconds": 0.4251953125,
+        "risk": "yellow",
+        "findings": [
+          "TABLE_REWRITE",
+          "LOCK_TIMEOUT_MISSING"
+        ]
+      },
+      "actual": {
+        "work": "rewrite",
+        "lock": "ACCESS EXCLUSIVE",
+        "seconds": 0.08239319999847794,
+        "scanned": [
+          "olist.order_payments"
+        ]
+      },
+      "calibrated_seconds": 0.4274178896279126
+    },
+    {
+      "id": "M13",
+      "sql": "ALTER TABLE olist.geolocation ALTER COLUMN geolocation_city TYPE text",
+      "expected": "metadata",
+      "pred": {
+        "work_shadow": "metadata",
+        "work_source": "shadow",
+        "work_rules": "metadata",
+        "lock": "ACCESS EXCLUSIVE",
+        "seconds": 0.0,
+        "risk": "yellow",
+        "findings": [
+          "LOCK_TIMEOUT_MISSING"
+        ]
+      },
+      "actual": {
+        "work": "metadata",
+        "lock": "ACCESS EXCLUSIVE",
+        "seconds": 0.0024454000013065524,
+        "scanned": []
+      },
+      "calibrated_seconds": 0.0
+    },
+    {
+      "id": "M14",
+      "sql": "CREATE INDEX order_items_seller ON olist.order_items (seller_id)",
+      "expected": "index_build",
+      "pred": {
+        "work_shadow": "index_build",
+        "work_source": "shadow",
+        "work_rules": "index_build",
+        "lock": "SHARE",
+        "seconds": 0.3625,
+        "risk": "yellow",
+        "findings": [
+          "INDEX_NOT_CONCURRENT"
+        ]
+      },
+      "actual": {
+        "work": "index_build",
+        "lock": "SHARE",
+        "seconds": 0.052450899998802925,
+        "scanned": [
+          "olist.order_items"
+        ]
+      },
+      "calibrated_seconds": 0.12844089913043477
+    }
+  ],
+  "summary": {
+    "dml_calibrated_ratio": {
+      "n": 14,
+      "median": 2.626562425323756,
+      "p90": 7.917082926869006,
+      "max": 12.021279422185307,
+      "within_2x": 0.21428571428571427,
+      "within_10x": 0.9285714285714286
+    },
+    "ddl_calibrated_ratio": {
+      "n": 8,
+      "median": 2.9164612529586815,
+      "p90": 5.960427284352518,
+      "max": 7.763834660305625,
+      "within_2x": 0.25,
+      "within_10x": 1.0
+    },
+    "calibrated_under": [],
+    "default_under": [],
+    "dml_q_shadow": {
+      "n": 14,
+      "median": 1.0662618968579007,
+      "p90": 2.538140991718611,
+      "max": 4.234955921809123,
+      "within_2x": 0.7857142857142857,
+      "within_10x": 1.0
+    },
+    "dml_q_live": {
+      "n": 14,
+      "median": 1.0662618968579007,
+      "p90": 2.538140991718611,
+      "max": 4.234955921809123,
+      "within_2x": 0.7857142857142857,
+      "within_10x": 1.0
+    },
+    "cascade_q": {
+      "n": 3,
+      "median": 1.4620928594030493,
+      "p90": 1.6257519052139433,
+      "max": 1.6666666666666667,
+      "within_2x": 1.0,
+      "within_10x": 1.0
+    },
+    "planner_q": {
+      "n": 7,
+      "median": 1.0,
+      "p90": 1.853333333333334,
+      "max": 3.1333333333333333,
+      "within_2x": 0.8571428571428571,
+      "within_10x": 1.0
+    },
+    "dml_seconds_ratio": {
+      "n": 14,
+      "median": 12.081316730768366,
+      "p90": 38.71875745422451,
+      "max": 57.16316913525177,
+      "within_2x": 0.07142857142857142,
+      "within_10x": 0.21428571428571427
+    },
+    "ddl_seconds_ratio": {
+      "n": 8,
+      "median": 6.628238459182528,
+      "p90": 12.055015392000602,
+      "max": 16.610528408841915,
+      "within_2x": 0.0,
+      "within_10x": 0.75
+    },
+    "plans_same": 1.0,
+    "ddl_work_shadow_accuracy": 1.0,
+    "ddl_work_rules_accuracy": 1.0,
+    "ddl_lock_accuracy": 1.0
+  },
+  "calibration": {
+    "mb_per_s": {
+      "rewrite": {
+        "measured_median": 148.95327380398643,
+        "samples": 3,
+        "current_default": 40.0
+      },
+      "index_build": {
+        "measured_median": 425.34695542080965,
+        "samples": 2,
+        "current_default": 50.0
+      }
+    },
+    "dml_rows_per_s": {
+      "measured_median": 177480.49550849543,
+      "samples": 9,
+      "current_default": 20000.0
+    }
+  }
+}

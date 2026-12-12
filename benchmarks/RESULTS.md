@@ -189,12 +189,44 @@ COLUMN` started.
 - With the timeout the outage was bounded, and the statement can simply be retried.
 - The tool reports exactly this risk for the statement: `LOCK_TIMEOUT_MISSING`, and `LOCK_QUEUE` 🟡.
 
+## Real data: Olist e-commerce
+
+The same benchmark on real data: the public
+[Olist Brazilian E-Commerce](https://www.kaggle.com/datasets/olistbr/brazilian-ecommerce) dataset (CC BY-NC-SA
+4.0; 9 tables, 1.6 million rows, 190 MB, with the skew, correlated columns, NULLs and free text real data has).
+The data is not in this repository; download it from Kaggle, unzip the CSV files and run
+`python benchmarks/run_benchmark.py --dataset olist --data-dir <folder>`. The schema
+([olist_schema.sql](olist_schema.sql)) and the 14 DML, 14 DDL and 7 queries
+([olist_workload.py](olist_workload.py)) are ours: the kind of migrations and data fixes a team running this
+shop would write. Full results: [results/olist.md](results/olist.md).
+
+| Measure | Result |
+|---|---|
+| Same plan in shadow and production | 7/7 |
+| DML rows, median q-error | 1.07 (worst 4.23; 79 % within 2×) |
+| DDL work (shadow / rules) and lock level | 14/14, 14/14, 14/14 |
+| Cascade rows (D2, D10, D13) | 1,821 vs 1,815 · 2,722 vs 1,862 · 3 vs 5 |
+| Duration, median ratio: defaults → calibrated | DML 12.1× → 2.6×, DDL 6.6× → 2.9×; none calibrated below the real duration |
+
+- **The four large row errors are all the planner's, and the tool flags each one.** D8 (`state = 'SP' AND
+  city = 'sao paulo'`: the city implies the state) and D9 (`payment_type = 'voucher' AND installments = 1`)
+  were estimated 2.4× and 2.0× too low, D5 (`review_score = 1 AND message IS NULL`) 2.5× too high; all three got
+  `CORRELATED_PREDICATES`. D7 (`delivered > estimated`, the planner's fixed 1/3) was 4.2× too high and got
+  `COLUMN_COMPARISON_ESTIMATE`. Confidence stayed `high` for them: confidence describes how fresh the
+  statistics are, the notes describe the kind of condition.
+- **Cascades are estimated from the average number of child rows per parent.** D13 deletes one order that has
+  5 child rows where the average is about 3, so 3 were predicted. D10 deletes the customers of `unavailable`
+  orders; those orders have no items, which an average cannot know, so the estimate was 1.5× too high.
+- **Durations here are milliseconds** (the largest table is 68 MB), so the duration ratios carry more noise
+  than on TPC-H; they point the same way: the defaults are far too cautious on this machine, and speeds
+  calibrated from `pg_stat_statements` bring the estimate to within about 3×.
+
 ## Limits
 
 - **The data is not dbgen and is uniform.** Real databases more often have skewed distributions and
   correlated columns. D7 shows that the error can then be as large as the planner's. The tool does not fix
   the planner; it only obtains the planner's estimate without touching production. Skewed and correlated
-  data are measured separately (see above), but on one synthetic dataset.
+  data are measured separately (see above), and on one real dataset (Olist), which is small (190 MB).
 - **One machine, warm cache.** The TPC-H duration measurements include no concurrent load or cold cache.
   The load benchmark above used 8 light worker threads, not a production workload; heavy I/O contention
   would slow the DDL itself, which was not measured.

@@ -39,7 +39,9 @@ etkisini canlı veriye dokunmadan simüle eden araç.
   onları `lock_timeout` olmadan 3,0 sn, `lock_timeout` ile 0,56 sn bekletti
   ([ayrıntılar](benchmarks/RESULTS.tr.md#çarpık-veri-ve-eşzamanlı-yük)).
 - Satır tahmini q-error medyanı 1,05, en kötü değeri 4,5; en kötü sonuç, planlayıcının da yanıldığı ilişkili
-  kolonlarda çıktı.
+  kolonlarda çıktı. Gerçek veride (herkese açık Olist e-ticaret veri seti) medyan 1,07 oldu; 2 kat ve daha fazla
+  sapan dört tahminin her biri nedenini söyleyen bir not taşıyordu
+  ([ayrıntılar](benchmarks/RESULTS.tr.md#gerçek-veri-olist-e-ticaret)).
 - DDL'in yapacağı iş gölgeyle 13/13 doğru belirlendi (kurallarla 10/13); kilit seviyeleri de 13/13 doğru.
 - Gölgede başarılı olmak, ifadenin canlı veride de başarılı olacağını kanıtlamaz: gölge tablolar boştur,
   veriye bağlı hatalar (NULL, tekrar eden değer) istatistikten tahmin edilir; `check --verify-data` ile

@@ -1,9 +1,14 @@
 """Benchmark: SQL PreFlight's predictions vs what really happens, on TPC-H-shaped data.
 
     python benchmarks/run_benchmark.py --sf 1
+    python benchmarks/run_benchmark.py --dataset olist --data-dir <folder with the Olist CSVs>
+
+The Olist data (Kaggle: olistbr/brazilian-ecommerce, CC BY-NC-SA 4.0) is not in this
+repository: download it from Kaggle and unzip the CSV files into a folder.
 
 Steps (two disposable PostgreSQL 18 containers: "production" and the shadow server):
-1. load TPC-H-shaped data at scale factor SF into "production", VACUUM ANALYZE;
+1. load the data (TPC-H-shaped at scale factor SF, or the Olist CSVs) into "production",
+   VACUUM ANALYZE;
 2. take a snapshot with the tool, build a shadow database from it;
 3. plans: production EXPLAIN vs shadow EXPLAIN (same shape?) and EXPLAIN ANALYZE
    (how good is the planner itself - an upper bound for any EXPLAIN-based estimate);
@@ -48,7 +53,11 @@ from preflight.calibrate import MIN_AUTO_SAMPLES, calibrate as calibrate_history
 from preflight.metadata.snapshot import FEW_SAMPLES_FACTOR  # noqa: E402
 from preflight.metadata import connect_readonly, take_snapshot  # noqa: E402
 from preflight.shadow import ShadowDatabase, ShadowExplainSource, ShadowServer  # noqa: E402
-from workload import DDL, DML, QUERIES  # noqa: E402
+import olist_workload  # noqa: E402
+import workload  # noqa: E402
+
+# The dataset being run; main() switches these to olist_workload for --dataset olist.
+SCHEMA, DML, DDL, QUERIES = workload.SCHEMA, workload.DML, workload.DDL, workload.QUERIES
 
 PROD_ARGS = ["-c", "shared_buffers=1GB", "-c", "maintenance_work_mem=512MB", "-c", "max_wal_size=8GB",
              "-c", "autovacuum=off", "-c", "max_connections=50",
@@ -90,15 +99,23 @@ def summary(values: list[float]) -> dict[str, Any]:
 # ----------------------------------------------------------------- production
 
 
-def load(dsn: str, sf: float) -> dict[str, Any]:
+def load(dsn: str, sf: float, data_dir: Path | None = None) -> dict[str, Any]:
     t0 = time.perf_counter()
     with psycopg.connect(dsn, autocommit=True) as c:
-        c.execute((Path(__file__).parent / "tpch_schema.sql").read_text(encoding="utf-8"))
-        c.execute((Path(__file__).parent / "tpch_data.sql").read_text(encoding="utf-8").replace("{sf}", repr(sf)))
+        if data_dir is None:
+            c.execute((Path(__file__).parent / "tpch_schema.sql").read_text(encoding="utf-8"))
+            c.execute((Path(__file__).parent / "tpch_data.sql").read_text(encoding="utf-8").replace("{sf}", repr(sf)))
+        else:
+            c.execute((Path(__file__).parent / "olist_schema.sql").read_text(encoding="utf-8"))
+            for table, name in olist_workload.FILES:
+                with (data_dir / name).open("rb") as f, \
+                        c.cursor().copy(f"COPY olist.{table} FROM STDIN (FORMAT csv, HEADER true)") as copy:
+                    while chunk := f.read(1 << 20):
+                        copy.write(chunk)
         c.execute("VACUUM ANALYZE")
         sizes = c.execute(
             "SELECT relname, reltuples::bigint, pg_relation_size(oid), pg_total_relation_size(oid) FROM pg_class "
-            "WHERE relnamespace = 'tpch'::regnamespace AND relkind = 'r' ORDER BY 4 DESC").fetchall()
+            "WHERE relnamespace = %s::regnamespace AND relkind = 'r' ORDER BY 4 DESC", (SCHEMA,)).fetchall()
         version = c.execute("SHOW server_version").fetchone()[0]
     return {"seconds": time.perf_counter() - t0, "server_version": version,
             "tables": [{"table": r[0], "rows": r[1], "heap_bytes": r[2], "total_bytes": r[3]} for r in sizes]}
@@ -106,12 +123,12 @@ def load(dsn: str, sf: float) -> dict[str, Any]:
 
 def relfilenodes(c) -> dict[str, int]:
     return dict(c.execute("SELECT n.nspname || '.' || c.relname, c.relfilenode FROM pg_class c "
-                          "JOIN pg_namespace n ON n.oid = c.relnamespace WHERE n.nspname = 'tpch'").fetchall())
+                          "JOIN pg_namespace n ON n.oid = c.relnamespace WHERE n.nspname = %s", (SCHEMA,)).fetchall())
 
 
 def xact_scans(c) -> dict[str, int]:
     return dict(c.execute("SELECT schemaname || '.' || relname, coalesce(seq_scan, 0) + coalesce(idx_scan, 0) "
-                          "FROM pg_stat_xact_user_tables WHERE schemaname = 'tpch'").fetchall())
+                          "FROM pg_stat_xact_user_tables WHERE schemaname = %s", (SCHEMA,)).fetchall())
 
 
 def indexes(c, table: str) -> set[str]:
@@ -163,6 +180,7 @@ def dml_predictions(dsn: str, snapshot, shadow: ShadowDatabase) -> dict[str, dic
                 "cascade_rows": s.impact.total_cascade_rows(),
                 "seconds": s.locks.duration.seconds if s.locks and s.locks.duration else None,
                 "risk": s.risk.level.value,
+                "notes": sorted({n.code for n in [*s.notes, *s.impact.notes]}),
             }
     return out
 
@@ -170,19 +188,23 @@ def dml_predictions(dsn: str, snapshot, shadow: ShadowDatabase) -> dict[str, dic
 def dml_actuals(dsn: str) -> dict[str, dict[str, Any]]:
     out = {}
     for w in DML:
+        children = (w.cascade,) if isinstance(w.cascade, str) else w.cascade or ()
+
+        def child_rows(c) -> int:
+            return sum(c.execute(f"SELECT count(*) FROM {t}").fetchone()[0] for t in children)  # noqa: B023
+
         with psycopg.connect(dsn) as c:
-            child_before = c.execute(f"SELECT count(*) FROM {w.cascade}").fetchone()[0] if w.cascade else None
+            child_before = child_rows(c) if children else None
             t0 = time.perf_counter()
             cur = c.execute(w.sql)
             elapsed = time.perf_counter() - t0
             rows = cur.rowcount
-            cascade = child_before - c.execute(f"SELECT count(*) FROM {w.cascade}").fetchone()[0] if w.cascade else None
+            cascade = child_before - child_rows(c) if children else None
             c.rollback()
         target = w.sql.split()[2] if w.sql.startswith("DELETE") else w.sql.split()[1]
         with psycopg.connect(dsn, autocommit=True) as c:
-            c.execute(f"VACUUM {target}")
-            if w.cascade:
-                c.execute(f"VACUUM {w.cascade}")
+            for t in (target, *children):
+                c.execute(f"VACUUM {t}")
         out[w.id] = {"rows": rows, "cascade_rows": cascade, "seconds": elapsed}
         log(f"{w.id}: {rows} rows ({cascade if cascade is not None else '-'} cascaded) in {elapsed:.2f}s")
     return out
@@ -274,7 +296,8 @@ def write_markdown(path: Path, r: dict[str, Any]) -> None:
             return f"{v:,.{digits}f}"
         return f"{v:,}" if isinstance(v, int) else str(v)
 
-    L = [f"# Benchmark sonuçları — TPC-H biçimli veri, SF {r['sf']}", "",
+    title = r.get("title") or f"TPC-H biçimli veri, SF {r['sf']}"
+    L = [f"# Benchmark sonuçları — {title}", "",
          f"Tarih: {r['date']} · PostgreSQL {r['load']['server_version']} · {r['env']['cpus']} CPU, "
          f"{r['env']['memory_gb']:.0f} GB (Docker) · veri yükleme {r['load']['seconds']:.0f} sn · "
          f"snapshot {r['timings']['snapshot']:.1f} sn · gölge kurulum {r['timings']['shadow_build']:.1f} sn", "",
@@ -291,14 +314,15 @@ def write_markdown(path: Path, r: dict[str, Any]) -> None:
 
     L += ["", "## DML: tahmin edilen ve gerçekleşen satırlar", "",
           "| # | Durum | Gerçek | Gölge tahmini | q-error | Canlı EXPLAIN | q-error | Cascade tahmin / gerçek | "
-          "Süre tahmin / kalibre / gerçek (sn) | Risk |",
-          "|---|---|---:|---:|---:|---:|---:|---:|---:|:---:|"]
+          "Süre tahmin / kalibre / gerçek (sn) | Risk | Tahmin notları |",
+          "|---|---|---:|---:|---:|---:|---:|---:|---:|:---:|---|"]
     for d in r["dml"]:
         casc = f"{fmt(d['pred']['cascade_rows'], 0)} / {fmt(d['actual']['cascade_rows'])}" if d["cascade"] else "—"
         L.append(f"| {d['id']} | {d['note']} | {fmt(d['actual']['rows'])} | {fmt(d['pred']['shadow_rows'], 0)} | "
                  f"{fmt(d['q_shadow'], 2)} | {fmt(d['pred']['live_rows'], 0)} | {fmt(d['q_live'], 2)} | {casc} | "
                  f"{fmt(d['pred']['seconds'], 2)} / {fmt(d.get('calibrated_seconds'), 2)} / "
-                 f"{fmt(d['actual']['seconds'], 2)} | {d['pred']['risk']} |")
+                 f"{fmt(d['actual']['seconds'], 2)} | {d['pred']['risk']} | "
+                 f"{', '.join(c for c in d['pred'].get('notes', []) if c in _ESTIMATE_NOTES) or '—'} |")
     s = r["summary"]
     L += ["", "| Ölçüt | n | Medyan | p90 | En kötü | 2× içinde | 10× içinde |", "|---|---:|---:|---:|---:|---:|---:|"]
     for key, label in [("dml_q_shadow", "DML satır (gölge)"), ("dml_q_live", "DML satır (canlı EXPLAIN)"),
@@ -345,6 +369,9 @@ def write_markdown(path: Path, r: dict[str, Any]) -> None:
 
 
 SAFETY_FACTOR = 0.5
+# Notes that warn a row estimate may be off (shown in the DML table).
+_ESTIMATE_NOTES = {"CORRELATED_PREDICATES", "COLUMN_COMPARISON_ESTIMATE", "ESTIMATE_MAY_BE_LOW",
+                   "EXT_STATS_NOT_IN_SHADOW"}
 _THROUGHPUT_KEYS = {"scan": "scan_mb_per_s", "index_build": "index_build_mb_per_s", "rewrite": "rewrite_mb_per_s"}
 
 
@@ -364,22 +391,32 @@ def suggested_throughput(calibration: dict[str, Any]) -> str:
 def main() -> None:
     ap = argparse.ArgumentParser()
     ap.add_argument("--sf", type=float, default=1.0)
+    ap.add_argument("--dataset", choices=["tpch", "olist"], default="tpch")
+    ap.add_argument("--data-dir", type=Path, help="folder with the Olist CSV files (--dataset olist)")
     ap.add_argument("--out-dir", type=Path, default=Path(__file__).parent / "results")
     args = ap.parse_args()
+    global SCHEMA, DML, DDL, QUERIES
+    if args.dataset == "olist":
+        if not args.data_dir:
+            ap.error("--dataset olist needs --data-dir")
+        W = olist_workload
+        SCHEMA, DML, DDL, QUERIES = W.SCHEMA, W.DML, W.DDL, W.QUERIES
     args.out_dir.mkdir(parents=True, exist_ok=True)
     info = json.loads(subprocess.run(["docker", "info", "--format", "{{json .}}"], capture_output=True, text=True,
                                      check=True).stdout)
-    result: dict[str, Any] = {"sf": args.sf, "date": dt.date.today().isoformat(),
+    result: dict[str, Any] = {"sf": args.sf if args.dataset == "tpch" else None,
+                              "title": olist_workload.TITLE if args.dataset == "olist" else None,
+                              "date": dt.date.today().isoformat(),
                               "env": {"cpus": info.get("NCPU"), "memory_gb": info.get("MemTotal", 0) / 2**30,
                                       "host": platform.platform()}, "timings": {}}
 
     with ShadowServer(server_args=PROD_ARGS, name_prefix="preflight-bench-prod") as prod, ShadowServer() as shadow_server:
         dsn = prod.dsn("postgres")
-        log(f"loading TPC-H-shaped data, SF {args.sf} …")
-        result["load"] = load(dsn, args.sf)
+        log(f"loading {args.dataset} data …")
+        result["load"] = load(dsn, args.sf, args.data_dir if args.dataset == "olist" else None)
         log(f"loaded in {result['load']['seconds']:.0f}s")
         t0 = time.perf_counter()
-        snapshot = take_snapshot(dsn, schemas=["tpch"])
+        snapshot = take_snapshot(dsn, schemas=[SCHEMA])
         result["timings"]["snapshot"] = time.perf_counter() - t0
         t0 = time.perf_counter()
         shadow = ShadowDatabase(shadow_server, snapshot).build()
@@ -438,7 +475,7 @@ def main() -> None:
         "ddl_lock_accuracy": sum(d["pred"]["lock"] == d["actual"]["lock"] for d in result["ddl"]) / len(DDL),
     }
     result["calibration"] = calibrate(snapshot, ddl_pred, ddl_act, dml_pred, dml_act)
-    stem = f"sf{args.sf:g}"
+    stem = f"sf{args.sf:g}" if args.dataset == "tpch" else args.dataset
     (args.out_dir / f"{stem}.json").write_text(json.dumps(result, indent=2, ensure_ascii=False, default=str),
                                                encoding="utf-8")
     write_markdown(args.out_dir / f"{stem}.md", result)

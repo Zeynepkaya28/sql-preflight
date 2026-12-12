@@ -2,6 +2,14 @@
 
 ## Unreleased
 
+### Added
+
+- The benchmark runs on real data too: `run_benchmark.py --dataset olist --data-dir <folder>` loads the public
+  Olist e-commerce dataset (downloaded from Kaggle; not in the repository) with our schema and a workload of
+  14 DML, 14 DDL and 7 queries. Results in `benchmarks/RESULTS.md`: row estimates median q-error 1.07, DDL work
+  and lock levels 14/14, and every estimate off by 2× or more carried `CORRELATED_PREDICATES` or
+  `COLUMN_COMPARISON_ESTIMATE`. The DML table of the results now shows these notes.
+
 ### Tests
 
 - `test_which_statistics_fix_a_range` failed now and then: ANALYZE samples rows at random, so the `(mcv)`

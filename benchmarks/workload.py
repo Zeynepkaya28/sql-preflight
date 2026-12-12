@@ -1,4 +1,4 @@
-"""Benchmark workload on the TPC-H-shaped schema.
+"""Benchmark workload on the TPC-H-shaped schema (olist_workload.py: real Olist data).
 
 Each item is (id, sql, note). DML items with ``cascade`` also measure how many child
 rows an ON DELETE CASCADE removes. ``expected`` for DDL is what PostgreSQL 18 is known
@@ -9,13 +9,15 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 
+SCHEMA = "tpch"
+
 
 @dataclass(frozen=True)
 class Dml:
     id: str
     sql: str
     note: str
-    cascade: str | None = None   # child table whose cascaded deletions are counted
+    cascade: str | tuple[str, ...] | None = None   # table(s) whose cascaded deletions are counted
 
 
 @dataclass(frozen=True)
