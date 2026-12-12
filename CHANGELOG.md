@@ -2,6 +2,13 @@
 
 ## Unreleased
 
+### Fixed
+
+- When the row estimate may be too low (`CORRELATED_PREDICATES`, `COLUMN_COMPARISON_ESTIMATE`), the lock duration
+  now gets a higher figure too, with the same factor (at most the whole table), and `LONG_ROW_LOCKS` gives 🟡 if
+  that figure crosses the red threshold. Before, the duration took the low row count as it was: in the Instacart
+  benchmark D6's rows were 16× too low and its calibrated duration was half the real one.
+
 ### Changed
 
 - The lock-queue warnings of `check` (`LOCK_TIMEOUT_MISSING`, `LOCK_QUEUE`) now point to `preflight gate`, which

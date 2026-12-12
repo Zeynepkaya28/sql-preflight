@@ -158,3 +158,38 @@ def test_dependencies_do_not_cover_ranges(admin_dsn, cz):
         with psycopg.connect(admin_dsn, autocommit=True) as conn:
             conn.execute("DROP STATISTICS cz.dep")
             conn.execute("ANALYZE cz.t")
+
+
+# --------------------------------------------------------------------------- the duration follows the rows
+
+
+@pytest.mark.postgres
+def test_a_row_estimate_that_may_be_low_gives_a_longer_duration_too(admin_dsn, cz):
+    # Instacart D6 (benchmarks/RESULTS.md): rows 16x too low, so the calibrated duration was below the real one
+    sa = _analyze(admin_dsn, cz, "UPDATE cz.t SET pad = 'y' WHERE a = 5 AND b = 5")
+    d = sa.locks.duration
+    assert "CORRELATED_PREDICATES" in _codes(sa)
+    assert sa.impact.rows_may_be_low_by == pytest.approx(5.0)
+    assert d.upper_seconds == pytest.approx(d.seconds * 5.0)
+    assert "5x" in d.basis or "5 kata" in d.basis
+
+
+@pytest.mark.postgres
+def test_a_comparison_can_at_most_reach_the_whole_table(admin_dsn, cz):
+    sa = _analyze(admin_dsn, cz, "UPDATE cz.t SET pad = 'y' WHERE received > committed")
+    rows = sa.impact.modifications[0].estimate.rows
+    assert "COLUMN_COMPARISON_ESTIMATE" in _codes(sa)
+    assert sa.impact.rows_may_be_low_by == pytest.approx(min(3.0, ROWS / rows), rel=0.05)
+
+
+@pytest.mark.postgres
+def test_the_longer_duration_can_make_row_locks_yellow(admin_dsn, cz):
+    sql = "UPDATE cz.t SET pad = 'y' WHERE a = 5 AND b = 5"
+    seconds = _analyze(admin_dsn, cz, sql).locks.duration.seconds
+    # the red threshold between the estimate and the higher figure
+    sa = _analyze(admin_dsn, cz, sql, thresholds=RiskThresholds(lock_seconds_red=seconds * 3))
+    reasons = [r for r in sa.risk.reasons if r.code == "LONG_ROW_LOCKS"]
+    assert reasons and reasons[0].level.value == "yellow"
+    plain = _analyze(admin_dsn, cz, "UPDATE cz.t SET pad = 'y' WHERE id < 10",
+                     thresholds=RiskThresholds(lock_seconds_red=seconds * 3))
+    assert not any(r.code == "LONG_ROW_LOCKS" for r in plain.risk.reasons)

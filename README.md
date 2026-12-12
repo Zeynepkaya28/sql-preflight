@@ -205,6 +205,10 @@ Every entry in `notes` has a machine-readable `code` and a `message` in the sele
   measured). The `COLUMN_COMPARISON_ESTIMATE` note says so; with k such conditions the estimate can be up to
   3^k times too low, and `ESTIMATE_MAY_BE_LOW` gives 🟡 if that would cross the high-risk threshold. A
   comparison with a column of another table (`UPDATE ... FROM`) is a join and is not flagged.
+- **Durations follow:** when either note says the row count may be too low, the lock duration gets a higher figure
+  too (the same factor: 5× for correlated conditions, 3^k for k comparisons, at most the whole table), shown in its
+  basis; if that figure crosses the red lock-duration threshold, `LONG_ROW_LOCKS` gives 🟡. In the Instacart
+  benchmark the only calibrated duration below the real one was such a statement (D6: rows 16× too low).
 - **Never silently "safe":** every situation that could not be fully analyzed is listed in `notes` and sets
   `complete: false`.
 
