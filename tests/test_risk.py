@@ -141,3 +141,14 @@ def test_read_only_statement_without_snapshot_stays_green_on_its_own():
     result = analyze_script("SELECT 1;")
     assert result.statements[0].risk.level is RiskLevel.GREEN
     assert result.risk.level is RiskLevel.YELLOW      # the script still says the snapshot is missing
+
+
+
+@pg
+def test_lock_queue_warnings_point_to_the_gate(snapshot):
+    # the check cannot see open transactions; the deploy-time gate can
+    sa = analyze_script("ALTER TABLE shop.orders ADD COLUMN x text;", snapshot).statements[0]
+    lock_queue = next(r for r in sa.risk.reasons if r.code == "LOCK_QUEUE")
+    finding = next(f for f in sa.migration.findings if f.code == "LOCK_TIMEOUT_MISSING")
+    assert "preflight gate" in lock_queue.message
+    assert "preflight gate" in finding.message

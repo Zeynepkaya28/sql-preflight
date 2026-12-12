@@ -1,5 +1,12 @@
 # Changelog
 
+## Unreleased
+
+### Changed
+
+- The lock-queue warnings of `check` (`LOCK_TIMEOUT_MISSING`, `LOCK_QUEUE`) now point to `preflight gate`, which
+  looks for open transactions holding a conflicting lock right before the deploy; `check` alone cannot see them.
+
 ## 0.4.30
 
 ### Fixed

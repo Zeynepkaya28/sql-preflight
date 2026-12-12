@@ -215,8 +215,9 @@ def assess_statement(sa: Any, thresholds: RiskThresholds = RiskThresholds()) -> 
             if migration_report is not None and any(f.code == "LOCK_TIMEOUT_MISSING" for f in migration_report.findings):
                 risk.add(RiskLevel.YELLOW, "LOCK_QUEUE",
                          msg(f"{strongest.table}: lock_timeout olmadan ACCESS EXCLUSIVE; kilit beklenirken tüm sorgular "
-                         "kuyrukta bekler.", f"{strongest.table}: ACCESS EXCLUSIVE without lock_timeout; while the lock is awaited, every query "
-"queues up behind it."), "locks")
+                             "kuyrukta bekler. Deploy'dan hemen önce `preflight gate` çalıştırın.",
+                             f"{strongest.table}: ACCESS EXCLUSIVE without lock_timeout; while the lock is awaited, "
+                             "every query queues up behind it. Run `preflight gate` right before the deploy."), "locks")
         elif seconds is not None and seconds >= t.lock_seconds_red and locks.row_locks:
             risk.add(RiskLevel.YELLOW, "LONG_ROW_LOCKS",
                      msg(f"Satır kilitleri tahminen ~{seconds:,.0f} sn tutulur; aynı satırlara yazan işlemler bekler.", f"Row locks are held for ~{seconds:,.0f} s (estimated); transactions writing the same rows wait.") + upper, "locks")
