@@ -167,8 +167,11 @@ class MigrationAnalyzer:
                 and not lock_timeout_set and not new_table):
             report.add("LOCK_TIMEOUT_MISSING", Severity.WARNING,
                        msg("ACCESS EXCLUSIVE kilit öncesinde lock_timeout ayarlanmamış: kilit beklenirken tablodaki "
-                       "tüm sorgular kuyrukta bekler.", "No lock_timeout before an ACCESS EXCLUSIVE lock: while the lock is awaited, every query on the "
-"table queues up behind it."),
+                           "tüm sorgular kuyrukta bekler. Deploy'dan hemen önce `preflight gate` çakışan kilit tutan "
+                           "açık işlem olup olmadığına bakar.",
+                           "No lock_timeout before an ACCESS EXCLUSIVE lock: while the lock is awaited, every query on "
+                           "the table queues up behind it. Right before the deploy, `preflight gate` checks for open "
+                           "transactions holding a conflicting lock."),
                        SafeAlternative(
                            msg("Kısa lock_timeout ile dene, başarısız olursa tekrar dene", "Try with a short lock_timeout, retry on failure"),
                            ["SET lock_timeout = '5s';", stmt.sql.rstrip(";") + ";"],
