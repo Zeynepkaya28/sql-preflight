@@ -371,6 +371,15 @@ class Throughput:
         """``source`` for display, in the current language."""
         return msg("varsayılan", "default") if self.source == "varsayılan" else self.source
 
+    def is_default(self, key: str) -> bool:
+        """Whether ``key`` is the built-in conservative speed: not measured on production and not set
+        in .preflight.toml (a [throughput] section may set only some of the values)."""
+        if self.source == "varsayılan":
+            return True
+        if self.source == "ölçüldü":
+            return key not in self.measured
+        return getattr(self, key) == getattr(DEFAULT_THROUGHPUT, key)
+
     def label_for(self, key: str) -> str:
         """Where one value came from: a measured snapshot may measure only some of them."""
         if self.source == "ölçüldü":

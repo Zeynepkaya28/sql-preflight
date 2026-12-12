@@ -1,5 +1,15 @@
 # Changelog
 
+## Unreleased
+
+### Changed
+
+- A lock duration computed with a built-in (deliberately slow) speed is shown as an upper bound: `at most ~…
+  (upper bound, default speeds)` in the terminal and in a transaction's total, and the `LONG_BLOCKING_LOCK` /
+  `LONG_ROW_LOCKS` reason says so and points to `preflight calibrate` and `[throughput]`. Speeds measured on
+  production or set in `.preflight.toml` are not labelled. The risk level does not change. The JSON report's
+  `locks.duration` gets `default_speed`.
+
 ## 0.4.24
 
 ### Fixed

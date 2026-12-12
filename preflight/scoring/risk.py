@@ -185,6 +185,12 @@ def assess_statement(sa: Any, thresholds: RiskThresholds = RiskThresholds()) -> 
         locks = sa.locks
         strongest = locks.tables[0]
         seconds = locks.duration.seconds if locks.duration else None
+        # the level stays: a cautious answer is not hidden, but the reader learns it is an upper bound
+        upper = msg(" Süre varsayılan (temkinli) hızlarla hesaplandı ve bir üst sınırdır; canlının hızları için "
+                    "`preflight calibrate` çalıştırın ya da `.preflight.toml` dosyasına [throughput] ekleyin.",
+                    " The duration uses the default (conservative) speeds and is an upper bound; for production's "
+                    "speeds run `preflight calibrate` or add [throughput] to `.preflight.toml`.") \
+            if locks.duration is not None and locks.duration.default_speed and seconds else ""
         if strongest.level >= int(LockMode.SHARE) and not strongest.conditional:
             what = msg("tüm sorguları", "all queries") if strongest.level == int(LockMode.ACCESS_EXCLUSIVE) else msg("yazmaları", "writes")
             if seconds is None:
@@ -192,10 +198,10 @@ def assess_statement(sa: Any, thresholds: RiskThresholds = RiskThresholds()) -> 
                          msg(f"{strongest.table}: {strongest.mode} kilidi {what} bloklar; süresi tahmin edilemedi.", f"{strongest.table}: the {strongest.mode} lock blocks {what}; its duration could not be estimated."), "locks")
             elif seconds >= t.lock_seconds_red:
                 risk.add(RiskLevel.RED, "LONG_BLOCKING_LOCK",
-                         msg(f"{strongest.table}: {strongest.mode} kilidi {what} tahminen ~{seconds:,.0f} sn bloklar.", f"{strongest.table}: the {strongest.mode} lock blocks {what} for ~{seconds:,.0f} s (estimated)."), "locks")
+                         msg(f"{strongest.table}: {strongest.mode} kilidi {what} tahminen ~{seconds:,.0f} sn bloklar.", f"{strongest.table}: the {strongest.mode} lock blocks {what} for ~{seconds:,.0f} s (estimated).") + upper, "locks")
             elif seconds >= t.lock_seconds_yellow:
                 risk.add(RiskLevel.YELLOW, "LONG_BLOCKING_LOCK",
-                         msg(f"{strongest.table}: {strongest.mode} kilidi {what} tahminen ~{seconds:,.1f} sn bloklar.", f"{strongest.table}: the {strongest.mode} lock blocks {what} for ~{seconds:,.1f} s (estimated)."), "locks")
+                         msg(f"{strongest.table}: {strongest.mode} kilidi {what} tahminen ~{seconds:,.1f} sn bloklar.", f"{strongest.table}: the {strongest.mode} lock blocks {what} for ~{seconds:,.1f} s (estimated).") + upper, "locks")
             migration_report = getattr(sa, "migration", None)
             if migration_report is not None and any(f.code == "LOCK_TIMEOUT_MISSING" for f in migration_report.findings):
                 risk.add(RiskLevel.YELLOW, "LOCK_QUEUE",
@@ -204,7 +210,7 @@ def assess_statement(sa: Any, thresholds: RiskThresholds = RiskThresholds()) -> 
 "queues up behind it."), "locks")
         elif seconds is not None and seconds >= t.lock_seconds_red and locks.row_locks:
             risk.add(RiskLevel.YELLOW, "LONG_ROW_LOCKS",
-                     msg(f"Satır kilitleri tahminen ~{seconds:,.0f} sn tutulur; aynı satırlara yazan işlemler bekler.", f"Row locks are held for ~{seconds:,.0f} s (estimated); transactions writing the same rows wait."), "locks")
+                     msg(f"Satır kilitleri tahminen ~{seconds:,.0f} sn tutulur; aynı satırlara yazan işlemler bekler.", f"Row locks are held for ~{seconds:,.0f} s (estimated); transactions writing the same rows wait.") + upper, "locks")
         if locks.resources is not None and locks.resources.disk_bytes \
                 and locks.resources.disk_bytes >= t.disk_gb_yellow * 1024 ** 3:
             risk.add(RiskLevel.YELLOW, "LARGE_DISK_USAGE",
