@@ -2,7 +2,7 @@
 #
 #   repos:
 #     - repo: https://github.com/Zeynepkaya28/sql-preflight
-#       rev: v0.4.23
+#       rev: v0.4.24
 #       hooks:
 #         - id: sql-preflight
 #           args: [--snapshot, snapshot.json]   # optional; without it only parsing is done
