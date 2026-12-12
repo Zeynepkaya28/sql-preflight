@@ -175,6 +175,15 @@ def assess_statement(sa: Any, thresholds: RiskThresholds = RiskThresholds()) -> 
         if cascade is not None and cascade >= t.rows_yellow:
             level = RiskLevel.RED if cascade >= t.rows_red else RiskLevel.YELLOW
             risk.add(level, "CASCADE_ROWS", msg(f"FK cascade ile {_fmt_rows(cascade)} satır daha silinir/güncellenir.", f"FK cascades delete/update {_fmt_rows(cascade)} more rows."), "impact")
+        upper = impact.total_cascade_rows(upper=True)
+        if cascade is not None and upper is not None and cascade < t.rows_red <= upper:
+            risk.add(RiskLevel.YELLOW, "CASCADE_MAY_BE_HIGHER",
+                     msg(f"Cascade tahmini ~{_fmt_rows(cascade)} satır; yalnızca alt satırı olan üst satırlar "
+                         f"etkileniyorsa ~{_fmt_rows(upper)} satıra çıkar ve yüksek risk eşiğini aşar "
+                         "(CASCADE_FANOUT_RANGE notuna bakın).",
+                         f"The cascade estimate is ~{_fmt_rows(cascade)} rows; if only parents that have children "
+                         f"are affected it is ~{_fmt_rows(upper)} rows, above the high-risk threshold "
+                         "(see the CASCADE_FANOUT_RANGE note)."), "impact")
         if not impact.complete:
             missing = [n.message for n in impact.notes if n.severity is Severity.WARNING and n.code not in _NOTE_LEVELS]
             risk.add(RiskLevel.YELLOW, "IMPACT_INCOMPLETE",

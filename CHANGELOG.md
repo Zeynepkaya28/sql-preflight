@@ -1,5 +1,22 @@
 # Changelog
 
+## Unreleased
+
+### Fixed
+
+- Cascade estimates were up to 10× too high on large child tables. Child rows per parent were the child rows
+  divided by the FK column's `n_distinct`, which ANALYZE undercounts from its sample on large tables (on the
+  34M-row Instacart table: 3.35 million real, 374k–394k estimated). They are now divided by the larger of that
+  and the parent's row count, as the planner's join estimate does: 20,000 deleted orders gave 189,460 child
+  rows (real 198,113) instead of 2,014,922. When the two differ by more than 2×, the new `CASCADE_FANOUT_RANGE`
+  note gives the higher figure (right if only parents that have children are affected) and the
+  `ALTER TABLE ... SET (n_distinct = ...)` fix; `CASCADE_MAY_BE_HIGHER` gives 🟡 if it crosses the high-risk
+  threshold.
+
+### Added
+
+- The benchmark runs on the Instacart dataset (`--dataset instacart`, 34 million rows) as well as Olist.
+
 ## 0.4.29
 
 ### Added

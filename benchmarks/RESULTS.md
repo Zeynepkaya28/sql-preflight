@@ -203,10 +203,10 @@ shop would write. Full results: [results/olist.md](results/olist.md).
 | Measure | Result |
 |---|---|
 | Same plan in shadow and production | 7/7 |
-| DML rows, median q-error | 1.07 (worst 4.23; 79 % within 2×) |
+| DML rows, median q-error | 1.05 (worst 4.23; 71 % within 2×) |
 | DDL work (shadow / rules) and lock level | 14/14, 14/14, 14/14 |
-| Cascade rows (D2, D10, D13) | 1,821 vs 1,815 · 2,722 vs 1,862 · 3 vs 5 |
-| Duration, median ratio: defaults → calibrated | DML 12.1× → 2.6×, DDL 6.6× → 2.9×; none calibrated below the real duration |
+| Cascade rows (D2, D10, D13) | 2,020 vs 1,815 · 2,505 vs 1,862 · 3 vs 5 |
+| Duration, median ratio: defaults → calibrated | DML 10.7× → 2.5×, DDL 6.3× → 2.9×; none calibrated below the real duration |
 
 - **The four large row errors are all the planner's, and the tool flags each one.** D8 (`state = 'SP' AND
   city = 'sao paulo'`: the city implies the state) and D9 (`payment_type = 'voucher' AND installments = 1`)
@@ -216,17 +216,57 @@ shop would write. Full results: [results/olist.md](results/olist.md).
   statistics are, the notes describe the kind of condition.
 - **Cascades are estimated from the average number of child rows per parent.** D13 deletes one order that has
   5 child rows where the average is about 3, so 3 were predicted. D10 deletes the customers of `unavailable`
-  orders; those orders have no items, which an average cannot know, so the estimate was 1.5× too high.
+  orders; those orders have no items, which an average cannot know, so the estimate was 1.3× too high.
 - **Durations here are milliseconds** (the largest table is 68 MB), so the duration ratios carry more noise
   than on TPC-H; they point the same way: the defaults are far too cautious on this machine, and speeds
   calibrated from `pg_stat_statements` bring the estimate to within about 3×.
+
+## Real data at size: Instacart
+
+The [Instacart Market Basket](https://www.kaggle.com/datasets/psparks/instacart-market-basket-analysis) dataset
+tests the same things on a large table: `order_products` has 33.8 million rows (1.4 GB heap, 2.1 GB with
+indexes), `orders` 3.4 million. Durations are seconds here, not milliseconds. The data is not in this
+repository; run `python benchmarks/run_benchmark.py --dataset instacart --data-dir <folder>`. Schema
+([instacart_schema.sql](instacart_schema.sql)) and workload of 12 DML, 12 DDL and 6 queries
+([instacart_workload.py](instacart_workload.py)) are ours. Full results: [results/instacart.md](results/instacart.md).
+
+| Measure | Result |
+|---|---|
+| Same plan in shadow and production | 6/6 |
+| DML rows, median q-error | 1.07 (worst 16.1, D6, flagged) |
+| DDL work (shadow / rules) and lock level | 12/12, 12/12, 12/12 |
+| Duration, median ratio: defaults → calibrated | DML 11.8× → 2.4×, DDL 5.1× → 3.7× |
+
+**It found a real error in the cascade estimate, now fixed.** Child rows per parent were the child rows
+divided by the child column's `n_distinct`. On this table ANALYZE estimates `n_distinct(order_id)` from its
+sample at 374k–394k (three runs on PostgreSQL 18) for 3,346,083 real values; raising the statistics target to
+1000 gave 2.20 million, to 10000 2.57 million. So every order was assumed to have 87 items instead of 9.9:
+
+| Statement | Cascade rows: before → now | Real |
+|---|---:|---:|
+| D11 `DELETE FROM orders WHERE order_id BETWEEN 1 AND 20000` | 2,014,922 → 189,460 | 198,113 |
+| D4 `DELETE FROM orders WHERE user_id = 1` | 2,707 → 306 | 70 |
+| D1 `DELETE FROM orders WHERE eval_set = 'test'` | 6,960,711 → 711,385 | 0 |
+
+The estimate now divides by the larger of the child's `n_distinct` and the parent's row count, as the planner's
+own join estimate does (for these 20,000 orders the planner estimated 191,698 child rows). D1 and D11 went from
+🔴 to 🟡. D1 is still far off and cannot be helped from statistics: the `test` orders have no items at all.
+The old, higher figure is right when only parents that have children are affected, so when the two differ by
+more than 2× the `CASCADE_FANOUT_RANGE` note gives it with the `ALTER TABLE ... SET (n_distinct = ...)` fix, and
+`CASCADE_MAY_BE_HIGHER` gives 🟡 if it crosses the high-risk threshold.
+
+- **D6** (`order_number = 1 AND days_since_prior_order IS NULL`: both mean "first order") was estimated 16×
+  too low, and got `CORRELATED_PREDICATES`. Its calibrated duration (0.38 s) was the only one below the real
+  duration (0.78 s), because the row count was too low.
+- **D3** (a rare product, not in the MCV list) was 7× too high: the planner's estimate for a value outside the
+  MCV list is the average of the others.
 
 ## Limits
 
 - **The data is not dbgen and is uniform.** Real databases more often have skewed distributions and
   correlated columns. D7 shows that the error can then be as large as the planner's. The tool does not fix
   the planner; it only obtains the planner's estimate without touching production. Skewed and correlated
-  data are measured separately (see above), and on one real dataset (Olist), which is small (190 MB).
+  data are measured separately (see above), and on two real datasets: Olist (190 MB) and Instacart (2.4 GB).
 - **One machine, warm cache.** The TPC-H duration measurements include no concurrent load or cold cache.
   The load benchmark above used 8 light worker threads, not a production workload; heavy I/O contention
   would slow the DDL itself, which was not measured.

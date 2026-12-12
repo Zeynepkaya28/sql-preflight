@@ -4,8 +4,17 @@
   only "no WHERE clause -> all rows" can be answered; everything else is reported as
   unknown, never as zero.
 * The cascade tree is derived from the FK graph in the snapshot. Child row counts
-  assume referencing rows are spread uniformly over parent keys (pg_stats.n_distinct),
-  which is stated in each node's reasons. When the statement names the parent keys
+  assume referencing rows are spread uniformly over parent keys, as the planner's join
+  estimate does: child rows / max(child n_distinct, parent rows). The PostgreSQL 18 docs
+  show this division by the larger side for unique columns
+  (https://www.postgresql.org/docs/18/row-estimation-examples.html, the join example);
+  we measured the same on PostgreSQL 18 for a non-unique FK column (34M-row Instacart
+  order_products: the planner estimated 191,698 child rows for 20,000 orders, real 198,113).
+  Dividing by the child's n_distinct alone fails on large tables: ANALYZE estimates
+  n_distinct from a sample and undercounts it (3.35M real, 374k-394k at the default
+  target, 2.57M at target 10000), which made the estimate 9x too high. When the two
+  differ by more than 2x, the higher figure is kept as ``upper_rows``: it is right when
+  only parents that have children are affected. When the statement names the parent keys
   (``WHERE id = 1``, ``WHERE id IN (1, 2)``), the direct children are estimated by the planner
   for exactly those keys instead, so the child's most-common-values list counts: with skewed
   data one parent can have thousands of times the average (benchmarks/RESULTS.md, skewed data).
@@ -77,6 +86,9 @@ class CascadeNode:
     fk_indexed: bool | None = None
     may_fail: bool = False
     children: list["CascadeNode"] = field(default_factory=list)
+    # Higher estimate when the child's n_distinct is far below the parent's row count
+    # (None: no such range here or above); see _child_rows.
+    upper_rows: float | None = None
 
 
 @dataclass
@@ -118,7 +130,8 @@ class ImpactReport:
         if not any(n.code == code and n.message == message for n in self.notes):
             self.notes.append(Note(code, message, Severity.INFO))
 
-    def total_cascade_rows(self) -> float | None:
+    def total_cascade_rows(self, upper: bool = False) -> float | None:
+        """Rows the cascades delete / update; ``upper``: with each node's higher estimate."""
         total = 0.0
 
         def walk(nodes: list[CascadeNode]) -> bool:
@@ -127,7 +140,7 @@ class ImpactReport:
                 if n.action in {"DELETE", "UPDATE"}:
                     if n.estimated_rows is None:
                         return False
-                    total += n.estimated_rows
+                    total += n.upper_rows if upper and n.upper_rows is not None else n.estimated_rows
                 if not walk(n.children):
                     return False
             return True
@@ -399,34 +412,71 @@ class ImpactAnalyzer:
 
     def _child_rows(
         self, parent: Table, child: Table | None, fk: ForeignKey, parent_rows: float | None,
-        key_values: dict[str, list[str]] | None = None,
-    ) -> tuple[float | None, str, list[str]]:
+        key_values: dict[str, list[str]] | None = None, report: ImpactReport | None = None,
+        parent_upper: float | None = None,
+    ) -> tuple[float | None, str, list[str], float | None]:
         if child is None:
-            return None, "unknown", [msg("Alt tablo snapshot'ta yok.", "The child table is not in the snapshot.")]
+            return None, "unknown", [msg("Alt tablo snapshot'ta yok.", "The child table is not in the snapshot.")], None
         if parent_rows is None:
-            return None, "unknown", [msg("Üst tablodaki etkilenen satır sayısı bilinmiyor.", "The number of affected rows in the parent table is unknown.")]
+            return None, "unknown", [msg("Üst tablodaki etkilenen satır sayısı bilinmiyor.", "The number of affected rows in the parent table is unknown.")], None
         if child.reltuples < 0:
-            return None, "unknown", [msg(f"{child.qualified} hiç ANALYZE edilmemiş.", f"{child.qualified} was never ANALYZEd.")]
+            return None, "unknown", [msg(f"{child.qualified} hiç ANALYZE edilmemiş.", f"{child.qualified} was never ANALYZEd.")], None
         if child.reltuples == 0 or parent_rows == 0:
-            return 0.0, "medium", []
+            return 0.0, "medium", [], None
         if key_values:
             keyed = self._child_rows_for_keys(child, fk, key_values)
             if keyed is not None:
                 lv, rs = table_confidence(child)
-                return min(keyed[0], child.reltuples), _min_conf("medium", lv), keyed[1] + rs
+                return min(keyed[0], child.reltuples), _min_conf("medium", lv), keyed[1] + rs, None
         stats = [s for s in child.stats if s.attname == fk.columns[0]]
         stats.sort(key=lambda s: s.inherited)  # prefer the table's own statistics
+        upper_per_key = None
         if stats and stats[0].n_distinct:
             s = stats[0]
             distinct = s.n_distinct if s.n_distinct > 0 else -s.n_distinct * child.reltuples
             non_null = child.reltuples * (1.0 - (s.null_frac or 0.0))
-            per_key = non_null / max(distinct, 1.0)
+            # As the planner's join estimate: divide by the larger of the two sides' distinct
+            # counts; the parent side is a unique key, so its distinct count is its row count.
+            parent_keys = parent.reltuples if parent.reltuples > 0 else 0.0
+            per_key = non_null / max(distinct, parent_keys, 1.0)
             level = "medium"
+            col = f"{child.qualified}.{fk.columns[0]}"
             reasons = [
-                msg(f"Her üst satıra ortalama {per_key:.1f} alt satır düştüğü varsayıldı "
-                f"({child.qualified}.{fk.columns[0]} n_distinct, üniform dağılım).", f"Assumed an average of {per_key:.1f} child rows per parent row "
-f"({child.qualified}.{fk.columns[0]} n_distinct, uniform distribution).")
+                msg(f"Her üst satıra ortalama {per_key:.1f} alt satır düştüğü varsayıldı ({col}: "
+                    f"{non_null:,.0f} satır / en büyüğü: n_distinct {distinct:,.0f}, {parent.qualified} "
+                    f"{parent_keys:,.0f} satır; planlayıcının join tahmini gibi).",
+                    f"Assumed an average of {per_key:.1f} child rows per parent row ({col}: {non_null:,.0f} rows / "
+                    f"the larger of n_distinct {distinct:,.0f} and {parent.qualified} {parent_keys:,.0f} rows; "
+                    "as the planner's join estimate).")
             ]
+            by_distinct = non_null / max(distinct, 1.0)
+            if by_distinct > 2 * per_key:
+                upper_per_key = by_distinct
+                text = msg(
+                    f"{col}: n_distinct ({distinct:,.0f}) {parent.qualified} satır sayısının ({parent_keys:,.0f}) "
+                    f"çok altında. Ya üst satırların çoğunun alt satırı yok, ya da ANALYZE farklı değer sayısını "
+                    f"örnekten eksik saydı (büyük tablolarda olur: PostgreSQL 18'de 34 milyon satırda gerçek "
+                    f"3,35 milyon, ANALYZE ~0,39 milyon). Tahmin üst satır başına {per_key:.1f}; yalnızca alt "
+                    f"satırı olan üst satırlar etkileniyorsa {by_distinct:.1f}'e kadar çıkar. Gerçek sayıyı "
+                    f"`SELECT count(DISTINCT {fk.columns[0]}) FROM {child.qualified}` ile bulup "
+                    f"`ALTER TABLE {child.qualified} ALTER COLUMN {fk.columns[0]} SET (n_distinct = <sayı>)` ve "
+                    "ANALYZE ile planlayıcıya verebilirsiniz (istatistik hedefini 10000'e çıkarmak 2,57 milyona "
+                    "kadar getirdi).",
+                    f"{col}: n_distinct ({distinct:,.0f}) is far below the row count of {parent.qualified} "
+                    f"({parent_keys:,.0f}). Either most parent rows have no children, or ANALYZE undercounted the "
+                    f"distinct values from its sample (this happens on large tables: on PostgreSQL 18, 34 million "
+                    f"rows, 3.35 million real, ~0.39 million from ANALYZE). The estimate is {per_key:.1f} per parent "
+                    f"row; if only parents that have children are affected it is up to {by_distinct:.1f}. You can "
+                    f"count the real value with `SELECT count(DISTINCT {fk.columns[0]}) FROM {child.qualified}` and "
+                    f"give it to the planner with `ALTER TABLE {child.qualified} ALTER COLUMN {fk.columns[0]} SET "
+                    "(n_distinct = <count>)` and ANALYZE (raising the statistics target to 10000 got to 2.57 "
+                    "million).")
+                if report is not None:
+                    report.info("CASCADE_FANOUT_RANGE", text)
+                reasons.append(msg(f"Yalnızca alt satırı olan üst satırlar etkileniyorsa üst satır başına "
+                                   f"{by_distinct:.1f}'e kadar.",
+                                   f"Up to {by_distinct:.1f} per parent row if only parents that have children "
+                                   "are affected."))
         else:
             per_key = child.reltuples / max(parent.reltuples, 1.0)
             level = "low"
@@ -436,7 +486,12 @@ f"({child.qualified}.{fk.columns[0]} n_distinct, uniform distribution).")
             reasons.append(msg("Çok kolonlu FK: yalnızca ilk kolonun istatistiği kullanıldı.", "Multi-column FK: only the first column's statistics were used."))
         lv, rs = table_confidence(child)
         level = _min_conf(level, lv)
-        return min(parent_rows * per_key, child.reltuples), level, reasons + rs
+        rows = min(parent_rows * per_key, child.reltuples)
+        upper = None
+        if upper_per_key is not None or parent_upper is not None:
+            upper = min((parent_upper if parent_upper is not None else parent_rows) * (upper_per_key or per_key),
+                        child.reltuples)
+        return rows, level, reasons + rs, upper
 
     @staticmethod
     def _fk_indexed(child: Table, columns: list[str]) -> bool:
@@ -467,6 +522,7 @@ f"({child.qualified}.{fk.columns[0]} n_distinct, uniform distribution).")
         truncate_cascade: bool = False,
         truncated: set[str] | None = None,
         key_values: dict[str, list[str]] | None = None,
+        parent_upper: float | None = None,
     ) -> list[CascadeNode]:
         """``key_values``: parent columns the statement compares with constants; only for the
         statement's own target (depth 0), whose keys are known."""
@@ -510,14 +566,16 @@ f"({child.qualified}.{fk.columns[0]} n_distinct, uniform distribution).")
                                          0.0, "high", [msg("NOT ENFORCED: kontrol veya cascade yapılmaz.", "NOT ENFORCED: no checks or cascades happen.")]))
                 continue
 
-            rows, level, reasons = self._child_rows(parent, child, fk, parent_rows, key_values)
+            rows, level, reasons, upper = self._child_rows(parent, child, fk, parent_rows, key_values, report,
+                                                           parent_upper)
             if action == "CASCADE":
                 child_action = event
             elif action in {"SET NULL", "SET DEFAULT"}:
                 child_action = "UPDATE"
             else:
                 child_action = "CHECK"
-            node = CascadeNode(child_name, child_action, fk.name, fk.columns, rule, rows, level, reasons)
+            node = CascadeNode(child_name, child_action, fk.name, fk.columns, rule, rows, level, reasons,
+                               upper_rows=upper)
 
             if child is not None:
                 node.fk_indexed = self._fk_indexed(child, fk.columns)
@@ -552,7 +610,7 @@ f"affected rows are referenced{when}."),
             elif child is not None and depth < MAX_CASCADE_DEPTH:
                 next_cols = fk.columns if child_action == "UPDATE" else None
                 node.children = self._cascade(child, child_action, rows, next_cols, path | {fk.name},
-                                              depth + 1, report)
+                                              depth + 1, report, parent_upper=upper)
             elif depth >= MAX_CASCADE_DEPTH:
                 report.warn("CASCADE_TOO_DEEP", msg(f"Cascade {MAX_CASCADE_DEPTH} seviyeden derin; geri kalanı analiz edilmedi.", f"The cascade is deeper than {MAX_CASCADE_DEPTH} levels; the rest was not analyzed."))
             nodes.append(node)

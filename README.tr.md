@@ -39,9 +39,11 @@ etkisini canlı veriye dokunmadan simüle eden araç.
   onları `lock_timeout` olmadan 3,0 sn, `lock_timeout` ile 0,56 sn bekletti
   ([ayrıntılar](benchmarks/RESULTS.tr.md#çarpık-veri-ve-eşzamanlı-yük)).
 - Satır tahmini q-error medyanı 1,05, en kötü değeri 4,5; en kötü sonuç, planlayıcının da yanıldığı ilişkili
-  kolonlarda çıktı. Gerçek veride (herkese açık Olist e-ticaret veri seti) medyan 1,07 oldu; 2 kat ve daha fazla
+  kolonlarda çıktı. Gerçek veride (herkese açık Olist e-ticaret veri seti) medyan 1,05 oldu; 2 kat ve daha fazla
   sapan dört tahminin her biri nedenini söyleyen bir not taşıyordu
-  ([ayrıntılar](benchmarks/RESULTS.tr.md#gerçek-veri-olist-e-ticaret)).
+  ([ayrıntılar](benchmarks/RESULTS.tr.md#gerçek-veri-olist-e-ticaret)). 34 milyon satırlık Instacart tablosunda da
+  medyan 1,07 oldu; büyük tablolarda cascade tahminlerinin 10 kat yüksek çıktığını gösterdi, bu düzeltildi
+  ([ayrıntılar](benchmarks/RESULTS.tr.md#büyük-gerçek-veri-instacart)).
 - DDL'in yapacağı iş gölgeyle 13/13 doğru belirlendi (kurallarla 10/13); kilit seviyeleri de 13/13 doğru.
 - Gölgede başarılı olmak, ifadenin canlı veride de başarılı olacağını kanıtlamaz: gölge tablolar boştur,
   veriye bağlı hatalar (NULL, tekrar eden değer) istatistikten tahmin edilir; `check --verify-data` ile
@@ -178,8 +180,13 @@ içerir. Örnekler:
   Gerekçe örnekleri: istatistikler eski (son ANALYZE'dan beri %20'den fazla satır değişmiş),
   tablo hiç ANALYZE edilmemiş, WHERE kolonu için istatistik yok, parametre değerleri bilinmiyor.
 - **FK cascade ağacı:** `ON DELETE/UPDATE CASCADE / SET NULL / SET DEFAULT` zincirleri özyinelemeli
-  izlenir. Alt satır sayısı `pg_stats.n_distinct` ile, üniform dağılım varsayılarak tahmin
-  edilir; ifade üst anahtarları belirtiyorsa (`WHERE id = 1`, `IN (...)`) doğrudan alt satırlar planlayıcıyla tam o
+  izlenir. Alt satır sayısı, planlayıcının join tahmini gibi üniform dağılım varsayılarak tahmin edilir: alt
+  satırlar, alt kolonun `n_distinct` değeri ile üst tablonun satır sayısından büyük olana bölünür. Büyük tablolarda
+  ANALYZE örnekten `n_distinct`'i eksik sayar (34 milyon satır: gerçek 3,35 milyon, tahmin ~0,39 milyon) ve
+  yalnızca ona bölmek cascade'leri 10 kat yüksek çıkarıyordu. İkisi 2 kattan fazla farklıysa
+  `CASCADE_FANOUT_RANGE` yüksek değeri (yalnızca alt satırı olan üst satırlar etkileniyorsa doğrudur) ve gerçek
+  `n_distinct`'in nasıl verileceğini söyler; bu değer yüksek risk eşiğini aşıyorsa `CASCADE_MAY_BE_HIGHER` 🟡
+  verir. İfade üst anahtarları belirtiyorsa (`WHERE id = 1`, `IN (...)`) doğrudan alt satırlar planlayıcıyla tam o
   anahtarlar için tahmin edilir, böylece çarpık veride sıcak bir üst satır doğru sayılır.
   `NO ACTION/RESTRICT` referansları **hata riski** olarak raporlanır (`FK_RESTRICT`).
   FK kolonunda indeks yoksa her silinen satır için alt tablonun tamamen tarandığı belirtilir

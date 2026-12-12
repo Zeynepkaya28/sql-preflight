@@ -2,12 +2,14 @@
 
     python benchmarks/run_benchmark.py --sf 1
     python benchmarks/run_benchmark.py --dataset olist --data-dir <folder with the Olist CSVs>
+    python benchmarks/run_benchmark.py --dataset instacart --data-dir <folder with the Instacart CSVs>
 
-The Olist data (Kaggle: olistbr/brazilian-ecommerce, CC BY-NC-SA 4.0) is not in this
-repository: download it from Kaggle and unzip the CSV files into a folder.
+The real datasets are not in this repository: download them from Kaggle
+(olistbr/brazilian-ecommerce, CC BY-NC-SA 4.0; psparks/instacart-market-basket-analysis)
+and unzip the CSV files into a folder.
 
 Steps (two disposable PostgreSQL 18 containers: "production" and the shadow server):
-1. load the data (TPC-H-shaped at scale factor SF, or the Olist CSVs) into "production",
+1. load the data (TPC-H-shaped at scale factor SF, or a real dataset's CSVs) into "production",
    VACUUM ANALYZE;
 2. take a snapshot with the tool, build a shadow database from it;
 3. plans: production EXPLAIN vs shadow EXPLAIN (same shape?) and EXPLAIN ANALYZE
@@ -53,10 +55,12 @@ from preflight.calibrate import MIN_AUTO_SAMPLES, calibrate as calibrate_history
 from preflight.metadata.snapshot import FEW_SAMPLES_FACTOR  # noqa: E402
 from preflight.metadata import connect_readonly, take_snapshot  # noqa: E402
 from preflight.shadow import ShadowDatabase, ShadowExplainSource, ShadowServer  # noqa: E402
+import instacart_workload  # noqa: E402
 import olist_workload  # noqa: E402
 import workload  # noqa: E402
 
-# The dataset being run; main() switches these to olist_workload for --dataset olist.
+# The dataset being run; main() switches these for --dataset olist / instacart.
+REAL_DATASETS = {"olist": olist_workload, "instacart": instacart_workload}
 SCHEMA, DML, DDL, QUERIES = workload.SCHEMA, workload.DML, workload.DDL, workload.QUERIES
 
 PROD_ARGS = ["-c", "shared_buffers=1GB", "-c", "maintenance_work_mem=512MB", "-c", "max_wal_size=8GB",
@@ -99,19 +103,22 @@ def summary(values: list[float]) -> dict[str, Any]:
 # ----------------------------------------------------------------- production
 
 
-def load(dsn: str, sf: float, data_dir: Path | None = None) -> dict[str, Any]:
+def load(dsn: str, sf: float, data_dir: Path | None = None, dataset=None) -> dict[str, Any]:
     t0 = time.perf_counter()
     with psycopg.connect(dsn, autocommit=True) as c:
         if data_dir is None:
             c.execute((Path(__file__).parent / "tpch_schema.sql").read_text(encoding="utf-8"))
             c.execute((Path(__file__).parent / "tpch_data.sql").read_text(encoding="utf-8").replace("{sf}", repr(sf)))
         else:
-            c.execute((Path(__file__).parent / "olist_schema.sql").read_text(encoding="utf-8"))
-            for table, name in olist_workload.FILES:
+            c.execute((Path(__file__).parent / dataset.SCHEMA_FILE).read_text(encoding="utf-8"))
+            for table, name in dataset.FILES:
+                log(f"COPY {name} …")
                 with (data_dir / name).open("rb") as f, \
-                        c.cursor().copy(f"COPY olist.{table} FROM STDIN (FORMAT csv, HEADER true)") as copy:
+                        c.cursor().copy(f"COPY {SCHEMA}.{table} FROM STDIN (FORMAT csv, HEADER true)") as copy:
                     while chunk := f.read(1 << 20):
                         copy.write(chunk)
+            if dataset.AFTER_LOAD:
+                c.execute(dataset.AFTER_LOAD)
         c.execute("VACUUM ANALYZE")
         sizes = c.execute(
             "SELECT relname, reltuples::bigint, pg_relation_size(oid), pg_total_relation_size(oid) FROM pg_class "
@@ -391,21 +398,21 @@ def suggested_throughput(calibration: dict[str, Any]) -> str:
 def main() -> None:
     ap = argparse.ArgumentParser()
     ap.add_argument("--sf", type=float, default=1.0)
-    ap.add_argument("--dataset", choices=["tpch", "olist"], default="tpch")
-    ap.add_argument("--data-dir", type=Path, help="folder with the Olist CSV files (--dataset olist)")
+    ap.add_argument("--dataset", choices=["tpch", *REAL_DATASETS], default="tpch")
+    ap.add_argument("--data-dir", type=Path, help="folder with the dataset's CSV files (real datasets)")
     ap.add_argument("--out-dir", type=Path, default=Path(__file__).parent / "results")
     args = ap.parse_args()
     global SCHEMA, DML, DDL, QUERIES
-    if args.dataset == "olist":
+    W = REAL_DATASETS.get(args.dataset)
+    if W:
         if not args.data_dir:
-            ap.error("--dataset olist needs --data-dir")
-        W = olist_workload
+            ap.error(f"--dataset {args.dataset} needs --data-dir")
         SCHEMA, DML, DDL, QUERIES = W.SCHEMA, W.DML, W.DDL, W.QUERIES
     args.out_dir.mkdir(parents=True, exist_ok=True)
     info = json.loads(subprocess.run(["docker", "info", "--format", "{{json .}}"], capture_output=True, text=True,
                                      check=True).stdout)
     result: dict[str, Any] = {"sf": args.sf if args.dataset == "tpch" else None,
-                              "title": olist_workload.TITLE if args.dataset == "olist" else None,
+                              "title": W.TITLE if W else None,
                               "date": dt.date.today().isoformat(),
                               "env": {"cpus": info.get("NCPU"), "memory_gb": info.get("MemTotal", 0) / 2**30,
                                       "host": platform.platform()}, "timings": {}}
@@ -413,7 +420,7 @@ def main() -> None:
     with ShadowServer(server_args=PROD_ARGS, name_prefix="preflight-bench-prod") as prod, ShadowServer() as shadow_server:
         dsn = prod.dsn("postgres")
         log(f"loading {args.dataset} data …")
-        result["load"] = load(dsn, args.sf, args.data_dir if args.dataset == "olist" else None)
+        result["load"] = load(dsn, args.sf, args.data_dir if W else None, W)
         log(f"loaded in {result['load']['seconds']:.0f}s")
         t0 = time.perf_counter()
         snapshot = take_snapshot(dsn, schemas=[SCHEMA])
