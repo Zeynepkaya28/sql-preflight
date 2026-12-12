@@ -72,6 +72,12 @@ def _estimate(dsn, where: str) -> float:
 def _with_statistics(dsn, definition: str, where: str) -> float:
     with psycopg.connect(dsn, autocommit=True) as conn:
         conn.execute(f"CREATE STATISTICS cz.s {definition} FROM cz.t")
+        # ANALYZE reads a random sample whose size follows the largest statistics target
+        # (https://www.postgresql.org/docs/18/sql-analyze.html, Notes; the object's own target:
+        # https://www.postgresql.org/docs/18/sql-alterstatistics.html). At the default the (mcv) estimate
+        # of RANGE ranged 5,600-9,500 between runs on PG 18 (CI failed once on it); at 1000 the sample
+        # covers all 200,000 rows and the estimate was 17,005 every time, the real count.
+        conn.execute("ALTER STATISTICS cz.s SET STATISTICS 1000")
         conn.execute("ANALYZE cz.t")
     try:
         return _estimate(dsn, where)
@@ -130,7 +136,7 @@ def test_ranges_get_mcv_not_dependencies(admin_dsn, cz):
 
 @pytest.mark.postgres
 def test_which_statistics_fix_a_range(admin_dsn, cz):
-    """Source for the range suggestion: dependencies change nothing, mcv comes within ~2x."""
+    """Source for the range suggestion: dependencies change nothing, mcv (with every row sampled) fixes it."""
     real, base = _real(admin_dsn, RANGE), _estimate(admin_dsn, RANGE)
     assert real > 5 * base
     assert _with_statistics(admin_dsn, "(dependencies) ON a, b", RANGE) < real / 5
