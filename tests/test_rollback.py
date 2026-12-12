@@ -144,7 +144,7 @@ def test_delete_using_join(admin_dsn, snapshot):
     ("UPDATE shop.orders SET status = 'x' WHERE id = $1", "ROLLBACK_PARAMETERS"),
     ("DELETE FROM shop.audit_log WHERE id = 1", "ROLLBACK_NO_KEY"),            # no primary key
     ("DELETE FROM shop.order_items WHERE qty > 4", "ROLLBACK_NO_KEY"),         # duplicate rows possible
-    ("UPDATE shop.orders SET id = id + 1 WHERE id = 1", "ROLLBACK_TOO_LARGE"),   # key update refused
+    ("UPDATE shop.orders SET id = id + 1 WHERE id = 1", "ROLLBACK_KEY_UPDATE"),  # key update refused
     ("TRUNCATE shop.orders", "ROLLBACK_UNSUPPORTED"),
     ("ALTER TABLE shop.orders DROP COLUMN status", "ROLLBACK_UNSUPPORTED"),
 ])

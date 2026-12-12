@@ -410,7 +410,8 @@ veriyi her bölümün indeksi oluşturulurken kontrol eder.
   kısıtının ya da snapshot'ta olmayan (script'te daha önce eklenen) bir kısıtın `VALIDATE CONSTRAINT`'i
   ve domain'i kullanan bütün kolonları kontrol eden domain kısıtları (`NOT VALID` olmayan `ALTER DOMAIN ... ADD
   CONSTRAINT`, `VALIDATE CONSTRAINT`, `SET NOT NULL`) de öyle. Testler her cevabı PostgreSQL'in ifadeyle
-  gerçekten yaptığıyla karşılaştırır.
+  gerçekten yaptığıyla karşılaştırır; rastgele bir test (`tests/test_randomized_verify_data.py`) aynısını sabit
+  tohumlarla rastgele tablolar (düz, kalıtım alt tablolu, bölümlenmiş), rastgele veri ve rastgele kısıtlar için yapar.
 - En az yetkili rol sayamaz (tablolarda `SELECT` yetkisi yoktur): tabloları okuyabilen bir rol kullanın.
 
 ### Sequence taşması (integer anahtarlar)
@@ -613,7 +614,7 @@ Bu, aracın **canlıdan satır verisi okuduğu tek komuttur** (IDE modu istisnas
 - **Değer biçimi.** Değerler PostgreSQL'in metin biçiminde (`'değer'::tip`) saklanır; bu, COPY'nin
   kullandığı gidiş-dönüş biçimidir ve her tipte çalışır.
 - **Desteklenmeyenler** (nedeniyle raporlanır): INSERT (anahtarlar önceden bilinemez; `RETURNING` ile
-  silin), MERGE, TRUNCATE, DDL, parametreli ifadeler, anahtar kolonu güncellemeleri ve anahtarsız tablolar
+  silin), MERGE, TRUNCATE, DDL, parametreli ifadeler, anahtar kolonu güncellemeleri (`ROLLBACK_KEY_UPDATE`) ve anahtarsız tablolar
   (birebir aynı satırlar güvenle eşleştirilemez). Kolon bazında COLLATE ya da operatör sınıfı olan unique indeks
   anahtar olarak kullanılmaz: eşitliği, geri almanın eşleştirmede kullandığı kolonun `=` eşitliğinden daha ince
   olabilir. Satırı yalnızca indeksin anahtar kolonları tanımlar; `INCLUDE` kolonları anahtara dahil değildir
