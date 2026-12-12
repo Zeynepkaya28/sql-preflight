@@ -1,5 +1,5 @@
 name: "SQL PreFlight"
-description: "PostgreSQL 18 migration'larının canlıdaki etkisini canlıya dokunmadan PR'da analiz eder."
+description: "Simulates the production impact of PostgreSQL 18 migrations in the PR, without touching production."
 author: "Zeynepkaya28"
 branding:
   icon: database
@@ -7,74 +7,74 @@ branding:
 
 inputs:
   snapshot:
-    description: "'preflight snapshot' ile alınmış JSON snapshot dosyasının yolu (önerilen)."
+    description: "Path to a JSON snapshot taken with 'preflight snapshot' (recommended)."
     required: false
     default: ""
   files:
-    description: "Analiz edilecek SQL dosyaları: her satıra bir dosya (adında boşluk olabilir) ya da tek satırda boşlukla ayrılmış. Boşsa base-ref'ten bu yana değişen dosyalar."
+    description: "SQL files to analyze: one per line (names may contain spaces), or space-separated on one line. Empty: the files changed since base-ref."
     required: false
     default: ""
   base-ref:
-    description: "Değişen dosyaların bulunacağı karşılaştırma referansı."
+    description: "The ref the changed files are compared against."
     required: false
     default: ${{ github.event.pull_request.base.sha }}
   config:
-    description: "Yapılandırma dosyası (varsayılan: .preflight.toml)."
+    description: "Configuration file (default: .preflight.toml)."
     required: false
     default: ""
   queries:
-    description: "Planları migration öncesi/sonrası karşılaştırılacak kritik sorgular (.sql)."
+    description: "Critical queries whose plans are compared before and after the migration (.sql)."
     required: false
     default: ""
   fail-on:
-    description: "Kontrolün başarısız sayılacağı risk seviyesi: red | yellow | never (varsayılan: yapılandırma, o da yoksa red)."
+    description: "Risk level at which the check fails: red | yellow | never (default: the configuration, otherwise red)."
     required: false
     default: ""
   shadow:
-    description: "Gölge veritabanı (Docker) kullanılsın mı: true | false."
+    description: "Use a shadow database (Docker): true | false."
     required: false
     default: "true"
   comment:
-    description: "PR'a rapor yorumu yazılsın/güncellensin mi: true | false."
+    description: "Write or update the report comment on the PR: true | false."
     required: false
     default: "true"
   dsn:
-    description: "Snapshot yerine canlıya salt-okunur bağlantı (önerilmez: PR iş akışlarında canlı erişim kullanmayın). Komut satırına değil ortam değişkeniyle aktarılır."
+    description: "Read-only production connection instead of a snapshot (not recommended: do not give PR workflows production access). Passed through an environment variable, not the command line."
     required: false
     default: ""
   github-token:
-    description: "PR yorumu için token (pull-requests: write)."
+    description: "Token for the PR comment (pull-requests: write)."
     required: false
     default: ${{ github.token }}
   comment-author:
-    description: "github-token bir GitHub App token'ıysa, yorumun yazıldığı hesap (ör. my-app[bot]). Verilirse yalnızca bu hesabın rapor yorumu güncellenir. / The account a GitHub App token comments as."
+    description: "If github-token is a GitHub App token, the account it comments as (e.g. my-app[bot]). When given, only that account's report comment is updated."
     required: false
     default: ""
   python-version:
-    description: "Python sürümü."
+    description: "Python version."
     required: false
     default: "3.12"
   working-directory:
-    description: "Depo kök dizini."
+    description: "Repository root directory."
     required: false
     default: "."
   lang:
-    description: "Rapor ve mesaj dili: tr | en (boşsa .preflight.toml 'lang', o da yoksa tr). / Report language."
+    description: "Report and message language: tr | en (empty: 'lang' in .preflight.toml, otherwise tr)."
     required: false
     default: ""
 
 outputs:
   risk-level:
-    description: "Genel risk seviyesi: green | yellow | red."
+    description: "Overall risk level: green | yellow | red."
     value: ${{ steps.preflight.outputs.risk-level }}
   failed:
-    description: "Risk eşiği aşıldı mı: true | false."
+    description: "Whether the risk threshold was crossed: true | false."
     value: ${{ steps.preflight.outputs.failed }}
   report-json:
-    description: "JSON raporun yolu."
+    description: "Path to the JSON report."
     value: ${{ steps.preflight.outputs.report-json }}
   sarif:
-    description: "SARIF 2.1.0 bulgu dosyasının yolu (github/codeql-action/upload-sarif ile yüklenebilir)."
+    description: "Path to the SARIF 2.1.0 findings file (can be uploaded with github/codeql-action/upload-sarif)."
     value: ${{ steps.preflight.outputs.sarif }}
 
 runs:

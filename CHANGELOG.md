@@ -2,6 +2,11 @@
 
 ## Unreleased
 
+### Changed
+
+- The action's description and its input and output descriptions (`action.yml`) are now in English, for the
+  GitHub Marketplace listing. Inputs, outputs and the report language are unchanged.
+
 ### Tests
 
 - The lock conflict table copied from the PostgreSQL docs is now measured on PostgreSQL 18: every one of the 64
