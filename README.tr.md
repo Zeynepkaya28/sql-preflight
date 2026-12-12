@@ -181,13 +181,22 @@ içerir. Örnekler:
   (`EXECUTE`), C/plpython gibi diller ve `RAISE EXCEPTION` ayrıca belirtilir.
 - **İlişkili kolonlar:** `WHERE` birden fazla kolonu `AND` ile koşulluyorsa planlayıcı bunları bağımsız
   sayar; kolonlar ilişkiliyse gerçek satır sayısı çok daha yüksek olabilir (benchmark'ta 4,5 kat).
-  `CORRELATED_PREDICATES` notu bunu söyler ve `CREATE STATISTICS ... (dependencies)` önerir. Tahmin
+  `CORRELATED_PREDICATES` notu bunu söyler ve bu koşullara yardım eden genişletilmiş istatistiği önerir
+  (PostgreSQL 18'de ölçüldü): eşitlik ve `IN` listeleri için `(dependencies)` (ölçümde tam doğru), koşullar
+  arasında aralık (`<`, `>`, `BETWEEN`) varsa `(mcv)` (dependencies aralıklara uygulanmaz ve hiçbir şeyi
+  değiştirmedi; `mcv` yaklaşık 2 kat yakına getirdi), `LIKE` gibi diğer koşullar için hiçbiri. Tahmin
   5 katına çıktığında yüksek risk eşiğini aşacaksa `ESTIMATE_MAY_BE_LOW` 🟡 verilir. Öneride `mcv`
   yoktur; bunu PostgreSQL 18'de ölçtük. `dependencies` her kombinasyonu doğru tahmin ediyor. `mcv`
   eklenince sonuç `ANALYZE` örneklemine bağlı kalıyor: MCV listesine giren kombinasyonlar doğru, girmeyenler
   istatistik hiç yokmuş gibi tahmin ediliyor (gerçek ~286 satır için 3). Canlıda zaten
   genişletilmiş istatistik varsa gölge onu kullanamaz (PostgreSQL 18 aktaramıyor); bu
   `EXT_STATS_NOT_IN_SHADOW` 🟡 olarak belirtilir.
+- **İki kolonun karşılaştırılması:** `received > committed` gibi bir koşulun (benchmark D7) hiç istatistiği
+  yoktur: planlayıcı eşitsizliğe sabit 1/3 verir, `a = b` eşitliğini kolonlar bağımsızmış gibi tahmin eder.
+  Bunu hiçbir genişletilmiş istatistik düzeltmez (dependencies, mcv, ndistinct ve ifade istatistiği ölçüldü).
+  `COLUMN_COMPARISON_ESTIMATE` notu bunu söyler; k tane böyle koşulda tahmin 3^k kata kadar düşük olabilir ve
+  bu yüksek risk eşiğini aşacaksa `ESTIMATE_MAY_BE_LOW` 🟡 verilir. Başka bir tablonun kolonuyla karşılaştırma
+  (`UPDATE ... FROM`) bir join'dir ve işaretlenmez.
 - **Asla sessizce "güvenli" denmez:** Tam analiz edilemeyen her durum `notes` içinde
   belirtilir ve `complete: false` olur.
 

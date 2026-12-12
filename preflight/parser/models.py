@@ -47,6 +47,9 @@ class Condition:
 
     expression: str
     columns: list[str] = field(default_factory=list)
+    # equality: column = constant / column IN (constants); range: column <, >, <=, >= constant or
+    # BETWEEN constants; column_comparison: one column compared with another; other: anything else
+    kind: str = "other"
 
 
 @dataclass(frozen=True)

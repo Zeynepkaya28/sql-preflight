@@ -457,10 +457,33 @@ def _column_refs(node: Any, acc: list[str]) -> list[str]:
     return acc
 
 
+_RANGE_OPS = {"<", ">", "<=", ">="}
+
+
+def _condition_kind(c: Any) -> str:
+    """How the planner can estimate the conjunct; see Condition.kind."""
+    if not isinstance(c, ast.A_Expr) or c.lexpr is None:
+        return "other"
+    kind = _enum_name(c.kind, "AEXPR_")
+    op = c.name[-1].sval if c.name and isinstance(c.name[-1], ast.String) else None
+    left, right = bool(_column_refs(c.lexpr, [])), bool(_column_refs(c.rexpr, []))
+    if kind == "OP" and op in _RANGE_OPS | {"=", "<>"}:
+        if left and right:
+            return "column_comparison"
+        if left != right:
+            return "equality" if op == "=" else "range" if op in _RANGE_OPS else "other"
+    if kind == "IN" and op == "=" and left and not right:
+        return "equality"
+    if kind in {"BETWEEN", "BETWEEN_SYM"} and left and not right:
+        return "range"
+    return "other"
+
+
 def _conditions(expr: Any) -> list[Condition]:
     if expr is None:
         return []
-    return [Condition(expression=_deparse(c), columns=_column_refs(c, [])) for c in _conjuncts(expr)]
+    return [Condition(expression=_deparse(c), columns=_column_refs(c, []), kind=_condition_kind(c))
+            for c in _conjuncts(expr)]
 
 
 # --------------------------------------------------------------------------- DDL details

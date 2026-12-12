@@ -62,7 +62,8 @@ bağlanmadan canlının planlayıcısıyla aynı kararları veriyor.
 - Tahminler doğrudan PostgreSQL planlayıcısından geldiği için, aracın doğruluğu **planlayıcının doğruluğuna
   eşit**. Gölge ve canlı EXPLAIN her ifadede aynı sayıyı verdi.
 - En kötü sonuç (**D7, 4,5 kat düşük tahmin**) beklenen yerde çıktı: `l_receiptdate > l_commitdate AND
-  l_shipdate > l_commitdate` ilişkili koşullar. Planlayıcı koşulları bağımsız varsayıyor; gerçekte 3,0 milyon
+  l_shipdate > l_commitdate` ilişkili koşullar. Her koşul iki kolonu karşılaştırıyor ve planlayıcı bunu sabit
+  1/3 ile tahmin ediyor (genişletilmiş olsun olmasın hiçbir istatistik bunu kapsamıyor); gerçekte 3,0 milyon
   satır etkilenirken 666 bin tahmin edildi. Risk skoru bu ifadeyi yine de 🟡 olarak işaretledi, çünkü tahmin
   bile eşiğin üstündeydi. Yanıltıcı bir 🟢 vermedi.
 - Cascade tahmini (`n_distinct` ve üniform dağılım varsayımı) 1,2 kat içinde kaldı. TPC-H'de sipariş başına
