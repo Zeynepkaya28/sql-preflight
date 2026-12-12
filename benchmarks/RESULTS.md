@@ -97,19 +97,30 @@ rules **13 / 13**, M3, M10 and M13 now `metadata`. The SF 1 tables above are fro
 
 | Duration ratio (estimate/actual, either direction) | n | Median | p90 | Worst |
 |---|---:|---:|---:|---:|
-| DML | 12 | 3.46 | 9.98 | 12.62 |
-| DDL (excluding metadata-only) | 7 | 6.69 | 13.29 | 14.84 |
+| DML | 12 | 5.65 | 9.78 | 12.49 |
+| DDL (excluding metadata-only) | 7 | 6.00 | 12.28 | 12.45 |
 
 - Durations were almost always **over**estimated; the direction is safe. Example: a `CREATE INDEX` was
   estimated at 16 s and rated 🔴; it actually took 1.3 s. This much caution causes needless alarms.
 - The measured speeds are a best case. The data was entirely in memory (warm cache), there was no concurrent
   load, no WAL shipping to replicas, and the disk was a local NVMe. On a real production system durations
   are longer.
-- The per-row model does not account for the cost of the query itself. In D10 (`IN (subquery)`) the duration
-  was **under**estimated: 0.55 s estimated, 0.93 s actual, because the cost of the join that finds the rows is
-  not in the model.
-- In D7 the 4.5× row underestimate and the cautious speed cancelled out: 33 s estimated, 37 s actual. That is
-  a coincidence, not a sign that the model is right.
+- **Calibrated with production's history** (this run, leave-one-out: each statement predicted with speeds
+  measured from all the *other* statements' `pg_stat_statements` entries, as a snapshot applies them):
+
+  | Duration ratio (either direction) | Defaults: median | Calibrated: median | Calibrated: p90 | Within 3× (default → calibrated) |
+  |---|---:|---:|---:|---:|
+  | DML (12) | 5.65 | 2.32 | 5.27 | 83% → 100% |
+  | DDL (7, excluding metadata-only) | 6.00 | 4.20 | 8.75 | 71% → 86% |
+
+  Only D7 was estimated below its real duration (15.6 s vs 35.1 s): the planner underestimates its rows 4.5×
+  and the report says so (`CORRELATED_PREDICATES`). DDL stays further off: production had run only 1–3
+  statements of each kind, so those speeds carry an extra margin; M5 (`CREATE INDEX`) had no other index build
+  to learn from and stayed on the default (16 s vs 1.3 s).
+- D10 (`IN (subquery)`) was underestimated because the model left out the scan that finds the rows. The
+  estimate now adds a full read of each table the plan scans sequentially: 1.47 s vs 1.26 s real (calibrated).
+- In D7 the 4.5× row underestimate and the cautious default speed cancelled out (39 s vs 35 s). That is a
+  coincidence; with calibrated speeds the underestimate shows.
 
 ## Assessment
 
@@ -119,7 +130,7 @@ rules **13 / 13**, M3, M10 and M13 now `metadata`. The SF 1 tables above are fro
 | Row estimate accuracy equals the planner's | ✅ q-error median 1.05 · worst 4.5 (correlated columns) |
 | Whether a DDL will rewrite / scan the table is determined correctly | ✅ 13/13 with the shadow (10/13 with rules) |
 | Lock levels are correct | ✅ 13/13 (also verified with `pg_locks` for 66 statements in phase 2) |
-| Duration estimates are accurate | ⚠️ With the defaults, on the safe side but 3–15× too high; calibrate with `[throughput]` |
+| Duration estimates are accurate | ⚠️ With the defaults 3–15× too high; calibrated from production's history median 2.3× (DML) / 4.2× (DDL) |
 
 ## Skewed data and concurrent load
 

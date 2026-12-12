@@ -1,5 +1,26 @@
 # Changelog
 
+## Unreleased
+
+### Fixed
+
+- DML durations left out the cost of finding the rows. A statement that changes few rows but finds them by
+  reading a large table sequentially (`IN (subquery)`, an unindexed WHERE) was estimated below its real
+  duration (benchmark D10: 0.19 s estimated with production's speeds, 0.90 s real). Each table the plan reads
+  with a Seq Scan now adds its size at the scan speed, and the basis says so (`+ full scan … MB`).
+- A snapshot used a measured speed only with 3 or more past runs. Production's history rarely holds that
+  many `CREATE INDEX` / `ALTER TABLE` runs, so DDL durations stayed on the defaults (3–15× too high). A speed
+  measured from 1 or 2 runs is now used too, with a further 50% margin (25% of the median), and the
+  `THROUGHPUT_MEASURED` note names those speeds.
+
+### Added
+
+- The TPC-H benchmark runs production with `pg_stat_statements` and predicts every statement again with
+  speeds calibrated from the history of all the other statements (leave-one-out, as a snapshot applies
+  them). SF 1: DML duration ratio median 5.65 → 2.32, DDL 6.00 → 4.20; within 3×: DML 83% → 100%. The one
+  statement estimated below its real duration is D7, where the planner underestimates the rows 4.5×
+  (`CORRELATED_PREDICATES`). `preflight.calibrate.calibrate()` takes `exclude=` for this.
+
 ## 0.4.27
 
 ### Fixed

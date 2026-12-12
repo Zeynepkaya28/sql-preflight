@@ -1121,7 +1121,12 @@ def _measure_throughput(conn: psycopg.Connection, snapshot: Snapshot) -> None:
             Severity.INFO))
         return
     samples = {key: sum(1 for s in report.samples if s.field == key) for key in report.suggested}
-    values = {key: round(v, 1) for key, v in report.suggested.items() if samples[key] >= MIN_AUTO_SAMPLES}
+    # Three or more past runs: 50% of the median. One or two (DDL history is usually short): a further
+    # 50% margin. Leave-one-out on the benchmark (benchmarks/RESULTS.md, calibration) put the
+    # one-or-two-sample estimates at 0.83-3.6x the real duration; with the extra margin none is below it.
+    values = {key: round(v if samples[key] >= MIN_AUTO_SAMPLES else v * FEW_SAMPLES_FACTOR, 1)
+              for key, v in report.suggested.items() if samples[key] >= 1}
+    few = [key for key in values if samples[key] < MIN_AUTO_SAMPLES]
     if "scan_mb_per_s" not in values:
         _scan_speed_from_io(conn, snapshot, values, samples)
     if values:
@@ -1129,14 +1134,16 @@ def _measure_throughput(conn: psycopg.Connection, snapshot: Snapshot) -> None:
         snapshot.notes.append(Note(
             "THROUGHPUT_MEASURED",
             msg(f"Süre tahminleri için canlının geçmişinden ölçülen hızlar kullanılacak: "
-                f"{', '.join(f'{k}={v:g}' for k, v in values.items())} (medyanın %50'si).",
+                f"{', '.join(f'{k}={v:g}' for k, v in values.items())} (medyanın %50'si"
+                + (f"; {', '.join(few)} için 1-2 örnek olduğundan bir %50 pay daha" if few else "") + ").",
                 f"Duration estimates will use speeds measured from production's history: "
-                f"{', '.join(f'{k}={v:g}' for k, v in values.items())} (50% of the median)."),
+                f"{', '.join(f'{k}={v:g}' for k, v in values.items())} (50% of the median"
+                + (f"; {', '.join(few)} from only 1-2 samples, so with a further 50% margin" if few else "") + ")."),
             Severity.INFO))
     else:
         reason = next((n.message for n in report.notes if n.code.startswith("WORKLOAD_")),
-                      msg(f"her hız için en az {MIN_AUTO_SAMPLES} geçmiş ölçüm gerekir",
-                          f"each speed needs at least {MIN_AUTO_SAMPLES} past measurements"))
+                      msg("geçmişte uygun bir ölçüm bulunamadı",
+                          "no suitable past measurement was found"))
         snapshot.notes.append(Note(
             "THROUGHPUT_NOT_MEASURED",
             msg(f"Canlının hızları ölçülemedi ({reason}); süre tahminleri varsayılan (temkinli) hızlarla yapılır.",
@@ -1145,6 +1152,7 @@ def _measure_throughput(conn: psycopg.Connection, snapshot: Snapshot) -> None:
             Severity.INFO))
 
 
+FEW_SAMPLES_FACTOR = 0.5      # extra margin for a speed measured from only one or two past runs
 IO_MIN_BYTES = 1 << 30        # at least 1 GB read ...
 IO_MIN_READ_MS = 1000.0       # ... and 1 s of read wait before pg_stat_io says anything
 IO_SAFETY_FACTOR = 0.5        # same margin as the measured speeds (50% of the median)

@@ -98,19 +98,30 @@ Yukarıdaki SF 1 tabloları önceki çalışmaya aittir.
 
 | Süre oranı (tahmin/gerçek, yönsüz) | n | Medyan | p90 | En kötü |
 |---|---:|---:|---:|---:|
-| DML | 12 | 3,46 | 9,98 | 12,62 |
-| DDL (metadata hariç) | 7 | 6,69 | 13,29 | 14,84 |
+| DML | 12 | 5,65 | 9,78 | 12,49 |
+| DDL (metadata hariç) | 7 | 6,00 | 12,28 | 12,45 |
 
 - Süreler neredeyse her zaman **fazla** tahmin edildi; yön güvenli. Örnek: `CREATE INDEX` 16 sn tahmin
   edildi ve 🔴 verildi, gerçekte 1,3 sn sürdü. Bu fazla temkin gereksiz alarmlara yol açar.
 - Ölçülen hızlar en iyi durumu gösteriyor. Veri tamamen bellekteydi (sıcak önbellek), eşzamanlı yük yoktu,
   replikasyona WAL gönderimi yoktu ve disk yerel bir NVMe idi. Gerçek bir canlı sistemde süreler daha uzun
   olur.
-- Satır başına model, sorgunun kendi maliyetini hesaba katmıyor. D10'da (`IN (alt sorgu)`) süre
-  **az** tahmin edildi: 0,55 sn tahmin, 0,93 sn gerçek. Bunun nedeni, satırları bulmak için yapılan join'in
-  maliyetinin modelde yer almaması.
-- D7'de 4,5 kat az satır tahmini ile temkinli hız birbirini götürdü: 33 sn tahmin, 37 sn gerçek. Bu bir
-  tesadüf; modelin doğru olduğu anlamına gelmez.
+- **Canlının geçmişiyle kalibre edilince** (bu çalıştırma, bir-dışarıda: her ifade, diğer ifadelerin
+  `pg_stat_statements` girdilerinden ölçülen hızlarla, snapshot'ın uyguladığı biçimde tahmin edildi):
+
+  | Süre oranı (iki yönde) | Varsayılan: medyan | Kalibre: medyan | Kalibre: p90 | 3 kat içinde (varsayılan → kalibre) |
+  |---|---:|---:|---:|---:|
+  | DML (12) | 5,65 | 2,32 | 5,27 | %83 → %100 |
+  | DDL (7, yalnızca katalog değişikliği hariç) | 6,00 | 4,20 | 8,75 | %71 → %86 |
+
+  Gerçek süresinin altında tahmin edilen tek ifade D7 (15,6 sn, gerçek 35,1 sn): planlayıcı satırlarını 4,5 kat
+  az tahmin ediyor ve rapor bunu söylüyor (`CORRELATED_PREDICATES`). DDL daha uzak kalıyor: canlı her türden
+  yalnızca 1–3 ifade çalıştırmıştı, bu hızlara ek pay uygulanıyor; M5 (`CREATE INDEX`) için öğrenilecek başka
+  indeks oluşturma yoktu, varsayılanda kaldı (16 sn, gerçek 1,3 sn).
+- D10'da (`IN (alt sorgu)`) süre az tahmin ediliyordu, çünkü satırları bulan tarama modelde yoktu. Tahmin artık
+  planın sıralı taradığı her tablonun tam okunmasını ekliyor: 1,47 sn, gerçek 1,26 sn (kalibre).
+- D7'de 4,5 kat az satır tahmini ile temkinli varsayılan hız birbirini götürdü (39 sn, gerçek 35 sn). Bu bir
+  tesadüf; kalibre hızlarla az tahmin görünüyor.
 
 ## Değerlendirme
 
@@ -120,7 +131,7 @@ Yukarıdaki SF 1 tabloları önceki çalışmaya aittir.
 | Satır tahmini doğruluğu planlayıcınınkine eşittir | ✅ q-error medyan 1,05 · en kötü 4,5 (ilişkili kolonlar) |
 | DDL'in tabloyu yeniden yazıp yazmayacağı / tarayacağı doğru belirlenir | ✅ gölgeyle 13/13 (kurallarla 10/13) |
 | Kilit seviyeleri doğrudur | ✅ 13/13 (Aşama 2'de 66 ifadede `pg_locks` ile de doğrulandı) |
-| Süre tahminleri doğrudur | ⚠️ Varsayılanlarla güvenli yönde ama 3–15 kat fazla; `[throughput]` ile kalibre edilir |
+| Süre tahminleri doğrudur | ⚠️ Varsayılanlarla 3–15 kat fazla; canlının geçmişiyle kalibre edilince medyan 2,3 kat (DML) / 4,2 kat (DDL) |
 
 ## Çarpık veri ve eşzamanlı yük
 
