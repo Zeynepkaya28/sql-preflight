@@ -21,9 +21,9 @@ jobs:
         with:
           python-version: "3.12"
       # Bu iş canlı DSN'yi görür: aracı değişmez bir commit'e sabitleyin (etiketler taşınabilir).
-      # 511ff7b... = v0.4.28. PR iş akışındaki (sql-preflight.yml) action ile AYNI commit'i kullanın: snapshot'ı alan ve
+      # cbd765d... = v0.4.29. PR iş akışındaki (sql-preflight.yml) action ile AYNI commit'i kullanın: snapshot'ı alan ve
       # analiz eden sürüm aynı olmalı. İkisini birlikte güncelleyin.
-      - run: python -m pip install "git+https://github.com/Zeynepkaya28/sql-preflight@511ff7bf40a467dfaf1ecada21b5a7362c4ab936"
+      - run: python -m pip install "git+https://github.com/Zeynepkaya28/sql-preflight@cbd765d21f54dd78cb1756f1bbf50a69c0f681ca"
       - name: Snapshot al
         env:
           PREFLIGHT_DSN: ${{ secrets.PREFLIGHT_DSN }}
