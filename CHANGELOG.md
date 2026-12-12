@@ -4,6 +4,11 @@
 
 ### Fixed
 
+- Cascade estimates assumed every parent has the average number of children (n_distinct). On skewed data
+  deleting one hot parent was estimated at 24 cascaded rows while 60,509 were deleted. When the statement
+  names the parent keys (`WHERE id = 1`, `WHERE id IN (...)`), the direct children are now estimated by the
+  planner for exactly those keys (shadow or production EXPLAIN), which uses the child column's MCV list:
+  60,900 estimated. Other WHERE clauses keep the average.
 - `CORRELATED_PREDICATES` suggested `CREATE STATISTICS ... (dependencies)` for range conditions too, where
   PostgreSQL applies no functional dependencies (measured: the estimate stayed 9.5x low). Ranges now get
   `(mcv)`, which came within about 2x; equalities and `IN` lists keep `(dependencies)`; other conditions get no
@@ -13,6 +18,13 @@
   for `=`) and no extended statistics help (measured on PostgreSQL 18). They now get
   `COLUMN_COMPARISON_ESTIMATE`, and `ESTIMATE_MAY_BE_LOW` when the estimate up to 3^k times higher would
   cross the high-risk threshold.
+
+### Added
+
+- `benchmarks/run_skew_load.py`: a second benchmark on skewed (Zipf) and correlated data, and DDL under
+  concurrent load. It measures how long worker threads are stalled against the predicted lock duration, and
+  the lock queue behind an open transaction with and without `lock_timeout`. Results are in
+  `benchmarks/RESULTS.md`.
 
 ## 0.4.26
 

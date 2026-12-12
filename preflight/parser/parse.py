@@ -479,11 +479,26 @@ def _condition_kind(c: Any) -> str:
     return "other"
 
 
+def _equality_values(c: Any) -> list[str] | None:
+    """The constant side of an equality conjunct (column = constant, column IN (constants))."""
+    kind = _enum_name(c.kind, "AEXPR_")
+    if kind == "IN" and isinstance(c.rexpr, (list, tuple)):
+        return [_deparse(v) for v in c.rexpr]
+    if kind == "OP":
+        other = c.rexpr if _column_refs(c.lexpr, []) else c.lexpr
+        return [_deparse(other)]
+    return None
+
+
 def _conditions(expr: Any) -> list[Condition]:
     if expr is None:
         return []
-    return [Condition(expression=_deparse(c), columns=_column_refs(c, []), kind=_condition_kind(c))
-            for c in _conjuncts(expr)]
+    out = []
+    for c in _conjuncts(expr):
+        kind = _condition_kind(c)
+        out.append(Condition(expression=_deparse(c), columns=_column_refs(c, []), kind=kind,
+                             values=_equality_values(c) if kind == "equality" else None))
+    return out
 
 
 # --------------------------------------------------------------------------- DDL details

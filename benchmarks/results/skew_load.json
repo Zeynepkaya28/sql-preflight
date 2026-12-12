@@ -1,0 +1,473 @@
+{
+  "date": "2026-12-12",
+  "customers": 100000,
+  "orders": 1000000,
+  "workers": 8,
+  "load": {
+    "seconds": 6.275883500000418,
+    "top_customers": [
+      [
+        1,
+        60509
+      ],
+      [
+        2,
+        35595
+      ],
+      [
+        3,
+        24835
+      ]
+    ],
+    "median_orders_per_customer": 2.0,
+    "customers_without_orders": 17975,
+    "tables": [
+      {
+        "table": "customer",
+        "rows": 100000,
+        "total_bytes": 7757824
+      },
+      {
+        "table": "orders",
+        "rows": 1000000,
+        "total_bytes": 106930176
+      }
+    ]
+  },
+  "server_version": "18.7 (Debian 18.7-1.pgdg13+5)",
+  "dml": [
+    {
+      "id": "S1",
+      "sql": "UPDATE skew.orders SET note = 'x' WHERE customer_id = 1",
+      "note": "en sıcak anahtar (MCV)",
+      "cascade": false,
+      "pred": {
+        "shadow_rows": 60900.0,
+        "live_rows": 60900.0,
+        "cascade_rows": 0.0,
+        "risk": "yellow",
+        "codes": [
+          "RESOURCES",
+          "BATCH_ALTERNATIVE",
+          "MANY_ROWS"
+        ]
+      },
+      "actual": {
+        "rows": 60509,
+        "cascade_rows": null
+      },
+      "q_shadow": 1.006461848650614,
+      "q_live": 1.006461848650614,
+      "q_cascade": null
+    },
+    {
+      "id": "S2",
+      "sql": "UPDATE skew.orders SET note = 'x' WHERE customer_id = 20",
+      "note": "sıcak anahtar (MCV)",
+      "cascade": false,
+      "pred": {
+        "shadow_rows": 4800.0,
+        "live_rows": 4800.0,
+        "cascade_rows": 0.0,
+        "risk": "green",
+        "codes": [
+          "RESOURCES"
+        ]
+      },
+      "actual": {
+        "rows": 4280,
+        "cascade_rows": null
+      },
+      "q_shadow": 1.1214953271028036,
+      "q_live": 1.1214953271028036,
+      "q_cascade": null
+    },
+    {
+      "id": "S3",
+      "sql": "UPDATE skew.orders SET note = 'x' WHERE customer_id = 3000",
+      "note": "ılık anahtar (MCV dışı)",
+      "cascade": false,
+      "pred": {
+        "shadow_rows": 42.0,
+        "live_rows": 42.0,
+        "cascade_rows": 0.0,
+        "risk": "green",
+        "codes": [
+          "RESOURCES"
+        ]
+      },
+      "actual": {
+        "rows": 34,
+        "cascade_rows": null
+      },
+      "q_shadow": 1.2352941176470589,
+      "q_live": 1.2352941176470589,
+      "q_cascade": null
+    },
+    {
+      "id": "S4",
+      "sql": "UPDATE skew.orders SET note = 'x' WHERE customer_id = 77777",
+      "note": "soğuk anahtar (kuyruk)",
+      "cascade": false,
+      "pred": {
+        "shadow_rows": 42.0,
+        "live_rows": 42.0,
+        "cascade_rows": 0.0,
+        "risk": "green",
+        "codes": [
+          "RESOURCES"
+        ]
+      },
+      "actual": {
+        "rows": 0,
+        "cascade_rows": null
+      },
+      "q_shadow": 42.0,
+      "q_live": 42.0,
+      "q_cascade": null
+    },
+    {
+      "id": "S5",
+      "sql": "UPDATE skew.orders SET note = 'x' WHERE customer_id IN (1, 2, 3)",
+      "note": "IN, sıcak anahtarlar",
+      "cascade": false,
+      "pred": {
+        "shadow_rows": 120833.0,
+        "live_rows": 120833.0,
+        "cascade_rows": 0.0,
+        "risk": "yellow",
+        "codes": [
+          "RESOURCES",
+          "BATCH_ALTERNATIVE",
+          "MANY_ROWS"
+        ]
+      },
+      "actual": {
+        "rows": 120939,
+        "cascade_rows": null
+      },
+      "q_shadow": 1.0008772437992932,
+      "q_live": 1.0008772437992932,
+      "q_cascade": null
+    },
+    {
+      "id": "S6",
+      "sql": "UPDATE skew.orders SET note = 'x' WHERE customer_id < 50",
+      "note": "çarpık kolonda aralık",
+      "cascade": false,
+      "pred": {
+        "shadow_rows": 340860.0,
+        "live_rows": 343758.0,
+        "cascade_rows": 0.0,
+        "risk": "yellow",
+        "codes": [
+          "RESOURCES",
+          "BATCH_ALTERNATIVE",
+          "MANY_ROWS",
+          "LONG_ROW_LOCKS"
+        ]
+      },
+      "actual": {
+        "rows": 340263,
+        "cascade_rows": null
+      },
+      "q_shadow": 1.0017545251761137,
+      "q_live": 1.010271466483279,
+      "q_cascade": null
+    },
+    {
+      "id": "S7",
+      "sql": "UPDATE skew.customer SET tier = 0 WHERE country = 'C1' AND city = 'C1-2'",
+      "note": "ilişkili eşitlikler (city -> country)",
+      "cascade": false,
+      "pred": {
+        "shadow_rows": 747.0,
+        "live_rows": 747.0,
+        "cascade_rows": 0.0,
+        "risk": "green",
+        "codes": [
+          "CORRELATED_PREDICATES",
+          "RESOURCES"
+        ]
+      },
+      "actual": {
+        "rows": 3672,
+        "cascade_rows": null
+      },
+      "q_shadow": 4.9156626506024095,
+      "q_live": 4.9156626506024095,
+      "q_cascade": null
+    },
+    {
+      "id": "S8",
+      "sql": "UPDATE skew.orders SET note = 'x' WHERE status = 'open' AND created >= DATE '2025-05-01'",
+      "note": "ilişkili eşitlik + aralık",
+      "cascade": false,
+      "pred": {
+        "shadow_rows": 687.0,
+        "live_rows": 687.0,
+        "cascade_rows": 0.0,
+        "risk": "green",
+        "codes": [
+          "CORRELATED_PREDICATES",
+          "RESOURCES"
+        ]
+      },
+      "actual": {
+        "rows": 24939,
+        "cascade_rows": null
+      },
+      "q_shadow": 36.301310043668124,
+      "q_live": 36.301310043668124,
+      "q_cascade": null
+    },
+    {
+      "id": "S9",
+      "sql": "UPDATE skew.orders SET note = 'x' WHERE shipped > created",
+      "note": "iki kolonun karşılaştırılması",
+      "cascade": false,
+      "pred": {
+        "shadow_rows": 333333.0,
+        "live_rows": 333333.0,
+        "cascade_rows": 0.0,
+        "risk": "yellow",
+        "codes": [
+          "TARGET_SEQ_SCAN",
+          "COLUMN_COMPARISON_ESTIMATE",
+          "RESOURCES",
+          "BATCH_ALTERNATIVE",
+          "MANY_ROWS",
+          "LONG_ROW_LOCKS"
+        ]
+      },
+      "actual": {
+        "rows": 1000000,
+        "cascade_rows": null
+      },
+      "q_shadow": 3.000003000003,
+      "q_live": 3.000003000003,
+      "q_cascade": null
+    },
+    {
+      "id": "S10",
+      "sql": "DELETE FROM skew.customer WHERE id = 1",
+      "note": "sıcak ebeveyn, büyük cascade",
+      "cascade": true,
+      "pred": {
+        "shadow_rows": 1.0,
+        "live_rows": 1.0,
+        "cascade_rows": 60900.0,
+        "risk": "yellow",
+        "codes": [
+          "RESOURCES",
+          "CONDITIONAL_LOCKS",
+          "CASCADE_ROWS"
+        ]
+      },
+      "actual": {
+        "rows": 1,
+        "cascade_rows": 60509
+      },
+      "q_shadow": 1.0,
+      "q_live": 1.0,
+      "q_cascade": 1.006461848650614
+    },
+    {
+      "id": "S11",
+      "sql": "DELETE FROM skew.customer WHERE id = 77777",
+      "note": "soğuk ebeveyn, küçük cascade",
+      "cascade": true,
+      "pred": {
+        "shadow_rows": 1.0,
+        "live_rows": 1.0,
+        "cascade_rows": 42.0,
+        "risk": "green",
+        "codes": [
+          "RESOURCES",
+          "CONDITIONAL_LOCKS"
+        ]
+      },
+      "actual": {
+        "rows": 1,
+        "cascade_rows": 0
+      },
+      "q_shadow": 1.0,
+      "q_live": 1.0,
+      "q_cascade": 42.0
+    },
+    {
+      "id": "S12",
+      "sql": "DELETE FROM skew.customer WHERE country = 'C1'",
+      "note": "çarpık kolon + cascade",
+      "cascade": true,
+      "pred": {
+        "shadow_rows": 18513.0,
+        "live_rows": 18513.0,
+        "cascade_rows": 1000000.0,
+        "risk": "red",
+        "codes": [
+          "RESOURCES",
+          "CONDITIONAL_LOCKS",
+          "BATCH_ALTERNATIVE",
+          "CASCADE_ROWS",
+          "MANY_ROWS",
+          "LONG_ROW_LOCKS"
+        ]
+      },
+      "actual": {
+        "rows": 18332,
+        "cascade_rows": 206533
+      },
+      "q_shadow": 1.0098734453414793,
+      "q_live": 1.0098734453414793,
+      "q_cascade": 4.841841255392601
+    }
+  ],
+  "load_phase": {
+    "ddl": [
+      {
+        "id": "L1",
+        "sql": "ALTER TABLE skew.orders ADD COLUMN extra text DEFAULT 'x'",
+        "kind": "metadata",
+        "pred": {
+          "lock": "ACCESS EXCLUSIVE",
+          "seconds": 0.0,
+          "upper_bound": false,
+          "risk": "yellow",
+          "codes": [
+            "BLOCKS_ALL",
+            "LOCK_TIMEOUT_MISSING",
+            "LOCK_QUEUE"
+          ]
+        },
+        "idle_seconds": 0.0025996000003942754,
+        "load_seconds": 0.002509500000087428,
+        "error": null,
+        "statements": 20,
+        "max_latency_s": 0.003318600000056904,
+        "baseline_p99_s": 0.003074700000070152
+      },
+      {
+        "id": "L2",
+        "sql": "ALTER TABLE skew.orders ALTER COLUMN qty TYPE bigint",
+        "kind": "rewrite",
+        "pred": {
+          "lock": "ACCESS EXCLUSIVE",
+          "seconds": 2.5494140625,
+          "upper_bound": true,
+          "risk": "yellow",
+          "codes": [
+            "WORK_CAVEAT",
+            "RESOURCES",
+            "BLOCKS_ALL",
+            "LONG_LOCK",
+            "TYPE_CHANGE_REWRITE",
+            "LOCK_TIMEOUT_MISSING",
+            "LONG_BLOCKING_LOCK",
+            "LOCK_QUEUE"
+          ]
+        },
+        "idle_seconds": 0.9933082000006834,
+        "load_seconds": 1.0432094000007055,
+        "error": null,
+        "statements": 21,
+        "max_latency_s": 1.066887900000438,
+        "baseline_p99_s": 0.005140600000231643
+      },
+      {
+        "id": "L3",
+        "sql": "CREATE INDEX orders_amount ON skew.orders (amount)",
+        "kind": "index_build (SHARE: blocks writes)",
+        "pred": {
+          "lock": "SHARE",
+          "seconds": 1.3021875,
+          "upper_bound": true,
+          "risk": "yellow",
+          "codes": [
+            "RESOURCES",
+            "BLOCKS_WRITES",
+            "LONG_LOCK",
+            "INDEX_NOT_CONCURRENT",
+            "LONG_BLOCKING_LOCK"
+          ]
+        },
+        "idle_seconds": 0.254861899999014,
+        "load_seconds": 0.23695480000060343,
+        "error": null,
+        "statements": 46,
+        "max_latency_s": 0.2674898999994184,
+        "baseline_p99_s": 0.0027336000002833316
+      }
+    ],
+    "queue": [
+      {
+        "lock_timeout_ms": null,
+        "sql": "ALTER TABLE skew.orders ADD COLUMN extra text DEFAULT 'x'",
+        "pred": {
+          "lock": "ACCESS EXCLUSIVE",
+          "seconds": 0.0,
+          "upper_bound": false,
+          "risk": "yellow",
+          "codes": [
+            "BLOCKS_ALL",
+            "LOCK_TIMEOUT_MISSING",
+            "LOCK_QUEUE"
+          ]
+        },
+        "ddl_seconds": 2.9965336000004754,
+        "error": null,
+        "hold_seconds": 3.0,
+        "statements": 29,
+        "max_latency_s": 3.0009164000002784,
+        "baseline_p99_s": 0.005260899999484536
+      },
+      {
+        "lock_timeout_ms": 500,
+        "sql": "ALTER TABLE skew.orders ADD COLUMN extra text DEFAULT 'x'",
+        "pred": {
+          "lock": "ACCESS EXCLUSIVE",
+          "seconds": 0.0,
+          "upper_bound": false,
+          "risk": "yellow",
+          "codes": [
+            "BLOCKS_ALL",
+            "LOCK_TIMEOUT_MISSING",
+            "LOCK_QUEUE"
+          ]
+        },
+        "ddl_seconds": 0.5609408999989682,
+        "error": "55P03",
+        "hold_seconds": 3.0,
+        "statements": 20754,
+        "max_latency_s": 0.5627036999994743,
+        "baseline_p99_s": 0.0026153999988309806
+      }
+    ]
+  },
+  "summary": {
+    "q_shadow": {
+      "n": 12,
+      "median": 1.0656843862221415,
+      "p90": 33.162745304361565,
+      "max": 42.0,
+      "within_2x": 0.6666666666666666,
+      "within_10x": 0.8333333333333334
+    },
+    "q_live": {
+      "n": 12,
+      "median": 1.0658833967930414,
+      "p90": 33.162745304361565,
+      "max": 42.0,
+      "within_2x": 0.6666666666666666,
+      "within_10x": 0.8333333333333334
+    },
+    "q_cascade": {
+      "n": 3,
+      "median": 4.841841255392601,
+      "p90": 34.56836825107852,
+      "max": 42.0,
+      "within_2x": 0.3333333333333333,
+      "within_10x": 0.6666666666666666
+    }
+  }
+}

@@ -50,6 +50,8 @@ class Condition:
     # equality: column = constant / column IN (constants); range: column <, >, <=, >= constant or
     # BETWEEN constants; column_comparison: one column compared with another; other: anything else
     kind: str = "other"
+    # equality: the constants the column is compared with (deparsed), e.g. ["1"] or ["1", "2"]
+    values: list[str] | None = None
 
 
 @dataclass(frozen=True)
