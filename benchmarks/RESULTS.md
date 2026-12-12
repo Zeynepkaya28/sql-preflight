@@ -63,8 +63,8 @@ production, the shadow database makes the same decisions as the production plann
 - The estimates come straight from the PostgreSQL planner, so the tool's accuracy **equals the planner's**.
   Shadow and production EXPLAIN gave the same number for every statement.
 - The worst result (**D7, a 4.5× underestimate**) appeared where expected: the correlated predicates
-  `l_receiptdate > l_commitdate AND l_shipdate > l_commitdate`. The planner assumes the conditions are
-  independent; 3.0 million rows were affected while 666 thousand were estimated. The risk score still flagged
+  `l_receiptdate > l_commitdate AND l_shipdate > l_commitdate`. Each condition compares two columns, which the
+  planner estimates with a fixed 1/3 (no statistic, extended or not, covers it); 3.0 million rows were affected while 666 thousand were estimated. The risk score still flagged
   the statement 🟡, because even the estimate was above the threshold. It did not give a misleading 🟢.
 - The cascade estimate (`n_distinct` and a uniform-distribution assumption) stayed within 1.2×. TPC-H has a
   uniform number of rows per order, so this is a favourable case; the error grows with skewed distributions.

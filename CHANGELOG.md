@@ -1,5 +1,19 @@
 # Changelog
 
+## Unreleased
+
+### Fixed
+
+- `CORRELATED_PREDICATES` suggested `CREATE STATISTICS ... (dependencies)` for range conditions too, where
+  PostgreSQL applies no functional dependencies (measured: the estimate stayed 9.5x low). Ranges now get
+  `(mcv)`, which came within about 2x; equalities and `IN` lists keep `(dependencies)`; other conditions get no
+  suggestion. Existing `dependencies`-only statistics no longer hide the note for range conditions.
+- Conditions comparing two columns of the table (`a > b`, `a = b`) were not flagged, although benchmark D7 - the
+  case the note was written for - is exactly that. The planner gives them a fixed 1/3 (or assumes independence
+  for `=`) and no extended statistics help (measured on PostgreSQL 18). They now get
+  `COLUMN_COMPARISON_ESTIMATE`, and `ESTIMATE_MAY_BE_LOW` when the estimate up to 3^k times higher would
+  cross the high-risk threshold.
+
 ## 0.4.26
 
 ### Fixed

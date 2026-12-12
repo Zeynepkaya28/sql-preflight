@@ -1,0 +1,154 @@
+"""Estimates the planner cannot get right from per-column statistics (real PostgreSQL 18).
+
+These tests are the source for the suggestions in preflight/analyzers/correlation.py:
+which conditions get which note, and which extended statistics help which conditions.
+"""
+
+from __future__ import annotations
+
+import psycopg
+import pytest
+
+from preflight.analyzers import LiveExplainSource
+from preflight.analyzers.pipeline import analyze_script
+from preflight.metadata import connect_readonly, take_snapshot
+from preflight.parser import parse
+from preflight.scoring import RiskThresholds
+
+ROWS = 200_000
+
+
+def test_condition_kinds():
+    stmt = parse("UPDATE t SET x = 1 WHERE a > b AND c = 5 AND d IN (1, 2) AND e BETWEEN 1 AND 3 "
+                 "AND f < $1 AND g LIKE 'x%' AND a = b AND a <> 3 AND lower(h) = 'x'").statements[0]
+    assert [c.kind for c in stmt.where] == ["column_comparison", "equality", "equality", "range", "range",
+                                            "other", "column_comparison", "other", "equality"]
+
+
+@pytest.fixture(scope="module")
+def cz(admin_dsn):
+    with psycopg.connect(admin_dsn, autocommit=True) as conn:
+        conn.execute("DROP SCHEMA IF EXISTS cz CASCADE")
+        conn.execute("CREATE SCHEMA cz")
+        # shipped / received are almost always after committed (like TPC-H lineitem, benchmark D7);
+        # b follows a, w is a function of a
+        conn.execute(
+            "CREATE TABLE cz.t AS SELECT g AS id, d AS committed, d + (random() * 20)::int AS shipped, "
+            "d + (random() * 30)::int + 1 AS received, g % 100 AS a, g % 100 + (random() * 3)::int AS b, "
+            "g % 50 AS w, 'x'::text AS pad "
+            f"FROM generate_series(1, {ROWS}) g, LATERAL (SELECT (g * 7919) % 2000 AS d) x")
+        conn.execute("ALTER TABLE cz.t ADD PRIMARY KEY (id)")
+        conn.execute("CREATE TABLE cz.u (id int PRIMARY KEY, b int)")
+        conn.execute("VACUUM ANALYZE cz.t")
+        conn.execute("ANALYZE cz.u")
+    yield take_snapshot(admin_dsn, schemas=["cz"], measure_throughput=False)
+    with psycopg.connect(admin_dsn, autocommit=True) as conn:
+        conn.execute("DROP SCHEMA cz CASCADE")
+
+
+def _analyze(dsn, snap, sql, **kw):
+    with connect_readonly(dsn) as conn:
+        return analyze_script(sql, snap, LiveExplainSource(conn), **kw).statements[0]
+
+
+def _codes(sa) -> set[str]:
+    return {n.code for n in sa.impact.notes}
+
+
+def _note(sa, code: str) -> str:
+    return next(n.message for n in sa.impact.notes if n.code == code)
+
+
+def _real(dsn, where: str) -> int:
+    with psycopg.connect(dsn) as conn:
+        return conn.execute(f"SELECT count(*) FROM cz.t WHERE {where}").fetchone()[0]
+
+
+def _estimate(dsn, where: str) -> float:
+    with psycopg.connect(dsn) as conn:
+        return conn.execute(f"EXPLAIN (FORMAT JSON) SELECT * FROM cz.t WHERE {where}").fetchone()[0][0]["Plan"]["Plan Rows"]
+
+
+def _with_statistics(dsn, definition: str, where: str) -> float:
+    with psycopg.connect(dsn, autocommit=True) as conn:
+        conn.execute(f"CREATE STATISTICS cz.s {definition} FROM cz.t")
+        conn.execute("ANALYZE cz.t")
+    try:
+        return _estimate(dsn, where)
+    finally:
+        with psycopg.connect(dsn, autocommit=True) as conn:
+            conn.execute("DROP STATISTICS cz.s")
+            conn.execute("ANALYZE cz.t")
+
+
+D7 = "received > committed AND shipped > committed"
+
+
+@pytest.mark.postgres
+def test_column_comparisons_are_flagged(admin_dsn, cz):
+    sa = _analyze(admin_dsn, cz, f"UPDATE cz.t SET pad = 'y' WHERE {D7};")
+    assert "COLUMN_COMPARISON_ESTIMATE" in _codes(sa)
+    assert "received > committed; shipped > committed" in _note(sa, "COLUMN_COMPARISON_ESTIMATE")
+    rows = sa.impact.modifications[0].estimate.rows
+    # 1/3 per condition: rows / 9, while nearly every row matches
+    assert abs(rows - ROWS / 9) < ROWS / 90
+    assert _real(admin_dsn, D7) > 5 * rows
+    # up to 3^2 = 9x too low: a threshold within that raises the risk
+    sa = _analyze(admin_dsn, cz, f"UPDATE cz.t SET pad = 'y' WHERE {D7};",
+                  thresholds=RiskThresholds(rows_yellow=1, rows_red=rows * 8))
+    assert "ESTIMATE_MAY_BE_LOW" in {r.code for r in sa.risk.reasons}
+
+
+@pytest.mark.postgres
+def test_no_statistics_fix_a_column_comparison(admin_dsn, cz):
+    """Source for 'CREATE STATISTICS does not fix this' in correlation.py."""
+    for where in (D7, "a = b"):
+        base = _estimate(admin_dsn, where)
+        for definition in ("(dependencies, mcv, ndistinct) ON a, b, committed, shipped, received",
+                           "ON (received > committed), (shipped > committed)", "ON (a = b)"):
+            assert _with_statistics(admin_dsn, definition, where) == base, (where, definition)
+
+
+@pytest.mark.postgres
+def test_a_join_condition_is_not_a_column_comparison(admin_dsn, cz):
+    sa = _analyze(admin_dsn, cz, "UPDATE cz.t SET pad = 'y' FROM cz.u WHERE cz.t.id = cz.u.id AND cz.t.a > cz.u.b;")
+    assert "COLUMN_COMPARISON_ESTIMATE" not in _codes(sa)
+
+
+RANGE = "a < 10 AND b < 10"
+
+
+@pytest.mark.postgres
+def test_ranges_get_mcv_not_dependencies(admin_dsn, cz):
+    sa = _analyze(admin_dsn, cz, f"DELETE FROM cz.t WHERE {RANGE};")
+    text = _note(sa, "CORRELATED_PREDICATES")
+    assert "(mcv) ON a, b" in text and "(dependencies) ON" not in text
+    # equalities keep the dependencies suggestion
+    assert "(dependencies) ON a, w" in _note(_analyze(admin_dsn, cz, "DELETE FROM cz.t WHERE a = 5 AND w = 5;"),
+                                             "CORRELATED_PREDICATES")
+
+
+@pytest.mark.postgres
+def test_which_statistics_fix_a_range(admin_dsn, cz):
+    """Source for the range suggestion: dependencies change nothing, mcv comes within ~2x."""
+    real, base = _real(admin_dsn, RANGE), _estimate(admin_dsn, RANGE)
+    assert real > 5 * base
+    assert _with_statistics(admin_dsn, "(dependencies) ON a, b", RANGE) < real / 5
+    assert _with_statistics(admin_dsn, "(mcv) ON a, b", RANGE) > real / 3
+
+
+@pytest.mark.postgres
+def test_dependencies_do_not_cover_ranges(admin_dsn, cz):
+    with psycopg.connect(admin_dsn, autocommit=True) as conn:
+        conn.execute("CREATE STATISTICS cz.dep (dependencies) ON a, b FROM cz.t")
+        conn.execute("ANALYZE cz.t")
+    try:
+        snap = take_snapshot(admin_dsn, schemas=["cz"], measure_throughput=False)
+        # the dependencies statistics do not help a range: the note still says so
+        assert "CORRELATED_PREDICATES" in _codes(_analyze(admin_dsn, snap, f"DELETE FROM cz.t WHERE {RANGE};"))
+        # but they do cover equalities
+        assert "CORRELATED_PREDICATES" not in _codes(_analyze(admin_dsn, snap, "DELETE FROM cz.t WHERE a = 5 AND b = 5;"))
+    finally:
+        with psycopg.connect(admin_dsn, autocommit=True) as conn:
+            conn.execute("DROP STATISTICS cz.dep")
+            conn.execute("ANALYZE cz.t")

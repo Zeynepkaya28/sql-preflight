@@ -176,12 +176,21 @@ Every entry in `notes` has a machine-readable `code` and a `message` in the sele
   `RAISE EXCEPTION` are reported separately.
 - **Correlated columns:** when `WHERE` combines conditions on several columns with `AND`, the planner treats them
   as independent; if the columns are correlated the real row count can be far higher (4.5× in the benchmark).
-  The `CORRELATED_PREDICATES` note says so and suggests `CREATE STATISTICS ... (dependencies)`. If 5× the
+  The `CORRELATED_PREDICATES` note says so and suggests the extended statistics that help these conditions,
+  as measured on PostgreSQL 18: `(dependencies)` for equalities and `IN` lists (exact in the measurement),
+  `(mcv)` when a range (`<`, `>`, `BETWEEN`) is among them (dependencies are not applied to ranges and changed
+  nothing; `mcv` came within about 2×), nothing for other conditions such as `LIKE`. If 5× the
   estimate would exceed the high-risk threshold, `ESTIMATE_MAY_BE_LOW` gives 🟡. The suggestion leaves out
   `mcv` on purpose; we measured it on PostgreSQL 18. `dependencies` estimates every combination well. With `mcv`
   added the result depends on the `ANALYZE` sample: combinations in the MCV list are estimated well, the others
   as if there were no statistics (3 rows for a real ~286). If production already has extended statistics, the
   shadow cannot use them (PostgreSQL 18 cannot import them); this is reported as `EXT_STATS_NOT_IN_SHADOW` 🟡.
+- **Comparing two columns:** a condition such as `received > committed` (benchmark D7) has no statistics at
+  all: the planner gives an inequality a fixed 1/3 and an equality `a = b` is estimated as if the columns were
+  independent. No extended statistics fix this (dependencies, mcv, ndistinct and expression statistics were
+  measured). The `COLUMN_COMPARISON_ESTIMATE` note says so; with k such conditions the estimate can be up to
+  3^k times too low, and `ESTIMATE_MAY_BE_LOW` gives 🟡 if that would cross the high-risk threshold. A
+  comparison with a column of another table (`UPDATE ... FROM`) is a join and is not flagged.
 - **Never silently "safe":** every situation that could not be fully analyzed is listed in `notes` and sets
   `complete: false`.
 
