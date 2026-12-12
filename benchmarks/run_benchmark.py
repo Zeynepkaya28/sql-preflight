@@ -258,21 +258,25 @@ def ddl_actuals(dsn: str) -> dict[str, dict[str, Any]]:
 # ----------------------------------------------------------------- report
 
 
-def calibrated_durations(dsn: str, snapshot) -> dict[str, float | None]:
-    """Each statement's duration predicted with speeds calibrated from the other statements' runs."""
-    out: dict[str, float | None] = {}
+def calibrated_durations(dsn: str, snapshot) -> dict[str, tuple[float | None, float | None]]:
+    """Each statement's duration predicted with speeds calibrated from the other statements' runs:
+    (cautious, expected) - with the margins as ``preflight snapshot`` applies them, and with the
+    medians themselves."""
+    out: dict[str, tuple[float | None, float | None]] = {}
     with psycopg.connect(dsn) as conn, connect_readonly(dsn) as ro:
         for sid, sql, dml in [*((w.id, w.sql, True) for w in DML), *((d.id, d.sql, False) for d in DDL)]:
             report = calibrate_history(conn, snapshot, exclude={sql})
             counts = {k: sum(1 for s in report.samples if s.field == k) for k in report.suggested}
             values = {k: v if counts[k] >= MIN_AUTO_SAMPLES else v * FEW_SAMPLES_FACTOR
                       for k, v in report.suggested.items() if counts[k]}
-            snapshot.throughput = {"values": values, "samples": counts} if values else None
+            snapshot.throughput = {"values": values, "samples": counts,
+                                   "typical": {k: report.medians[k] for k in values}} if values else None
             try:
                 s = analyze_script(sql, snapshot, LiveExplainSource(ro) if dml else None).statements[0]
             finally:
                 snapshot.throughput = None
-            out[sid] = s.locks.duration.seconds if s.locks and s.locks.duration else None
+            d = s.locks.duration if s.locks else None
+            out[sid] = (d.seconds, d.expected_seconds) if d else (None, None)
     return out
 
 
@@ -321,13 +325,14 @@ def write_markdown(path: Path, r: dict[str, Any]) -> None:
 
     L += ["", "## DML: tahmin edilen ve gerçekleşen satırlar", "",
           "| # | Durum | Gerçek | Gölge tahmini | q-error | Canlı EXPLAIN | q-error | Cascade tahmin / gerçek | "
-          "Süre tahmin / kalibre / gerçek (sn) | Risk | Tahmin notları |",
+          "Süre tahmin / kalibre / beklenen / gerçek (sn) | Risk | Tahmin notları |",
           "|---|---|---:|---:|---:|---:|---:|---:|---:|:---:|---|"]
     for d in r["dml"]:
         casc = f"{fmt(d['pred']['cascade_rows'], 0)} / {fmt(d['actual']['cascade_rows'])}" if d["cascade"] else "—"
         L.append(f"| {d['id']} | {d['note']} | {fmt(d['actual']['rows'])} | {fmt(d['pred']['shadow_rows'], 0)} | "
                  f"{fmt(d['q_shadow'], 2)} | {fmt(d['pred']['live_rows'], 0)} | {fmt(d['q_live'], 2)} | {casc} | "
                  f"{fmt(d['pred']['seconds'], 2)} / {fmt(d.get('calibrated_seconds'), 2)} / "
+                 f"{fmt(d.get('expected_seconds'), 2)} / "
                  f"{fmt(d['actual']['seconds'], 2)} | {d['pred']['risk']} | "
                  f"{', '.join(c for c in d['pred'].get('notes', []) if c in _ESTIMATE_NOTES) or '—'} |")
     s = r["summary"]
@@ -336,7 +341,9 @@ def write_markdown(path: Path, r: dict[str, Any]) -> None:
                        ("cascade_q", "Cascade satır"), ("planner_q", "Planlayıcı (EXPLAIN ANALYZE)"),
                        ("dml_seconds_ratio", "DML süre oranı"), ("ddl_seconds_ratio", "DDL süre oranı"),
                        ("dml_calibrated_ratio", "DML süre oranı (kalibre)"),
-                       ("ddl_calibrated_ratio", "DDL süre oranı (kalibre)")]:
+                       ("ddl_calibrated_ratio", "DDL süre oranı (kalibre)"),
+                       ("dml_expected_ratio", "DML süre oranı (beklenen)"),
+                       ("ddl_expected_ratio", "DDL süre oranı (beklenen)")]:
         v = s[key]
         if v.get("n"):
             L.append(f"| {label} | {v['n']} | {v['median']:.2f} | {v['p90']:.2f} | {v['max']:.2f} | "
@@ -345,9 +352,11 @@ def write_markdown(path: Path, r: dict[str, Any]) -> None:
     under = s.get("calibrated_under", [])
     L += ["", "Süre oranı: tahmin ile gerçeğin büyüğünün küçüğüne oranı. Kalibre: her ifade, diğer ifadelerin "
               "pg_stat_statements geçmişinden ölçülen hızlarla tahmin edildi (kendi çalışması hariç). "
-              f"Kalibre tahminin gerçeğin altında kaldığı ifadeler: {', '.join(under) if under else 'yok'}."]
+              f"Kalibre tahminin gerçeğin altında kaldığı ifadeler: {', '.join(under) if under else 'yok'}. "
+              "Beklenen: aynı ölçümlerin medyanı, paysız; bir üst sınır değil, tipik değerdir "
+              f"(gerçeğin altında: {', '.join(s.get('expected_under', [])) or 'yok'})."]
     L += ["", "## DDL: yapılan iş, kilit ve süre", "",
-          "| # | İfade | Gerçek iş | Gölge ölçümü | Kurallar | Kilit tahmin / gerçek | Süre tahmin / kalibre / gerçek (sn) | Risk |",
+          "| # | İfade | Gerçek iş | Gölge ölçümü | Kurallar | Kilit tahmin / gerçek | Süre tahmin / kalibre / beklenen / gerçek (sn) | Risk |",
           "|---|---|---|---|---|---|---:|:---:|"]
     for d in r["ddl"]:
         ok_s = "✅" if d["pred"]["work_shadow"] == d["actual"]["work"] else "❌"
@@ -356,6 +365,7 @@ def write_markdown(path: Path, r: dict[str, Any]) -> None:
         L.append(f"| {d['id']} | `{d['sql']}` | {d['actual']['work']} | {ok_s} {d['pred']['work_shadow']} | "
                  f"{ok_r} {d['pred']['work_rules']} | {ok_l} {d['pred']['lock']} / {d['actual']['lock']} | "
                  f"{fmt(d['pred']['seconds'], 2)} / {fmt(d.get('calibrated_seconds'), 2)} / "
+                 f"{fmt(d.get('expected_seconds'), 2)} / "
                  f"{fmt(d['actual']['seconds'], 2)} | {d['pred']['risk']} |")
     L += ["", f"Gölge ölçümü doğruluğu: **{s['ddl_work_shadow_accuracy']:.0%}** · kurallar: "
               f"**{s['ddl_work_rules_accuracy']:.0%}** · kilit seviyesi: **{s['ddl_lock_accuracy']:.0%}**"]
@@ -448,17 +458,19 @@ def main() -> None:
         "q_shadow": q_error(dml_pred[w.id]["shadow_rows"], dml_act[w.id]["rows"]),
         "q_live": q_error(dml_pred[w.id]["live_rows"], dml_act[w.id]["rows"]),
         "q_cascade": q_error(dml_pred[w.id]["cascade_rows"], dml_act[w.id]["cascade_rows"]) if w.cascade else None,
-        "calibrated_seconds": calibrated.get(w.id),
+        "calibrated_seconds": calibrated.get(w.id, (None, None))[0],
+        "expected_seconds": calibrated.get(w.id, (None, None))[1],
     } for w in DML]
     result["ddl"] = [{"id": d.id, "sql": d.sql, "expected": d.expected, "pred": ddl_pred[d.id], "actual": ddl_act[d.id],
-                      "calibrated_seconds": calibrated.get(d.id)} for d in DDL]
+                      "calibrated_seconds": calibrated.get(d.id, (None, None))[0],
+                      "expected_seconds": calibrated.get(d.id, (None, None))[1]} for d in DDL]
     ratio = lambda p, a: (max(p, 1e-3) / max(a, 1e-3)) if p is not None and a else None  # noqa: E731
     dml_ratios = [max(x, 1 / x) for x in (ratio(d["pred"]["seconds"], d["actual"]["seconds"]) for d in result["dml"])
                   if x]
     ddl_ratios = [max(x, 1 / x) for x in (ratio(d["pred"]["seconds"], d["actual"]["seconds"]) for d in result["ddl"]
                                           if d["actual"]["work"] != "metadata") if x]
     def ratios(items, key, skip_metadata=False):
-        return [max(x, 1 / x) for x in (ratio(i[key] if key == "calibrated_seconds" else i["pred"]["seconds"],
+        return [max(x, 1 / x) for x in (ratio(i.get(key) if key != "pred" else i["pred"]["seconds"],
                                               i["actual"]["seconds"]) for i in items
                                         if not (skip_metadata and i["actual"]["work"] == "metadata")) if x]
 
@@ -469,6 +481,11 @@ def main() -> None:
         "ddl_calibrated_ratio": summary(ratios(result["ddl"], "calibrated_seconds", skip_metadata=True)),
         # below the real duration (10 ms and longer statements; shorter ones are fixed costs)
         "calibrated_under": [i["id"] for i in measurable if i["calibrated_seconds"] < i["actual"]["seconds"]],
+        "dml_expected_ratio": summary(ratios(result["dml"], "expected_seconds")),
+        "ddl_expected_ratio": summary(ratios(result["ddl"], "expected_seconds", skip_metadata=True)),
+        # the expected figure is a typical value, not a bound: being below the real one is not a failure
+        "expected_under": [i["id"] for i in measurable if i.get("expected_seconds") is not None
+                           and i["expected_seconds"] < i["actual"]["seconds"]],
         "default_under": [i["id"] for i in measurable if (i["pred"]["seconds"] or 0) < i["actual"]["seconds"]],
         "dml_q_shadow": summary([d["q_shadow"] for d in result["dml"]]),
         "dml_q_live": summary([d["q_live"] for d in result["dml"]]),

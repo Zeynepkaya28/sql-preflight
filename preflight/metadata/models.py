@@ -371,7 +371,8 @@ class Snapshot:
     function_volatility: dict[str, str] | None = None
     # speeds measured from production's own pg_stat_statements history when the snapshot was
     # taken: {"values": {"scan_mb_per_s": ...}, "samples": {"scan_mb_per_s": 4, ...}}; None when
-    # not measured (older snapshot, pg_stat_statements missing, or too few samples)
+    # not measured (older snapshot, pg_stat_statements missing, or too few samples). Since 0.4.32
+    # also "typical": the median speeds without the margins, for the expected duration.
     throughput: dict[str, Any] | None = None
     # session_replication_role given with ALTER ROLE / ALTER DATABASE ... SET (pg_db_role_setting) for
     # this database: {"role": name or None (all roles), "all_databases": bool, "value": ...}. A

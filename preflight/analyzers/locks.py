@@ -87,6 +87,10 @@ class DurationEstimate:
     # computed with a built-in speed: those are deliberately slow (the benchmark measured 4-16x faster
     # on its machine, benchmarks/RESULTS.md), so the value is an upper bound rather than an estimate
     default_speed: bool = False
+    # with the median speeds measured on production instead of the cautious ones (50% of the median,
+    # 25% with one or two samples): what the statement typically takes. None when a speed was not
+    # measured. The risk level still uses ``seconds``.
+    expected_seconds: float | None = None
     # when the row estimate may be too low (impact.rows_may_be_low_by): the duration with that many
     # rows; None otherwise
     upper_seconds: float | None = None
@@ -634,6 +638,8 @@ class LockAnalyzer:
             row_triggers = sum(1 for t in impact.triggers if t.level == "ROW")
             rate = self.throughput.dml_rows_per_s
             seconds = total / rate * (1 + 0.5 * row_triggers)
+            typical = self.throughput.typical_for("dml_rows_per_s")
+            expected = total / typical * (1 + 0.5 * row_triggers) if typical else None
             basis = (msg(f"~{total:,.0f} satır / {rate:,.0f} satır/sn ({self.throughput.label_for('dml_rows_per_s')})", f"~{total:,.0f} rows / {rate:,.0f} rows/s ({self.throughput.label_for('dml_rows_per_s')})")
                      + (msg(f", {row_triggers} satır seviyesi trigger", f", {row_triggers} row-level triggers") if row_triggers else ""))
             default_speed = self.throughput.is_default("dml_rows_per_s")
@@ -649,12 +655,15 @@ class LockAnalyzer:
             if scanned_mb:
                 scan_rate = self.throughput.scan_mb_per_s
                 seconds += scanned_mb / scan_rate
+                typical_scan = self.throughput.typical_for("scan_mb_per_s")
+                expected = expected + scanned_mb / typical_scan if expected is not None and typical_scan else None
                 basis += msg(f" + tam tarama {scanned_mb:,.1f} MB / {scan_rate:,.0f} MB/sn "
                              f"({self.throughput.label_for('scan_mb_per_s')})",
                              f" + full scan {scanned_mb:,.1f} MB / {scan_rate:,.0f} MB/s "
                              f"({self.throughput.label_for('scan_mb_per_s')})")
                 default_speed = default_speed or self.throughput.is_default("scan_mb_per_s")
-            return DurationEstimate(seconds, work.value, basis, "low", default_speed=default_speed)
+            return DurationEstimate(seconds, work.value, basis, "low", default_speed=default_speed,
+                                    expected_seconds=expected)
         if work is Work.UNKNOWN or table is None:
             return DurationEstimate(None, work.value, msg("Tablo boyutu veya yapılacak iş bilinmiyor.", "The table size or the work to be done is unknown."), "unknown")
         size = table.total_size_bytes if work is Work.REWRITE and table.total_size_bytes else table.size_bytes
@@ -663,12 +672,14 @@ class LockAnalyzer:
         mbps = self.throughput.mb_per_s(work)
         source = self.throughput.label_for(_SPEED_KEYS[work])
         seconds = size / 1024 / 1024 / mbps
+        typical = self.throughput.typical_for(_SPEED_KEYS[work])
         label = {Work.SCAN: msg("tam tarama", "full scan"), Work.INDEX_BUILD: msg("indeks oluşturma", "index build"), Work.REWRITE: msg("tablo yeniden yazımı", "table rewrite")}[work]
         return DurationEstimate(
             seconds, work.value,
             msg(f"{label}: {size / 1024 / 1024:,.1f} MB / {mbps:,.0f} MB/sn ({source})", f"{label}: {size / 1024 / 1024:,.1f} MB / {mbps:,.0f} MB/s ({source})"),
             "low",
             default_speed=self.throughput.is_default(_SPEED_KEYS[work]),
+            expected_seconds=size / 1024 / 1024 / typical if typical else None,
         )
 
     def _resources(self, stmt: ParsedStatement, work: Work, table: Table | None, impact: ImpactReport | None,

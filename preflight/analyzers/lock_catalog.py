@@ -365,6 +365,12 @@ class Throughput:
     dml_rows_per_s: float = 20_000.0
     source: str = "varsayılan"   # where the values came from, shown in reports ("varsayılan" = built-in)
     measured: tuple[str, ...] = ()  # with source "ölçüldü": the fields measured on production
+    # with source "ölçüldü": the median of the past runs, without the margins (key, MB/s or rows/s)
+    typical: tuple[tuple[str, float], ...] = ()
+
+    def typical_for(self, key: str) -> float | None:
+        """The median speed measured on production for ``key``; None if not measured."""
+        return dict(self.typical).get(key)
 
     @property
     def label(self) -> str:
@@ -395,7 +401,10 @@ class Throughput:
         values = {k: float(v) for k, v in values.items() if k in known and isinstance(v, (int, float)) and v > 0}
         if not values:
             return None
-        return cls(**values, source="ölçüldü", measured=tuple(sorted(values)))
+        typical = (measured or {}).get("typical") or {}
+        typical = tuple(sorted((k, float(v)) for k, v in typical.items()
+                               if k in values and isinstance(v, (int, float)) and v > 0))
+        return cls(**values, source="ölçüldü", measured=tuple(sorted(values)), typical=typical)
 
     def mb_per_s(self, work: Work) -> float:
         return {Work.SCAN: self.scan_mb_per_s, Work.INDEX_BUILD: self.index_build_mb_per_s,

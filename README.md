@@ -237,7 +237,11 @@ Every entry in `notes` has a machine-readable `code` and a `message` in the sele
   50 MB/s, rewrite 40 MB/s, DML 20,000 rows/s. In the benchmark real durations were 3–15× shorter (measured
   with a warm cache and no concurrent load). A duration computed with a default speed is therefore shown as an
   upper bound (`at most ~…`), and the lock risk reason says so and how to give production's speeds; the risk
-  level itself does not change. Tune them for your hardware in `.preflight.toml`:
+  level itself does not change. When the snapshot measured the speeds from production's history, the report
+  shows two figures: `expected ~…` uses the median of the past runs, and `cautious ~…` the margins below
+  (50% of the median, 25% with only one or two runs). The expected figure is a typical value, not a bound; the
+  risk level uses the cautious one. Snapshots taken before 0.4.32 and `.preflight.toml` values give only one
+  figure. Tune them for your hardware in `.preflight.toml`:
 
   ```toml
   [throughput]

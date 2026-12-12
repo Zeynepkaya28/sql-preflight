@@ -1131,6 +1131,11 @@ def _measure_throughput(conn: psycopg.Connection, snapshot: Snapshot) -> None:
         _scan_speed_from_io(conn, snapshot, values, samples)
     if values:
         snapshot.throughput = {"values": values, "samples": {k: samples[k] for k in values}}
+        # the medians themselves give the expected duration next to the cautious one; pg_stat_io's
+        # read rate is an upper bound on the speed, so it gives none
+        typical = {k: round(report.medians[k], 1) for k in values if k in report.medians}
+        if typical:
+            snapshot.throughput["typical"] = typical
         snapshot.notes.append(Note(
             "THROUGHPUT_MEASURED",
             msg(f"Süre tahminleri için canlının geçmişinden ölçülen hızlar kullanılacak: "

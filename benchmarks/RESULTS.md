@@ -117,6 +117,19 @@ rules **13 / 13**, M3, M10 and M13 now `metadata`. The SF 1 tables above are fro
   and the report says so (`CORRELATED_PREDICATES`). DDL stays further off: production had run only 1–3
   statements of each kind, so those speeds carry an extra margin; M5 (`CREATE INDEX`) had no other index build
   to learn from and stayed on the default (16 s vs 1.3 s).
+- **Expected figure** (since 0.4.32; re-run of the same benchmark, `expected_seconds`): the same leave-one-out
+  speeds without the margins, i.e. the median of the other statements' runs.
+
+  | Duration ratio (either direction) | Cautious: median | Expected: median | Expected: p90 | Within 2× (cautious → expected) |
+  |---|---:|---:|---:|---:|
+  | DML (12) | 2.39 | 1.92 | 4.14 | 25% → 50% |
+  | DDL (6–7, excluding metadata-only) | 3.98 | 1.65 | 1.95 | 14% → 83% |
+
+  The expected figure is a typical value, not a bound: it was below the real duration for 7 of 16 statements
+  (D3, D7, D10, M2, M4, M6, M8), mostly by less than 2×. The cautious figure was below only for D7, as before;
+  the risk level keeps using it. D7's expected figure is 0.22× the real one: its rows are underestimated 4.5×,
+  which the `CORRELATED_PREDICATES` note and the higher figure from 0.4.31 cover. M5 has no measured
+  index-build speed, so it gets no expected figure.
 - D10 (`IN (subquery)`) was underestimated because the model left out the scan that finds the rows. The
   estimate now adds a full read of each table the plan scans sequentially: 1.47 s vs 1.26 s real (calibrated).
 - In D7 the 4.5× row underestimate and the cautious default speed cancelled out (39 s vs 35 s). That is a

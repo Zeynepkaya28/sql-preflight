@@ -6,6 +6,8 @@ reader learns that the number is an upper bound and how to give production's spe
 
 from __future__ import annotations
 
+import pytest
+
 from preflight.analyzers import analyze_script
 from preflight.analyzers.lock_catalog import Throughput
 from preflight.scoring import RiskLevel, RiskThresholds
@@ -55,3 +57,36 @@ def test_transaction_total_is_an_upper_bound(snapshot):
     block = analyze_script(sql, snapshot, throughput=measured).transactions[0]
     note = next(n for n in block.notes if n.code == "LOCK_HELD_ACROSS_STATEMENTS")
     assert "üst sınır" not in note.message and "upper bound" not in note.message
+
+
+def test_measured_medians_give_an_expected_duration(snapshot):
+    measured = Throughput.from_snapshot({"values": {"index_build_mb_per_s": 100},
+                                         "typical": {"index_build_mb_per_s": 400}})
+    duration = analyze_script(INDEX, snapshot, throughput=measured).statements[1].locks.duration
+    assert duration.expected_seconds == pytest.approx(duration.seconds / 4)
+
+
+def test_rows_get_an_expected_duration_too(snapshot):
+    sql = "UPDATE shop.orders SET status = 'x';"   # no WHERE: rows from the statistics, no EXPLAIN needed
+    measured = Throughput.from_snapshot({"values": {"dml_rows_per_s": 10_000, "scan_mb_per_s": 50},
+                                         "typical": {"dml_rows_per_s": 40_000, "scan_mb_per_s": 200}})
+    d = analyze_script(sql, snapshot, throughput=measured).statements[0].locks.duration
+    assert d.seconds and d.expected_seconds == pytest.approx(d.seconds / 4)
+
+
+def test_no_expected_duration_without_medians(snapshot):
+    # older snapshots, .preflight.toml values and the defaults: only the cautious figure
+    for throughput in (None, Throughput(index_build_mb_per_s=400, source=".preflight.toml [throughput]"),
+                       Throughput.from_snapshot({"values": {"index_build_mb_per_s": 400}})):
+        d = analyze_script(INDEX, snapshot, throughput=throughput).statements[1].locks.duration
+        assert d.expected_seconds is None
+
+
+def test_the_risk_level_still_uses_the_cautious_figure(snapshot):
+    measured = Throughput.from_snapshot({"values": {"index_build_mb_per_s": 100},
+                                         "typical": {"index_build_mb_per_s": 400}})
+    seconds = analyze_script(INDEX, snapshot, throughput=measured).statements[1].locks.duration.seconds
+    # red between the expected and the cautious figure: still red
+    result = analyze_script(INDEX, snapshot, throughput=measured,
+                            thresholds=RiskThresholds(lock_seconds_yellow=seconds / 10, lock_seconds_red=seconds / 2))
+    assert result.statements[1].risk.level is RiskLevel.RED

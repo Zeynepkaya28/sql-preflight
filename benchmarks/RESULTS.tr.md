@@ -118,6 +118,19 @@ Yukarıdaki SF 1 tabloları önceki çalışmaya aittir.
   az tahmin ediyor ve rapor bunu söylüyor (`CORRELATED_PREDICATES`). DDL daha uzak kalıyor: canlı her türden
   yalnızca 1–3 ifade çalıştırmıştı, bu hızlara ek pay uygulanıyor; M5 (`CREATE INDEX`) için öğrenilecek başka
   indeks oluşturma yoktu, varsayılanda kaldı (16 sn, gerçek 1,3 sn).
+- **Beklenen değer** (0.4.32'den beri; aynı benchmark'ın yeniden çalıştırılması, `expected_seconds`): aynı
+  leave-one-out hızları paysız, yani diğer ifadelerin çalışmalarının medyanı.
+
+  | Süre oranı (iki yönde) | Temkinli: medyan | Beklenen: medyan | Beklenen: p90 | 2× içinde (temkinli → beklenen) |
+  |---|---:|---:|---:|---:|
+  | DML (12) | 2,39 | 1,92 | 4,14 | %25 → %50 |
+  | DDL (6–7, yalnızca katalog değişikliği hariç) | 3,98 | 1,65 | 1,95 | %14 → %83 |
+
+  Beklenen değer bir sınır değil, tipik bir değerdir: 16 ifadenin 7'sinde gerçek sürenin altında kaldı (D3, D7,
+  D10, M2, M4, M6, M8), çoğunda 2 kattan az. Temkinli değer önceki gibi yalnızca D7'de altında kaldı; risk
+  seviyesi onu kullanmaya devam ediyor. D7'nin beklenen değeri gerçeğin 0,22 katı: satırları 4,5 kat düşük
+  tahmin ediliyor; bunu `CORRELATED_PREDICATES` notu ve 0.4.31'deki yüksek değer karşılıyor. M5'in ölçülmüş
+  indeks oluşturma hızı olmadığı için beklenen değeri yok.
 - D10'da (`IN (alt sorgu)`) süre az tahmin ediliyordu, çünkü satırları bulan tarama modelde yoktu. Tahmin artık
   planın sıralı taradığı her tablonun tam okunmasını ekliyor: 1,47 sn, gerçek 1,26 sn (kalibre).
 - D7'de 4,5 kat az satır tahmini ile temkinli varsayılan hız birbirini götürdü (39 sn, gerçek 35 sn). Bu bir
