@@ -1,5 +1,13 @@
 # Changelog
 
+## Unreleased
+
+### Tests
+
+- `test_which_statistics_fix_a_range` failed now and then: ANALYZE samples rows at random, so the `(mcv)`
+  estimate it checks ranged 5,600–9,500 between runs on PostgreSQL 18. The test now sets the statistics
+  object's target to 1000, which samples every row (17,005 every time, the real count).
+
 ## 0.4.28
 
 ### Fixed
