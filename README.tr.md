@@ -34,6 +34,10 @@ etkisini canlı veriye dokunmadan simüle eden araç.
 [benchmarks/RESULTS.tr.md](benchmarks/RESULTS.tr.md#sınırlar) içinde):
 
 - Gölge veritabanı 9/9 sorguda canlıyla aynı planı üretti.
+- Çarpık (Zipf) veride satır tahminlerinin medyan q-error'u 1,07 oldu. Eşzamanlı yük altında iş parçacıkları
+  tam olarak DDL kilidi tuttuğu kadar bekledi. Yalnızca metadata değiştiren bir DDL'in önündeki açık bir işlem
+  onları `lock_timeout` olmadan 3,0 sn, `lock_timeout` ile 0,56 sn bekletti
+  ([ayrıntılar](benchmarks/RESULTS.tr.md#çarpık-veri-ve-eşzamanlı-yük)).
 - Satır tahmini q-error medyanı 1,05, en kötü değeri 4,5; en kötü sonuç, planlayıcının da yanıldığı ilişkili
   kolonlarda çıktı.
 - DDL'in yapacağı iş gölgeyle 13/13 doğru belirlendi (kurallarla 10/13); kilit seviyeleri de 13/13 doğru.
@@ -172,7 +176,9 @@ içerir. Örnekler:
   tablo hiç ANALYZE edilmemiş, WHERE kolonu için istatistik yok, parametre değerleri bilinmiyor.
 - **FK cascade ağacı:** `ON DELETE/UPDATE CASCADE / SET NULL / SET DEFAULT` zincirleri özyinelemeli
   izlenir. Alt satır sayısı `pg_stats.n_distinct` ile, üniform dağılım varsayılarak tahmin
-  edilir. `NO ACTION/RESTRICT` referansları **hata riski** olarak raporlanır (`FK_RESTRICT`).
+  edilir; ifade üst anahtarları belirtiyorsa (`WHERE id = 1`, `IN (...)`) doğrudan alt satırlar planlayıcıyla tam o
+  anahtarlar için tahmin edilir, böylece çarpık veride sıcak bir üst satır doğru sayılır.
+  `NO ACTION/RESTRICT` referansları **hata riski** olarak raporlanır (`FK_RESTRICT`).
   FK kolonunda indeks yoksa her silinen satır için alt tablonun tamamen tarandığı belirtilir
   (`FK_NOT_INDEXED`). PG18 `NOT ENFORCED` FK'ler etkisiz olarak gösterilir.
 - **Trigger'lar:** Olay ve `UPDATE OF` kolonlarına göre eşleştirilir. `WHEN` koşulu olanlar

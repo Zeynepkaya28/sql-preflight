@@ -5,7 +5,10 @@
   unknown, never as zero.
 * The cascade tree is derived from the FK graph in the snapshot. Child row counts
   assume referencing rows are spread uniformly over parent keys (pg_stats.n_distinct),
-  which is stated in each node's reasons.
+  which is stated in each node's reasons. When the statement names the parent keys
+  (``WHERE id = 1``, ``WHERE id IN (1, 2)``), the direct children are estimated by the planner
+  for exactly those keys instead, so the child's most-common-values list counts: with skewed
+  data one parent can have thousands of times the average (benchmarks/RESULTS.md, skewed data).
 * Triggers are matched by event / ``UPDATE OF`` columns and their bodies are analyzed
   statically (triggers.py); writes done by triggers are followed a few levels deep.
 """
@@ -33,6 +36,10 @@ _CONFIDENCE_ORDER = {"unknown": 0, "low": 1, "medium": 2, "high": 3}
 
 def _min_conf(*levels: str) -> str:
     return min(levels, key=lambda c: _CONFIDENCE_ORDER[c])
+
+
+def _ident(name: str) -> str:
+    return '"' + name.replace('"', '""') + '"'
 
 
 @dataclass
@@ -199,11 +206,13 @@ class ImpactAnalyzer:
                 continue
             rows = mi.estimate.rows
             truncate_cascade = bool(stmt.ddl and stmt.ddl.options.get("cascade"))
+            keys = self._key_values(stmt, mod, table)
             for event in self._cascade_events(mod):
                 report.cascade.extend(
                     self._cascade(table, event, rows, mod.columns, frozenset(), 0, report,
                                   truncate_cascade=truncate_cascade,
-                                  truncated={self.resolver.qualified(m.table) for m in stmt.modifications})
+                                  truncated={self.resolver.qualified(m.table) for m in stmt.modifications},
+                                  key_values=keys)
                 )
             self._rules(table, mod, report)
             self._triggers(table, mod.events, rows, mod.columns, msg("ifadenin kendisi", "the statement itself"), 0, report, set())
@@ -347,8 +356,43 @@ class ImpactAnalyzer:
             events.append("TRUNCATE")
         return events
 
+    @staticmethod
+    def _key_values(stmt: ParsedStatement, mod: Modification, table: Table) -> dict[str, list[str]]:
+        """Columns of the statement's own target that WHERE compares with constants (= / IN)."""
+        if mod.nested or len(stmt.modifications) != 1 or stmt.tables_read:
+            return {}
+        names = {c.name for c in table.columns}
+        out: dict[str, list[str]] = {}
+        for cond in stmt.where:
+            if cond.kind != "equality" or not cond.values or len(cond.columns) != 1:
+                continue
+            col = cond.columns[0].rsplit(".", 1)[-1]
+            # a parameter has no value to estimate with; a subquery is not a constant
+            if col in names and not any("$" in v or "SELECT" in v.upper() for v in cond.values):
+                out.setdefault(col, cond.values)
+        return out
+
+    def _child_rows_for_keys(self, child: Table, fk: ForeignKey,
+                             key_values: dict[str, list[str]]) -> tuple[float, list[str]] | None:
+        """The planner's estimate of the child rows that reference exactly these parent keys."""
+        if self.source is None or len(fk.columns) != 1 or fk.ref_columns[0] not in key_values:
+            return None
+        values = key_values[fk.ref_columns[0]]
+        col = fk.columns[0]
+        sql = (f"SELECT 1 FROM {_ident(child.schema)}.{_ident(child.name)} "
+               f"WHERE {_ident(col)} IN ({', '.join(values)})")
+        try:
+            rows = summarize_plan(self.source.explain(sql, generic=False)).top_rows
+        except EstimateError:
+            return None
+        return rows, [msg(f"Planlayıcının {child.qualified}.{col} istatistikleriyle, bu üst anahtarlar için tahmini "
+                          f"({', '.join(values)}).",
+                          f"The planner's estimate from {child.qualified}.{col} statistics for these parent keys "
+                          f"({', '.join(values)}).")]
+
     def _child_rows(
-        self, parent: Table, child: Table | None, fk: ForeignKey, parent_rows: float | None
+        self, parent: Table, child: Table | None, fk: ForeignKey, parent_rows: float | None,
+        key_values: dict[str, list[str]] | None = None,
     ) -> tuple[float | None, str, list[str]]:
         if child is None:
             return None, "unknown", [msg("Alt tablo snapshot'ta yok.", "The child table is not in the snapshot.")]
@@ -358,6 +402,11 @@ class ImpactAnalyzer:
             return None, "unknown", [msg(f"{child.qualified} hiç ANALYZE edilmemiş.", f"{child.qualified} was never ANALYZEd.")]
         if child.reltuples == 0 or parent_rows == 0:
             return 0.0, "medium", []
+        if key_values:
+            keyed = self._child_rows_for_keys(child, fk, key_values)
+            if keyed is not None:
+                lv, rs = table_confidence(child)
+                return min(keyed[0], child.reltuples), _min_conf("medium", lv), keyed[1] + rs
         stats = [s for s in child.stats if s.attname == fk.columns[0]]
         stats.sort(key=lambda s: s.inherited)  # prefer the table's own statistics
         if stats and stats[0].n_distinct:
@@ -410,7 +459,10 @@ f"({child.qualified}.{fk.columns[0]} n_distinct, uniform distribution).")
         *,
         truncate_cascade: bool = False,
         truncated: set[str] | None = None,
+        key_values: dict[str, list[str]] | None = None,
     ) -> list[CascadeNode]:
+        """``key_values``: parent columns the statement compares with constants; only for the
+        statement's own target (depth 0), whose keys are known."""
         nodes: list[CascadeNode] = []
         for fk in self.resolver.foreign_keys_referencing(parent):
             child = self.resolver.table(TableRef(name=fk.table, schema=fk.schema))
@@ -451,7 +503,7 @@ f"({child.qualified}.{fk.columns[0]} n_distinct, uniform distribution).")
                                          0.0, "high", [msg("NOT ENFORCED: kontrol veya cascade yapılmaz.", "NOT ENFORCED: no checks or cascades happen.")]))
                 continue
 
-            rows, level, reasons = self._child_rows(parent, child, fk, parent_rows)
+            rows, level, reasons = self._child_rows(parent, child, fk, parent_rows, key_values)
             if action == "CASCADE":
                 child_action = event
             elif action in {"SET NULL", "SET DEFAULT"}:

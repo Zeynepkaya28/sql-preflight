@@ -121,13 +121,72 @@ rules **13 / 13**, M3, M10 and M13 now `metadata`. The SF 1 tables above are fro
 | Lock levels are correct | ✅ 13/13 (also verified with `pg_locks` for 66 statements in phase 2) |
 | Duration estimates are accurate | ⚠️ With the defaults, on the safe side but 3–15× too high; calibrate with `[throughput]` |
 
+## Skewed data and concurrent load
+
+The TPC-H-shaped data above is uniform and was measured with no other sessions. A second benchmark measures
+both: [results/skew_load.md](results/skew_load.md) ([json](results/skew_load.json)).
+
+```bash
+python benchmarks/run_skew_load.py            # 100k customers, 1M orders, 8 worker threads
+```
+
+**Data.** `orders.customer_id` is Zipf-like (customer *k* is chosen with probability ~1/*k*): customer #1 has
+60,509 orders, the median customer 2, and 17,975 customers have none. `customer.city` determines `country`,
+`orders.status` follows `created`, and `shipped` is always after `created`.
+
+**Rows (12 statements).** Median q-error 1.07 (shadow and production EXPLAIN gave the same numbers).
+- Hot, warm and cold keys, `IN` lists and ranges on the skewed column are estimated well, within 1.2×. The
+  planner's most-common-values list holds the hot keys.
+- The misses are where the planner has no statistic for the relation between columns, and the tool says so
+  in each case:
+  - S7, two correlated equalities: 4.9× too low (`CORRELATED_PREDICATES`, suggests `(dependencies)`).
+  - S8, a correlated equality and range: 36× too low (`CORRELATED_PREDICATES`, suggests `(mcv)`).
+  - S9, `shipped > created`: 3× too low (`COLUMN_COMPARISON_ESTIMATE`).
+- The worst q-error, 42, is an overestimate: a key with no rows (S4, S11) gets the planner's average for keys
+  outside the MCV list.
+
+**Cascades.** This run found a real error, fixed in the same change. Deleting customer #1 removes 60,509
+orders by `ON DELETE CASCADE`, but the tool estimated **24**. It assumed every parent has the average number
+of children (n_distinct). Now, when the statement names the parent keys (`WHERE id = 1`,
+`WHERE id IN (...)`), the direct children are estimated by the planner for exactly those keys. The estimate
+became 60,900. For a parent selected by another column (S12, `country = 'C1'`) the keys are not known; the
+average is still used and was 4.8× too high (1,000,000 estimated, capped at the table size, 206,533 real).
+
+**DDL under load.** Eight threads ran point reads and updates on `orders` (1M rows). Each DDL was run once
+idle and once under that load.
+
+| Statement | Lock | Estimate | Idle | Under load | Longest worker wait |
+|---|---|---:|---:|---:|---:|
+| `ADD COLUMN ... DEFAULT 'x'` | ACCESS EXCLUSIVE | 0 s | 0.00 s | 0.00 s | 0.003 s |
+| `ALTER COLUMN qty TYPE bigint` (rewrite) | ACCESS EXCLUSIVE | ≤ 2.55 s | 0.99 s | 1.04 s | 1.07 s |
+| `CREATE INDEX` | SHARE | ≤ 1.30 s | 0.25 s | 0.24 s | 0.27 s |
+
+- The workers were stalled for as long as the lock was held, and no longer.
+- The duration upper bound (default speeds) was 2.5–5× above the real duration. It was above it in every case.
+- Light concurrent load did not slow the DDL itself.
+
+**The lock queue.** A session kept a transaction open on `orders` for 3 s. Then the metadata-only `ADD
+COLUMN` started.
+
+| `lock_timeout` | DDL | Longest worker wait |
+|---|---|---:|
+| none | waited 3.00 s, then ran | **3.00 s** |
+| 500 ms | gave up after 0.56 s (`55P03`) | **0.56 s** |
+
+- The statement itself takes no time, yet with no `lock_timeout` every worker waited behind it for as long as
+  the other transaction stayed open.
+- With the timeout the outage was bounded, and the statement can simply be retried.
+- The tool reports exactly this risk for the statement: `LOCK_TIMEOUT_MISSING`, and `LOCK_QUEUE` 🟡.
+
 ## Limits
 
 - **The data is not dbgen and is uniform.** Real databases more often have skewed distributions and
   correlated columns. D7 shows that the error can then be as large as the planner's. The tool does not fix
-  the planner; it only obtains the planner's estimate without touching production.
-- **One machine, warm cache.** The duration measurements include no concurrent load, lock waits or cold
-  cache. Time spent waiting in the lock queue was not measured; only how long the lock was held.
+  the planner; it only obtains the planner's estimate without touching production. Skewed and correlated
+  data are measured separately (see above), but on one synthetic dataset.
+- **One machine, warm cache.** The TPC-H duration measurements include no concurrent load or cold cache.
+  The load benchmark above used 8 light worker threads, not a production workload; heavy I/O contention
+  would slow the DDL itself, which was not measured.
 - **Small sample.** 12 DML, 13 DDL and 9 queries are enough to show the direction, not to give statistical
   confidence intervals.
 - **Rolled-back transactions.** DML and DDL were measured in transactions that were rolled back. The work

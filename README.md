@@ -30,6 +30,9 @@ PostgreSQL database, without touching production data.
 [benchmarks/RESULTS.md](benchmarks/RESULTS.md#limits)):
 
 - The shadow database produced the same plan as production for 9/9 queries.
+- On skewed (Zipf) data the row estimates had a median q-error of 1.07. Under concurrent load, workers were
+  stalled exactly as long as the DDL held its lock. An open transaction in front of a metadata-only DDL stalled
+  them 3.0 s without `lock_timeout` and 0.56 s with it ([details](benchmarks/RESULTS.md#skewed-data-and-concurrent-load)).
 - Row estimates: median q-error 1.05, worst 4.5; the worst case was correlated columns, where the planner
   itself is wrong.
 - The work a DDL statement does was identified correctly 13/13 with the shadow (10/13 with rules only);
@@ -166,7 +169,9 @@ Every entry in `notes` has a machine-readable `code` and a `message` in the sele
   `unknown`) with reasons. Example reasons: stale statistics (more than 20% of rows changed since the last
   ANALYZE), the table was never analyzed, no statistics for a WHERE column, unknown parameter values.
 - **FK cascade tree:** `ON DELETE/UPDATE CASCADE / SET NULL / SET DEFAULT` chains are followed recursively.
-  Child row counts are estimated from `pg_stats.n_distinct`, assuming a uniform distribution. `NO ACTION/RESTRICT`
+  Child row counts are estimated from `pg_stats.n_distinct`, assuming a uniform distribution; when the statement
+  names the parent keys (`WHERE id = 1`, `IN (...)`), the planner estimates the direct children for exactly those
+  keys, so a hot parent in skewed data is counted right. `NO ACTION/RESTRICT`
   references are reported as an **error risk** (`FK_RESTRICT`). Without an index on the FK column the report
   says the child table is scanned completely for every deleted row (`FK_NOT_INDEXED`). PG18 `NOT ENFORCED`
   FKs are shown as inactive.

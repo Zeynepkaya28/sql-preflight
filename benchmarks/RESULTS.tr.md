@@ -122,13 +122,73 @@ Yukarıdaki SF 1 tabloları önceki çalışmaya aittir.
 | Kilit seviyeleri doğrudur | ✅ 13/13 (Aşama 2'de 66 ifadede `pg_locks` ile de doğrulandı) |
 | Süre tahminleri doğrudur | ⚠️ Varsayılanlarla güvenli yönde ama 3–15 kat fazla; `[throughput]` ile kalibre edilir |
 
+## Çarpık veri ve eşzamanlı yük
+
+Yukarıdaki TPC-H biçimli veri üniformdur ve başka oturum yokken ölçüldü. İkinci bir benchmark ikisini de
+ölçer: [results/skew_load.md](results/skew_load.md) ([json](results/skew_load.json)).
+
+```bash
+python benchmarks/run_skew_load.py            # 100 bin müşteri, 1 milyon sipariş, 8 iş parçacığı
+```
+
+**Veri.** `orders.customer_id` Zipf benzeri dağılır (*k*. müşteri ~1/*k* olasılıkla seçilir): 1 numaralı
+müşterinin 60.509 siparişi var, medyan müşterinin 2, 17.975 müşterinin hiç yok. `customer.city`, `country`'yi
+belirler, `orders.status` `created`'a bağlıdır ve `shipped` her zaman `created`'dan sonradır.
+
+**Satırlar (12 ifade).** Medyan q-error 1,07 (gölge ve canlı EXPLAIN aynı sayıları verdi).
+- Sıcak, ılık ve soğuk anahtarlar, `IN` listeleri ve çarpık kolondaki aralıklar 1,2 kat içinde doğru tahmin
+  edildi. Sıcak anahtarlar planlayıcının en sık değerler (MCV) listesinde.
+- Iskalar, planlayıcının kolonlar arasındaki ilişkiye dair istatistiğinin olmadığı yerlerde. Araç her birinde
+  bunu söylüyor:
+  - S7, iki ilişkili eşitlik: 4,9 kat düşük (`CORRELATED_PREDICATES`, `(dependencies)` önerir).
+  - S8, ilişkili bir eşitlik ve aralık: 36 kat düşük (`CORRELATED_PREDICATES`, `(mcv)` önerir).
+  - S9, `shipped > created`: 3 kat düşük (`COLUMN_COMPARISON_ESTIMATE`).
+- En kötü q-error olan 42 fazla tahmin: hiç satırı olmayan bir anahtar (S4, S11), planlayıcının MCV listesi
+  dışındaki anahtarlar için ortalamasını alıyor.
+
+**Cascade'ler.** Bu çalıştırma gerçek bir hata buldu; hata aynı değişiklikte düzeltildi. 1 numaralı
+müşterinin silinmesi `ON DELETE CASCADE` ile 60.509 siparişi siliyor, ama araç **24** tahmin ediyordu. Her
+ebeveynin ortalama sayıda çocuğu olduğunu (n_distinct) varsayıyordu. Artık ifade ebeveyn anahtarlarını
+belirtiyorsa (`WHERE id = 1`, `WHERE id IN (...)`), doğrudan çocuklar planlayıcıyla tam o anahtarlar için
+tahmin ediliyor. Tahmin 60.900 oldu. Başka bir kolonla seçilen ebeveynlerde (S12, `country = 'C1'`) anahtarlar
+bilinmiyor; ortalama kullanılmaya devam ediyor ve 4,8 kat yüksek çıktı (1.000.000 tahmin, tablo boyutuyla
+sınırlı; gerçek 206.533).
+
+**Yük altında DDL.** Sekiz iş parçacığı `orders` (1 milyon satır) üzerinde tekil okuma ve güncelleme yaptı.
+Her DDL bir kez boştayken, bir kez bu yük altında çalıştırıldı.
+
+| İfade | Kilit | Tahmin | Boşta | Yük altında | En uzun iş parçacığı beklemesi |
+|---|---|---:|---:|---:|---:|
+| `ADD COLUMN ... DEFAULT 'x'` | ACCESS EXCLUSIVE | 0 sn | 0,00 sn | 0,00 sn | 0,003 sn |
+| `ALTER COLUMN qty TYPE bigint` (rewrite) | ACCESS EXCLUSIVE | ≤ 2,55 sn | 0,99 sn | 1,04 sn | 1,07 sn |
+| `CREATE INDEX` | SHARE | ≤ 1,30 sn | 0,25 sn | 0,24 sn | 0,27 sn |
+
+- İş parçacıkları kilit tutulduğu sürece bekledi, daha fazla değil.
+- Süre üst sınırı (varsayılan hızlar) gerçek sürenin 2,5–5 katıydı; her durumda gerçek sürenin üstünde kaldı.
+- Hafif eşzamanlı yük DDL'in kendisini yavaşlatmadı.
+
+**Kilit kuyruğu.** Bir oturum `orders` üzerinde 3 sn boyunca açık bir işlem tuttu. Ardından yalnızca metadata
+değiştiren `ADD COLUMN` başladı.
+
+| `lock_timeout` | DDL | En uzun iş parçacığı beklemesi |
+|---|---|---:|
+| yok | 3,00 sn bekledi, sonra çalıştı | **3,00 sn** |
+| 500 ms | 0,56 sn sonra vazgeçti (`55P03`) | **0,56 sn** |
+
+- İfadenin kendisi hiç süre almıyor; yine de `lock_timeout` yokken bütün iş parçacıkları, diğer işlem açık
+  kaldığı sürece onun arkasında bekledi.
+- Zaman aşımıyla kesinti sınırlı kaldı; ifade yeniden denenebilir.
+- Araç bu ifade için tam olarak bu riski bildiriyor: `LOCK_TIMEOUT_MISSING` ve `LOCK_QUEUE` 🟡.
+
 ## Sınırlar
 
 - **Veri dbgen değil ve üniform.** Gerçek veritabanlarında eğik dağılımlar ve ilişkili kolonlar daha sık
   görülür. D7, bu durumda hatanın planlayıcının hatası kadar büyüyebileceğini gösteriyor. Araç planlayıcıyı
-  düzeltmiyor; yalnızca onun tahminini canlıya dokunmadan alıyor.
-- **Tek makine ve sıcak önbellek.** Süre ölçümleri eşzamanlı yük, kilit beklemesi ve soğuk önbellek
-  içermiyor. Kilit kuyruğunda bekleme süresi ölçülmedi; yalnızca kilidin tutulma süresi ölçüldü.
+  düzeltmiyor; yalnızca onun tahminini canlıya dokunmadan alıyor. Çarpık ve ilişkili veri ayrıca ölçüldü
+  (yukarıda), ama tek bir sentetik veri setinde.
+- **Tek makine ve sıcak önbellek.** TPC-H süre ölçümleri eşzamanlı yük ve soğuk önbellek içermiyor.
+  Yukarıdaki yük benchmark'ı 8 hafif iş parçacığı kullandı, gerçek bir canlı iş yükü değil; yoğun G/Ç
+  rekabeti DDL'in kendisini yavaşlatır, bu ölçülmedi.
 - **Küçük örneklem.** 12 DML, 13 DDL ve 9 sorgu, yönü göstermek için yeterli ama istatistiksel güven aralığı
   vermek için değil.
 - **Geri alınan transaction'lar.** DML ve DDL ölçümleri geri alınan transaction'larda yapıldı. Yapılan iş
