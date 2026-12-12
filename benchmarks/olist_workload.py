@@ -12,6 +12,8 @@ from workload import Ddl, Dml, Query
 
 SCHEMA = "olist"
 TITLE = "Olist (Kaggle) gerçek e-ticaret verisi"
+SCHEMA_FILE = "olist_schema.sql"
+AFTER_LOAD = None
 _ORDER_CHILDREN = ("olist.order_items", "olist.order_payments", "olist.order_reviews")
 
 DML = [

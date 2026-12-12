@@ -205,10 +205,10 @@ bizim: bu mağazayı işleten bir ekibin yazacağı türden migration'lar ve ver
 | Ölçüt | Sonuç |
 |---|---|
 | Gölgede ve canlıda aynı plan | 7/7 |
-| DML satır, medyan q-error | 1,07 (en kötü 4,23; %79'u 2 kat içinde) |
+| DML satır, medyan q-error | 1,05 (en kötü 4,23; %71'i 2 kat içinde) |
 | DDL işi (gölge / kurallar) ve kilit seviyesi | 14/14, 14/14, 14/14 |
-| Cascade satırları (D2, D10, D13) | 1.821 / 1.815 · 2.722 / 1.862 · 3 / 5 |
-| Süre, medyan oran: varsayılan → kalibre | DML 12,1 → 2,6 kat, DDL 6,6 → 2,9 kat; hiçbir kalibre tahmin gerçeğin altında değil |
+| Cascade satırları (D2, D10, D13) | 2.020 / 1.815 · 2.505 / 1.862 · 3 / 5 |
+| Süre, medyan oran: varsayılan → kalibre | DML 10,7 → 2,5 kat, DDL 6,3 → 2,9 kat; hiçbir kalibre tahmin gerçeğin altında değil |
 
 - **Dört büyük satır hatasının dördü de planlayıcının, araç her birini işaretliyor.** D8 (`state = 'SP' AND
   city = 'sao paulo'`: şehir eyaleti belirliyor) ve D9 (`payment_type = 'voucher' AND installments = 1`)
@@ -218,17 +218,57 @@ bizim: bu mağazayı işleten bir ekibin yazacağı türden migration'lar ve ver
   olduğunu, notlar koşulun türünü anlatır.
 - **Cascade, ebeveyn başına ortalama çocuk satır sayısından tahmin ediliyor.** D13, ortalaması yaklaşık 3 iken
   5 çocuk satırı olan tek bir siparişi siliyor; 3 tahmin edildi. D10 `unavailable` siparişlerin müşterilerini
-  siliyor; bu siparişlerin kalemi yok, bunu bir ortalama bilemez, tahmin 1,5 kat yüksek çıktı.
+  siliyor; bu siparişlerin kalemi yok, bunu bir ortalama bilemez, tahmin 1,3 kat yüksek çıktı.
 - **Buradaki süreler milisaniye düzeyinde** (en büyük tablo 68 MB), bu yüzden süre oranları TPC-H'dekinden
   daha gürültülü; ama aynı yönü gösteriyor: varsayılanlar bu makinede çok temkinli, `pg_stat_statements`
   ile kalibre edilen hızlar tahmini yaklaşık 3 kat içine getiriyor.
+
+## Büyük gerçek veri: Instacart
+
+[Instacart Market Basket](https://www.kaggle.com/datasets/psparks/instacart-market-basket-analysis) veri seti
+aynı şeyleri büyük bir tabloda sınıyor: `order_products` 33,8 milyon satır (heap 1,4 GB, indekslerle 2,1 GB),
+`orders` 3,4 milyon. Süreler burada milisaniye değil saniye. Veri bu depoda yok;
+`python benchmarks/run_benchmark.py --dataset instacart --data-dir <klasör>` çalıştırın. Şema
+([instacart_schema.sql](instacart_schema.sql)) ile 12 DML, 12 DDL ve 6 sorguluk iş yükü
+([instacart_workload.py](instacart_workload.py)) bizim. Tüm sonuçlar: [results/instacart.md](results/instacart.md).
+
+| Ölçüt | Sonuç |
+|---|---|
+| Gölgede ve canlıda aynı plan | 6/6 |
+| DML satır, medyan q-error | 1,07 (en kötü 16,1, D6, işaretli) |
+| DDL işi (gölge / kurallar) ve kilit seviyesi | 12/12, 12/12, 12/12 |
+| Süre, medyan oran: varsayılan → kalibre | DML 11,8 → 2,4 kat, DDL 5,1 → 3,7 kat |
+
+**Cascade tahmininde gerçek bir hata buldu; düzeltildi.** Üst satır başına alt satır sayısı, alt satırların alt
+kolonun `n_distinct` değerine bölünmesiyle bulunuyordu. Bu tabloda ANALYZE `n_distinct(order_id)`'yi örnekten
+374–394 bin tahmin ediyor (PostgreSQL 18'de üç çalıştırma), gerçek değer 3.346.083; istatistik hedefi 1000'de
+2,20 milyon, 10000'de 2,57 milyon. Yani her siparişin 9,9 değil 87 kalemi olduğu varsayılıyordu:
+
+| İfade | Cascade satırları: önce → şimdi | Gerçek |
+|---|---:|---:|
+| D11 `DELETE FROM orders WHERE order_id BETWEEN 1 AND 20000` | 2.014.922 → 189.460 | 198.113 |
+| D4 `DELETE FROM orders WHERE user_id = 1` | 2.707 → 306 | 70 |
+| D1 `DELETE FROM orders WHERE eval_set = 'test'` | 6.960.711 → 711.385 | 0 |
+
+Tahmin artık, planlayıcının kendi join tahmini gibi, alt kolonun `n_distinct` değeri ile üst tablonun satır
+sayısından büyük olana bölüyor (bu 20.000 sipariş için planlayıcının tahmini 191.698 alt satır). D1 ve D11
+🔴'dan 🟡'ya indi. D1 hâlâ çok uzak ve istatistikle düzeltilemez: `test` siparişlerinin hiç kalemi yok.
+Eski, yüksek değer yalnızca alt satırı olan üst satırlar etkileniyorsa doğrudur; bu yüzden ikisi 2 kattan fazla
+farklıysa `CASCADE_FANOUT_RANGE` notu onu `ALTER TABLE ... SET (n_distinct = ...)` düzeltmesiyle birlikte verir,
+yüksek risk eşiğini aşıyorsa `CASCADE_MAY_BE_HIGHER` 🟡 verir.
+
+- **D6** (`order_number = 1 AND days_since_prior_order IS NULL`: ikisi de "ilk sipariş" demek) 16 kat düşük
+  tahmin edildi ve `CORRELATED_PREDICATES` aldı. Kalibre süresi (0,38 sn) gerçeğin (0,78 sn) altında kalan tek
+  süre oldu, çünkü satır sayısı düşüktü.
+- **D3** (MCV listesinde olmayan nadir bir ürün) 7 kat yüksek: planlayıcı MCV dışındaki bir değeri diğerlerinin
+  ortalamasıyla tahmin eder.
 
 ## Sınırlar
 
 - **Veri dbgen değil ve üniform.** Gerçek veritabanlarında eğik dağılımlar ve ilişkili kolonlar daha sık
   görülür. D7, bu durumda hatanın planlayıcının hatası kadar büyüyebileceğini gösteriyor. Araç planlayıcıyı
   düzeltmiyor; yalnızca onun tahminini canlıya dokunmadan alıyor. Çarpık ve ilişkili veri ayrıca ölçüldü
-  (yukarıda) ve bir de gerçek veri setinde (Olist), ama o küçük (190 MB).
+  (yukarıda) ve iki gerçek veri setinde: Olist (190 MB) ve Instacart (2,4 GB).
 - **Tek makine ve sıcak önbellek.** TPC-H süre ölçümleri eşzamanlı yük ve soğuk önbellek içermiyor.
   Yukarıdaki yük benchmark'ı 8 hafif iş parçacığı kullandı, gerçek bir canlı iş yükü değil; yoğun G/Ç
   rekabeti DDL'in kendisini yavaşlatır, bu ölçülmedi.

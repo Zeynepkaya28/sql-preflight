@@ -34,8 +34,10 @@ PostgreSQL database, without touching production data.
   stalled exactly as long as the DDL held its lock. An open transaction in front of a metadata-only DDL stalled
   them 3.0 s without `lock_timeout` and 0.56 s with it ([details](benchmarks/RESULTS.md#skewed-data-and-concurrent-load)).
 - Row estimates: median q-error 1.05, worst 4.5; the worst case was correlated columns, where the planner
-  itself is wrong. On real data (the public Olist e-commerce dataset) the median was 1.07, and each of the four
+  itself is wrong. On real data (the public Olist e-commerce dataset) the median was 1.05, and each of the four
   estimates off by 2× or more carried a note saying why ([details](benchmarks/RESULTS.md#real-data-olist-e-commerce)).
+  On the 34-million-row Instacart table the median was 1.07 too; it showed cascade estimates 10× too high on large
+  tables, which is fixed ([details](benchmarks/RESULTS.md#real-data-at-size-instacart)).
 - The work a DDL statement does was identified correctly 13/13 with the shadow (10/13 with rules only);
   lock levels 13/13.
 - A passing shadow run does not prove the statement succeeds on production data: the shadow tables are
@@ -171,7 +173,12 @@ Every entry in `notes` has a machine-readable `code` and a `message` in the sele
   `unknown`) with reasons. Example reasons: stale statistics (more than 20% of rows changed since the last
   ANALYZE), the table was never analyzed, no statistics for a WHERE column, unknown parameter values.
 - **FK cascade tree:** `ON DELETE/UPDATE CASCADE / SET NULL / SET DEFAULT` chains are followed recursively.
-  Child row counts are estimated from `pg_stats.n_distinct`, assuming a uniform distribution; when the statement
+  Child row counts assume a uniform distribution, as the planner's join estimate does: child rows divided by the
+  larger of the child column's `n_distinct` and the parent's row count. On large tables ANALYZE undercounts
+  `n_distinct` from its sample (34 million rows: 3.35 million real, ~0.39 million estimated), and dividing by it
+  alone made cascades 10× too high. When the two differ by more than 2×, `CASCADE_FANOUT_RANGE` gives the higher
+  figure (right if only parents that have children are affected) and how to set the real `n_distinct`;
+  `CASCADE_MAY_BE_HIGHER` gives 🟡 if that figure crosses the high-risk threshold. When the statement
   names the parent keys (`WHERE id = 1`, `IN (...)`), the planner estimates the direct children for exactly those
   keys, so a hot parent in skewed data is counted right. `NO ACTION/RESTRICT`
   references are reported as an **error risk** (`FK_RESTRICT`). Without an index on the FK column the report

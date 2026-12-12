@@ -1,0 +1,838 @@
+{
+  "sf": null,
+  "title": "Instacart (Kaggle) gerçek market sepeti verisi",
+  "date": "2026-12-12",
+  "env": {
+    "cpus": 16,
+    "memory_gb": 15.472850799560547,
+    "host": "Windows-11-10.0.26300-SP0"
+  },
+  "timings": {
+    "snapshot": 0.11759900000106427,
+    "shadow_build": 2.475417400000879
+  },
+  "load": {
+    "seconds": 26.47648200000185,
+    "server_version": "18.7 (Debian 18.7-1.pgdg13+5)",
+    "tables": [
+      {
+        "table": "order_products",
+        "rows": 33821664,
+        "heap_bytes": 1497759744,
+        "total_bytes": 2257854464
+      },
+      {
+        "table": "orders",
+        "rows": 3421083,
+        "heap_bytes": 204996608,
+        "total_bytes": 281952256
+      },
+      {
+        "table": "products",
+        "rows": 49688,
+        "heap_bytes": 3801088,
+        "total_bytes": 4972544
+      },
+      {
+        "table": "aisles",
+        "rows": 134,
+        "heap_bytes": 8192,
+        "total_bytes": 65536
+      },
+      {
+        "table": "departments",
+        "rows": 21,
+        "heap_bytes": 8192,
+        "total_bytes": 65536
+      }
+    ]
+  },
+  "shadow_report": {
+    "failed": [],
+    "stats_problems": []
+  },
+  "plans": [
+    {
+      "id": "Q1",
+      "same_plan": true,
+      "prod_rows": 10,
+      "shadow_rows": 10,
+      "prod_cost": 448383.86,
+      "shadow_cost": 448383.86,
+      "actual_rows": 10.0,
+      "planner_q_error": 1.0,
+      "seconds": 3.676777700002276
+    },
+    {
+      "id": "Q2",
+      "same_plan": true,
+      "prod_rows": 21,
+      "shadow_rows": 21,
+      "prod_cost": 513492.95,
+      "shadow_cost": 513492.95,
+      "actual_rows": 21.0,
+      "planner_q_error": 1.0,
+      "seconds": 4.022222100000363
+    },
+    {
+      "id": "Q3",
+      "same_plan": true,
+      "prod_rows": 24,
+      "shadow_rows": 24,
+      "prod_cost": 45096.08,
+      "shadow_cost": 45096.08,
+      "actual_rows": 24.0,
+      "planner_q_error": 1.0,
+      "seconds": 0.0730440000006638
+    },
+    {
+      "id": "Q4",
+      "same_plan": true,
+      "prod_rows": 27,
+      "shadow_rows": 27,
+      "prod_cost": 43946.67,
+      "shadow_cost": 43941.79,
+      "actual_rows": 11.0,
+      "planner_q_error": 2.4545454545454546,
+      "seconds": 0.04129029999967315
+    },
+    {
+      "id": "P1",
+      "same_plan": true,
+      "prod_rows": 83,
+      "shadow_rows": 83,
+      "prod_cost": 181.93,
+      "shadow_cost": 181.56,
+      "actual_rows": 9.0,
+      "planner_q_error": 9.222222222222221,
+      "seconds": 0.0007174999991548248
+    },
+    {
+      "id": "P2",
+      "same_plan": true,
+      "prod_rows": 1,
+      "shadow_rows": 1,
+      "prod_cost": 8.45,
+      "shadow_cost": 8.2,
+      "actual_rows": 1.0,
+      "planner_q_error": 1.0,
+      "seconds": 0.0006149000000732485
+    }
+  ],
+  "dml": [
+    {
+      "id": "D1",
+      "sql": "DELETE FROM instacart.orders WHERE eval_set = 'test'",
+      "note": "MCV + cascade (bu siparişlerin satırı yok)",
+      "cascade": "instacart.order_products",
+      "pred": {
+        "shadow_rows": 71957.0,
+        "live_rows": 71957.0,
+        "confidence": "high",
+        "cascade_rows": 711384.516671475,
+        "seconds": 40.47040916690709,
+        "risk": "yellow",
+        "notes": [
+          "CASCADE_FANOUT_RANGE",
+          "TARGET_SEQ_SCAN"
+        ]
+      },
+      "actual": {
+        "rows": 75000,
+        "cascade_rows": 0,
+        "seconds": 1.0501960999972653
+      },
+      "q_shadow": 1.0422891449059855,
+      "q_live": 1.0422891449059855,
+      "q_cascade": 711384.516671475,
+      "calibrated_seconds": 8.165357425315085
+    },
+    {
+      "id": "D2",
+      "sql": "UPDATE instacart.order_products SET reordered = false WHERE product_id = 24852",
+      "note": "çarpık eşitlik (en popüler ürün)",
+      "cascade": null,
+      "pred": {
+        "shadow_rows": 488159.0,
+        "live_rows": 488159.0,
+        "confidence": "high",
+        "cascade_rows": 0.0,
+        "seconds": 33.93045,
+        "risk": "yellow",
+        "notes": [
+          "TARGET_SEQ_SCAN"
+        ]
+      },
+      "actual": {
+        "rows": 491291,
+        "cascade_rows": null,
+        "seconds": 6.718086199998652
+      },
+      "q_shadow": 1.0064159423466534,
+      "q_live": 1.0064159423466534,
+      "q_cascade": null,
+      "calibrated_seconds": 6.740476585791835
+    },
+    {
+      "id": "D3",
+      "sql": "UPDATE instacart.order_products SET reordered = false WHERE product_id = 4",
+      "note": "eşitlik, MCV dışı (n_distinct)",
+      "cascade": null,
+      "pred": {
+        "shadow_rows": 2476.0,
+        "live_rows": 2476.0,
+        "confidence": "high",
+        "cascade_rows": 0.0,
+        "seconds": 9.6463,
+        "risk": "green",
+        "notes": [
+          "TARGET_SEQ_SCAN"
+        ]
+      },
+      "actual": {
+        "rows": 351,
+        "cascade_rows": null,
+        "seconds": 0.6606902999992599
+      },
+      "q_shadow": 7.054131054131054,
+      "q_live": 7.054131054131054,
+      "q_cascade": null,
+      "calibrated_seconds": 1.831510929738143
+    },
+    {
+      "id": "D4",
+      "sql": "DELETE FROM instacart.orders WHERE user_id = 1",
+      "note": "eşitlik + küçük cascade",
+      "cascade": "instacart.order_products",
+      "pred": {
+        "shadow_rows": 31.0,
+        "live_rows": 31.0,
+        "confidence": "high",
+        "cascade_rows": 306.4735886267594,
+        "seconds": 1.3202070127646712,
+        "risk": "green",
+        "notes": [
+          "CASCADE_FANOUT_RANGE",
+          "TARGET_SEQ_SCAN"
+        ]
+      },
+      "actual": {
+        "rows": 11,
+        "cascade_rows": 70,
+        "seconds": 0.22259410000333446
+      },
+      "q_shadow": 2.8181818181818183,
+      "q_live": 2.8181818181818183,
+      "q_cascade": 4.37819412323942,
+      "calibrated_seconds": 0.2506624498702387
+    },
+    {
+      "id": "D5",
+      "sql": "UPDATE instacart.orders SET days_since_prior_order = 0 WHERE days_since_prior_order IS NULL",
+      "note": "IS NULL (null_frac)",
+      "cascade": null,
+      "pred": {
+        "shadow_rows": 209370.0,
+        "live_rows": 209370.0,
+        "confidence": "high",
+        "cascade_rows": 0.0,
+        "seconds": 11.771833333333333,
+        "risk": "yellow",
+        "notes": [
+          "TARGET_SEQ_SCAN"
+        ]
+      },
+      "actual": {
+        "rows": 206209,
+        "cascade_rows": null,
+        "seconds": 1.089724000001297
+      },
+      "q_shadow": 1.0153291078468931,
+      "q_live": 1.0153291078468931,
+      "q_cascade": null,
+      "calibrated_seconds": 2.3635872822616673
+    },
+    {
+      "id": "D6",
+      "sql": "UPDATE instacart.orders SET order_dow = order_dow WHERE order_number = 1 AND days_since_prior_order IS NULL",
+      "note": "tam ilişkili kolonlar (ilk sipariş ⇔ NULL)",
+      "cascade": null,
+      "pred": {
+        "shadow_rows": 12813.0,
+        "live_rows": 12813.0,
+        "confidence": "high",
+        "cascade_rows": 0.0,
+        "seconds": 1.9439833333333332,
+        "risk": "yellow",
+        "notes": [
+          "CORRELATED_PREDICATES",
+          "TARGET_SEQ_SCAN"
+        ]
+      },
+      "actual": {
+        "rows": 206209,
+        "cascade_rows": null,
+        "seconds": 0.7789856999988842
+      },
+      "q_shadow": 16.093732927495513,
+      "q_live": 16.093732927495513,
+      "q_cascade": null,
+      "calibrated_seconds": 0.3767665065177186
+    },
+    {
+      "id": "D7",
+      "sql": "UPDATE instacart.order_products SET reordered = true WHERE add_to_cart_order > 30",
+      "note": "histogram kuyruğu",
+      "cascade": null,
+      "pred": {
+        "shadow_rows": 435132.0,
+        "live_rows": 435132.0,
+        "confidence": "high",
+        "cascade_rows": 0.0,
+        "seconds": 31.2791,
+        "risk": "yellow",
+        "notes": [
+          "TARGET_SEQ_SCAN"
+        ]
+      },
+      "actual": {
+        "rows": 483892,
+        "cascade_rows": null,
+        "seconds": 2.920998599998711
+      },
+      "q_shadow": 1.1120579502311942,
+      "q_live": 1.1120579502311942,
+      "q_cascade": null,
+      "calibrated_seconds": 6.204513999914601
+    },
+    {
+      "id": "D8",
+      "sql": "DELETE FROM instacart.order_products WHERE order_id IN (SELECT order_id FROM instacart.orders WHERE order_hour_of_day = 3)",
+      "note": "IN (alt sorgu) / semi-join",
+      "cascade": null,
+      "pred": {
+        "shadow_rows": 62007.0,
+        "live_rows": 62007.0,
+        "confidence": "high",
+        "cascade_rows": 0.0,
+        "seconds": 4.403683333333333,
+        "risk": "yellow",
+        "notes": []
+      },
+      "actual": {
+        "rows": 53759,
+        "cascade_rows": null,
+        "seconds": 0.2898797000016202
+      },
+      "q_shadow": 1.1534254729440652,
+      "q_live": 1.1534254729440652,
+      "q_cascade": null,
+      "calibrated_seconds": 0.8739745791789266
+    },
+    {
+      "id": "D9",
+      "sql": "UPDATE instacart.products SET product_name = lower(product_name) WHERE product_name LIKE '%Organic%'",
+      "note": "LIKE '%…'",
+      "cascade": null,
+      "pred": {
+        "shadow_rows": 5521.0,
+        "live_rows": 5521.0,
+        "confidence": "high",
+        "cascade_rows": 0.0,
+        "seconds": 0.3002166666666667,
+        "risk": "green",
+        "notes": [
+          "TARGET_SEQ_SCAN"
+        ]
+      },
+      "actual": {
+        "rows": 5035,
+        "cascade_rows": null,
+        "seconds": 0.02356800000052317
+      },
+      "q_shadow": 1.096524329692155,
+      "q_live": 1.096524329692155,
+      "q_cascade": null,
+      "calibrated_seconds": 0.0603914849490301
+    },
+    {
+      "id": "D10",
+      "sql": "UPDATE instacart.order_products op SET reordered = false FROM instacart.products p WHERE p.product_id = op.product_id AND p.department_id = 7",
+      "note": "join'li büyük UPDATE",
+      "cascade": null,
+      "pred": {
+        "shadow_rows": 2942583.0,
+        "live_rows": 2942583.0,
+        "confidence": "high",
+        "cascade_rows": 0.0,
+        "seconds": 156.67581666666666,
+        "risk": "red",
+        "notes": [
+          "TARGET_SEQ_SCAN"
+        ]
+      },
+      "actual": {
+        "rows": 2804175,
+        "cascade_rows": null,
+        "seconds": 11.19986979999885
+      },
+      "q_shadow": 1.0493578325175854,
+      "q_live": 1.0493578325175854,
+      "q_cascade": null,
+      "calibrated_seconds": 31.552781304649574
+    },
+    {
+      "id": "D11",
+      "sql": "DELETE FROM instacart.orders WHERE order_id BETWEEN 1 AND 20000",
+      "note": "birincil anahtar aralığı + cascade",
+      "cascade": "instacart.order_products",
+      "pred": {
+        "shadow_rows": 19164.0,
+        "live_rows": 19521.0,
+        "confidence": "high",
+        "cascade_rows": 189459.99524010377,
+        "seconds": 10.431199762005189,
+        "risk": "yellow",
+        "notes": [
+          "CASCADE_FANOUT_RANGE"
+        ]
+      },
+      "actual": {
+        "rows": 20000,
+        "cascade_rows": 198113,
+        "seconds": 0.390638000000763
+      },
+      "q_shadow": 1.0436234606553956,
+      "q_live": 1.0245376773730854,
+      "q_cascade": 1.0456719359088458,
+      "calibrated_seconds": 2.1480794235138734
+    },
+    {
+      "id": "D12",
+      "sql": "UPDATE instacart.orders SET eval_set = 'x' WHERE order_dow = 0 AND order_hour_of_day BETWEEN 9 AND 11",
+      "note": "iki bağımsız koşul",
+      "cascade": null,
+      "pred": {
+        "shadow_rows": 147428.0,
+        "live_rows": 147428.0,
+        "confidence": "high",
+        "cascade_rows": 0.0,
+        "seconds": 8.674733333333334,
+        "risk": "yellow",
+        "notes": [
+          "CORRELATED_PREDICATES",
+          "TARGET_SEQ_SCAN"
+        ]
+      },
+      "actual": {
+        "rows": 140298,
+        "cascade_rows": null,
+        "seconds": 1.0174622999984422
+      },
+      "q_shadow": 1.0508203965844132,
+      "q_live": 1.0508203965844132,
+      "q_cascade": null,
+      "calibrated_seconds": 1.7374704179875295
+    }
+  ],
+  "ddl": [
+    {
+      "id": "M1",
+      "sql": "ALTER TABLE instacart.order_products ADD COLUMN note text",
+      "expected": "metadata",
+      "pred": {
+        "work_shadow": "metadata",
+        "work_source": "shadow",
+        "work_rules": "metadata",
+        "lock": "ACCESS EXCLUSIVE",
+        "seconds": 0.0,
+        "risk": "yellow",
+        "findings": [
+          "LOCK_TIMEOUT_MISSING"
+        ]
+      },
+      "actual": {
+        "work": "metadata",
+        "lock": "ACCESS EXCLUSIVE",
+        "seconds": 0.001192399999126792,
+        "scanned": []
+      },
+      "calibrated_seconds": 0.0
+    },
+    {
+      "id": "M2",
+      "sql": "ALTER TABLE instacart.orders ALTER COLUMN days_since_prior_order TYPE numeric(4,1)",
+      "expected": "rewrite",
+      "pred": {
+        "work_shadow": "rewrite",
+        "work_source": "shadow",
+        "work_rules": "rewrite",
+        "lock": "ACCESS EXCLUSIVE",
+        "seconds": 6.722265625,
+        "risk": "yellow",
+        "findings": [
+          "TYPE_CHANGE_REWRITE",
+          "TABLE_REWRITE",
+          "LOCK_TIMEOUT_MISSING"
+        ]
+      },
+      "actual": {
+        "work": "rewrite",
+        "lock": "ACCESS EXCLUSIVE",
+        "seconds": 2.937162999998691,
+        "scanned": [
+          "instacart.orders"
+        ]
+      },
+      "calibrated_seconds": 9.861559302356813
+    },
+    {
+      "id": "M3",
+      "sql": "CREATE INDEX order_products_product ON instacart.order_products (product_id)",
+      "expected": "index_build",
+      "pred": {
+        "work_shadow": "index_build",
+        "work_source": "shadow",
+        "work_rules": "index_build",
+        "lock": "SHARE",
+        "seconds": 28.5675,
+        "risk": "red",
+        "findings": [
+          "INDEX_NOT_CONCURRENT"
+        ]
+      },
+      "actual": {
+        "work": "index_build",
+        "lock": "SHARE",
+        "seconds": 6.4308038000017405,
+        "scanned": [
+          "instacart.order_products"
+        ]
+      },
+      "calibrated_seconds": 8.821602062033248
+    },
+    {
+      "id": "M4",
+      "sql": "ALTER TABLE instacart.order_products ADD CONSTRAINT order_products_product_fk FOREIGN KEY (product_id) REFERENCES instacart.products",
+      "expected": "scan",
+      "pred": {
+        "work_shadow": "scan",
+        "work_source": "shadow",
+        "work_rules": "scan",
+        "lock": "SHARE ROW EXCLUSIVE",
+        "seconds": 9.5225,
+        "risk": "yellow",
+        "findings": [
+          "FK_VALIDATION_SCAN"
+        ]
+      },
+      "actual": {
+        "work": "scan",
+        "lock": "SHARE ROW EXCLUSIVE",
+        "seconds": 1.6547590000009222,
+        "scanned": [
+          "instacart.products",
+          "instacart.order_products"
+        ]
+      },
+      "calibrated_seconds": 3.3027470694217
+    },
+    {
+      "id": "M5",
+      "sql": "ALTER TABLE instacart.orders ALTER COLUMN eval_set SET NOT NULL",
+      "expected": "scan",
+      "pred": {
+        "work_shadow": "scan",
+        "work_source": "shadow",
+        "work_rules": "scan",
+        "lock": "ACCESS EXCLUSIVE",
+        "seconds": 1.3033333333333332,
+        "risk": "yellow",
+        "findings": [
+          "NOT_NULL_SCAN",
+          "LOCK_TIMEOUT_MISSING"
+        ]
+      },
+      "actual": {
+        "work": "scan",
+        "lock": "ACCESS EXCLUSIVE",
+        "seconds": 0.13821380000081263,
+        "scanned": [
+          "instacart.orders"
+        ]
+      },
+      "calibrated_seconds": 0.5510788410748709
+    },
+    {
+      "id": "M6",
+      "sql": "ALTER TABLE instacart.order_products ALTER COLUMN add_to_cart_order TYPE bigint",
+      "expected": "rewrite",
+      "pred": {
+        "work_shadow": "rewrite",
+        "work_source": "shadow",
+        "work_rules": "rewrite",
+        "lock": "ACCESS EXCLUSIVE",
+        "seconds": 53.8314453125,
+        "risk": "red",
+        "findings": [
+          "TYPE_CHANGE_REWRITE",
+          "TABLE_REWRITE",
+          "LOCK_TIMEOUT_MISSING"
+        ]
+      },
+      "actual": {
+        "work": "rewrite",
+        "lock": "ACCESS EXCLUSIVE",
+        "seconds": 20.165327499998966,
+        "scanned": [
+          "instacart.order_products"
+        ]
+      },
+      "calibrated_seconds": 85.60127523295704
+    },
+    {
+      "id": "M7",
+      "sql": "ALTER TABLE instacart.orders ADD CONSTRAINT hour_range CHECK (order_hour_of_day BETWEEN 0 AND 23)",
+      "expected": "scan",
+      "pred": {
+        "work_shadow": "scan",
+        "work_source": "shadow",
+        "work_rules": "scan",
+        "lock": "ACCESS EXCLUSIVE",
+        "seconds": 1.3033333333333332,
+        "risk": "yellow",
+        "findings": [
+          "CHECK_VALIDATION_SCAN",
+          "LOCK_TIMEOUT_MISSING"
+        ]
+      },
+      "actual": {
+        "work": "scan",
+        "lock": "ACCESS EXCLUSIVE",
+        "seconds": 0.11649089999991702,
+        "scanned": [
+          "instacart.orders"
+        ]
+      },
+      "calibrated_seconds": 0.6155063707140465
+    },
+    {
+      "id": "M8",
+      "sql": "ALTER TABLE instacart.order_products ADD CONSTRAINT cart_pos CHECK (add_to_cart_order > 0) NOT VALID",
+      "expected": "metadata",
+      "pred": {
+        "work_shadow": "metadata",
+        "work_source": "shadow",
+        "work_rules": "metadata",
+        "lock": "ACCESS EXCLUSIVE",
+        "seconds": 0.0,
+        "risk": "yellow",
+        "findings": [
+          "LOCK_TIMEOUT_MISSING"
+        ]
+      },
+      "actual": {
+        "work": "metadata",
+        "lock": "ACCESS EXCLUSIVE",
+        "seconds": 0.0009678999995230697,
+        "scanned": []
+      },
+      "calibrated_seconds": 0.0
+    },
+    {
+      "id": "M9",
+      "sql": "CREATE INDEX orders_user ON instacart.orders (user_id)",
+      "expected": "index_build",
+      "pred": {
+        "work_shadow": "index_build",
+        "work_source": "shadow",
+        "work_rules": "index_build",
+        "lock": "SHARE",
+        "seconds": 3.91,
+        "risk": "yellow",
+        "findings": [
+          "INDEX_NOT_CONCURRENT"
+        ]
+      },
+      "actual": {
+        "work": "index_build",
+        "lock": "SHARE",
+        "seconds": 0.33637630000157515,
+        "scanned": [
+          "instacart.orders"
+        ]
+      },
+      "calibrated_seconds": 3.168255439456725
+    },
+    {
+      "id": "M10",
+      "sql": "ALTER TABLE instacart.orders ADD COLUMN created_at timestamptz DEFAULT now()",
+      "expected": "metadata",
+      "pred": {
+        "work_shadow": "metadata",
+        "work_source": "shadow",
+        "work_rules": "metadata",
+        "lock": "ACCESS EXCLUSIVE",
+        "seconds": 0.0,
+        "risk": "yellow",
+        "findings": [
+          "LOCK_TIMEOUT_MISSING"
+        ]
+      },
+      "actual": {
+        "work": "metadata",
+        "lock": "ACCESS EXCLUSIVE",
+        "seconds": 0.0013300999999046326,
+        "scanned": []
+      },
+      "calibrated_seconds": 0.0
+    },
+    {
+      "id": "M11",
+      "sql": "CLUSTER instacart.orders USING orders_pkey",
+      "expected": "rewrite",
+      "pred": {
+        "work_shadow": "rewrite",
+        "work_source": "shadow",
+        "work_rules": "rewrite",
+        "lock": "ACCESS EXCLUSIVE",
+        "seconds": 6.722265625,
+        "risk": "yellow",
+        "findings": [
+          "TABLE_REWRITE",
+          "LOCK_TIMEOUT_MISSING"
+        ]
+      },
+      "actual": {
+        "work": "rewrite",
+        "lock": "ACCESS EXCLUSIVE",
+        "seconds": 3.004058600003191,
+        "scanned": [
+          "instacart.orders"
+        ]
+      },
+      "calibrated_seconds": 9.76003321381516
+    },
+    {
+      "id": "M12",
+      "sql": "ALTER TABLE instacart.order_products ADD COLUMN qty int NOT NULL DEFAULT 1",
+      "expected": "metadata",
+      "pred": {
+        "work_shadow": "metadata",
+        "work_source": "shadow",
+        "work_rules": "metadata",
+        "lock": "ACCESS EXCLUSIVE",
+        "seconds": 0.0,
+        "risk": "yellow",
+        "findings": [
+          "LOCK_TIMEOUT_MISSING"
+        ]
+      },
+      "actual": {
+        "work": "metadata",
+        "lock": "ACCESS EXCLUSIVE",
+        "seconds": 0.0009943000004568603,
+        "scanned": []
+      },
+      "calibrated_seconds": 0.0
+    }
+  ],
+  "summary": {
+    "dml_calibrated_ratio": {
+      "n": 12,
+      "median": 2.365706812054082,
+      "p90": 5.250505901944155,
+      "max": 7.7750787927477045,
+      "within_2x": 0.25,
+      "within_10x": 1.0
+    },
+    "ddl_calibrated_ratio": {
+      "n": 8,
+      "median": 3.6723297508643364,
+      "p90": 6.524245401651841,
+      "max": 9.418783188476386,
+      "within_2x": 0.25,
+      "within_10x": 1.0
+    },
+    "calibrated_under": [
+      "D6"
+    ],
+    "default_under": [],
+    "dml_q_shadow": {
+      "n": 12,
+      "median": 1.073672363138284,
+      "p90": 6.630536130536132,
+      "max": 16.093732927495513,
+      "within_2x": 0.75,
+      "within_10x": 0.9166666666666666
+    },
+    "dml_q_live": {
+      "n": 12,
+      "median": 1.073672363138284,
+      "p90": 6.630536130536132,
+      "max": 16.093732927495513,
+      "within_2x": 0.75,
+      "within_10x": 0.9166666666666666
+    },
+    "cascade_q": {
+      "n": 3,
+      "median": 4.37819412323942,
+      "p90": 569108.4889760046,
+      "max": 711384.516671475,
+      "within_2x": 0.3333333333333333,
+      "within_10x": 0.6666666666666666
+    },
+    "planner_q": {
+      "n": 6,
+      "median": 1.0,
+      "p90": 5.838383838383837,
+      "max": 9.222222222222221,
+      "within_2x": 0.6666666666666666,
+      "within_10x": 1.0
+    },
+    "dml_seconds_ratio": {
+      "n": 12,
+      "median": 11.770449959974586,
+      "p90": 25.551826119993724,
+      "max": 38.53604975967105,
+      "within_2x": 0.0,
+      "within_10x": 0.3333333333333333
+    },
+    "ddl_seconds_ratio": {
+      "n": 8,
+      "median": 5.098452565749821,
+      "p90": 11.31896517505473,
+      "max": 11.623886700643567,
+      "within_2x": 0.0,
+      "within_10x": 0.75
+    },
+    "plans_same": 1.0,
+    "ddl_work_shadow_accuracy": 1.0,
+    "ddl_work_rules_accuracy": 1.0,
+    "ddl_lock_accuracy": 1.0
+  },
+  "calibration": {
+    "mb_per_s": {
+      "rewrite": {
+        "measured_median": 91.5477367106013,
+        "samples": 3,
+        "current_default": 40.0
+      },
+      "index_build": {
+        "measured_median": 401.6544353493586,
+        "samples": 2,
+        "current_default": 50.0
+      },
+      "scan": {
+        "measured_median": 1414.4752549951638,
+        "samples": 3,
+        "current_default": 150.0
+      }
+    },
+    "dml_rows_per_s": {
+      "measured_median": 187341.6385256764,
+      "samples": 10,
+      "current_default": 20000.0
+    }
+  }
+}
