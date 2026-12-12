@@ -18,7 +18,7 @@ from preflight.analyzers.lock_catalog import LockMode, Throughput
 from preflight.analyzers.locks import LockAnalyzer, LockReport, ScriptContext, TableLock, fmt_seconds
 from preflight.analyzers.migration import MigrationAnalyzer, MigrationReport, measured_work
 from preflight.analyzers.batching import batched_alternative
-from preflight.analyzers.correlation import correlation_notes
+from preflight.analyzers.correlation import correlation_notes, underestimate_factor
 from preflight.analyzers.plan_compare import (
     baseline_plans,
     detect_stats_lost,
@@ -238,6 +238,7 @@ def analyze_script(
                     ))
 
         sa.locks = lock_analyzer.analyze(stmt, sa.impact, ctx, measured_work(stmt, effects, resolver))
+        _duration_range(sa)
         sa.migration = migration_analyzer.analyze(stmt, sa.locks, effects, lock_timeout_set=ctx.lock_timeout_set)
         resolver.note_reshape(stmt)
         _batch_suggestion(sa, resolver, thresholds, ctx)
@@ -331,9 +332,27 @@ def _correlation(sa: StatementAnalysis, resolver: Resolver, thresholds: RiskThre
     table = resolver.table(top[0].table)
     if table is None:
         return
-    for note in correlation_notes(sa.statement, table, resolver.snapshot, top[0].estimate.rows,
-                                  source, thresholds.rows_red):
-        sa.impact.notes.append(note)
+    notes = correlation_notes(sa.statement, table, resolver.snapshot, top[0].estimate.rows, source,
+                              thresholds.rows_red)
+    sa.impact.notes.extend(notes)
+    factor = underestimate_factor(sa.statement, table, notes)
+    rows = top[0].estimate.rows
+    if factor and rows and table.reltuples > 0:
+        # no more rows than the table has
+        sa.impact.rows_may_be_low_by = max(1.0, min(rows * factor, table.reltuples) / rows) \
+            if rows < table.reltuples else None
+
+
+def _duration_range(sa: StatementAnalysis) -> None:
+    """If the row estimate may be too low, so may the duration: give the higher figure too."""
+    factor = sa.impact.rows_may_be_low_by if sa.impact is not None else None
+    d = sa.locks.duration if sa.locks is not None else None
+    if not factor or factor <= 1 or d is None or not d.seconds:
+        return
+    # the whole duration is scaled, the scan that finds the rows included: on the safe side
+    d.upper_seconds = d.seconds * factor
+    d.basis += msg(f"; satır tahmini {factor:.3g} kata kadar düşük olabilir: ~{d.upper_seconds:,.1f} sn'ye kadar",
+                   f"; the row estimate can be up to {factor:.3g}x too low: up to ~{d.upper_seconds:,.1f} s")
 
 
 def _batch_suggestion(sa: StatementAnalysis, resolver: Resolver, thresholds: RiskThresholds,

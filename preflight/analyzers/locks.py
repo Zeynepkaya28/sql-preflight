@@ -87,6 +87,9 @@ class DurationEstimate:
     # computed with a built-in speed: those are deliberately slow (the benchmark measured 4-16x faster
     # on its machine, benchmarks/RESULTS.md), so the value is an upper bound rather than an estimate
     default_speed: bool = False
+    # when the row estimate may be too low (impact.rows_may_be_low_by): the duration with that many
+    # rows; None otherwise
+    upper_seconds: float | None = None
 
 
 @dataclass

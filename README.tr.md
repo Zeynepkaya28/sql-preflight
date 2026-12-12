@@ -213,6 +213,10 @@ içerir. Örnekler:
   `COLUMN_COMPARISON_ESTIMATE` notu bunu söyler; k tane böyle koşulda tahmin 3^k kata kadar düşük olabilir ve
   bu yüksek risk eşiğini aşacaksa `ESTIMATE_MAY_BE_LOW` 🟡 verilir. Başka bir tablonun kolonuyla karşılaştırma
   (`UPDATE ... FROM`) bir join'dir ve işaretlenmez.
+- **Süre de buna uyar:** bu notlardan biri satır sayısının düşük olabileceğini söylüyorsa kilit süresine de daha
+  yüksek bir değer eklenir (aynı çarpan: ilişkili koşullarda 5 kat, k karşılaştırmada 3^k kat, en çok tablonun
+  tamamı) ve dayanağında gösterilir; bu değer kırmızı kilit süresi eşiğini aşıyorsa `LONG_ROW_LOCKS` 🟡 verir.
+  Instacart benchmark'ında kalibre süresi gerçeğin altında kalan tek ifade böyleydi (D6: satırlar 16 kat düşük).
 - **Asla sessizce "güvenli" denmez:** Tam analiz edilemeyen her durum `notes` içinde
   belirtilir ve `complete: false` olur.
 

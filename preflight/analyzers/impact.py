@@ -115,6 +115,9 @@ class ImpactReport:
     triggers: list[TriggerImpact] = field(default_factory=list)
     estimate_source: str | None = None
     notes: list[Note] = field(default_factory=list)
+    # the row estimate can be up to this many times too low (correlated conditions, column
+    # comparisons; correlation.py); None: no such note
+    rows_may_be_low_by: float | None = None
     complete: bool = True
     # tables the plan reads with a sequential scan (relation names as EXPLAIN gives them): finding
     # the rows costs a full read of each, on top of changing them (locks._duration)

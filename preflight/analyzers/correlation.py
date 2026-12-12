@@ -119,6 +119,17 @@ def _comparison_notes(table: Table, comparisons: list[str], rows: float, rows_re
     return notes + ([low] if low else [])
 
 
+def underestimate_factor(stmt: ParsedStatement, table: Table, notes: list[Note]) -> float | None:
+    """How many times too low the row estimate can be, by the same factors as the notes; None if the
+    notes do not say it can be low. Used to give the duration an upper figure too."""
+    factor = 1.0
+    if any(n.code == "CORRELATED_PREDICATES" for n in notes):
+        factor = max(factor, UNDERESTIMATE_FACTOR)
+    if any(n.code == "COLUMN_COMPARISON_ESTIMATE" for n in notes):
+        factor = max(factor, COLUMN_COMPARISON_FACTOR ** len(_column_comparisons(stmt, table)))
+    return factor if factor > 1 else None
+
+
 def correlation_notes(stmt: ParsedStatement, table: Table, snapshot: Snapshot, rows: float | None,
                       estimate_source: str | None, rows_red: float) -> list[Note]:
     if rows is None:

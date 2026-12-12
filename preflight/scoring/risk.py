@@ -221,6 +221,14 @@ def assess_statement(sa: Any, thresholds: RiskThresholds = RiskThresholds()) -> 
         elif seconds is not None and seconds >= t.lock_seconds_red and locks.row_locks:
             risk.add(RiskLevel.YELLOW, "LONG_ROW_LOCKS",
                      msg(f"Satır kilitleri tahminen ~{seconds:,.0f} sn tutulur; aynı satırlara yazan işlemler bekler.", f"Row locks are held for ~{seconds:,.0f} s (estimated); transactions writing the same rows wait.") + upper, "locks")
+        elif (seconds is not None and locks.row_locks and locks.duration.upper_seconds is not None
+              and locks.duration.upper_seconds >= t.lock_seconds_red):
+            longer = locks.duration.upper_seconds
+            risk.add(RiskLevel.YELLOW, "LONG_ROW_LOCKS",
+                     msg(f"Satır kilitleri tahminen ~{seconds:,.1f} sn tutulur, ama satır tahmini düşük olabilir: "
+                         f"~{longer:,.0f} sn'ye kadar; aynı satırlara yazan işlemler bekler.",
+                         f"Row locks are held for ~{seconds:,.1f} s (estimated), but the row estimate may be low: up "
+                         f"to ~{longer:,.0f} s; transactions writing the same rows wait.") + upper, "locks")
         if locks.resources is not None and locks.resources.disk_bytes \
                 and locks.resources.disk_bytes >= t.disk_gb_yellow * 1024 ** 3:
             risk.add(RiskLevel.YELLOW, "LARGE_DISK_USAGE",
