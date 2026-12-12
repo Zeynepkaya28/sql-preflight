@@ -8,16 +8,16 @@
     "host": "Windows-11-10.0.26300-SP0"
   },
   "timings": {
-    "snapshot": 0.11759900000106427,
-    "shadow_build": 2.475417400000879
+    "snapshot": 0.07395700000051875,
+    "shadow_build": 2.6554012000051443
   },
   "load": {
-    "seconds": 26.47648200000185,
+    "seconds": 26.235125800005335,
     "server_version": "18.7 (Debian 18.7-1.pgdg13+5)",
     "tables": [
       {
         "table": "order_products",
-        "rows": 33821664,
+        "rows": 33818284,
         "heap_bytes": 1497759744,
         "total_bytes": 2257854464
       },
@@ -57,55 +57,55 @@
       "same_plan": true,
       "prod_rows": 10,
       "shadow_rows": 10,
-      "prod_cost": 448383.86,
-      "shadow_cost": 448383.86,
+      "prod_cost": 448359.04,
+      "shadow_cost": 448359.04,
       "actual_rows": 10.0,
       "planner_q_error": 1.0,
-      "seconds": 3.676777700002276
+      "seconds": 3.479702800002997
     },
     {
       "id": "Q2",
       "same_plan": true,
       "prod_rows": 21,
       "shadow_rows": 21,
-      "prod_cost": 513492.95,
-      "shadow_cost": 513492.95,
+      "prod_cost": 513460.16,
+      "shadow_cost": 513460.16,
       "actual_rows": 21.0,
       "planner_q_error": 1.0,
-      "seconds": 4.022222100000363
+      "seconds": 3.476040399997146
     },
     {
       "id": "Q3",
       "same_plan": true,
       "prod_rows": 24,
       "shadow_rows": 24,
-      "prod_cost": 45096.08,
-      "shadow_cost": 45096.08,
+      "prod_cost": 45092.04,
+      "shadow_cost": 45092.04,
       "actual_rows": 24.0,
       "planner_q_error": 1.0,
-      "seconds": 0.0730440000006638
+      "seconds": 0.07783560000098078
     },
     {
       "id": "Q4",
       "same_plan": true,
-      "prod_rows": 27,
-      "shadow_rows": 27,
-      "prod_cost": 43946.67,
-      "shadow_cost": 43941.79,
+      "prod_rows": 26,
+      "shadow_rows": 26,
+      "prod_cost": 43940.48,
+      "shadow_cost": 43935.98,
       "actual_rows": 11.0,
-      "planner_q_error": 2.4545454545454546,
-      "seconds": 0.04129029999967315
+      "planner_q_error": 2.3636363636363638,
+      "seconds": 0.04225159999623429
     },
     {
       "id": "P1",
       "same_plan": true,
-      "prod_rows": 83,
-      "shadow_rows": 83,
-      "prod_cost": 181.93,
-      "shadow_cost": 181.56,
+      "prod_rows": 87,
+      "shadow_rows": 87,
+      "prod_cost": 190.93,
+      "shadow_cost": 190.56,
       "actual_rows": 9.0,
-      "planner_q_error": 9.222222222222221,
-      "seconds": 0.0007174999991548248
+      "planner_q_error": 9.666666666666666,
+      "seconds": 0.0010457999960635789
     },
     {
       "id": "P2",
@@ -116,7 +116,7 @@
       "shadow_cost": 8.2,
       "actual_rows": 1.0,
       "planner_q_error": 1.0,
-      "seconds": 0.0006149000000732485
+      "seconds": 0.000586200003453996
     }
   ],
   "dml": [
@@ -126,11 +126,11 @@
       "note": "MCV + cascade (bu siparişlerin satırı yok)",
       "cascade": "instacart.order_products",
       "pred": {
-        "shadow_rows": 71957.0,
-        "live_rows": 71957.0,
+        "shadow_rows": 76176.0,
+        "live_rows": 76176.0,
         "confidence": "high",
-        "cascade_rows": 711384.516671475,
-        "seconds": 40.47040916690709,
+        "cascade_rows": 753019.3222391856,
+        "seconds": 42.76309944529261,
         "risk": "yellow",
         "notes": [
           "CASCADE_FANOUT_RANGE",
@@ -140,12 +140,13 @@
       "actual": {
         "rows": 75000,
         "cascade_rows": 0,
-        "seconds": 1.0501960999972653
+        "seconds": 7.855141200001526
       },
-      "q_shadow": 1.0422891449059855,
-      "q_live": 1.0422891449059855,
-      "q_cascade": 711384.516671475,
-      "calibrated_seconds": 8.165357425315085
+      "q_shadow": 1.01568,
+      "q_live": 1.01568,
+      "q_cascade": 753019.3222391856,
+      "calibrated_seconds": 10.702273596076472,
+      "expected_seconds": 5.351136798038236
     },
     {
       "id": "D2",
@@ -153,11 +154,11 @@
       "note": "çarpık eşitlik (en popüler ürün)",
       "cascade": null,
       "pred": {
-        "shadow_rows": 488159.0,
-        "live_rows": 488159.0,
+        "shadow_rows": 472329.0,
+        "live_rows": 472329.0,
         "confidence": "high",
         "cascade_rows": 0.0,
-        "seconds": 33.93045,
+        "seconds": 33.13895,
         "risk": "yellow",
         "notes": [
           "TARGET_SEQ_SCAN"
@@ -166,12 +167,13 @@
       "actual": {
         "rows": 491291,
         "cascade_rows": null,
-        "seconds": 6.718086199998652
+        "seconds": 8.729349000001093
       },
-      "q_shadow": 1.0064159423466534,
-      "q_live": 1.0064159423466534,
+      "q_shadow": 1.0401457458678167,
+      "q_live": 1.0401457458678167,
       "q_cascade": null,
-      "calibrated_seconds": 6.740476585791835
+      "calibrated_seconds": 7.87511011205168,
+      "expected_seconds": 3.93755505602584
     },
     {
       "id": "D3",
@@ -179,11 +181,11 @@
       "note": "eşitlik, MCV dışı (n_distinct)",
       "cascade": null,
       "pred": {
-        "shadow_rows": 2476.0,
-        "live_rows": 2476.0,
+        "shadow_rows": 2441.0,
+        "live_rows": 2441.0,
         "confidence": "high",
         "cascade_rows": 0.0,
-        "seconds": 9.6463,
+        "seconds": 9.64455,
         "risk": "green",
         "notes": [
           "TARGET_SEQ_SCAN"
@@ -192,12 +194,13 @@
       "actual": {
         "rows": 351,
         "cascade_rows": null,
-        "seconds": 0.6606902999992599
+        "seconds": 0.6626300999996602
       },
-      "q_shadow": 7.054131054131054,
-      "q_live": 7.054131054131054,
+      "q_shadow": 6.954415954415954,
+      "q_live": 6.954415954415954,
       "q_cascade": null,
-      "calibrated_seconds": 1.831510929738143
+      "calibrated_seconds": 1.9598354810340257,
+      "expected_seconds": 0.9799177405170129
     },
     {
       "id": "D4",
@@ -205,11 +208,11 @@
       "note": "eşitlik + küçük cascade",
       "cascade": "instacart.order_products",
       "pred": {
-        "shadow_rows": 31.0,
-        "live_rows": 31.0,
+        "shadow_rows": 30.0,
+        "live_rows": 30.0,
         "confidence": "high",
-        "cascade_rows": 306.4735886267594,
-        "seconds": 1.3202070127646712,
+        "cascade_rows": 296.5577040954575,
+        "seconds": 1.319661218538106,
         "risk": "green",
         "notes": [
           "CASCADE_FANOUT_RANGE",
@@ -219,12 +222,13 @@
       "actual": {
         "rows": 11,
         "cascade_rows": 70,
-        "seconds": 0.22259410000333446
+        "seconds": 0.2126090000019758
       },
-      "q_shadow": 2.8181818181818183,
-      "q_live": 2.8181818181818183,
-      "q_cascade": 4.37819412323942,
-      "calibrated_seconds": 0.2506624498702387
+      "q_shadow": 2.727272727272727,
+      "q_live": 2.727272727272727,
+      "q_cascade": 4.236538629935107,
+      "calibrated_seconds": 0.2681454636536218,
+      "expected_seconds": 0.1340727318268109
     },
     {
       "id": "D5",
@@ -232,11 +236,11 @@
       "note": "IS NULL (null_frac)",
       "cascade": null,
       "pred": {
-        "shadow_rows": 209370.0,
-        "live_rows": 209370.0,
+        "shadow_rows": 202528.0,
+        "live_rows": 202528.0,
         "confidence": "high",
         "cascade_rows": 0.0,
-        "seconds": 11.771833333333333,
+        "seconds": 11.429733333333333,
         "risk": "yellow",
         "notes": [
           "TARGET_SEQ_SCAN"
@@ -245,12 +249,13 @@
       "actual": {
         "rows": 206209,
         "cascade_rows": null,
-        "seconds": 1.089724000001297
+        "seconds": 1.1267842000015662
       },
-      "q_shadow": 1.0153291078468931,
-      "q_live": 1.0153291078468931,
+      "q_shadow": 1.0181752646547637,
+      "q_live": 1.0181752646547637,
       "q_cascade": null,
-      "calibrated_seconds": 2.3635872822616673
+      "calibrated_seconds": 2.813537264802686,
+      "expected_seconds": 1.406768632401343
     },
     {
       "id": "D6",
@@ -258,11 +263,11 @@
       "note": "tam ilişkili kolonlar (ilk sipariş ⇔ NULL)",
       "cascade": null,
       "pred": {
-        "shadow_rows": 12813.0,
-        "live_rows": 12813.0,
+        "shadow_rows": 11990.0,
+        "live_rows": 11990.0,
         "confidence": "high",
         "cascade_rows": 0.0,
-        "seconds": 1.9439833333333332,
+        "seconds": 1.9028333333333332,
         "risk": "yellow",
         "notes": [
           "CORRELATED_PREDICATES",
@@ -272,12 +277,13 @@
       "actual": {
         "rows": 206209,
         "cascade_rows": null,
-        "seconds": 0.7789856999988842
+        "seconds": 0.8089121000011801
       },
-      "q_shadow": 16.093732927495513,
-      "q_live": 16.093732927495513,
+      "q_shadow": 17.198415346121767,
+      "q_live": 17.198415346121767,
       "q_cascade": null,
-      "calibrated_seconds": 0.3767665065177186
+      "calibrated_seconds": 0.414969492483865,
+      "expected_seconds": 0.2074847462419325
     },
     {
       "id": "D7",
@@ -285,11 +291,11 @@
       "note": "histogram kuyruğu",
       "cascade": null,
       "pred": {
-        "shadow_rows": 435132.0,
-        "live_rows": 435132.0,
+        "shadow_rows": 471159.0,
+        "live_rows": 471159.0,
         "confidence": "high",
         "cascade_rows": 0.0,
-        "seconds": 31.2791,
+        "seconds": 33.08045,
         "risk": "yellow",
         "notes": [
           "TARGET_SEQ_SCAN"
@@ -298,12 +304,13 @@
       "actual": {
         "rows": 483892,
         "cascade_rows": null,
-        "seconds": 2.920998599998711
+        "seconds": 2.9078193999957875
       },
-      "q_shadow": 1.1120579502311942,
-      "q_live": 1.1120579502311942,
+      "q_shadow": 1.0270248472384058,
+      "q_live": 1.0270248472384058,
       "q_cascade": null,
-      "calibrated_seconds": 6.204513999914601
+      "calibrated_seconds": 7.860394277279401,
+      "expected_seconds": 3.9301971386397003
     },
     {
       "id": "D8",
@@ -311,23 +318,24 @@
       "note": "IN (alt sorgu) / semi-join",
       "cascade": null,
       "pred": {
-        "shadow_rows": 62007.0,
-        "live_rows": 62007.0,
+        "shadow_rows": 47350.0,
+        "live_rows": 47350.0,
         "confidence": "high",
         "cascade_rows": 0.0,
-        "seconds": 4.403683333333333,
+        "seconds": 3.6708333333333334,
         "risk": "yellow",
         "notes": []
       },
       "actual": {
         "rows": 53759,
         "cascade_rows": null,
-        "seconds": 0.2898797000016202
+        "seconds": 0.4678875000026892
       },
-      "q_shadow": 1.1534254729440652,
-      "q_live": 1.1534254729440652,
+      "q_shadow": 1.1353537486800422,
+      "q_live": 1.1353537486800422,
       "q_cascade": null,
-      "calibrated_seconds": 0.8739745791789266
+      "calibrated_seconds": 0.8601203472463699,
+      "expected_seconds": 0.43006017362318494
     },
     {
       "id": "D9",
@@ -335,11 +343,11 @@
       "note": "LIKE '%…'",
       "cascade": null,
       "pred": {
-        "shadow_rows": 5521.0,
-        "live_rows": 5521.0,
+        "shadow_rows": 5019.0,
+        "live_rows": 5019.0,
         "confidence": "high",
         "cascade_rows": 0.0,
-        "seconds": 0.3002166666666667,
+        "seconds": 0.2751166666666667,
         "risk": "green",
         "notes": [
           "TARGET_SEQ_SCAN"
@@ -348,12 +356,13 @@
       "actual": {
         "rows": 5035,
         "cascade_rows": null,
-        "seconds": 0.02356800000052317
+        "seconds": 0.03055300000414718
       },
-      "q_shadow": 1.096524329692155,
-      "q_live": 1.096524329692155,
+      "q_shadow": 1.0031878860330743,
+      "q_live": 1.0031878860330743,
       "q_cascade": null,
-      "calibrated_seconds": 0.0603914849490301
+      "calibrated_seconds": 0.06807694157976482,
+      "expected_seconds": 0.03403847078988241
     },
     {
       "id": "D10",
@@ -361,11 +370,11 @@
       "note": "join'li büyük UPDATE",
       "cascade": null,
       "pred": {
-        "shadow_rows": 2942583.0,
-        "live_rows": 2942583.0,
+        "shadow_rows": 2932080.0,
+        "live_rows": 2932080.0,
         "confidence": "high",
         "cascade_rows": 0.0,
-        "seconds": 156.67581666666666,
+        "seconds": 156.15066666666667,
         "risk": "red",
         "notes": [
           "TARGET_SEQ_SCAN"
@@ -374,12 +383,13 @@
       "actual": {
         "rows": 2804175,
         "cascade_rows": null,
-        "seconds": 11.19986979999885
+        "seconds": 11.166018600000825
       },
-      "q_shadow": 1.0493578325175854,
-      "q_live": 1.0493578325175854,
+      "q_shadow": 1.0456123458771296,
+      "q_live": 1.0456123458771296,
       "q_cascade": null,
-      "calibrated_seconds": 31.552781304649574
+      "calibrated_seconds": 38.84508052866564,
+      "expected_seconds": 19.42254026433282
     },
     {
       "id": "D11",
@@ -387,11 +397,11 @@
       "note": "birincil anahtar aralığı + cascade",
       "cascade": "instacart.order_products",
       "pred": {
-        "shadow_rows": 19164.0,
-        "live_rows": 19521.0,
+        "shadow_rows": 19734.0,
+        "live_rows": 20138.0,
         "confidence": "high",
-        "cascade_rows": 189459.99524010377,
-        "seconds": 10.431199762005189,
+        "cascade_rows": 195075.65775399192,
+        "seconds": 10.740482887699596,
         "risk": "yellow",
         "notes": [
           "CASCADE_FANOUT_RANGE"
@@ -400,12 +410,13 @@
       "actual": {
         "rows": 20000,
         "cascade_rows": 198113,
-        "seconds": 0.390638000000763
+        "seconds": 0.38020220000180416
       },
-      "q_shadow": 1.0436234606553956,
-      "q_live": 1.0245376773730854,
-      "q_cascade": 1.0456719359088458,
-      "calibrated_seconds": 2.1480794235138734
+      "q_shadow": 1.0134792743488397,
+      "q_live": 1.0069,
+      "q_cascade": 1.0155700730730763,
+      "calibrated_seconds": 2.759468288954526,
+      "expected_seconds": 1.379734144477263
     },
     {
       "id": "D12",
@@ -413,11 +424,11 @@
       "note": "iki bağımsız koşul",
       "cascade": null,
       "pred": {
-        "shadow_rows": 147428.0,
-        "live_rows": 147428.0,
+        "shadow_rows": 142380.0,
+        "live_rows": 142380.0,
         "confidence": "high",
         "cascade_rows": 0.0,
-        "seconds": 8.674733333333334,
+        "seconds": 8.422333333333333,
         "risk": "yellow",
         "notes": [
           "CORRELATED_PREDICATES",
@@ -427,12 +438,13 @@
       "actual": {
         "rows": 140298,
         "cascade_rows": null,
-        "seconds": 1.0174622999984422
+        "seconds": 1.2694706999973278
       },
-      "q_shadow": 1.0508203965844132,
-      "q_live": 1.0508203965844132,
+      "q_shadow": 1.014839840910063,
+      "q_live": 1.014839840910063,
       "q_cascade": null,
-      "calibrated_seconds": 1.7374704179875295
+      "calibrated_seconds": 2.056370430001059,
+      "expected_seconds": 1.0281852150005295
     }
   ],
   "ddl": [
@@ -454,10 +466,11 @@
       "actual": {
         "work": "metadata",
         "lock": "ACCESS EXCLUSIVE",
-        "seconds": 0.001192399999126792,
+        "seconds": 0.001281199998629745,
         "scanned": []
       },
-      "calibrated_seconds": 0.0
+      "calibrated_seconds": 0.0,
+      "expected_seconds": null
     },
     {
       "id": "M2",
@@ -479,12 +492,13 @@
       "actual": {
         "work": "rewrite",
         "lock": "ACCESS EXCLUSIVE",
-        "seconds": 2.937162999998691,
+        "seconds": 3.046980999999505,
         "scanned": [
           "instacart.orders"
         ]
       },
-      "calibrated_seconds": 9.861559302356813
+      "calibrated_seconds": 9.907825868741737,
+      "expected_seconds": 2.4769564671854343
     },
     {
       "id": "M3",
@@ -504,12 +518,13 @@
       "actual": {
         "work": "index_build",
         "lock": "SHARE",
-        "seconds": 6.4308038000017405,
+        "seconds": 6.699262000001909,
         "scanned": [
           "instacart.order_products"
         ]
       },
-      "calibrated_seconds": 8.821602062033248
+      "calibrated_seconds": 8.945909117992326,
+      "expected_seconds": 2.2364772794980814
     },
     {
       "id": "M4",
@@ -529,13 +544,14 @@
       "actual": {
         "work": "scan",
         "lock": "SHARE ROW EXCLUSIVE",
-        "seconds": 1.6547590000009222,
+        "seconds": 1.6730902999988757,
         "scanned": [
           "instacart.products",
           "instacart.order_products"
         ]
       },
-      "calibrated_seconds": 3.3027470694217
+      "calibrated_seconds": 3.4523386336574475,
+      "expected_seconds": 0.8630846584143619
     },
     {
       "id": "M5",
@@ -556,12 +572,13 @@
       "actual": {
         "work": "scan",
         "lock": "ACCESS EXCLUSIVE",
-        "seconds": 0.13821380000081263,
+        "seconds": 0.147554900002433,
         "scanned": [
           "instacart.orders"
         ]
       },
-      "calibrated_seconds": 0.5510788410748709
+      "calibrated_seconds": 0.562971655780285,
+      "expected_seconds": 0.14074291394507124
     },
     {
       "id": "M6",
@@ -583,12 +600,13 @@
       "actual": {
         "work": "rewrite",
         "lock": "ACCESS EXCLUSIVE",
-        "seconds": 20.165327499998966,
+        "seconds": 19.987407199994777,
         "scanned": [
           "instacart.order_products"
         ]
       },
-      "calibrated_seconds": 85.60127523295704
+      "calibrated_seconds": 88.1138474204455,
+      "expected_seconds": 22.028461855111374
     },
     {
       "id": "M7",
@@ -609,12 +627,13 @@
       "actual": {
         "work": "scan",
         "lock": "ACCESS EXCLUSIVE",
-        "seconds": 0.11649089999991702,
+        "seconds": 0.11950919999799225,
         "scanned": [
           "instacart.orders"
         ]
       },
-      "calibrated_seconds": 0.6155063707140465
+      "calibrated_seconds": 0.6436432450308569,
+      "expected_seconds": 0.16091081125771423
     },
     {
       "id": "M8",
@@ -634,10 +653,11 @@
       "actual": {
         "work": "metadata",
         "lock": "ACCESS EXCLUSIVE",
-        "seconds": 0.0009678999995230697,
+        "seconds": 0.0010561999952187762,
         "scanned": []
       },
-      "calibrated_seconds": 0.0
+      "calibrated_seconds": 0.0,
+      "expected_seconds": null
     },
     {
       "id": "M9",
@@ -657,12 +677,13 @@
       "actual": {
         "work": "index_build",
         "lock": "SHARE",
-        "seconds": 0.33637630000157515,
+        "seconds": 0.340857800001686,
         "scanned": [
           "instacart.orders"
         ]
       },
-      "calibrated_seconds": 3.168255439456725
+      "calibrated_seconds": 3.3004628359611448,
+      "expected_seconds": 0.8251157089902862
     },
     {
       "id": "M10",
@@ -682,10 +703,11 @@
       "actual": {
         "work": "metadata",
         "lock": "ACCESS EXCLUSIVE",
-        "seconds": 0.0013300999999046326,
+        "seconds": 0.001080900001397822,
         "scanned": []
       },
-      "calibrated_seconds": 0.0
+      "calibrated_seconds": 0.0,
+      "expected_seconds": null
     },
     {
       "id": "M11",
@@ -706,12 +728,13 @@
       "actual": {
         "work": "rewrite",
         "lock": "ACCESS EXCLUSIVE",
-        "seconds": 3.004058600003191,
+        "seconds": 3.068409799998335,
         "scanned": [
           "instacart.orders"
         ]
       },
-      "calibrated_seconds": 9.76003321381516
+      "calibrated_seconds": 9.876381397733462,
+      "expected_seconds": 2.4690953494333656
     },
     {
       "id": "M12",
@@ -731,78 +754,109 @@
       "actual": {
         "work": "metadata",
         "lock": "ACCESS EXCLUSIVE",
-        "seconds": 0.0009943000004568603,
+        "seconds": 0.0017320999977528118,
         "scanned": []
       },
-      "calibrated_seconds": 0.0
+      "calibrated_seconds": 0.0,
+      "expected_seconds": null
     }
   ],
   "summary": {
     "dml_calibrated_ratio": {
       "n": 12,
-      "median": 2.365706812054082,
-      "p90": 5.250505901944155,
-      "max": 7.7750787927477045,
-      "within_2x": 0.25,
+      "median": 2.0887440353585776,
+      "p90": 3.426745385875397,
+      "max": 7.257896690080782,
+      "within_2x": 0.5,
       "within_10x": 1.0
     },
     "ddl_calibrated_ratio": {
       "n": 8,
-      "median": 3.6723297508643364,
-      "p90": 6.524245401651841,
-      "max": 9.418783188476386,
-      "within_2x": 0.25,
+      "median": 3.533511520553012,
+      "p90": 6.674849255328679,
+      "max": 9.682814463816934,
+      "within_2x": 0.125,
       "within_10x": 1.0
     },
     "calibrated_under": [
+      "D2",
       "D6"
+    ],
+    "dml_expected_ratio": {
+      "n": 12,
+      "median": 1.4733847423050512,
+      "p90": 3.4877481630756773,
+      "max": 3.898658164769221,
+      "within_2x": 0.75,
+      "within_10x": 1.0
+    },
+    "ddl_expected_ratio": {
+      "n": 8,
+      "median": 1.2945783281945382,
+      "p90": 2.593128353863025,
+      "max": 2.9954527423168735,
+      "within_2x": 0.75,
+      "within_10x": 1.0
+    },
+    "expected_under": [
+      "D1",
+      "D2",
+      "D4",
+      "D6",
+      "D8",
+      "D12",
+      "M2",
+      "M3",
+      "M4",
+      "M5",
+      "M11"
     ],
     "default_under": [],
     "dml_q_shadow": {
       "n": 12,
-      "median": 1.073672363138284,
-      "p90": 6.630536130536132,
-      "max": 16.093732927495513,
+      "median": 1.0335852965531114,
+      "p90": 6.531701631701633,
+      "max": 17.198415346121767,
       "within_2x": 0.75,
       "within_10x": 0.9166666666666666
     },
     "dml_q_live": {
       "n": 12,
-      "median": 1.073672363138284,
-      "p90": 6.630536130536132,
-      "max": 16.093732927495513,
+      "median": 1.0335852965531114,
+      "p90": 6.531701631701633,
+      "max": 17.198415346121767,
       "within_2x": 0.75,
       "within_10x": 0.9166666666666666
     },
     "cascade_q": {
       "n": 3,
-      "median": 4.37819412323942,
-      "p90": 569108.4889760046,
-      "max": 711384.516671475,
+      "median": 4.236538629935107,
+      "p90": 602416.3050990745,
+      "max": 753019.3222391856,
       "within_2x": 0.3333333333333333,
       "within_10x": 0.6666666666666666
     },
     "planner_q": {
       "n": 6,
       "median": 1.0,
-      "p90": 5.838383838383837,
-      "max": 9.222222222222221,
+      "p90": 6.015151515151516,
+      "max": 9.666666666666666,
       "within_2x": 0.6666666666666666,
       "within_10x": 1.0
     },
     "dml_seconds_ratio": {
       "n": 12,
-      "median": 11.770449959974586,
-      "p90": 25.551826119993724,
-      "max": 38.53604975967105,
+      "median": 8.425059103794476,
+      "p90": 14.497903090802616,
+      "max": 28.249396998882776,
       "within_2x": 0.0,
-      "within_10x": 0.3333333333333333
+      "within_10x": 0.5833333333333334
     },
     "ddl_seconds_ratio": {
       "n": 8,
-      "median": 5.098452565749821,
-      "p90": 11.31896517505473,
-      "max": 11.623886700643567,
+      "median": 4.977919682998139,
+      "p90": 11.075318599057299,
+      "max": 11.471059192368958,
       "within_2x": 0.0,
       "within_10x": 0.75
     },
@@ -814,23 +868,23 @@
   "calibration": {
     "mb_per_s": {
       "rewrite": {
-        "measured_median": 91.5477367106013,
+        "measured_median": 88.24821191863148,
         "samples": 3,
         "current_default": 40.0
       },
       "index_build": {
-        "measured_median": 401.6544353493586,
+        "measured_median": 393.38337173251296,
         "samples": 2,
         "current_default": 50.0
       },
       "scan": {
-        "measured_median": 1414.4752549951638,
+        "measured_median": 1324.9305851366269,
         "samples": 3,
         "current_default": 150.0
       }
     },
     "dml_rows_per_s": {
-      "measured_median": 187341.6385256764,
+      "measured_median": 165603.10551096097,
       "samples": 10,
       "current_default": 20000.0
     }

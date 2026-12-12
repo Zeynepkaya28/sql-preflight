@@ -125,12 +125,22 @@ Yukarıdaki SF 1 tabloları önceki çalışmaya aittir.
   |---|---:|---:|---:|---:|
   | DML (12) | 2,39 | 1,92 | 4,14 | %25 → %50 |
   | DDL (6–7, yalnızca katalog değişikliği hariç) | 3,98 | 1,65 | 1,95 | %14 → %83 |
+  | Olist DML (14) | 2,82 | 1,19 | 3,88 | %21 → %79 |
+  | Olist DDL (8) | 3,05 | 1,37 | 2,11 | %12 → %88 |
+  | Instacart DML (12) | 2,09 | 1,47 | 3,49 | %50 → %75 |
+  | Instacart DDL (8) | 3,53 | 1,29 | 2,59 | %12 → %75 |
 
   Beklenen değer bir sınır değil, tipik bir değerdir: 16 ifadenin 7'sinde gerçek sürenin altında kaldı (D3, D7,
   D10, M2, M4, M6, M8), çoğunda 2 kattan az. Temkinli değer önceki gibi yalnızca D7'de altında kaldı; risk
   seviyesi onu kullanmaya devam ediyor. D7'nin beklenen değeri gerçeğin 0,22 katı: satırları 4,5 kat düşük
   tahmin ediliyor; bunu `CORRELATED_PREDICATES` notu ve 0.4.31'deki yüksek değer karşılıyor. M5'in ölçülmüş
   indeks oluşturma hızı olmadığı için beklenen değeri yok.
+
+  Olist ve Instacart satırları bu benchmark'ların yeniden çalıştırılmasından gelir (`benchmarks/results/olist.*`,
+  `instacart.*`); aşağıdaki bölümler önceki çalıştırmaları aktarır. Olist'te temkinli değer hiçbir ifadede
+  gerçeğin altında kalmadı, beklenen değer 22 ifadenin 8'inde kaldı. Instacart'ta temkinli değer D6'da (satırlar
+  16 kat düşük, işaretli) ve D2'de (7,9 sn, gerçek 8,7 sn; aynı ifade önceki çalıştırmada 6,7 sn sürmüştü, yani bu
+  uygun bir tahmin etrafındaki ölçüm oynaması) altında kaldı, beklenen değer 20 ifadenin 11'inde.
 - D10'da (`IN (alt sorgu)`) süre az tahmin ediliyordu, çünkü satırları bulan tarama modelde yoktu. Tahmin artık
   planın sıralı taradığı her tablonun tam okunmasını ekliyor: 1,47 sn, gerçek 1,26 sn (kalibre).
 - D7'de 4,5 kat az satır tahmini ile temkinli varsayılan hız birbirini götürdü (39 sn, gerçek 35 sn). Bu bir
