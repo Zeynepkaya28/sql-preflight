@@ -124,12 +124,22 @@ rules **13 / 13**, M3, M10 and M13 now `metadata`. The SF 1 tables above are fro
   |---|---:|---:|---:|---:|
   | DML (12) | 2.39 | 1.92 | 4.14 | 25% → 50% |
   | DDL (6–7, excluding metadata-only) | 3.98 | 1.65 | 1.95 | 14% → 83% |
+  | Olist DML (14) | 2.82 | 1.19 | 3.88 | 21% → 79% |
+  | Olist DDL (8) | 3.05 | 1.37 | 2.11 | 12% → 88% |
+  | Instacart DML (12) | 2.09 | 1.47 | 3.49 | 50% → 75% |
+  | Instacart DDL (8) | 3.53 | 1.29 | 2.59 | 12% → 75% |
 
   The expected figure is a typical value, not a bound: it was below the real duration for 7 of 16 statements
   (D3, D7, D10, M2, M4, M6, M8), mostly by less than 2×. The cautious figure was below only for D7, as before;
   the risk level keeps using it. D7's expected figure is 0.22× the real one: its rows are underestimated 4.5×,
   which the `CORRELATED_PREDICATES` note and the higher figure from 0.4.31 cover. M5 has no measured
   index-build speed, so it gets no expected figure.
+
+  The Olist and Instacart rows come from re-runs of those benchmarks (`benchmarks/results/olist.*`,
+  `instacart.*`); the sections below quote the earlier runs. On Olist the cautious figure was below the real
+  duration for no statement, the expected one for 8 of 22. On Instacart the cautious figure was below for D6
+  (rows 16× too low, flagged) and D2 (7.9 s vs 8.7 s; the same statement took 6.7 s in the earlier run, so this
+  is run-to-run noise around a figure that fits), the expected one for 11 of 20.
 - D10 (`IN (subquery)`) was underestimated because the model left out the scan that finds the rows. The
   estimate now adds a full read of each table the plan scans sequentially: 1.47 s vs 1.26 s real (calibrated).
 - In D7 the 4.5× row underestimate and the cautious default speed cancelled out (39 s vs 35 s). That is a
