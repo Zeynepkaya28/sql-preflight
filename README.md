@@ -240,8 +240,10 @@ Every entry in `notes` has a machine-readable `code` and a `message` in the sele
   level itself does not change. When the snapshot measured the speeds from production's history, the report
   shows two figures: `expected ~…` uses the median of the past runs, and `cautious ~…` the margins below
   (50% of the median, 25% with only one or two runs). The expected figure is a typical value, not a bound; the
-  risk level uses the cautious one. Snapshots taken before 0.4.32 and `.preflight.toml` values give only one
-  figure. Tune them for your hardware in `.preflight.toml`:
+  risk level uses the cautious one. The expected figure assumes the data is in memory, as it usually is on a busy
+  server: with cold caches the benchmark's statements took 1.3× longer at the median, up to 4×
+  ([benchmarks/RESULTS.md](benchmarks/RESULTS.md), cold cache). Snapshots taken before 0.4.32 and
+  `.preflight.toml` values give only one figure. Tune them for your hardware in `.preflight.toml`:
 
   ```toml
   [throughput]

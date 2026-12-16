@@ -3,6 +3,16 @@
     python benchmarks/run_benchmark.py --sf 1
     python benchmarks/run_benchmark.py --dataset olist --data-dir <folder with the Olist CSVs>
     python benchmarks/run_benchmark.py --dataset instacart --data-dir <folder with the Instacart CSVs>
+    python benchmarks/run_benchmark.py --dataset instacart --data-dir <...> --cold   # cold cache
+
+With --cold every measured statement starts with empty caches: PostgreSQL's shared buffers are emptied
+with pg_buffercache_evict_all() (PostgreSQL 18,
+https://www.postgresql.org/docs/18/pgbuffercache.html#PGBUFFERCACHE-PG-BUFFERCACHE-EVICT-ALL) and the
+kernel page cache of the Docker host with a privileged ``echo 3 > /proc/sys/vm/drop_caches``. Emptying
+the shared buffers alone is not enough: a 1.5M-row scan took 31 ms after it and 242 ms after both
+(measured on PostgreSQL 18). Results go to ``<dataset>-cold.json`` / ``.md``.
+Caution: on Docker Desktop (Windows, 16 GB) the Instacart run took the whole Docker VM down at D10, and
+every other container on the machine stopped with it. Run it where no other containers matter.
 
 The real datasets are not in this repository: download them from Kaggle
 (olistbr/brazilian-ecommerce, CC BY-NC-SA 4.0; psparks/instacart-market-basket-analysis)
@@ -192,6 +202,19 @@ def dml_predictions(dsn: str, snapshot, shadow: ShadowDatabase) -> dict[str, dic
     return out
 
 
+COLD = False   # --cold: empty the caches before every measured statement
+
+
+def drop_caches(dsn: str) -> None:
+    """Empty PostgreSQL's shared buffers and the Docker host's page cache (module docstring)."""
+    with psycopg.connect(dsn, autocommit=True) as c:
+        c.execute("CREATE EXTENSION IF NOT EXISTS pg_buffercache")
+        c.execute("CHECKPOINT")
+        c.execute("SELECT pg_buffercache_evict_all()")
+    subprocess.run(["docker", "run", "--rm", "--privileged", "alpine:3", "sh", "-c",
+                    "sync; echo 3 > /proc/sys/vm/drop_caches"], check=True, capture_output=True)
+
+
 def dml_actuals(dsn: str) -> dict[str, dict[str, Any]]:
     out = {}
     for w in DML:
@@ -202,6 +225,8 @@ def dml_actuals(dsn: str) -> dict[str, dict[str, Any]]:
 
         with psycopg.connect(dsn) as c:
             child_before = child_rows(c) if children else None
+            if COLD:
+                drop_caches(dsn)
             t0 = time.perf_counter()
             cur = c.execute(w.sql)
             elapsed = time.perf_counter() - t0
@@ -241,6 +266,8 @@ def ddl_actuals(dsn: str) -> dict[str, dict[str, Any]]:
     for d in DDL:
         with psycopg.connect(dsn) as c:
             files, scans, idx = relfilenodes(c), xact_scans(c), indexes(c, d.table)
+            if COLD:
+                drop_caches(dsn)
             t0 = time.perf_counter()
             c.execute(d.sql)
             elapsed = time.perf_counter() - t0
@@ -411,8 +438,10 @@ def main() -> None:
     ap.add_argument("--dataset", choices=["tpch", *REAL_DATASETS], default="tpch")
     ap.add_argument("--data-dir", type=Path, help="folder with the dataset's CSV files (real datasets)")
     ap.add_argument("--out-dir", type=Path, default=Path(__file__).parent / "results")
+    ap.add_argument("--cold", action="store_true", help="empty the caches before every measured statement")
     args = ap.parse_args()
-    global SCHEMA, DML, DDL, QUERIES
+    global SCHEMA, DML, DDL, QUERIES, COLD
+    COLD = args.cold
     W = REAL_DATASETS.get(args.dataset)
     if W:
         if not args.data_dir:
@@ -422,7 +451,9 @@ def main() -> None:
     info = json.loads(subprocess.run(["docker", "info", "--format", "{{json .}}"], capture_output=True, text=True,
                                      check=True).stdout)
     result: dict[str, Any] = {"sf": args.sf if args.dataset == "tpch" else None,
-                              "title": W.TITLE if W else None,
+                              "title": ((W.TITLE if W else f"TPC-H biçimli veri, SF {args.sf:g}")
+                                        + (" — soğuk önbellek" if args.cold else "")) if (W or args.cold) else None,
+                              "cold": args.cold,
                               "date": dt.date.today().isoformat(),
                               "env": {"cpus": info.get("NCPU"), "memory_gb": info.get("MemTotal", 0) / 2**30,
                                       "host": platform.platform()}, "timings": {}}
@@ -499,7 +530,7 @@ def main() -> None:
         "ddl_lock_accuracy": sum(d["pred"]["lock"] == d["actual"]["lock"] for d in result["ddl"]) / len(DDL),
     }
     result["calibration"] = calibrate(snapshot, ddl_pred, ddl_act, dml_pred, dml_act)
-    stem = f"sf{args.sf:g}" if args.dataset == "tpch" else args.dataset
+    stem = (f"sf{args.sf:g}" if args.dataset == "tpch" else args.dataset) + ("-cold" if args.cold else "")
     (args.out_dir / f"{stem}.json").write_text(json.dumps(result, indent=2, ensure_ascii=False, default=str),
                                                encoding="utf-8")
     write_markdown(args.out_dir / f"{stem}.md", result)

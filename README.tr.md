@@ -251,8 +251,10 @@ içerir. Örnekler:
   verileceğini söyler. Risk seviyesi değişmez. Snapshot hızları canlının geçmişinden ölçtüyse rapor iki değer
   gösterir: `beklenen ~…` geçmiş çalışmaların medyanıyla, `temkinli ~…` aşağıdaki paylarla hesaplanır
   (medyanın %50'si, yalnızca bir iki çalışma varsa %25'i). Beklenen değer bir sınır değil, tipik bir değerdir; risk
-  seviyesi temkinli değere göre belirlenir. 0.4.32'den önce alınmış snapshot'lar ve `.preflight.toml` değerleri tek
-  değer verir. Kendi donanımınız için `.preflight.toml` içinde ayarlayın:
+  seviyesi temkinli değere göre belirlenir. Beklenen değer, yoğun bir sunucuda genelde olduğu gibi verinin bellekte
+  olduğunu varsayar: önbellekler boşken benchmark ifadeleri medyanda 1,3 kat, en fazla 4 kat uzun sürdü
+  ([benchmarks/RESULTS.tr.md](benchmarks/RESULTS.tr.md), soğuk önbellek). 0.4.32'den önce alınmış snapshot'lar ve
+  `.preflight.toml` değerleri tek değer verir. Kendi donanımınız için `.preflight.toml` içinde ayarlayın:
 
   ```toml
   [throughput]
