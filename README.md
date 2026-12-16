@@ -238,7 +238,7 @@ Every entry in `notes` has a machine-readable `code` and a `message` in the sele
   with a warm cache and no concurrent load). A duration computed with a default speed is therefore shown as an
   upper bound (`at most ~…`), and the lock risk reason says so and how to give production's speeds; the risk
   level itself does not change. When the snapshot measured the speeds from production's history, the report
-  shows two figures: `expected ~…` uses the median of the past runs, and `cautious ~…` the margins below
+  shows two figures: `expected ~… (warm cache)` uses the median of the past runs, and `cautious ~…` the margins below
   (50% of the median, 25% with only one or two runs). The expected figure is a typical value, not a bound; the
   risk level uses the cautious one. The expected figure assumes the data is in memory, as it usually is on a busy
   server: with cold caches the benchmark's statements took 1.3× longer at the median, up to 4×

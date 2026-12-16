@@ -249,7 +249,7 @@ içerir. Örnekler:
   çıktı; ölçüm sıcak önbellekte ve eşzamanlı yük olmadan yapıldı. Bu yüzden varsayılan bir hızla hesaplanan süre
   üst sınır olarak gösterilir (`en çok ~…`); kilit riskinin gerekçesi de bunu ve canlının hızlarının nasıl
   verileceğini söyler. Risk seviyesi değişmez. Snapshot hızları canlının geçmişinden ölçtüyse rapor iki değer
-  gösterir: `beklenen ~…` geçmiş çalışmaların medyanıyla, `temkinli ~…` aşağıdaki paylarla hesaplanır
+  gösterir: `beklenen ~… (sıcak önbellekte)` geçmiş çalışmaların medyanıyla, `temkinli ~…` aşağıdaki paylarla hesaplanır
   (medyanın %50'si, yalnızca bir iki çalışma varsa %25'i). Beklenen değer bir sınır değil, tipik bir değerdir; risk
   seviyesi temkinli değere göre belirlenir. Beklenen değer, yoğun bir sunucuda genelde olduğu gibi verinin bellekte
   olduğunu varsayar: önbellekler boşken benchmark ifadeleri medyanda 1,3 kat, en fazla 4 kat uzun sürdü

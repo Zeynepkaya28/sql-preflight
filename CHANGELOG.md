@@ -12,6 +12,8 @@
 ### Changed
 
 - README: the expected duration assumes a warm cache; it says so, with the cold-cache measurement.
+- The report labels the expected duration `(warm cache)` / `(sıcak önbellekte)`: with cold caches the benchmark's
+  statements took up to 4× longer than with warm ones.
 
 ## 0.4.33
 

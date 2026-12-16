@@ -90,3 +90,20 @@ def test_the_risk_level_still_uses_the_cautious_figure(snapshot):
     result = analyze_script(INDEX, snapshot, throughput=measured,
                             thresholds=RiskThresholds(lock_seconds_yellow=seconds / 10, lock_seconds_red=seconds / 2))
     assert result.statements[1].risk.level is RiskLevel.RED
+
+
+def test_the_expected_figure_says_it_is_for_a_warm_cache(snapshot):
+    # cold caches made the benchmark's statements up to 4x slower (benchmarks/RESULTS.md, cold cache)
+    import io
+
+    from rich.console import Console
+
+    from preflight.output import render_check
+
+    measured = Throughput.from_snapshot({"values": {"index_build_mb_per_s": 100},
+                                         "typical": {"index_build_mb_per_s": 400}})
+    out = io.StringIO()
+    render_check(Console(file=out, width=200, highlight=False), analyze_script(INDEX, snapshot, throughput=measured),
+                 "x.sql")
+    text = out.getvalue()
+    assert "sıcak önbellekte" in text or "warm cache" in text
