@@ -187,8 +187,10 @@ def _lock_rows(grid: Table, locks: LockReport) -> None:
             msg("anlık", "instant") if d.seconds == 0 else
             msg(f"en çok ~{fmt_seconds(d.seconds)} (varsayılan hızlarla üst sınır)",
                 f"at most ~{fmt_seconds(d.seconds)} (upper bound, default speeds)") if d.default_speed else
-            msg(f"beklenen ~{fmt_seconds(d.expected_seconds)}, temkinli ~{fmt_seconds(d.seconds)}",
-                f"expected ~{fmt_seconds(d.expected_seconds)}, cautious ~{fmt_seconds(d.seconds)}")
+            # the medians come from production's history, mostly with the data in memory: with cold caches
+            # the benchmark's statements took 1.3x longer at the median, up to 4x (benchmarks/RESULTS.md)
+            msg(f"beklenen ~{fmt_seconds(d.expected_seconds)} (sıcak önbellekte), temkinli ~{fmt_seconds(d.seconds)}",
+                f"expected ~{fmt_seconds(d.expected_seconds)} (warm cache), cautious ~{fmt_seconds(d.seconds)}")
             if d.expected_seconds is not None and d.expected_seconds < d.seconds else
             f"~{fmt_seconds(d.seconds)}")
         line = Text(f"{value}  ")
