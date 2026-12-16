@@ -1,5 +1,18 @@
 # Changelog
 
+## Unreleased
+
+### Added
+
+- Benchmark: `run_benchmark.py --cold` empties PostgreSQL's shared buffers and the host's page cache before every
+  measured statement. A partial Instacart run is in RESULTS ("Cold cache"): statements took 1.3× longer at the
+  median, up to 4×; the cautious duration held for 14 of 17, the expected one (learned warm) for 1. The run took
+  the Docker VM down at D10, which the script now warns about.
+
+### Changed
+
+- README: the expected duration assumes a warm cache; it says so, with the cold-cache measurement.
+
 ## 0.4.33
 
 ### Changed

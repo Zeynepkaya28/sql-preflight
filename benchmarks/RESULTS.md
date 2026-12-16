@@ -284,6 +284,49 @@ more than 2× the `CASCADE_FANOUT_RANGE` note gives it with the `ALTER TABLE ...
 - **D3** (a rare product, not in the MCV list) was 7× too high: the planner's estimate for a value outside the
   MCV list is the average of the others.
 
+## Cold cache: Instacart (partial)
+
+The runs above all had a warm cache. This run emptied the caches before every measured statement:
+PostgreSQL's shared buffers with `pg_buffercache_evict_all()` and the Docker host's page cache with
+`drop_caches` (`run_benchmark.py --cold`). Emptying the shared buffers alone is not enough: a 1.5M-row scan took
+31 ms after it and 242 ms after both. The disk was still the local NVMe; Docker Desktop cannot reliably throttle
+it, so a slow cloud disk would add more.
+
+**The run did not finish.** At D10 (a large `UPDATE ... FROM`) the Docker VM went down, and every container on
+the machine stopped with it. The cause is not known: the privileged cache drop before each statement, or memory
+pressure from D10. No results file was written; the 17 statements below (longer than 50 ms, not metadata-only)
+are taken from the run's log and compared with the warm run's predictions (`results/instacart.json`). That is
+the case that matters: speeds learned from a warm history, a deploy on a cold server.
+
+| # | Cold (s) | Warm (s) | Slower | Cautious / cold | Expected / cold |
+|---|---:|---:|---:|---:|---:|
+| D1 | 7.95 | 7.86 | 1.0× | 1.35 | 0.67 |
+| D2 | 7.81 | 8.73 | 0.9× | 1.01 | 0.50 |
+| D3 | 1.36 | 0.66 | 2.1× | 1.44 | 0.72 |
+| D4 | 0.17 | 0.21 | 0.8× | 1.58 | 0.79 |
+| D5 | 2.23 | 1.13 | 2.0× | 1.26 | 0.63 |
+| D6 | 2.08 | 0.81 | 2.6× | 0.20 | 0.10 |
+| D7 | 5.69 | 2.91 | 2.0× | 1.38 | 0.69 |
+| D8 | 1.90 | 0.47 | 4.1× | 0.45 | 0.23 |
+| D9 | 0.07 | 0.03 | 2.3× | 0.97 | 0.49 |
+| M2 | 2.91 | 3.05 | 1.0× | 3.40 | 0.85 |
+| M3 | 6.69 | 6.70 | 1.0× | 1.34 | 0.33 |
+| M4 | 2.16 | 1.67 | 1.3× | 1.60 | 0.40 |
+| M5 | 0.19 | 0.15 | 1.3× | 2.96 | 0.74 |
+| M6 | 22.32 | 19.99 | 1.1× | 3.95 | 0.99 |
+| M7 | 0.25 | 0.12 | 2.1× | 2.57 | 0.64 |
+| M9 | 0.45 | 0.34 | 1.3× | 7.33 | 1.83 |
+| M11 | 5.15 | 3.07 | 1.7× | 1.92 | 0.48 |
+
+- Cold was 1.3× slower at the median, up to 4.1× (D8). Large rewrites and index builds (M3, M6) barely changed:
+  they are bound by writing, not by reading.
+- **The cautious figure held for 14 of 17.** Below it: D6 (rows 16× too low, flagged), D9 (0.97, 70 ms) and D8
+  (0.45). D8 is a real miss: 4× slower cold, more than the margin covers.
+- **The expected figure held for 1 of 17** (0.10–0.99 of the cold duration). It is learned from a warm history,
+  so it is what the statement takes with a warm cache. On a cold server read it as a lower figure; the risk
+  level uses the cautious one for this reason.
+- Not measured: D10–D12 and the leave-one-out calibration with cold speeds.
+
 ## Limits
 
 - **The data is not dbgen and is uniform.** Real databases more often have skewed distributions and

@@ -286,6 +286,50 @@ yüksek risk eşiğini aşıyorsa `CASCADE_MAY_BE_HIGHER` 🟡 verir.
 - **D3** (MCV listesinde olmayan nadir bir ürün) 7 kat yüksek: planlayıcı MCV dışındaki bir değeri diğerlerinin
   ortalamasıyla tahmin eder.
 
+## Soğuk önbellek: Instacart (kısmi)
+
+Yukarıdaki tüm çalıştırmalar sıcak önbellekteydi. Bu çalıştırma her ölçülen ifadeden önce önbellekleri boşalttı:
+PostgreSQL'in shared buffers'ını `pg_buffercache_evict_all()` ile, Docker makinesinin sayfa önbelleğini
+`drop_caches` ile (`run_benchmark.py --cold`). Yalnızca shared buffers'ı boşaltmak yetmez: 1,5 milyon satırlık
+bir tarama ondan sonra 31 ms, ikisinden sonra 242 ms sürdü. Disk yine yerel NVMe'ydi; Docker Desktop disk hızını
+güvenilir biçimde kısamıyor, yavaş bir bulut diski süreleri daha da uzatır.
+
+**Çalıştırma tamamlanmadı.** D10'da (büyük bir `UPDATE ... FROM`) Docker'ın sanal makinesi kapandı ve makinedeki
+tüm container'lar onunla birlikte durdu. Nedeni bilinmiyor: her ifadeden önceki ayrıcalıklı önbellek boşaltma ya
+da D10'un bellek baskısı. Sonuç dosyası yazılmadı; aşağıdaki 17 ifade (50 ms'den uzun, yalnızca katalog
+değişikliği olmayan) çalıştırmanın günlüğünden alındı ve sıcak çalıştırmanın tahminleriyle
+(`results/instacart.json`) karşılaştırıldı. Önemli olan da bu durum: hızlar sıcak bir geçmişten öğrenilmiş,
+deploy soğuk bir sunucuda.
+
+| # | Soğuk (sn) | Sıcak (sn) | Yavaşlama | Temkinli / soğuk | Beklenen / soğuk |
+|---|---:|---:|---:|---:|---:|
+| D1 | 7,95 | 7,86 | 1,0× | 1,35 | 0,67 |
+| D2 | 7,81 | 8,73 | 0,9× | 1,01 | 0,50 |
+| D3 | 1,36 | 0,66 | 2,1× | 1,44 | 0,72 |
+| D4 | 0,17 | 0,21 | 0,8× | 1,58 | 0,79 |
+| D5 | 2,23 | 1,13 | 2,0× | 1,26 | 0,63 |
+| D6 | 2,08 | 0,81 | 2,6× | 0,20 | 0,10 |
+| D7 | 5,69 | 2,91 | 2,0× | 1,38 | 0,69 |
+| D8 | 1,90 | 0,47 | 4,1× | 0,45 | 0,23 |
+| D9 | 0,07 | 0,03 | 2,3× | 0,97 | 0,49 |
+| M2 | 2,91 | 3,05 | 1,0× | 3,40 | 0,85 |
+| M3 | 6,69 | 6,70 | 1,0× | 1,34 | 0,33 |
+| M4 | 2,16 | 1,67 | 1,3× | 1,60 | 0,40 |
+| M5 | 0,19 | 0,15 | 1,3× | 2,96 | 0,74 |
+| M6 | 22,32 | 19,99 | 1,1× | 3,95 | 0,99 |
+| M7 | 0,25 | 0,12 | 2,1× | 2,57 | 0,64 |
+| M9 | 0,45 | 0,34 | 1,3× | 7,33 | 1,83 |
+| M11 | 5,15 | 3,07 | 1,7× | 1,92 | 0,48 |
+
+- Soğuk önbellek medyanda 1,3 kat, en fazla 4,1 kat (D8) yavaştı. Büyük yeniden yazımlar ve indeks oluşturma
+  (M3, M6) neredeyse değişmedi: bunları okuma değil yazma sınırlıyor.
+- **Temkinli değer 17 ifadenin 14'ünde tuttu.** Altında kalanlar: D6 (satırlar 16 kat düşük, işaretli), D9 (0,97;
+  70 ms) ve D8 (0,45). D8 gerçek bir kaçırma: soğukta 4 kat yavaş, payın karşıladığından fazla.
+- **Beklenen değer 17 ifadenin 1'inde tuttu** (soğuk sürenin 0,10–0,99'u). Sıcak bir geçmişten öğrenildiği için
+  ifadenin sıcak önbellekte süreceği zamandır. Soğuk bir sunucuda alt değer olarak okuyun; risk seviyesi bu yüzden
+  temkinli değeri kullanır.
+- Ölçülmeyenler: D10–D12 ve soğuk hızlarla leave-one-out kalibrasyon.
+
 ## Sınırlar
 
 - **Veri dbgen değil ve üniform.** Gerçek veritabanlarında eğik dağılımlar ve ilişkili kolonlar daha sık
