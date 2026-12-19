@@ -363,6 +363,10 @@ class Throughput:
     index_build_mb_per_s: float = 50.0
     rewrite_mb_per_s: float = 40.0
     dml_rows_per_s: float = 20_000.0
+    # one random 8 kB page read from disk (cold cache), ms. Measured 0.53 ms on the benchmark machine
+    # (local NVMe through Docker Desktop, benchmarks/RESULTS.md); cloud block storage is typically
+    # around 1 ms. Used only for the cold-cache figure, which says it is an assumption.
+    random_read_ms: float = 1.0
     source: str = "varsayılan"   # where the values came from, shown in reports ("varsayılan" = built-in)
     measured: tuple[str, ...] = ()  # with source "ölçüldü": the fields measured on production
     # with source "ölçüldü": the median of the past runs, without the margins (key, MB/s or rows/s)

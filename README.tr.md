@@ -254,7 +254,19 @@ içerir. Örnekler:
   seviyesi temkinli değere göre belirlenir. Beklenen değer, yoğun bir sunucuda genelde olduğu gibi verinin bellekte
   olduğunu varsayar: önbellekler boşken benchmark ifadeleri medyanda 1,3 kat, en fazla 4 kat uzun sürdü
   ([benchmarks/RESULTS.tr.md](benchmarks/RESULTS.tr.md), soğuk önbellek). 0.4.32'den önce alınmış snapshot'lar ve
-  `.preflight.toml` değerleri tek değer verir. Kendi donanımınız için `.preflight.toml` içinde ayarlayın:
+  `.preflight.toml` değerleri tek değer verir.
+
+  **Soğuk önbellek.** Plan satırları indeks aramalarıyla buluyorsa her arama bir indeks sayfasını ve satırların
+  tablo sayfalarını tek tek okur. Veri bellekteyse bunun maliyeti yoktur; önbellek soğuksa her sayfa bir disk
+  okumasıdır, sıralı tarama ise hızlı kalır (disk önceden okur). Rapor bu durumda `soğuk önbellekte ~N rastgele
+  okuma × 1 ms: ~X sn'ye kadar` ekler. N, plandaki arama sayısıdır; satırlar indeks sırasıyla duruyorsa
+  (`pg_stats.correlation`) arama başına bir tablo sayfası, değilse satır başına bir sayfa sayılır; tablo ve
+  indeksin sayfa sayısını geçmez. Bir okumanın 1 ms sürdüğü varsayılır (`random_read_ms`; benchmark makinesinin NVMe
+  diskinde 0,53 ms). Değer kırmızı kilit eşiğine ulaşırsa kilit gerekçesi bunu söyler (sarı); seviye değişmez.
+  Benchmark'ta temkinli değerin soğuk süreyi kaçırdığı tek ifadeyi kapsadı (D8: soğukta 6,9 sn, temkinli 4,4 sn,
+  soğuk önbellek değeri 11–17 sn).
+
+  Kendi donanımınız için `.preflight.toml` içinde ayarlayın:
 
   ```toml
   [throughput]
@@ -262,6 +274,7 @@ içerir. Örnekler:
   index_build_mb_per_s = 300
   rewrite_mb_per_s = 100
   dml_rows_per_s = 45000
+  random_read_ms = 0.5
   ```
 
   **Otomatik ölçülür.** `pg_stat_statements` kuruluysa `preflight snapshot` (ve `--dsn`), bu hızları canlının

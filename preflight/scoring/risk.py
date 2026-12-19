@@ -229,6 +229,15 @@ def assess_statement(sa: Any, thresholds: RiskThresholds = RiskThresholds()) -> 
                          f"~{longer:,.0f} sn'ye kadar; aynı satırlara yazan işlemler bekler.",
                          f"Row locks are held for ~{seconds:,.1f} s (estimated), but the row estimate may be low: up "
                          f"to ~{longer:,.0f} s; transactions writing the same rows wait.") + upper, "locks")
+        elif (seconds is not None and locks.row_locks and locks.duration.cold_seconds is not None
+              and locks.duration.cold_seconds >= t.lock_seconds_red):
+            cold = locks.duration.cold_seconds
+            risk.add(RiskLevel.YELLOW, "LONG_ROW_LOCKS",
+                     msg(f"Satır kilitleri tahminen ~{seconds:,.1f} sn tutulur, ama önbellek soğuksa ~{cold:,.0f} sn'ye "
+                         f"kadar: plan satırları indeksle tek tek buluyor ve her arama bir disk okuması olabilir.",
+                         f"Row locks are held for ~{seconds:,.1f} s (estimated), but up to ~{cold:,.0f} s with a cold "
+                         f"cache: the plan finds the rows one index search at a time, and each can be a disk read.")
+                     + upper, "locks")
         if locks.resources is not None and locks.resources.disk_bytes \
                 and locks.resources.disk_bytes >= t.disk_gb_yellow * 1024 ** 3:
             risk.add(RiskLevel.YELLOW, "LARGE_DISK_USAGE",

@@ -114,6 +114,8 @@ class ScanInfo:
     relation: str
     rows: float
     index: str | None = None
+    # how many times the node runs: the inner side of a Nested Loop runs once per outer row
+    loops: float = 1.0
 
 
 @dataclass
@@ -136,7 +138,7 @@ def summarize_plan(explain_json: dict[str, Any]) -> PlanSummary:
     plan = explain_json["Plan"]
     summary = PlanSummary(top_rows=float(plan.get("Plan Rows", 0)), total_cost=float(plan.get("Total Cost", 0)))
 
-    def walk(node: dict[str, Any]) -> None:
+    def walk(node: dict[str, Any], loops: float = 1.0) -> None:
         children = node.get("Plans") or []
         ntype = node.get("Node Type", "")
         if ntype == "ModifyTable":
@@ -154,10 +156,15 @@ def summarize_plan(explain_json: dict[str, Any]) -> PlanSummary:
             )
         elif "Relation Name" in node and "Scan" in ntype:
             summary.scans.append(
-                ScanInfo(ntype, _relation(node) or "?", float(node.get("Plan Rows", 0)), node.get("Index Name"))
+                ScanInfo(ntype, _relation(node) or "?", float(node.get("Plan Rows", 0)), node.get("Index Name"),
+                         loops)
             )
+        outer_rows = next((float(c.get("Plan Rows", 0)) for c in children if c.get("Parent Relationship") == "Outer"),
+                          1.0)
         for child in children:
-            walk(child)
+            # EXPLAIN gives Plan Rows per execution; a Nested Loop runs its inner side once per outer row
+            inner = ntype == "Nested Loop" and child.get("Parent Relationship") == "Inner"
+            walk(child, loops * max(outer_rows, 1.0) if inner else loops)
 
     walk(plan)
     return summary

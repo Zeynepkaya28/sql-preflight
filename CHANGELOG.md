@@ -1,5 +1,18 @@
 # Changelog
 
+## Unreleased
+
+### Added
+
+- A cold-cache figure for DML whose plan finds rows with index searches: `with a cold cache ~N random reads ×
+  1 ms: up to ~X s`. Each search reads an index page and the rows' heap pages one at a time; with a cold cache
+  each is a disk read. The searches are counted from the plan (the inner side of a Nested Loop runs once per outer
+  row), heap pages from `pg_stats.correlation`, capped at the pages the table and index have. Sequential scans
+  are not counted (read-ahead). When the figure reaches the red lock threshold, `LONG_ROW_LOCKS` warns (yellow);
+  the risk level is unchanged. On Instacart's D8 the tool counted 12,544 reads; PostgreSQL 18 did 11,221, and
+  the statement took 6.9 s cold against a 4.4 s cautious figure.
+- `[throughput] random_read_ms` (default 1 ms) sets the time of one random read.
+
 ## 0.4.34
 
 ### Added
