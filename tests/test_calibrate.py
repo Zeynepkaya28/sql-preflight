@@ -33,6 +33,7 @@ def history(pg_container):
             conn.execute("VACUUM ANALYZE big")
             conn.execute("SELECT pg_stat_statements_reset()")
             conn.execute(f"CREATE INDEX /* {MARKER} */ big_v ON big (v)")
+            conn.execute("CREATE INDEX big_brin ON big USING brin (id)")      # a BRIN build gives no sample
             conn.execute("ALTER TABLE big ADD COLUMN r float8 DEFAULT random()")    # rewrite
             conn.execute("UPDATE big SET v = v + 1 WHERE id <= 200000")
             conn.execute("CREATE INDEX CONCURRENTLY big_pad ON big (pad)")
@@ -55,6 +56,7 @@ def test_calibration_from_history(history):
     codes = {n.code for n in report.notes}
     assert "CONCURRENTLY_SKIPPED" in codes and "CURRENT_SIZES" in codes
     assert "NO_SAMPLES" in codes          # nothing measured a plain scan: the default stays
+    assert not any(s.field == "scan_mb_per_s" for s in report.samples)   # BRIN reads faster than a scan
 
 
 def test_cli_prints_valid_toml_and_never_query_texts(history, tmp_path):

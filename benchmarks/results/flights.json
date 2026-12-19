@@ -1,0 +1,946 @@
+{
+  "sf": null,
+  "title": "2015 ABD uçuş gecikmeleri (Kaggle) gerçek veri",
+  "cold": false,
+  "date": "2026-12-19",
+  "env": {
+    "cpus": 16,
+    "memory_gb": 15.472858428955078,
+    "host": "Windows-11-10.0.26300-SP0"
+  },
+  "timings": {
+    "snapshot": 0.1303870999981882,
+    "shadow_build": 2.291142000001855
+  },
+  "load": {
+    "seconds": 26.687790400002996,
+    "server_version": "18.7 (Debian 18.7-1.pgdg13+5)",
+    "tables": [
+      {
+        "table": "flights",
+        "rows": 5819506,
+        "heap_bytes": 945815552,
+        "total_bytes": 1241620480
+      },
+      {
+        "table": "airports",
+        "rows": 322,
+        "heap_bytes": 40960,
+        "total_bytes": 98304
+      },
+      {
+        "table": "airlines",
+        "rows": 14,
+        "heap_bytes": 8192,
+        "total_bytes": 65536
+      }
+    ]
+  },
+  "shadow_report": {
+    "failed": [],
+    "stats_problems": []
+  },
+  "plans": [
+    {
+      "id": "Q1",
+      "same_plan": true,
+      "prod_rows": 14,
+      "shadow_rows": 14,
+      "prod_cost": 152832.95,
+      "shadow_cost": 152832.95,
+      "actual_rows": 14.0,
+      "planner_q_error": 1.0,
+      "seconds": 0.37856120000287774
+    },
+    {
+      "id": "Q2",
+      "same_plan": true,
+      "prod_rows": 10,
+      "shadow_rows": 10,
+      "prod_cost": 147019.21,
+      "shadow_cost": 147019.21,
+      "actual_rows": 10.0,
+      "planner_q_error": 1.0,
+      "seconds": 0.16426739999951678
+    },
+    {
+      "id": "Q3",
+      "same_plan": true,
+      "prod_rows": 766,
+      "shadow_rows": 766,
+      "prod_cost": 152904.51,
+      "shadow_cost": 152904.51,
+      "actual_rows": 48851.0,
+      "planner_q_error": 63.77415143603133,
+      "seconds": 0.15138830000068992
+    },
+    {
+      "id": "Q4",
+      "same_plan": true,
+      "prod_rows": 2249,
+      "shadow_rows": 2249,
+      "prod_cost": 153052.81,
+      "shadow_cost": 153052.81,
+      "actual_rows": 101955.0,
+      "planner_q_error": 45.33348154735438,
+      "seconds": 0.16120890000092913
+    },
+    {
+      "id": "P1",
+      "same_plan": true,
+      "prod_rows": 1,
+      "shadow_rows": 1,
+      "prod_cost": 8.45,
+      "shadow_cost": 8.2,
+      "actual_rows": 1.0,
+      "planner_q_error": 1.0,
+      "seconds": 0.0008660999992571305
+    },
+    {
+      "id": "P2",
+      "same_plan": true,
+      "prod_rows": 12,
+      "shadow_rows": 12,
+      "prod_cost": 52.59,
+      "shadow_cost": 52.34,
+      "actual_rows": 365.0,
+      "planner_q_error": 30.416666666666668,
+      "seconds": 0.0027556999993976206
+    }
+  ],
+  "dml": [
+    {
+      "id": "D1",
+      "sql": "UPDATE flights.flights SET departure_delay = 0 WHERE origin_airport = 'JFK' AND airline = 'B6'",
+      "note": "bağımlı kolonlar: havayolu ve merkez havalimanı",
+      "cascade": null,
+      "pred": {
+        "shadow_rows": 4366.0,
+        "live_rows": 4366.0,
+        "confidence": "high",
+        "cascade_rows": 0.0,
+        "seconds": 0.2183,
+        "upper_seconds": 4.7526,
+        "risk": "green",
+        "notes": [
+          "CORRELATED_PREDICATES"
+        ]
+      },
+      "actual": {
+        "rows": 40455,
+        "cascade_rows": null,
+        "seconds": 1.7769159999988915
+      },
+      "q_shadow": 9.265918460833715,
+      "q_live": 9.265918460833715,
+      "q_cascade": null,
+      "calibrated_seconds": 0.17310847744404692,
+      "expected_seconds": 0.08655423872202346,
+      "calibrated_upper_seconds": 3.7688881769992855
+    },
+    {
+      "id": "D2",
+      "sql": "DELETE FROM flights.flights WHERE cancelled = 1 AND cancellation_reason = 'B'",
+      "note": "bağımlı kolonlar: iptal nedeni yalnızca iptallerde",
+      "cascade": null,
+      "pred": {
+        "shadow_rows": 766.0,
+        "live_rows": 766.0,
+        "confidence": "high",
+        "cascade_rows": 0.0,
+        "seconds": 6.051633333333333,
+        "upper_seconds": 8.428433333333333,
+        "risk": "green",
+        "notes": [
+          "CORRELATED_PREDICATES",
+          "TARGET_SEQ_SCAN"
+        ]
+      },
+      "actual": {
+        "rows": 48851,
+        "cascade_rows": null,
+        "seconds": 0.6302828999978374
+      },
+      "q_shadow": 63.77415143603133,
+      "q_live": 63.77415143603133,
+      "q_cascade": null,
+      "calibrated_seconds": 1.845394385531152,
+      "expected_seconds": 0.46894595832943625,
+      "calibrated_upper_seconds": 3.7302163532899213
+    },
+    {
+      "id": "D3",
+      "sql": "UPDATE flights.flights SET taxi_in = 0 WHERE arrival_delay > 120 AND departure_delay > 120",
+      "note": "bağımlı kolonlar: iki gecikme birlikte",
+      "cascade": null,
+      "pred": {
+        "shadow_rows": 2249.0,
+        "live_rows": 2249.0,
+        "confidence": "high",
+        "cascade_rows": 0.0,
+        "seconds": 6.125783333333334,
+        "upper_seconds": 11.688533333333334,
+        "risk": "yellow",
+        "notes": [
+          "CORRELATED_PREDICATES",
+          "TARGET_SEQ_SCAN"
+        ]
+      },
+      "actual": {
+        "rows": 101955,
+        "cascade_rows": null,
+        "seconds": 3.1139892999999574
+      },
+      "q_shadow": 45.33348154735438,
+      "q_live": 45.33348154735438,
+      "q_cascade": null,
+      "calibrated_seconds": 1.904184442898409,
+      "expected_seconds": 0.4983409870130646,
+      "calibrated_upper_seconds": 6.31550713717683
+    },
+    {
+      "id": "D4",
+      "sql": "DELETE FROM flights.airlines WHERE iata_code = 'VX'",
+      "note": "tek satır + büyük cascade",
+      "cascade": [
+        "flights.flights"
+      ],
+      "pred": {
+        "shadow_rows": 1.0,
+        "live_rows": 1.0,
+        "confidence": "high",
+        "cascade_rows": 60523.0,
+        "seconds": 3.026252083333333,
+        "upper_seconds": null,
+        "risk": "yellow",
+        "notes": []
+      },
+      "actual": {
+        "rows": 1,
+        "cascade_rows": 61903,
+        "seconds": 0.35126410000157193
+      },
+      "q_shadow": 1.0,
+      "q_live": 1.0,
+      "q_cascade": 1.0228012491119078,
+      "calibrated_seconds": 2.3998274531191424,
+      "expected_seconds": 1.1999097964802818,
+      "calibrated_upper_seconds": null
+    },
+    {
+      "id": "D5",
+      "sql": "UPDATE flights.flights SET taxi_out = 0 WHERE distance > 2000 AND air_time < 200",
+      "note": "birbirini dışlayan koşullar",
+      "cascade": null,
+      "pred": {
+        "shadow_rows": 323949.0,
+        "live_rows": 323949.0,
+        "confidence": "high",
+        "cascade_rows": 0.0,
+        "seconds": 22.21078333333333,
+        "upper_seconds": 24.861833333333333,
+        "risk": "yellow",
+        "notes": [
+          "CORRELATED_PREDICATES",
+          "TARGET_SEQ_SCAN"
+        ]
+      },
+      "actual": {
+        "rows": 2,
+        "cascade_rows": null,
+        "seconds": 0.4719938000016555
+      },
+      "q_shadow": 161974.5,
+      "q_live": 161974.5,
+      "q_cascade": null,
+      "calibrated_seconds": 14.659836937207785,
+      "expected_seconds": 6.876167234167752,
+      "calibrated_upper_seconds": 16.762158251166934
+    },
+    {
+      "id": "D6",
+      "sql": "UPDATE flights.flights SET taxi_out = taxi_out + 1 WHERE flight_date BETWEEN '2015-07-01' AND '2015-07-07'",
+      "note": "tarih aralığı, indeksli, fiziksel sırada",
+      "cascade": null,
+      "pred": {
+        "shadow_rows": 116453.0,
+        "live_rows": 116453.0,
+        "confidence": "high",
+        "cascade_rows": 0.0,
+        "seconds": 5.82265,
+        "upper_seconds": null,
+        "risk": "yellow",
+        "notes": []
+      },
+      "actual": {
+        "rows": 113087,
+        "cascade_rows": null,
+        "seconds": 2.0797021000034874
+      },
+      "q_shadow": 1.0297646944387948,
+      "q_live": 1.0297646944387948,
+      "q_cascade": null,
+      "calibrated_seconds": 4.617445885940888,
+      "expected_seconds": 2.308722942970444,
+      "calibrated_upper_seconds": null
+    },
+    {
+      "id": "D7",
+      "sql": "DELETE FROM flights.flights WHERE diverted = 1",
+      "note": "nadir değer (MCV)",
+      "cascade": null,
+      "pred": {
+        "shadow_rows": 15325.0,
+        "live_rows": 15325.0,
+        "confidence": "high",
+        "cascade_rows": 0.0,
+        "seconds": 6.779583333333334,
+        "upper_seconds": null,
+        "risk": "yellow",
+        "notes": [
+          "TARGET_SEQ_SCAN"
+        ]
+      },
+      "actual": {
+        "rows": 15187,
+        "cascade_rows": null,
+        "seconds": 0.5607071000013093
+      },
+      "q_shadow": 1.009086718904326,
+      "q_live": 1.009086718904326,
+      "q_cascade": null,
+      "calibrated_seconds": 2.422634786419941,
+      "expected_seconds": 0.7575661587738307,
+      "calibrated_upper_seconds": null
+    },
+    {
+      "id": "D8",
+      "sql": "UPDATE flights.flights SET taxi_out = taxi_out + 1 WHERE origin_airport = 'ATL'",
+      "note": "en sık değer, büyük UPDATE",
+      "cascade": null,
+      "pred": {
+        "shadow_rows": 348200.0,
+        "live_rows": 348200.0,
+        "confidence": "high",
+        "cascade_rows": 0.0,
+        "seconds": 17.41,
+        "upper_seconds": null,
+        "risk": "yellow",
+        "notes": []
+      },
+      "actual": {
+        "rows": 346836,
+        "cascade_rows": null,
+        "seconds": 7.280402000000322
+      },
+      "q_shadow": 1.0039326944146514,
+      "q_live": 1.0039326944146514,
+      "q_cascade": null,
+      "calibrated_seconds": 13.806435272029825,
+      "expected_seconds": 6.9032176360149125,
+      "calibrated_upper_seconds": null
+    },
+    {
+      "id": "D9",
+      "sql": "DELETE FROM flights.flights WHERE origin_airport IN (SELECT iata_code FROM flights.airports WHERE state = 'AK')",
+      "note": "IN (alt sorgu)",
+      "cascade": null,
+      "pred": {
+        "shadow_rows": 213457.0,
+        "live_rows": 213457.0,
+        "confidence": "high",
+        "cascade_rows": 0.0,
+        "seconds": 16.686443750000002,
+        "upper_seconds": null,
+        "risk": "yellow",
+        "notes": [
+          "TARGET_SEQ_SCAN"
+        ]
+      },
+      "actual": {
+        "rows": 33300,
+        "cascade_rows": null,
+        "seconds": 0.5679462000007334
+      },
+      "q_shadow": 6.41012012012012,
+      "q_live": 6.41012012012012,
+      "q_cascade": null,
+      "calibrated_seconds": 10.27882318524527,
+      "expected_seconds": 4.685640707790049,
+      "calibrated_upper_seconds": null
+    },
+    {
+      "id": "D10",
+      "sql": "UPDATE flights.flights SET taxi_in = 0 WHERE day_of_week = 7 AND month = 12",
+      "note": "bağımsız iki koşul (kontrol)",
+      "cascade": null,
+      "pred": {
+        "shadow_rows": 68193.0,
+        "live_rows": 68193.0,
+        "confidence": "high",
+        "cascade_rows": 0.0,
+        "seconds": 9.422983333333335,
+        "upper_seconds": 30.426183333333338,
+        "risk": "yellow",
+        "notes": [
+          "CORRELATED_PREDICATES",
+          "TARGET_SEQ_SCAN"
+        ]
+      },
+      "actual": {
+        "rows": 62591,
+        "cascade_rows": null,
+        "seconds": 1.2618889000004856
+      },
+      "q_shadow": 1.0895016855458453,
+      "q_live": 1.0895016855458453,
+      "q_cascade": null,
+      "calibrated_seconds": 4.518910032233065,
+      "expected_seconds": 1.8057037816803927,
+      "calibrated_upper_seconds": 21.17475380189715
+    },
+    {
+      "id": "D11",
+      "sql": "UPDATE flights.flights SET tail_number = NULL WHERE tail_number = 'N480HA'",
+      "note": "eşitlik, indeksli kolon",
+      "cascade": null,
+      "pred": {
+        "shadow_rows": 2910.0,
+        "live_rows": 2910.0,
+        "confidence": "high",
+        "cascade_rows": 0.0,
+        "seconds": 0.1455,
+        "upper_seconds": null,
+        "risk": "green",
+        "notes": []
+      },
+      "actual": {
+        "rows": 3768,
+        "cascade_rows": null,
+        "seconds": 0.10323129999960656
+      },
+      "q_shadow": 1.2948453608247423,
+      "q_live": 1.2948453608247423,
+      "q_cascade": null,
+      "calibrated_seconds": 0.11539239270799176,
+      "expected_seconds": 0.05769619635399588,
+      "calibrated_upper_seconds": null
+    },
+    {
+      "id": "D12",
+      "sql": "DELETE FROM flights.flights WHERE month = 10 AND origin_airport ~ '^[0-9]'",
+      "note": "bağımlı kolonlar: Ekim'de sayısal havalimanı kodu",
+      "cascade": null,
+      "pred": {
+        "shadow_rows": 38364.0,
+        "live_rows": 38364.0,
+        "confidence": "high",
+        "cascade_rows": 0.0,
+        "seconds": 7.931533333333333,
+        "upper_seconds": 29.630833333333335,
+        "risk": "yellow",
+        "notes": [
+          "CORRELATED_PREDICATES",
+          "TARGET_SEQ_SCAN"
+        ]
+      },
+      "actual": {
+        "rows": 486165,
+        "cascade_rows": null,
+        "seconds": 1.1458371999979136
+      },
+      "q_shadow": 12.672427275570847,
+      "q_live": 12.672427275570847,
+      "q_cascade": null,
+      "calibrated_seconds": 3.336187727931298,
+      "expected_seconds": 1.2143426295295092,
+      "calibrated_upper_seconds": 20.544053430032996
+    }
+  ],
+  "ddl": [
+    {
+      "id": "M1",
+      "sql": "CREATE INDEX flights_dest ON flights.flights (destination_airport)",
+      "expected": "index_build",
+      "pred": {
+        "work_shadow": "index_build",
+        "work_source": "shadow",
+        "work_rules": "index_build",
+        "lock": "SHARE",
+        "seconds": 13.413217875162761,
+        "risk": "red",
+        "findings": [
+          "INDEX_NOT_CONCURRENT"
+        ],
+        "work_mb": [
+          [
+            "index_key_mb_per_s",
+            110.9982681274414
+          ]
+        ]
+      },
+      "actual": {
+        "work": "index_build",
+        "lock": "SHARE",
+        "seconds": 1.9274499000021024,
+        "scanned": [
+          "flights.flights"
+        ]
+      },
+      "calibrated_seconds": 3.5324100721679184,
+      "expected_seconds": 0.8831025180419796
+    },
+    {
+      "id": "M2",
+      "sql": "CREATE INDEX flights_date_brin ON flights.flights USING brin (flight_date)",
+      "expected": "index_build",
+      "pred": {
+        "work_shadow": "index_build",
+        "work_source": "shadow",
+        "work_rules": "index_build",
+        "lock": "SHARE",
+        "seconds": 6.013333333333334,
+        "risk": "yellow",
+        "findings": [
+          "INDEX_NOT_CONCURRENT"
+        ],
+        "work_mb": [
+          [
+            "scan_mb_per_s",
+            902.0
+          ]
+        ]
+      },
+      "actual": {
+        "work": "index_build",
+        "lock": "SHARE",
+        "seconds": 0.26411949999965145,
+        "scanned": [
+          "flights.flights"
+        ]
+      },
+      "calibrated_seconds": 1.8150049377445594,
+      "expected_seconds": 0.45375123443613985
+    },
+    {
+      "id": "M3",
+      "sql": "CREATE INDEX flights_tail_hash ON flights.flights USING hash (tail_number)",
+      "expected": "index_build",
+      "pred": {
+        "work_shadow": "index_build",
+        "work_source": "shadow",
+        "work_rules": "index_build",
+        "lock": "SHARE",
+        "seconds": 18.04,
+        "risk": "red",
+        "findings": [
+          "INDEX_NOT_CONCURRENT"
+        ],
+        "work_mb": [
+          [
+            "index_build_mb_per_s",
+            902.0
+          ]
+        ]
+      },
+      "actual": {
+        "work": "index_build",
+        "lock": "SHARE",
+        "seconds": 9.112754199999472,
+        "scanned": [
+          "flights.flights"
+        ]
+      },
+      "calibrated_seconds": 18.04,
+      "expected_seconds": null
+    },
+    {
+      "id": "M4",
+      "sql": "ALTER TABLE flights.flights ALTER COLUMN distance TYPE bigint",
+      "expected": "rewrite",
+      "pred": {
+        "work_shadow": "rewrite",
+        "work_source": "shadow",
+        "work_rules": "rewrite",
+        "lock": "ACCESS EXCLUSIVE",
+        "seconds": 29.6025390625,
+        "risk": "red",
+        "findings": [
+          "TYPE_CHANGE_REWRITE",
+          "TABLE_REWRITE",
+          "LOCK_TIMEOUT_MISSING"
+        ],
+        "work_mb": []
+      },
+      "actual": {
+        "work": "rewrite",
+        "lock": "ACCESS EXCLUSIVE",
+        "seconds": 13.707812000000558,
+        "scanned": [
+          "flights.flights"
+        ]
+      },
+      "calibrated_seconds": 55.82713887833999,
+      "expected_seconds": 13.956784719584997
+    },
+    {
+      "id": "M5",
+      "sql": "ALTER TABLE flights.flights ADD CONSTRAINT distance_positive CHECK (distance > 0)",
+      "expected": "scan",
+      "pred": {
+        "work_shadow": "scan",
+        "work_source": "shadow",
+        "work_rules": "scan",
+        "lock": "ACCESS EXCLUSIVE",
+        "seconds": 6.013333333333334,
+        "risk": "yellow",
+        "findings": [
+          "CHECK_VALIDATION_SCAN",
+          "LOCK_TIMEOUT_MISSING"
+        ],
+        "work_mb": []
+      },
+      "actual": {
+        "work": "scan",
+        "lock": "ACCESS EXCLUSIVE",
+        "seconds": 0.42150369999944814,
+        "scanned": [
+          "flights.flights"
+        ]
+      },
+      "calibrated_seconds": 2.047339152,
+      "expected_seconds": 0.511834788
+    },
+    {
+      "id": "M6",
+      "sql": "ALTER TABLE flights.flights ALTER COLUMN origin_airport SET NOT NULL",
+      "expected": "scan",
+      "pred": {
+        "work_shadow": "scan",
+        "work_source": "shadow",
+        "work_rules": "scan",
+        "lock": "ACCESS EXCLUSIVE",
+        "seconds": 6.013333333333334,
+        "risk": "yellow",
+        "findings": [
+          "NOT_NULL_SCAN",
+          "LOCK_TIMEOUT_MISSING"
+        ],
+        "work_mb": []
+      },
+      "actual": {
+        "work": "scan",
+        "lock": "ACCESS EXCLUSIVE",
+        "seconds": 0.5289994000013394,
+        "scanned": [
+          "flights.flights"
+        ]
+      },
+      "calibrated_seconds": 1.6300276719999998,
+      "expected_seconds": 0.40750691799999994
+    },
+    {
+      "id": "M7",
+      "sql": "CREATE INDEX flights_airline_origin_delay ON flights.flights (airline, origin_airport, departure_delay)",
+      "expected": "index_build",
+      "pred": {
+        "work_shadow": "index_build",
+        "work_source": "shadow",
+        "work_rules": "index_build",
+        "lock": "SHARE",
+        "seconds": 16.00317746480306,
+        "risk": "red",
+        "findings": [
+          "INDEX_NOT_CONCURRENT"
+        ],
+        "work_mb": [
+          [
+            "index_key_mb_per_s",
+            149.8476619720459
+          ]
+        ]
+      },
+      "actual": {
+        "work": "index_build",
+        "lock": "SHARE",
+        "seconds": 3.9624105999973835,
+        "scanned": [
+          "flights.flights"
+        ]
+      },
+      "calibrated_seconds": 4.046491082048511,
+      "expected_seconds": 1.0116227705121277
+    },
+    {
+      "id": "M8",
+      "sql": "ALTER TABLE flights.flights ADD COLUMN late boolean GENERATED ALWAYS AS (arrival_delay > 15) STORED",
+      "expected": "rewrite",
+      "pred": {
+        "work_shadow": "rewrite",
+        "work_source": "shadow",
+        "work_rules": "rewrite",
+        "lock": "ACCESS EXCLUSIVE",
+        "seconds": 29.6025390625,
+        "risk": "red",
+        "findings": [
+          "ADD_COLUMN_REWRITE",
+          "TABLE_REWRITE",
+          "LOCK_TIMEOUT_MISSING"
+        ],
+        "work_mb": []
+      },
+      "actual": {
+        "work": "rewrite",
+        "lock": "ACCESS EXCLUSIVE",
+        "seconds": 14.101282899999205,
+        "scanned": [
+          "flights.flights"
+        ]
+      },
+      "calibrated_seconds": 54.96535145898723,
+      "expected_seconds": 13.741337864746807
+    },
+    {
+      "id": "M9",
+      "sql": "CLUSTER flights.flights USING flights_origin",
+      "expected": "rewrite",
+      "pred": {
+        "work_shadow": "rewrite",
+        "work_source": "shadow",
+        "work_rules": "rewrite",
+        "lock": "ACCESS EXCLUSIVE",
+        "seconds": 29.6025390625,
+        "risk": "red",
+        "findings": [
+          "TABLE_REWRITE",
+          "LOCK_TIMEOUT_MISSING"
+        ],
+        "work_mb": []
+      },
+      "actual": {
+        "work": "rewrite",
+        "lock": "ACCESS EXCLUSIVE",
+        "seconds": 14.6099495999988,
+        "scanned": [
+          "flights.flights"
+        ]
+      },
+      "calibrated_seconds": 54.07648253891129,
+      "expected_seconds": 13.519120634727823
+    },
+    {
+      "id": "M10",
+      "sql": "CREATE INDEX flights_cancelled ON flights.flights (flight_date) WHERE cancelled = 1",
+      "expected": "index_build",
+      "pred": {
+        "work_shadow": "index_build",
+        "work_source": "shadow",
+        "work_rules": "index_build",
+        "lock": "SHARE",
+        "seconds": 13.413217875162761,
+        "risk": "red",
+        "findings": [
+          "INDEX_NOT_CONCURRENT"
+        ],
+        "work_mb": [
+          [
+            "index_key_mb_per_s",
+            110.9982681274414
+          ]
+        ]
+      },
+      "actual": {
+        "work": "index_build",
+        "lock": "SHARE",
+        "seconds": 0.24012759999823174,
+        "scanned": [
+          "flights.flights"
+        ]
+      },
+      "calibrated_seconds": 10.8592041279276,
+      "expected_seconds": 2.7148010319819
+    },
+    {
+      "id": "M11",
+      "sql": "ALTER TABLE flights.flights ADD CONSTRAINT flights_dest_fk FOREIGN KEY (destination_airport) REFERENCES flights.airports NOT VALID",
+      "expected": "metadata",
+      "pred": {
+        "work_shadow": "metadata",
+        "work_source": "shadow",
+        "work_rules": "metadata",
+        "lock": "SHARE ROW EXCLUSIVE",
+        "seconds": 0.0,
+        "risk": "green",
+        "findings": [],
+        "work_mb": []
+      },
+      "actual": {
+        "work": "metadata",
+        "lock": "SHARE ROW EXCLUSIVE",
+        "seconds": 0.0011250999996264,
+        "scanned": []
+      },
+      "calibrated_seconds": 0.0,
+      "expected_seconds": null
+    },
+    {
+      "id": "M12",
+      "sql": "ALTER TABLE flights.flights ALTER COLUMN cancellation_reason TYPE varchar",
+      "expected": "metadata",
+      "pred": {
+        "work_shadow": "metadata",
+        "work_source": "shadow",
+        "work_rules": "metadata",
+        "lock": "ACCESS EXCLUSIVE",
+        "seconds": 0.0,
+        "risk": "yellow",
+        "findings": [
+          "LOCK_TIMEOUT_MISSING"
+        ],
+        "work_mb": []
+      },
+      "actual": {
+        "work": "metadata",
+        "lock": "ACCESS EXCLUSIVE",
+        "seconds": 0.0010183999984292313,
+        "scanned": []
+      },
+      "calibrated_seconds": 0.0,
+      "expected_seconds": null
+    }
+  ],
+  "summary": {
+    "dml_calibrated_ratio": {
+      "n": 12,
+      "median": 3.2544753681874727,
+      "p90": 17.314885970604912,
+      "max": 31.059384545213025,
+      "within_2x": 0.25,
+      "within_10x": 0.75
+    },
+    "ddl_calibrated_ratio": {
+      "n": 10,
+      "median": 3.799621749391701,
+      "p90": 10.706981361183148,
+      "max": 45.22264049616772,
+      "within_2x": 0.3,
+      "within_10x": 0.9
+    },
+    "calibrated_under": [
+      "D1",
+      "D3"
+    ],
+    "dml_expected_ratio": {
+      "n": 12,
+      "median": 1.6100874963226757,
+      "p90": 13.936522943596575,
+      "max": 20.52950873619966,
+      "within_2x": 0.5833333333333334,
+      "within_10x": 0.8333333333333334
+    },
+    "ddl_expected_ratio": {
+      "n": 9,
+      "median": 1.2981359987644172,
+      "p90": 5.394640455419484,
+      "max": 11.30566012404193,
+      "within_2x": 0.6666666666666666,
+      "within_10x": 0.8888888888888888
+    },
+    "expected_under": [
+      "D1",
+      "D2",
+      "D3",
+      "D8",
+      "D11",
+      "M1",
+      "M6",
+      "M7",
+      "M8",
+      "M9"
+    ],
+    "default_under": [
+      "D1"
+    ],
+    "dml_q_shadow": {
+      "n": 12,
+      "median": 3.852482740472431,
+      "p90": 61.930084447163644,
+      "max": 161974.5,
+      "within_2x": 0.5,
+      "within_10x": 0.6666666666666666
+    },
+    "dml_q_live": {
+      "n": 12,
+      "median": 3.852482740472431,
+      "p90": 61.930084447163644,
+      "max": 161974.5,
+      "within_2x": 0.5,
+      "within_10x": 0.6666666666666666
+    },
+    "cascade_q": {
+      "n": 1,
+      "median": 1.0228012491119078,
+      "p90": 1.0228012491119078,
+      "max": 1.0228012491119078,
+      "within_2x": 1.0,
+      "within_10x": 1.0
+    },
+    "planner_q": {
+      "n": 6,
+      "median": 15.708333333333334,
+      "p90": 54.55381649169286,
+      "max": 63.77415143603133,
+      "within_2x": 0.5,
+      "within_10x": 0.5
+    },
+    "dml_seconds_ratio": {
+      "n": 12,
+      "median": 7.803576477735745,
+      "p90": 27.65140536090663,
+      "max": 47.05736247648895,
+      "within_2x": 0.16666666666666666,
+      "within_10x": 0.75
+    },
+    "ddl_seconds_ratio": {
+      "n": 10,
+      "median": 5.498898336872138,
+      "p90": 26.076595802345842,
+      "max": 55.85870959965258,
+      "within_2x": 0.1,
+      "within_10x": 0.6
+    },
+    "plans_same": 1.0,
+    "ddl_work_shadow_accuracy": 1.0,
+    "ddl_work_rules_accuracy": 1.0,
+    "ddl_lock_accuracy": 1.0
+  },
+  "calibration": {
+    "mb_per_s": {
+      "index_key": {
+        "measured_median": 57.588146974570044,
+        "samples": 3,
+        "current_default": 15.0
+      },
+      "index_build": {
+        "measured_median": 98.98214965570477,
+        "samples": 1,
+        "current_default": 50.0
+      },
+      "rewrite": {
+        "measured_median": 83.97119403228672,
+        "samples": 3,
+        "current_default": 40.0
+      },
+      "scan": {
+        "measured_median": 1922.5316970002027,
+        "samples": 2,
+        "current_default": 150.0
+      }
+    },
+    "dml_rows_per_s": {
+      "measured_median": 48620.35780491319,
+      "samples": 10,
+      "current_default": 20000.0
+    }
+  }
+}

@@ -193,8 +193,12 @@ Every entry in `notes` has a machine-readable `code` and a `message` in the sele
   The `CORRELATED_PREDICATES` note says so and suggests the extended statistics that help these conditions,
   as measured on PostgreSQL 18: `(dependencies)` for equalities and `IN` lists (exact in the measurement),
   `(mcv)` when a range (`<`, `>`, `BETWEEN`) is among them (dependencies are not applied to ranges and changed
-  nothing; `mcv` came within about 2×), nothing for other conditions such as `LIKE`. If 5× the
-  estimate would exceed the high-risk threshold, `ESTIMATE_MAY_BE_LOW` gives 🟡. The suggestion leaves out
+  nothing; `mcv` came within about 2×), nothing for other conditions such as `LIKE`. How low the estimate can
+  be: rows matching every condition are at most the rows matching the most selective one alone, so each equality
+  or range condition is estimated alone (a plain `EXPLAIN`) and the smallest estimate is the upper figure; without
+  an estimate source, or with only `LIKE`-like conditions, it is 5×. On the 2015 US flight delays the estimates
+  were 9×, 45× and 64× too low and the upper figure covered each. If the upper figure would exceed the high-risk
+  threshold, `ESTIMATE_MAY_BE_LOW` gives 🟡. The suggestion leaves out
   `mcv` on purpose; we measured it on PostgreSQL 18. `dependencies` estimates every combination well. With `mcv`
   added the result depends on the `ANALYZE` sample: combinations in the MCV list are estimated well, the others
   as if there were no statistics (3 rows for a real ~286). If production already has extended statistics, the
@@ -206,8 +210,9 @@ Every entry in `notes` has a machine-readable `code` and a `message` in the sele
   3^k times too low, and `ESTIMATE_MAY_BE_LOW` gives 🟡 if that would cross the high-risk threshold. A
   comparison with a column of another table (`UPDATE ... FROM`) is a join and is not flagged.
 - **Durations follow:** when either note says the row count may be too low, the lock duration gets a higher figure
-  too (the same factor: 5× for correlated conditions, 3^k for k comparisons, at most the whole table), shown in its
-  basis; if that figure crosses the red lock-duration threshold, `LONG_ROW_LOCKS` gives 🟡. In the Instacart
+  too (the same factor: the most selective condition's own estimate for correlated conditions, 3^k for k
+  comparisons, at most the whole table), shown in its basis. Only the part that grows with the rows is scaled: a
+  full scan that finds them takes as long either way; if that figure crosses the red lock-duration threshold, `LONG_ROW_LOCKS` gives 🟡. In the Instacart
   benchmark the only calibrated duration below the real one was such a statement (D6: rows 16× too low).
 - **Never silently "safe":** every situation that could not be fully analyzed is listed in `notes` and sets
   `complete: false`.
@@ -236,7 +241,7 @@ Every entry in `notes` has a machine-readable `code` and a `message` in the sele
   find the rows. An index build is a table scan plus the work on the indexed values: for a B-tree, rows ×
   (key width + 16 bytes) of index entries; for GIN, rows × twice the indexed columns' width (`pg_stats.avg_width`
   is the compressed size; the build parses the text). An expression counts the columns it reads. Other methods
-  (hash, GiST, SP-GiST, BRIN) keep the table-size figure and the report says they are not modelled. On StackSample
+  (hash, GiST, SP-GiST) keep the table-size figure and the report says they are not modelled; BRIN is a table scan. On StackSample
   one 1.2 GB table took 0.44 s for a B-tree on two integers and 72.6 s for a GIN full-text index on the body; the
   table size alone gave both the same 25 s. The defaults are deliberately conservative: scan 150 MB/s, B-tree
   entries 15 MB/s, GIN values 5 MB/s, other indexes 50 MB/s, rewrite 40 MB/s, DML 20,000 rows/s. In the benchmark real durations were 3–15× shorter (measured

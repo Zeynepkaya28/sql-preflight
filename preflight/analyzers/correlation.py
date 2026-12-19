@@ -27,6 +27,13 @@ Two cases, both measured on PostgreSQL 18 (tests/test_correlation.py, 200k rows)
 
 Extended statistics are not imported into the shadow database by PostgreSQL 18, so shadow
 estimates ignore them (EXT_STATS_NOT_IN_SHADOW).
+
+How low the estimate can be: rows matching all the AND-ed conditions are at most the rows matching the most
+selective one alone, and the planner estimates a single-column condition from that column's own statistics.
+So each condition is EXPLAINed alone (``single_condition_bound``) and the smallest estimate is the upper
+figure. A fixed factor was used before and was far too small on real data: the 2015 US flight delays
+(benchmarks/RESULTS.md) were 9x, 45x and 64x too low with correlated columns, and the single-condition bound
+the upper duration figure covered every one (D2: 766 rows estimated, 48,851 real).
 """
 
 from __future__ import annotations
@@ -34,6 +41,7 @@ from __future__ import annotations
 from preflight.i18n import msg
 
 from preflight.common import Note, Severity
+from preflight.analyzers.estimates import EstimateError, EstimateSource, check_explainable
 from preflight.metadata.models import Snapshot, Table
 from preflight.parser.models import ParsedStatement
 
@@ -59,6 +67,37 @@ def _single_columns(stmt: ParsedStatement, table: Table) -> list[tuple[str, str]
             if col in names:
                 out.setdefault(col, cond.kind)
     return list(out.items())
+
+
+def single_condition_bound(stmt: ParsedStatement, table: Table, source: EstimateSource | None) -> float | None:
+    """The smallest planner estimate of one AND-ed single-column condition alone: an upper bound on the rows
+    matching them all. None without an estimate source or when no condition could be estimated."""
+    if source is None or not stmt.has_where:
+        return None
+    names = {c.name for c in table.columns}
+    best = None
+    for cond in stmt.where:
+        cols = {_column(c) for c in cond.columns}
+        # equality and range conditions only: the planner estimates them from the column's MCV list and
+        # histogram; for LIKE, regular expressions or functions it may fall back to a default selectivity,
+        # which can itself be too low
+        if cond.kind not in {"equality", "range"} or len(cols) != 1 or next(iter(cols)) not in names:
+            continue
+        # a column written as alias.column keeps its alias
+        aliases = {c.rsplit(".", 1)[0] for c in cond.columns if "." in c}
+        if len(aliases) > 1:
+            continue
+        alias = f" AS {next(iter(aliases))}" if aliases else ""
+        sql = f"SELECT 1 FROM {table.qualified}{alias} WHERE {cond.expression}"
+        try:
+            check_explainable(sql)
+            plan = source.explain(sql, generic=False)
+        except EstimateError:
+            continue
+        rows = float(plan.get("Plan", {}).get("Plan Rows", 0))
+        if rows > 0:
+            best = rows if best is None else min(best, rows)
+    return best
 
 
 def _column_comparisons(stmt: ParsedStatement, table: Table) -> list[str]:
@@ -119,19 +158,29 @@ def _comparison_notes(table: Table, comparisons: list[str], rows: float, rows_re
     return notes + ([low] if low else [])
 
 
-def underestimate_factor(stmt: ParsedStatement, table: Table, notes: list[Note]) -> float | None:
+def _correlated_factor(rows: float, bound: float | None) -> float:
+    """How many times too low an estimate of AND-ed correlated conditions can be: up to the most selective
+    condition's own estimate when it is known, else the fixed factor."""
+    if bound is not None and rows > 0:
+        return max(1.0, bound / rows)
+    return UNDERESTIMATE_FACTOR
+
+
+def underestimate_factor(stmt: ParsedStatement, table: Table, notes: list[Note], rows: float | None = None,
+                         bound: float | None = None) -> float | None:
     """How many times too low the row estimate can be, by the same factors as the notes; None if the
     notes do not say it can be low. Used to give the duration an upper figure too."""
     factor = 1.0
     if any(n.code == "CORRELATED_PREDICATES" for n in notes):
-        factor = max(factor, UNDERESTIMATE_FACTOR)
+        factor = max(factor, _correlated_factor(rows or 0.0, bound))
     if any(n.code == "COLUMN_COMPARISON_ESTIMATE" for n in notes):
         factor = max(factor, COLUMN_COMPARISON_FACTOR ** len(_column_comparisons(stmt, table)))
     return factor if factor > 1 else None
 
 
 def correlation_notes(stmt: ParsedStatement, table: Table, snapshot: Snapshot, rows: float | None,
-                      estimate_source: str | None, rows_red: float) -> list[Note]:
+                      estimate_source: str | None, rows_red: float, bound: float | None = None) -> list[Note]:
+    """``bound``: the most selective single condition's own estimate (``single_condition_bound``)."""
     if rows is None:
         return []
     out: list[Note] = []
@@ -181,17 +230,26 @@ def correlation_notes(stmt: ParsedStatement, table: Table, snapshot: Snapshot, r
                   f"{table.qualified}; ('dependencies' are not applied to range conditions).")
     else:
         fix_tr = fix_en = ""
+    factor = _correlated_factor(rows, bound)
+    if bound is not None and factor > 1:
+        upper_tr = (f" En seçici koşul tek başına ~{bound:,.0f} satır tutuyor: gerçek sayı en çok bu kadar "
+                    f"(tahminin {factor:.3g} katı).")
+        upper_en = (f" The most selective condition alone matches ~{bound:,.0f} rows: the real count is at most "
+                    f"that ({factor:.3g}x the estimate).")
+    else:
+        upper_tr = upper_en = ""
     out.append(Note(
         "CORRELATED_PREDICATES",
         msg(f"{table.qualified}: WHERE birden fazla kolonu ({cols}) birlikte koşullar; planlayıcı bunları bağımsız "
             "varsayar. Kolonlar ilişkiliyse gerçek satır sayısı tahminden çok daha yüksek olabilir (PostgreSQL "
-            "18'de ölçülen: iki eşitlikte 51 kat, iki aralıkta 9,5 kat)." + fix_tr,
+            "18'de ölçülen: iki eşitlikte 51 kat, iki aralıkta 9,5 kat)." + upper_tr + fix_tr,
             f"{table.qualified}: the WHERE clause combines conditions on several columns ({cols}); the planner "
             "assumes they are independent. If the columns are correlated, the real row count can be far higher "
-            "than estimated (measured on PostgreSQL 18: 51x for two equalities, 9.5x for two ranges)." + fix_en),
+            "than estimated (measured on PostgreSQL 18: 51x for two equalities, 9.5x for two ranges)." + upper_en
+            + fix_en),
         Severity.INFO))
-    if not any(n.code == "ESTIMATE_MAY_BE_LOW" for n in out):
-        low = _may_be_low(rows, rows_red, UNDERESTIMATE_FACTOR, table.reltuples)
+    if not any(n.code == "ESTIMATE_MAY_BE_LOW" for n in out) and factor > 1:
+        low = _may_be_low(rows, rows_red, factor, table.reltuples)
         if low:
             out.append(low)
     return out

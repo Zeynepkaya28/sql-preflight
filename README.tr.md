@@ -200,8 +200,12 @@ içerir. Örnekler:
   `CORRELATED_PREDICATES` notu bunu söyler ve bu koşullara yardım eden genişletilmiş istatistiği önerir
   (PostgreSQL 18'de ölçüldü): eşitlik ve `IN` listeleri için `(dependencies)` (ölçümde tam doğru), koşullar
   arasında aralık (`<`, `>`, `BETWEEN`) varsa `(mcv)` (dependencies aralıklara uygulanmaz ve hiçbir şeyi
-  değiştirmedi; `mcv` yaklaşık 2 kat yakına getirdi), `LIKE` gibi diğer koşullar için hiçbiri. Tahmin
-  5 katına çıktığında yüksek risk eşiğini aşacaksa `ESTIMATE_MAY_BE_LOW` 🟡 verilir. Öneride `mcv`
+  değiştirmedi; `mcv` yaklaşık 2 kat yakına getirdi), `LIKE` gibi diğer koşullar için hiçbiri. Tahminin ne kadar
+  düşük olabileceği: tüm koşulları sağlayan satırlar, en seçici koşulu tek başına sağlayanlardan fazla olamaz;
+  bu yüzden her eşitlik ya da aralık koşulu tek başına tahmin edilir (düz bir `EXPLAIN`) ve en küçük tahmin üst
+  değer olur. Tahmin kaynağı yoksa ya da yalnızca `LIKE` benzeri koşullar varsa 5 kat kullanılır. 2015 ABD uçuş
+  gecikmelerinde tahminler 9, 45 ve 64 kat düşüktü; üst değer her birini kapsadı. Üst değer yüksek risk eşiğini
+  aşacaksa `ESTIMATE_MAY_BE_LOW` 🟡 verilir. Öneride `mcv`
   yoktur; bunu PostgreSQL 18'de ölçtük. `dependencies` her kombinasyonu doğru tahmin ediyor. `mcv`
   eklenince sonuç `ANALYZE` örneklemine bağlı kalıyor: MCV listesine giren kombinasyonlar doğru, girmeyenler
   istatistik hiç yokmuş gibi tahmin ediliyor (gerçek ~286 satır için 3). Canlıda zaten
@@ -214,8 +218,9 @@ içerir. Örnekler:
   bu yüksek risk eşiğini aşacaksa `ESTIMATE_MAY_BE_LOW` 🟡 verilir. Başka bir tablonun kolonuyla karşılaştırma
   (`UPDATE ... FROM`) bir join'dir ve işaretlenmez.
 - **Süre de buna uyar:** bu notlardan biri satır sayısının düşük olabileceğini söylüyorsa kilit süresine de daha
-  yüksek bir değer eklenir (aynı çarpan: ilişkili koşullarda 5 kat, k karşılaştırmada 3^k kat, en çok tablonun
-  tamamı) ve dayanağında gösterilir; bu değer kırmızı kilit süresi eşiğini aşıyorsa `LONG_ROW_LOCKS` 🟡 verir.
+  yüksek bir değer eklenir (aynı çarpan: ilişkili koşullarda en seçici koşulun kendi tahmini, k karşılaştırmada
+  3^k kat, en çok tablonun tamamı) ve dayanağında gösterilir. Yalnızca satırlarla büyüyen kısım çarpılır;
+  satırları bulan tam tarama her durumda aynı sürer; bu değer kırmızı kilit süresi eşiğini aşıyorsa `LONG_ROW_LOCKS` 🟡 verir.
   Instacart benchmark'ında kalibre süresi gerçeğin altında kalan tek ifade böyleydi (D6: satırlar 16 kat düşük).
 - **Asla sessizce "güvenli" denmez:** Tam analiz edilemeyen her durum `notes` içinde
   belirtilir ve `complete: false` olur.
@@ -246,7 +251,7 @@ içerir. Örnekler:
   tablonun tam okunması da eklenir. İndeks oluşturma, tablo taraması artı indekslenen değerler üzerindeki iştir:
   B-tree için satır × (anahtar genişliği + 16 bayt) indeks girdisi; GIN için satır × indekslenen kolonların
   genişliğinin iki katı (`pg_stats.avg_width` sıkıştırılmış boyuttur; oluşturma metni ayrıştırır). Bir ifade
-  okuduğu kolonlarla sayılır. Diğer türler (hash, GiST, SP-GiST, BRIN) tablo boyutuna dayalı değeri korur ve rapor
+  okuduğu kolonlarla sayılır. BRIN bir tablo taramasıdır. Diğer türler (hash, GiST, SP-GiST) tablo boyutuna dayalı değeri korur ve rapor
   bunların modellenmediğini söyler. StackSample'da 1,2 GB'lık bir tabloda iki tamsayı üzerindeki B-tree 0,44 sn,
   gövde üzerindeki GIN tam metin indeksi 72,6 sn sürdü; yalnızca tablo boyutu ikisine de aynı 25 sn'yi vermişti.
   Varsayılanlar bilerek temkinlidir: tarama 150 MB/sn, B-tree girdileri 15 MB/sn, GIN değerleri 5 MB/sn, diğer

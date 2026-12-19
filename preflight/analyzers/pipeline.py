@@ -20,7 +20,7 @@ from preflight.analyzers.lock_catalog import CacheStats, LockMode, Throughput
 from preflight.analyzers.locks import LockAnalyzer, LockReport, ScriptContext, TableLock, fmt_seconds
 from preflight.analyzers.migration import MigrationAnalyzer, MigrationReport, measured_work
 from preflight.analyzers.batching import batched_alternative
-from preflight.analyzers.correlation import correlation_notes, underestimate_factor
+from preflight.analyzers.correlation import correlation_notes, single_condition_bound, underestimate_factor
 from preflight.analyzers.plan_compare import (
     baseline_plans,
     detect_stats_lost,
@@ -214,7 +214,7 @@ def analyze_script(
             ctx.lock_timeout_set = False
 
         sa.impact = impact_analyzer.analyze(stmt)
-        _correlation(sa, resolver, thresholds, result.estimate_source)
+        _correlation(sa, resolver, thresholds, result.estimate_source, source)
         if sa.impact is not None and schema_changed and any(n.code == "ESTIMATE_FAILED" for n in sa.impact.notes):
             earlier = ", #".join(map(str, schema_changed))
             sa.impact.info(
@@ -329,7 +329,7 @@ f"({count(len(later), "more statement")}); {span} in total."),
 
 
 def _correlation(sa: StatementAnalysis, resolver: Resolver, thresholds: RiskThresholds,
-                 source: str | None) -> None:
+                 source: str | None, estimates: EstimateSource | None = None) -> None:
     if sa.impact is None or resolver.snapshot is None:
         return
     top = [m for m in sa.impact.modifications if not m.nested]
@@ -338,11 +338,13 @@ def _correlation(sa: StatementAnalysis, resolver: Resolver, thresholds: RiskThre
     table = resolver.table(top[0].table)
     if table is None:
         return
-    notes = correlation_notes(sa.statement, table, resolver.snapshot, top[0].estimate.rows, source,
-                              thresholds.rows_red)
-    sa.impact.notes.extend(notes)
-    factor = underestimate_factor(sa.statement, table, notes)
     rows = top[0].estimate.rows
+    # several conditions on different columns: each one's own estimate bounds the rows from above
+    bound = single_condition_bound(sa.statement, table, estimates) \
+        if rows is not None and len(sa.statement.where) > 1 else None
+    notes = correlation_notes(sa.statement, table, resolver.snapshot, rows, source, thresholds.rows_red, bound)
+    sa.impact.notes.extend(notes)
+    factor = underestimate_factor(sa.statement, table, notes, rows, bound)
     if factor and rows and table.reltuples > 0:
         # no more rows than the table has
         sa.impact.rows_may_be_low_by = max(1.0, min(rows * factor, table.reltuples) / rows) \
@@ -355,8 +357,10 @@ def _duration_range(sa: StatementAnalysis) -> None:
     d = sa.locks.duration if sa.locks is not None else None
     if not factor or factor <= 1 or d is None or not d.seconds:
         return
-    # the whole duration is scaled, the scan that finds the rows included: on the safe side
-    d.upper_seconds = d.seconds * factor
+    # only the part that grows with the rows: a full scan that finds them takes as long either way. Scaling the
+    # whole figure gave the flight delays' D2 122 s for 0.63 s real (benchmarks/RESULTS.md)
+    rows_part = d.rows_seconds if d.rows_seconds is not None else d.seconds
+    d.upper_seconds = d.seconds + rows_part * (factor - 1)
     d.basis += msg(f"; satır tahmini {factor:.3g} kata kadar düşük olabilir: ~{d.upper_seconds:,.1f} sn'ye kadar",
                    f"; the row estimate can be up to {factor:.3g}x too low: up to ~{d.upper_seconds:,.1f} s")
 
