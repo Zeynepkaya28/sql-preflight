@@ -325,6 +325,12 @@ deploy soğuk bir sunucuda.
   (M3, M6) neredeyse değişmedi: bunları okuma değil yazma sınırlıyor.
 - **Temkinli değer 17 ifadenin 14'ünde tuttu.** Altında kalanlar: D6 (satırlar 16 kat düşük, işaretli), D9 (0,97;
   70 ms) ve D8 (0,45). D8 gerçek bir kaçırma: soğukta 4 kat yavaş, payın karşıladığından fazla.
+- **D8 neden kaçtı, düzeltme.** Önbellekler bir kez boşaltıldıktan sonra PostgreSQL 18'de `EXPLAIN (ANALYZE,
+  BUFFERS)`: bir Nested Loop `orders`'ı (196 MB, 25.024 sayfa) tarıyor ve `order_products`'ı indeksle 5.474 kez
+  arıyor. Sıralı tarama okumalar için 4 ms bekledi; indeks aramaları 11.221 sayfayı tek tek okudu ve 6,9 sn'nin
+  5.954 ms'sini bekledi (okuma başına 0,53 ms). Sıcakken aynı ifade 0,45 sn sürdü. Süre modelinde bu okumaların
+  maliyeti yoktu. Artık bir soğuk önbellek değeri ekleniyor: planlayıcının 6.272 araması × (1 indeks sayfası +
+  satırlar sıralı durduğu için 1 tablo sayfası) = 12.544 okuma; okuma başına 0,53–1 ms ile 11–17 sn.
 - **Beklenen değer 17 ifadenin 1'inde tuttu** (soğuk sürenin 0,10–0,99'u). Sıcak bir geçmişten öğrenildiği için
   ifadenin sıcak önbellekte süreceği zamandır. Soğuk bir sunucuda alt değer olarak okuyun; risk seviyesi bu yüzden
   temkinli değeri kullanır.

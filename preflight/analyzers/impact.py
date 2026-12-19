@@ -122,6 +122,9 @@ class ImpactReport:
     # tables the plan reads with a sequential scan (relation names as EXPLAIN gives them): finding
     # the rows costs a full read of each, on top of changing them (locks._duration)
     seq_scanned: list[str] = field(default_factory=list)
+    # index scans in the plan: (node type, table, index, searches, rows per search) - each search reads pages one by
+    # one, which a cold cache makes slow (locks.py, cold-cache figure)
+    index_searches: list[tuple[str, str, str, float, float]] = field(default_factory=list)
 
     def warn(self, code: str, message: str, *, incomplete: bool = True) -> None:
         if not any(n.code == code and n.message == message for n in self.notes):
@@ -215,6 +218,8 @@ class ImpactAnalyzer:
             for s in plan.scans:
                 if s.node_type.endswith("Seq Scan") and s.relation not in report.seq_scanned:
                     report.seq_scanned.append(s.relation)
+                elif s.node_type in ("Index Scan", "Index Only Scan") and s.index:
+                    report.index_searches.append((s.node_type, s.relation, s.index, s.loops, s.rows))
 
         if stmt.category is StatementCategory.QUERY and not stmt.modifications:
             report.read_estimate = self._read_estimate(stmt, plan, generic, where_cols)

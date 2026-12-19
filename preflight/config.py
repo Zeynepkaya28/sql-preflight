@@ -201,7 +201,7 @@ def load_config(path: str | Path | None = None, root: str | Path = ".") -> Confi
                 raise ConfigError(msg(f"{path}: bilinmeyen eşik(ler): {', '.join(sorted(unknown))}", f"{path}: unknown threshold(s): {', '.join(sorted(unknown))}"))
             config.thresholds = RiskThresholds(**{k: float(v) for k, v in value.items()})
         elif key == "throughput":
-            known = {f.name for f in dataclasses.fields(Throughput)} - {"source"}
+            known = {f.name for f in dataclasses.fields(Throughput)} - {"source", "measured", "typical"}
             unknown = set(value) - known
             if unknown:
                 raise ConfigError(msg(f"{path}: bilinmeyen [throughput] ayar(lar)ı: {', '.join(sorted(unknown))} "

@@ -243,7 +243,19 @@ Every entry in `notes` has a machine-readable `code` and a `message` in the sele
   risk level uses the cautious one. The expected figure assumes the data is in memory, as it usually is on a busy
   server: with cold caches the benchmark's statements took 1.3× longer at the median, up to 4×
   ([benchmarks/RESULTS.md](benchmarks/RESULTS.md), cold cache). Snapshots taken before 0.4.32 and
-  `.preflight.toml` values give only one figure. Tune them for your hardware in `.preflight.toml`:
+  `.preflight.toml` values give only one figure.
+
+  **Cold cache.** When the plan finds rows with index searches, each search reads an index page and the rows'
+  table pages one at a time. With the data in memory that costs nothing; with a cold cache each page is a disk
+  read, and a sequential scan stays fast (the disk reads ahead). The report then adds `with a cold cache ~N random
+  reads × 1 ms: up to ~X s`. N counts the searches from the plan, one table page per search for rows stored in
+  index order (`pg_stats.correlation`) or one per row otherwise, at most the pages the table and index have. One
+  read is assumed to take 1 ms (`random_read_ms`; the benchmark machine's NVMe disk took 0.53 ms). If the figure
+  reaches the red lock threshold, the lock reason says so (yellow); the level is unchanged. In the benchmark this
+  covered the one statement whose cold duration the cautious figure missed (D8: 6.9 s cold, cautious 4.4 s, cold
+  figure 11–17 s).
+
+  Tune them for your hardware in `.preflight.toml`:
 
   ```toml
   [throughput]
@@ -251,6 +263,7 @@ Every entry in `notes` has a machine-readable `code` and a `message` in the sele
   index_build_mb_per_s = 300
   rewrite_mb_per_s = 100
   dml_rows_per_s = 45000
+  random_read_ms = 0.5
   ```
 
   **Measured automatically.** When `pg_stat_statements` is installed, `preflight snapshot` (and `--dsn`)

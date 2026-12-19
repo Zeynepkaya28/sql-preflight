@@ -322,6 +322,12 @@ the case that matters: speeds learned from a warm history, a deploy on a cold se
   they are bound by writing, not by reading.
 - **The cautious figure held for 14 of 17.** Below it: D6 (rows 16× too low, flagged), D9 (0.97, 70 ms) and D8
   (0.45). D8 is a real miss: 4× slower cold, more than the margin covers.
+- **Why D8 missed, and the fix.** `EXPLAIN (ANALYZE, BUFFERS)` on PostgreSQL 18 after emptying the caches once:
+  a Nested Loop scans `orders` (196 MB, 25,024 pages) and looks up `order_products` by index 5,474 times. The
+  sequential scan waited 4 ms for reads; the index searches read 11,221 pages one at a time and waited 5,954 ms
+  (0.53 ms a read) of the 6.9 s. Warm, the same statement took 0.45 s. The duration model had no cost for these
+  reads. It now adds a cold-cache figure: the planner's 6,272 searches × (1 index page + 1 table page, as the rows
+  are stored in order) = 12,544 reads, 11–17 s at 0.53–1 ms a read.
 - **The expected figure held for 1 of 17** (0.10–0.99 of the cold duration). It is learned from a warm history,
   so it is what the statement takes with a warm cache. On a cold server read it as a lower figure; the risk
   level uses the cautious one for this reason.

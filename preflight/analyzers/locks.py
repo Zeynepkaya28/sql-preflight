@@ -58,6 +58,9 @@ def _equivalent_index(ix, method: str, columns: list[str], unique: bool) -> bool
 
 
 _WORK_ORDER = [Work.NONE, Work.METADATA, Work.ROWS, Work.SCAN, Work.INDEX_BUILD, Work.REWRITE]
+# below this many extra seconds the cold-cache figure is not worth showing
+COLD_MIN_SECONDS = 1.0
+
 _SPEED_KEYS = {Work.SCAN: "scan_mb_per_s", Work.INDEX_BUILD: "index_build_mb_per_s", Work.REWRITE: "rewrite_mb_per_s"}
 
 
@@ -91,6 +94,10 @@ class DurationEstimate:
     # 25% with one or two samples): what the statement typically takes. None when a speed was not
     # measured. The risk level still uses ``seconds``.
     expected_seconds: float | None = None
+    # with a cold cache: the duration plus one random disk read per page the plan's index searches read
+    # (random_read_ms). None when the plan has no index searches worth it.
+    cold_seconds: float | None = None
+    random_reads: float | None = None
     # when the row estimate may be too low (impact.rows_may_be_low_by): the duration with that many
     # rows; None otherwise
     upper_seconds: float | None = None
@@ -662,8 +669,10 @@ class LockAnalyzer:
                              f" + full scan {scanned_mb:,.1f} MB / {scan_rate:,.0f} MB/s "
                              f"({self.throughput.label_for('scan_mb_per_s')})")
                 default_speed = default_speed or self.throughput.is_default("scan_mb_per_s")
-            return DurationEstimate(seconds, work.value, basis, "low", default_speed=default_speed,
-                                    expected_seconds=expected)
+            estimate = DurationEstimate(seconds, work.value, basis, "low", default_speed=default_speed,
+                                        expected_seconds=expected)
+            self._cold(estimate, impact)
+            return estimate
         if work is Work.UNKNOWN or table is None:
             return DurationEstimate(None, work.value, msg("Tablo boyutu veya yapılacak iş bilinmiyor.", "The table size or the work to be done is unknown."), "unknown")
         size = table.total_size_bytes if work is Work.REWRITE and table.total_size_bytes else table.size_bytes
@@ -681,6 +690,44 @@ class LockAnalyzer:
             default_speed=self.throughput.is_default(_SPEED_KEYS[work]),
             expected_seconds=size / 1024 / 1024 / typical if typical else None,
         )
+
+    def _cold(self, d: DurationEstimate, impact: ImpactReport) -> None:
+        """Index searches read pages one at a time. With a warm cache they are in memory; with a cold one
+        each is a random disk read. Sequential scans are not counted: read-ahead makes them nearly as fast
+        cold (measured on PostgreSQL 18: a 196 MB sequential scan waited 4 ms for reads, 5,474 index
+        searches 5,954 ms; benchmarks/RESULTS.md, cold cache).
+
+        Pages per search: one index leaf page (the upper levels are few and soon cached), plus the heap
+        pages of the rows it finds - one page for rows stored in index order (pg_stats.correlation of the
+        index's first column near +-1), one page per row otherwise. Capped at the pages the table and the
+        index have: a page read once stays cached."""
+        reads = 0.0
+        for node_type, relation, index_name, searches, rows in impact.index_searches:
+            schema, _, name = relation.rpartition(".")
+            table = self.resolver.table(TableRef(name=name, schema=schema or None))
+            if table is None or searches <= 0:
+                continue
+            index = next((i for i in table.indexes if i.name == index_name), None)
+            first = index.columns[0] if index is not None and index.columns else None
+            stats = next((s for s in table.stats if s.attname == first and not s.inherited), None) if first else None
+            ordered = stats is not None and stats.correlation is not None and abs(stats.correlation) >= 0.9
+            per_row = max(table.size_bytes or 0, 1) / max(table.reltuples, 1.0)
+            # an Index Only Scan reads no heap pages (the visibility map permitting)
+            heap = 0.0 if node_type == "Index Only Scan" else (
+                max(1.0, rows * per_row / 8192) if ordered else max(rows, 1.0))
+            pages = searches * (1.0 + heap)
+            cap = (table.relpages or 0) + (index.relpages if index is not None else 0)
+            reads += min(pages, cap) if cap else pages
+        if not reads:
+            return
+        extra = reads * self.throughput.random_read_ms / 1000
+        if extra < COLD_MIN_SECONDS:
+            return
+        d.random_reads = reads
+        d.cold_seconds = d.seconds + extra
+        ms = self.throughput.random_read_ms
+        d.basis += msg(f"; soğuk önbellekte ~{reads:,.0f} rastgele okuma × {ms:g} ms: ~{fmt_seconds(d.cold_seconds)}'ye kadar",
+                       f"; with a cold cache ~{reads:,.0f} random reads × {ms:g} ms: up to ~{fmt_seconds(d.cold_seconds)}")
 
     def _resources(self, stmt: ParsedStatement, work: Work, table: Table | None, impact: ImpactReport | None,
                    report: LockReport) -> ResourceEstimate | None:
