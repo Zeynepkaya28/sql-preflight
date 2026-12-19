@@ -120,3 +120,84 @@ def test_a_long_cold_figure_warns_but_keeps_the_level(snapshot):
     assert reasons and reasons[0].level is RiskLevel.YELLOW
     assert "soğuk" in reasons[0].message or "cold" in reasons[0].message
     assert s.risk.level is not RiskLevel.RED
+
+
+# -- production's cache statistics (snapshot.throughput["cache"])
+
+from preflight.analyzers.lock_catalog import CacheStats  # noqa: E402
+from preflight.config import ConfigError, load_config  # noqa: E402
+from preflight.metadata.models import Snapshot  # noqa: E402
+
+
+def _with_cache(snapshot, correlation=1.0, **cache):
+    snap = _big(snapshot, correlation)
+    snap.throughput = {"cache": cache}
+    return snap
+
+
+def test_cache_stats_from_a_snapshot_ignore_bad_values():
+    stats = CacheStats.from_snapshot({"cache": {"hit_ratio": {"a.t": 0.9, "a.i": 1.5, "a.x": "y", "a.b": True},
+                                                "read_ms": -1}})
+    assert stats.hit_ratio == (("a.t", 0.9),) and stats.read_ms is None
+    assert CacheStats.from_snapshot({"values": {}}) is None and CacheStats.from_snapshot(None) is None
+
+
+def test_past_hit_ratios_give_a_likely_figure(snapshot):
+    snap = _with_cache(snapshot, hit_ratio={"shop.orders": 0.9, "shop.orders_user_id": 0.5})
+    d = _duration(snap, _plan()).locks.duration
+    # 5,000 index pages x 50% + 5,000 table pages x 10% from disk
+    assert d.random_reads == pytest.approx(10_000) and d.likely_reads == pytest.approx(3000)
+    assert d.likely_cold_seconds == pytest.approx(d.seconds + 3.0)
+    assert "90%" in d.basis and "50%" in d.basis
+
+
+def test_a_relation_without_a_ratio_counts_as_all_from_disk(snapshot):
+    snap = _with_cache(snapshot, hit_ratio={"shop.orders": 1.0})
+    d = _duration(snap, _plan()).locks.duration
+    assert d.likely_reads == pytest.approx(5000)          # the index pages
+
+
+def test_no_ratios_no_likely_figure(snapshot):
+    d = _duration(_with_cache(snapshot, read_ms=0.2), _plan()).locks.duration
+    assert d.cold_seconds is not None and d.likely_cold_seconds is None
+
+
+def test_a_slower_measured_read_time_is_used(snapshot):
+    d = _duration(_with_cache(snapshot, read_ms=2.0), _plan(), ms=1.0).locks.duration
+    assert d.cold_seconds == pytest.approx(d.seconds + 20.0)
+    assert "measured" in d.basis or "ölçülen" in d.basis
+
+
+def test_a_faster_measured_read_time_is_not_used(snapshot):
+    # pg_stat_io's mean includes kernel-cache and read-ahead reads: lower than a random disk read
+    d = _duration(_with_cache(snapshot, read_ms=0.1), _plan(), ms=1.0).locks.duration
+    assert d.cold_seconds == pytest.approx(d.seconds + 10.0)
+
+
+def test_a_configured_read_time_wins(snapshot):
+    snap = _with_cache(snapshot, read_ms=2.0)
+    configured = Throughput(random_read_ms=0.5, source=".preflight.toml [throughput]")
+    result = analyze_script(DELETE, snap, _Source(_plan()), throughput=configured)
+    d = result.statements[0].locks.duration
+    assert d.cold_seconds == pytest.approx(d.seconds + 5.0)
+
+
+def test_cache_is_not_a_setting(tmp_path):
+    (tmp_path / ".preflight.toml").write_text("[throughput]\ncache = 1\n", encoding="utf-8")
+    with pytest.raises(ConfigError):
+        load_config(tmp_path / ".preflight.toml")
+    (tmp_path / ".preflight.toml").write_text("[throughput]\nrandom_read_ms = 0.5\n", encoding="utf-8")
+    assert load_config(tmp_path / ".preflight.toml").throughput.random_read_ms == 0.5
+
+
+def test_a_snapshot_measures_the_hit_ratios_with_a_plain_role(ro_role_dsn):
+    # pg_statio_* and pg_stat_io need no privilege (checked on PostgreSQL 18); track_io_timing is off
+    from preflight.metadata import take_snapshot
+
+    snap = take_snapshot(ro_role_dsn, schemas=["shop"])
+    cache = (snap.throughput or {}).get("cache", {})
+    assert cache.get("hit_ratio"), snap.notes
+    assert all(0 <= v <= 1 for v in cache["hit_ratio"].values())
+    assert "read_ms" not in cache and any(n.code == "READ_TIME_NOT_MEASURED" for n in snap.notes)
+    # stored in the snapshot file as it is
+    assert Snapshot.from_dict(snap.to_dict()).throughput["cache"] == cache

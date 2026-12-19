@@ -140,7 +140,7 @@ def test_least_privilege_role_measures_speeds_with_the_workload_function(busy_hi
         conn.execute(setup_role_sql("pf_thr_plain", ["public"]))
         conn.execute("ALTER ROLE pf_thr_plain PASSWORD 'pf_thr_plain'")
     plain = take_snapshot(hosted("pf_thr_plain"), schemas=["public"])
-    assert plain.throughput is None
+    assert "values" not in (plain.throughput or {})     # no speeds; the cache statistics may be there
     note = next(n for n in plain.notes if n.code == "THROUGHPUT_NOT_MEASURED")
     assert "setup-role --workload" in note.message
 
@@ -162,7 +162,7 @@ def test_least_privilege_role_measures_speeds_with_the_workload_function(busy_hi
 
 @pytest.mark.postgres
 def test_snapshot_without_pg_stat_statements_says_so(snapshot):
-    assert snapshot.throughput is None
+    assert "values" not in (snapshot.throughput or {})  # no speeds; the cache statistics may be there
     assert any(n.code == "THROUGHPUT_NOT_MEASURED" for n in snapshot.notes)
 
 

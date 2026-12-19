@@ -12,6 +12,12 @@
   the risk level is unchanged. On Instacart's D8 the tool counted 12,544 reads; PostgreSQL 18 did 11,221, and
   the statement took 6.9 s cold against a 4.4 s cautious figure.
 - `[throughput] random_read_ms` (default 1 ms) sets the time of one random read.
+- `preflight snapshot` records production's cache statistics: each table's and index's hit ratio
+  (`pg_statio_all_tables` / `pg_statio_all_indexes`) and, with `track_io_timing` on, the mean read time
+  (`pg_stat_io`). No privilege is needed. The cold-cache figure then also gives a figure with the past hit ratios
+  (`with the past cache hit ratios (… 62%, … 83% from memory) ~N reads × 1 ms: ~X s`). The measured read time is
+  used only when it is slower than `random_read_ms`: it includes kernel-cache and read-ahead reads, so it is
+  lower than a random disk read (0.14 ms against 0.53 ms on the benchmark machine).
 
 ## 0.4.34
 

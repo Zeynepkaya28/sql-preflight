@@ -349,6 +349,43 @@ def alter_subcommand_work(raw_type: str, details: dict[str, Any],
 # ----------------------------------------------------------------- duration model
 
 @dataclass(frozen=True)
+class CacheStats:
+    """How production's cache has behaved, from its cumulative statistics (``Snapshot.throughput["cache"]``).
+
+    ``hit_ratio``: per table and index ("schema.name"), the share of block requests served from shared
+    buffers: ``*_blks_hit / (*_blks_hit + *_blks_read)`` in pg_statio_all_tables / pg_statio_all_indexes.
+    A "read" there may have come from the kernel's page cache - the views do not tell them apart
+    (https://www.postgresql.org/docs/18/monitoring-stats.html#MONITORING-STATS-VIEWS) - so the share of
+    disk reads is at most 1 - hit_ratio.
+
+    ``read_ms``: mean wait per read operation of client backends on relations in the normal context,
+    ``read_time / reads`` in pg_stat_io; only with track_io_timing on
+    (https://www.postgresql.org/docs/18/monitoring-stats.html#MONITORING-PG-STAT-IO-VIEW). Kernel-cache
+    reads and sequential reads helped by read-ahead are in the mean too, so it is lower than a random disk
+    read: on the benchmark machine 0.14 ms against 0.53 ms measured for D8's index searches. It is therefore
+    used only when it is slower than ``random_read_ms`` (locks.LockAnalyzer._cold). If track_io_timing was
+    turned on after the last statistics reset, reads before it count with no time and the mean is lower
+    still - again on the side the rule ignores."""
+
+    hit_ratio: tuple[tuple[str, float], ...] = ()
+    read_ms: float | None = None
+
+    def hit_for(self, name: str) -> float | None:
+        return dict(self.hit_ratio).get(name)
+
+    @classmethod
+    def from_snapshot(cls, measured: dict | None) -> "CacheStats | None":
+        cache = (measured or {}).get("cache") or {}
+        hits = cache.get("hit_ratio") or {}
+        hits = tuple(sorted((k, float(v)) for k, v in hits.items()
+                            if isinstance(v, (int, float)) and not isinstance(v, bool) and 0 <= v <= 1))
+        read_ms = cache.get("read_ms")
+        read_ms = float(read_ms) if isinstance(read_ms, (int, float)) and not isinstance(read_ms, bool) \
+            and read_ms > 0 else None
+        return cls(hits, read_ms) if hits or read_ms else None
+
+
+@dataclass(frozen=True)
 class Throughput:
     """How fast the production server does each kind of work; drives lock-duration estimates.
 
@@ -371,6 +408,8 @@ class Throughput:
     measured: tuple[str, ...] = ()  # with source "ölçüldü": the fields measured on production
     # with source "ölçüldü": the median of the past runs, without the margins (key, MB/s or rows/s)
     typical: tuple[tuple[str, float], ...] = ()
+    # production's cache statistics (CacheStats); set from the snapshot whatever the speeds' source
+    cache: CacheStats | None = None
 
     def typical_for(self, key: str) -> float | None:
         """The median speed measured on production for ``key``; None if not measured."""
@@ -401,7 +440,7 @@ class Throughput:
     def from_snapshot(cls, measured: dict | None) -> "Throughput | None":
         """The speeds a snapshot measured from production's history (``Snapshot.throughput``)."""
         values = (measured or {}).get("values") or {}
-        known = {f for f in cls.__dataclass_fields__ if f not in ("source", "measured")}
+        known = {f for f in cls.__dataclass_fields__ if f not in ("source", "measured", "typical", "cache")}
         values = {k: float(v) for k, v in values.items() if k in known and isinstance(v, (int, float)) and v > 0}
         if not values:
             return None

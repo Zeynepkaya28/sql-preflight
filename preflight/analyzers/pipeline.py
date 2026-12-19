@@ -7,6 +7,8 @@ optional plan comparison of ``queries_sql`` before/after the script, overall ris
 
 from __future__ import annotations
 
+import dataclasses
+
 from preflight.i18n import msg, count
 
 from dataclasses import dataclass, field
@@ -14,7 +16,7 @@ from typing import Any
 
 from preflight.analyzers.estimates import EstimateSource
 from preflight.analyzers.impact import ImpactAnalyzer, ImpactReport
-from preflight.analyzers.lock_catalog import LockMode, Throughput
+from preflight.analyzers.lock_catalog import CacheStats, LockMode, Throughput
 from preflight.analyzers.locks import LockAnalyzer, LockReport, ScriptContext, TableLock, fmt_seconds
 from preflight.analyzers.migration import MigrationAnalyzer, MigrationReport, measured_work
 from preflight.analyzers.batching import batched_alternative
@@ -128,6 +130,10 @@ def analyze_script(
     # explicit [throughput] settings win; otherwise the speeds the snapshot measured on production
     if (throughput is None or throughput.source == "varsayılan") and snapshot.throughput:
         throughput = Throughput.from_snapshot(snapshot.throughput) or throughput
+    # the cache statistics are production's, not a speed: used whatever the speeds' source
+    cache = CacheStats.from_snapshot(snapshot.throughput)
+    if cache is not None:
+        throughput = dataclasses.replace(throughput or Throughput(), cache=cache)
     resolver = Resolver(snapshot, search_path)
     if created_tables is not None:  # shared across the files of one CI run
         resolver.created_in_script = created_tables

@@ -255,6 +255,16 @@ Every entry in `notes` has a machine-readable `code` and a `message` in the sele
   covered the one statement whose cold duration the cautious figure missed (D8: 6.9 s cold, cautious 4.4 s, cold
   figure 11–17 s).
 
+  `preflight snapshot` also records production's cache statistics; an unprivileged role can read them. Each
+  table's and index's hit ratio comes from `pg_statio_all_tables` / `pg_statio_all_indexes` (since the last
+  statistics reset, at least 1,000 block requests). With them the report adds a second figure, `with the past cache
+  hit ratios (… 62%, … 83% from memory) ~N reads × 1 ms: ~X s`, counting only the share of pages each relation's
+  history read rather than found in memory (D8: 3,519 reads, ~8 s). "Read" there includes the kernel's page cache,
+  so the figure leans cautious. With `track_io_timing` on, the mean read time from `pg_stat_io` is recorded too.
+  It is used only when slower than `random_read_ms`, because it includes kernel-cache and read-ahead reads (0.14 ms
+  against 0.53 ms for a random read on the benchmark machine). With `track_io_timing` off the snapshot notes that
+  the read time is assumed.
+
   Tune them for your hardware in `.preflight.toml`:
 
   ```toml
