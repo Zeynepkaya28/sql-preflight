@@ -1103,7 +1103,65 @@ def take_snapshot(dsn: str, schemas: list[str] | None = None, *, measure_through
         snapshot = capture(conn, schemas)
         if measure_throughput:
             _measure_throughput(conn, snapshot)
+            _measure_cache(conn, snapshot)
         return snapshot
+
+
+def _measure_cache(conn: psycopg.Connection, snapshot: Snapshot) -> None:
+    """Production's cache statistics, for the cold-cache figure (lock_catalog.CacheStats).
+
+    Per table and index: ``*_blks_hit / (*_blks_hit + *_blks_read)`` from pg_statio_all_tables and
+    pg_statio_all_indexes
+    (https://www.postgresql.org/docs/18/monitoring-stats.html#MONITORING-PG-STATIO-ALL-TABLES-VIEW,
+    #MONITORING-PG-STATIO-ALL-INDEXES-VIEW). The counters are cumulative since the last statistics reset; a
+    relation with fewer than CACHE_MIN_BLOCKS requests gets no ratio. Mean read wait: ``read_time / reads``
+    of client backends' relation reads in the normal context of pg_stat_io, only with track_io_timing on
+    (#MONITORING-PG-STAT-IO-VIEW). An unprivileged role can read all three views (checked on PostgreSQL 18)."""
+    wanted = {f"{t.schema}.{t.name}" for t in snapshot.tables}
+    indexes = {f"{t.schema}.{i.name}" for t in snapshot.tables for i in t.indexes}
+    hit: dict[str, float] = {}
+    cache: dict[str, Any] = {}
+    try:
+        for name, hits, reads in conn.execute(
+                "SELECT schemaname || '.' || relname, coalesce(heap_blks_hit, 0)::float8, "
+                "coalesce(heap_blks_read, 0)::float8 FROM pg_statio_all_tables"):
+            if name in wanted and hits + reads >= CACHE_MIN_BLOCKS:
+                hit[name] = round(hits / (hits + reads), 3)
+        for name, hits, reads in conn.execute(
+                "SELECT schemaname || '.' || indexrelname, coalesce(idx_blks_hit, 0)::float8, "
+                "coalesce(idx_blks_read, 0)::float8 FROM pg_statio_all_indexes"):
+            if name in indexes and hits + reads >= CACHE_MIN_BLOCKS:
+                hit[name] = round(hits / (hits + reads), 3)
+        timing = conn.execute("SHOW track_io_timing").fetchone()[0] == "on"
+        if timing:
+            reads, read_ms = conn.execute(
+                "SELECT coalesce(sum(reads), 0)::float8, coalesce(sum(read_time), 0)::float8 FROM pg_stat_io "
+                "WHERE backend_type = 'client backend' AND object = 'relation' AND context = 'normal'").fetchone()
+            if reads >= CACHE_MIN_READS and read_ms > 0:
+                cache["read_ms"] = round(read_ms / reads, 3)
+    except psycopg.Error as exc:
+        conn.rollback()
+        snapshot.notes.append(Note(
+            "CACHE_NOT_MEASURED",
+            msg(f"Canlının önbellek istatistikleri okunamadı ({str(exc).splitlines()[0]}); soğuk önbellek değeri "
+                "her sayfayı diskten okunmuş sayar.",
+                f"Production's cache statistics could not be read ({str(exc).splitlines()[0]}); the cold-cache "
+                "figure counts every page as read from disk."),
+            Severity.INFO))
+        return
+    if hit:
+        cache["hit_ratio"] = hit
+    if cache:
+        snapshot.throughput = snapshot.throughput or {}
+        snapshot.throughput["cache"] = cache
+    if not timing:
+        snapshot.notes.append(Note(
+            "READ_TIME_NOT_MEASURED",
+            msg("track_io_timing kapalı: canlının okuma süresi ölçülemedi, soğuk önbellek değeri okuma başına "
+                "[throughput] random_read_ms (varsayılan 1 ms) kullanır.",
+                "track_io_timing is off: production's read time could not be measured; the cold-cache figure "
+                "uses [throughput] random_read_ms (default 1 ms) per read."),
+            Severity.INFO))
 
 
 def _measure_throughput(conn: psycopg.Connection, snapshot: Snapshot) -> None:
@@ -1160,6 +1218,8 @@ def _measure_throughput(conn: psycopg.Connection, snapshot: Snapshot) -> None:
 FEW_SAMPLES_FACTOR = 0.5      # extra margin for a speed measured from only one or two past runs
 IO_MIN_BYTES = 1 << 30        # at least 1 GB read ...
 IO_MIN_READ_MS = 1000.0       # ... and 1 s of read wait before pg_stat_io says anything
+CACHE_MIN_BLOCKS = 1000      # block requests before a relation's hit ratio says anything
+CACHE_MIN_READS = 1000       # read operations before pg_stat_io's mean read time says anything
 IO_SAFETY_FACTOR = 0.5        # same margin as the measured speeds (50% of the median)
 
 

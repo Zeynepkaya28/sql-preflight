@@ -98,6 +98,9 @@ class DurationEstimate:
     # (random_read_ms). None when the plan has no index searches worth it.
     cold_seconds: float | None = None
     random_reads: float | None = None
+    # with production's cache hit ratios: the reads the table's history suggests, and the duration with them
+    likely_reads: float | None = None
+    likely_cold_seconds: float | None = None
     # when the row estimate may be too low (impact.rows_may_be_low_by): the duration with that many
     # rows; None otherwise
     upper_seconds: float | None = None
@@ -700,8 +703,19 @@ class LockAnalyzer:
         Pages per search: one index leaf page (the upper levels are few and soon cached), plus the heap
         pages of the rows it finds - one page for rows stored in index order (pg_stats.correlation of the
         index's first column near +-1), one page per row otherwise. Capped at the pages the table and the
-        index have: a page read once stays cached."""
-        reads = 0.0
+        index have: a page read once stays cached.
+
+        Read time: random_read_ms, or production's mean read time (CacheStats.read_ms) when that is slower
+        and random_read_ms was not set. The mean is lower than a random disk read (0.14 ms against 0.53 ms
+        on the benchmark machine), so, like the scan speed measured from pg_stat_io, it can only make the
+        figures more cautious.
+
+        Two figures. Up to: every page from disk. With the past cache hit ratios, when production's are
+        known: only the share of each table's and index's pages that its history read rather than found in
+        shared buffers (a relation without a ratio counts as all from disk)."""
+        cache = self.throughput.cache
+        reads = likely = 0.0
+        ratios: list[str] = []
         for node_type, relation, index_name, searches, rows in impact.index_searches:
             schema, _, name = relation.rpartition(".")
             table = self.resolver.table(TableRef(name=name, schema=schema or None))
@@ -715,19 +729,44 @@ class LockAnalyzer:
             # an Index Only Scan reads no heap pages (the visibility map permitting)
             heap = 0.0 if node_type == "Index Only Scan" else (
                 max(1.0, rows * per_row / 8192) if ordered else max(rows, 1.0))
-            pages = searches * (1.0 + heap)
+            index_pages, heap_pages = searches, searches * heap
             cap = (table.relpages or 0) + (index.relpages if index is not None else 0)
-            reads += min(pages, cap) if cap else pages
+            if cap and index_pages + heap_pages > cap:
+                scale = cap / (index_pages + heap_pages)
+                index_pages, heap_pages = index_pages * scale, heap_pages * scale
+            reads += index_pages + heap_pages
+            if cache is not None:
+                qualified = f"{table.schema}.{table.name}"
+                idx_hit = cache.hit_for(f"{table.schema}.{index_name}")
+                heap_hit = cache.hit_for(qualified) if heap_pages else None
+                # an unknown ratio counts as all from disk
+                likely += index_pages * (1 - (idx_hit or 0.0)) + heap_pages * (1 - (heap_hit or 0.0))
+                ratios += [f"{label} {hit:.0%}" for label, hit in ((qualified, heap_hit), (index_name, idx_hit))
+                           if hit is not None]
         if not reads:
             return
-        extra = reads * self.throughput.random_read_ms / 1000
+        ms = self.throughput.random_read_ms
+        measured_ms = cache.read_ms if cache is not None else None
+        slower = measured_ms is not None and measured_ms > ms and self.throughput.is_default("random_read_ms")
+        if slower:
+            ms = measured_ms
+        extra = reads * ms / 1000
         if extra < COLD_MIN_SECONDS:
             return
         d.random_reads = reads
         d.cold_seconds = d.seconds + extra
-        ms = self.throughput.random_read_ms
-        d.basis += msg(f"; soğuk önbellekte ~{reads:,.0f} rastgele okuma × {ms:g} ms: ~{fmt_seconds(d.cold_seconds)}'ye kadar",
-                       f"; with a cold cache ~{reads:,.0f} random reads × {ms:g} ms: up to ~{fmt_seconds(d.cold_seconds)}")
+        where = msg(" (canlıda ölçülen ortalama)", " (production's measured mean)") if slower else ""
+        d.basis += msg(f"; soğuk önbellekte ~{reads:,.0f} rastgele okuma × {ms:.2g} ms{where}: ~{fmt_seconds(d.cold_seconds)}'ye kadar",
+                       f"; with a cold cache ~{reads:,.0f} random reads × {ms:.2g} ms{where}: up to ~{fmt_seconds(d.cold_seconds)}")
+        if ratios:
+            likely_ms = ms
+            d.likely_reads = likely
+            d.likely_cold_seconds = d.seconds + likely * likely_ms / 1000
+            hits = ", ".join(ratios)
+            d.basis += msg(f"; geçmiş önbellek oranlarıyla ({hits} bellekten) ~{likely:,.0f} okuma × {likely_ms:.2g} ms: "
+                           f"~{fmt_seconds(d.likely_cold_seconds)}",
+                           f"; with the past cache hit ratios ({hits} from memory) ~{likely:,.0f} reads × "
+                           f"{likely_ms:.2g} ms: ~{fmt_seconds(d.likely_cold_seconds)}")
 
     def _resources(self, stmt: ParsedStatement, work: Work, table: Table | None, impact: ImpactReport | None,
                    report: LockReport) -> ResourceEstimate | None:

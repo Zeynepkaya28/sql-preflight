@@ -266,6 +266,16 @@ içerir. Örnekler:
   Benchmark'ta temkinli değerin soğuk süreyi kaçırdığı tek ifadeyi kapsadı (D8: soğukta 6,9 sn, temkinli 4,4 sn,
   soğuk önbellek değeri 11–17 sn).
 
+  `preflight snapshot` canlının önbellek istatistiklerini de kaydeder; yetkisiz bir rol bunları okuyabilir. Her
+  tablo ve indeksin bellekten okunma oranı `pg_statio_all_tables` / `pg_statio_all_indexes`'ten gelir (son
+  istatistik sıfırlamasından beri, en az 1.000 blok isteği). Bunlarla rapor ikinci bir değer ekler: `geçmiş önbellek
+  oranlarıyla (… 62%, … 83% bellekten) ~N okuma × 1 ms: ~X sn`. Yalnızca her tablonun geçmişte bellekte bulamayıp
+  okuduğu sayfa payı sayılır (D8: 3.519 okuma, ~8 sn). Oradaki "okuma" işletim sisteminin önbelleğini de kapsadığı
+  için değer temkinli tarafa kayar. `track_io_timing` açıksa `pg_stat_io`'dan ortalama okuma süresi de kaydedilir.
+  Bu süre yalnızca `random_read_ms`'den yavaşsa kullanılır, çünkü işletim sistemi önbelleğinden ve önceden okumadan
+  gelen okumaları da içerir (benchmark makinesinde 0,14 ms; rastgele bir okuma 0,53 ms). `track_io_timing` kapalıysa
+  snapshot okuma süresinin varsayıldığını not eder.
+
   Kendi donanımınız için `.preflight.toml` içinde ayarlayın:
 
   ```toml
