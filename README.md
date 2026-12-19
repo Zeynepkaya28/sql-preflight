@@ -233,8 +233,13 @@ Every entry in `notes` has a machine-readable `code` and a `message` in the sele
   errors.
 - **Duration estimates are rough** (`confidence: low`). For DDL the table size is divided by a throughput value,
   for DML the row count by a rows/s value, plus a full read of every table the plan scans sequentially to
-  find the rows. The defaults are deliberately conservative: scan 150 MB/s, index
-  50 MB/s, rewrite 40 MB/s, DML 20,000 rows/s. In the benchmark real durations were 3–15× shorter (measured
+  find the rows. An index build is a table scan plus the work on the indexed values: for a B-tree, rows ×
+  (key width + 16 bytes) of index entries; for GIN, rows × twice the indexed columns' width (`pg_stats.avg_width`
+  is the compressed size; the build parses the text). An expression counts the columns it reads. Other methods
+  (hash, GiST, SP-GiST, BRIN) keep the table-size figure and the report says they are not modelled. On StackSample
+  one 1.2 GB table took 0.44 s for a B-tree on two integers and 72.6 s for a GIN full-text index on the body; the
+  table size alone gave both the same 25 s. The defaults are deliberately conservative: scan 150 MB/s, B-tree
+  entries 15 MB/s, GIN values 5 MB/s, other indexes 50 MB/s, rewrite 40 MB/s, DML 20,000 rows/s. In the benchmark real durations were 3–15× shorter (measured
   with a warm cache and no concurrent load). A duration computed with a default speed is therefore shown as an
   upper bound (`at most ~…`), and the lock risk reason says so and how to give production's speeds; the risk
   level itself does not change. When the snapshot measured the speeds from production's history, the report
@@ -270,7 +275,9 @@ Every entry in `notes` has a machine-readable `code` and a `message` in the sele
   ```toml
   [throughput]
   scan_mb_per_s = 800
-  index_build_mb_per_s = 300
+  index_key_mb_per_s = 60       # B-tree: MB of index entries per second, after the table scan
+  gin_mb_per_s = 30             # GIN: MB of indexed values per second
+  index_build_mb_per_s = 300    # other index methods: table MB per second
   rewrite_mb_per_s = 100
   dml_rows_per_s = 45000
   random_read_ms = 0.5
@@ -962,7 +969,7 @@ preflight calibrate --dsn-env PREFLIGHT_DSN
 ```
 
 ```
-  index_build_mb_per_s: 6 samples (app.orders, app.events) → suggested 240 (default 50)
+  index_key_mb_per_s: 6 samples (app.orders, app.events) → suggested 40 (default 15)
   rewrite_mb_per_s: 2 samples (app.users) → suggested 85 (default 40)
   dml_rows_per_s: 11 samples (app.events, app.orders) → suggested 38,000 (default 20,000)
   scan_mb_per_s: no samples (the default 150 stays)

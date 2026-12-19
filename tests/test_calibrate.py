@@ -44,7 +44,7 @@ def test_calibration_from_history(history):
     with connect_readonly(history) as conn:
         report = calibrate(conn, snap)
     fields = {s.field for s in report.samples}
-    assert {"index_build_mb_per_s", "rewrite_mb_per_s", "dml_rows_per_s"} <= fields
+    assert {"index_key_mb_per_s", "rewrite_mb_per_s", "dml_rows_per_s"} <= fields
     for s in report.samples:
         assert s.rate > 0 and s.seconds > 0
     dml = next(s for s in report.samples if s.field == "dml_rows_per_s")
@@ -65,7 +65,7 @@ def test_cli_prints_valid_toml_and_never_query_texts(history, tmp_path):
     (tmp_path / ".preflight.toml").write_text(data["toml"], encoding="utf-8")
     config = load_config(root=tmp_path)                       # the suggestion is a valid configuration
     # the TOML suggestion is rounded to whole numbers
-    assert config.throughput.index_build_mb_per_s == round(data["suggested"]["index_build_mb_per_s"])
+    assert config.throughput.index_key_mb_per_s == round(data["suggested"]["index_key_mb_per_s"])
 
 
 def test_without_pg_stat_statements(admin_dsn, snapshot):

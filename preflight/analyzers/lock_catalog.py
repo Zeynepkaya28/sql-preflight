@@ -348,6 +348,27 @@ def alter_subcommand_work(raw_type: str, details: dict[str, Any],
 
 # ----------------------------------------------------------------- duration model
 
+# One B-tree index entry beyond its key: the 8-byte IndexTupleData header and the 4-byte line pointer
+# (https://www.postgresql.org/docs/18/storage-page-layout.html), rounded up for alignment.
+INDEX_TUPLE_OVERHEAD = 16
+# pg_stats.avg_width is the stored size, compressed for long text: StackSample's question bodies averaged
+# 865 bytes there and 1,412 bytes as text (octet_length) on PostgreSQL 18. GIN builds parse the text
+# itself, so the stored width is doubled.
+GIN_VALUE_FACTOR = 2.0
+# key width when pg_stats has none (statistics not readable, or the column never analyzed)
+DEFAULT_KEY_WIDTH = 32
+
+
+@dataclass(frozen=True)
+class IndexSpec:
+    """An index a statement builds: its method and key columns (a plain column name, an expression's
+    text, or None for an expression the snapshot does not spell out; then ``definition`` is searched)."""
+
+    method: str
+    columns: tuple[str | None, ...]
+    definition: str | None = None
+
+
 @dataclass(frozen=True)
 class CacheStats:
     """How production's cache has behaved, from its cumulative statistics (``Snapshot.throughput["cache"]``).
@@ -397,7 +418,17 @@ class Throughput:
     """
 
     scan_mb_per_s: float = 150.0
+    # index methods other than B-tree and GIN (hash, GiST, SP-GiST, BRIN): table MB per second. Their build
+    # time is not modelled further; the report says so.
     index_build_mb_per_s: float = 50.0
+    # B-tree build after the table scan: MB of index entries (rows x (key width + INDEX_TUPLE_OVERHEAD))
+    # sorted and written per second. StackSample on the benchmark machine: 60-70 MB/s for text keys,
+    # more for integers (benchmarks/RESULTS.md, index builds); the default is about 4x slower.
+    index_key_mb_per_s: float = 15.0
+    # GIN build after the table scan: MB of indexed values (rows x avg_width x GIN_VALUE_FACTOR) turned into
+    # entries per second; to_tsvector's parsing is most of it. StackSample: 30-36 MB/s; the default is
+    # about 6x slower.
+    gin_mb_per_s: float = 5.0
     rewrite_mb_per_s: float = 40.0
     dml_rows_per_s: float = 20_000.0
     # one random 8 kB page read from disk (cold cache), ms. Measured 0.53 ms on the benchmark machine

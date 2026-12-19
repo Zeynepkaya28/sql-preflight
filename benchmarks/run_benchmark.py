@@ -3,6 +3,7 @@
     python benchmarks/run_benchmark.py --sf 1
     python benchmarks/run_benchmark.py --dataset olist --data-dir <folder with the Olist CSVs>
     python benchmarks/run_benchmark.py --dataset instacart --data-dir <folder with the Instacart CSVs>
+    python benchmarks/run_benchmark.py --dataset stacksample --data-dir <folder with the StackSample CSVs>
     python benchmarks/run_benchmark.py --dataset instacart --data-dir <...> --cold   # cold cache
 
 With --cold every measured statement starts with empty caches: PostgreSQL's shared buffers are emptied
@@ -59,7 +60,7 @@ sys.path.insert(0, str(ROOT))
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 
 from preflight.analyzers import LiveExplainSource, analyze_script  # noqa: E402
-from preflight.analyzers.lock_catalog import DML_ROWS_PER_S, THROUGHPUT_MB_PER_S, Work  # noqa: E402
+from preflight.analyzers.lock_catalog import DEFAULT_THROUGHPUT, DML_ROWS_PER_S  # noqa: E402
 from preflight.analyzers.plan_diff import same_shape  # noqa: E402
 from preflight.calibrate import MIN_AUTO_SAMPLES, calibrate as calibrate_history  # noqa: E402
 from preflight.metadata.snapshot import FEW_SAMPLES_FACTOR  # noqa: E402
@@ -67,10 +68,11 @@ from preflight.metadata import connect_readonly, take_snapshot  # noqa: E402
 from preflight.shadow import ShadowDatabase, ShadowExplainSource, ShadowServer  # noqa: E402
 import instacart_workload  # noqa: E402
 import olist_workload  # noqa: E402
+import stacksample_workload  # noqa: E402
 import workload  # noqa: E402
 
 # The dataset being run; main() switches these for --dataset olist / instacart.
-REAL_DATASETS = {"olist": olist_workload, "instacart": instacart_workload}
+REAL_DATASETS = {"olist": olist_workload, "instacart": instacart_workload, "stacksample": stacksample_workload}
 SCHEMA, DML, DDL, QUERIES = workload.SCHEMA, workload.DML, workload.DDL, workload.QUERIES
 
 PROD_ARGS = ["-c", "shared_buffers=1GB", "-c", "maintenance_work_mem=512MB", "-c", "max_wal_size=8GB",
@@ -121,10 +123,12 @@ def load(dsn: str, sf: float, data_dir: Path | None = None, dataset=None) -> dic
             c.execute((Path(__file__).parent / "tpch_data.sql").read_text(encoding="utf-8").replace("{sf}", repr(sf)))
         else:
             c.execute((Path(__file__).parent / dataset.SCHEMA_FILE).read_text(encoding="utf-8"))
+            # a dataset may need more COPY options (StackSample: Latin-1, NA for missing values)
+            options = getattr(dataset, "COPY_OPTIONS", "FORMAT csv, HEADER true")
             for table, name in dataset.FILES:
                 log(f"COPY {name} …")
                 with (data_dir / name).open("rb") as f, \
-                        c.cursor().copy(f"COPY {SCHEMA}.{table} FROM STDIN (FORMAT csv, HEADER true)") as copy:
+                        c.cursor().copy(f"COPY {SCHEMA}.{table} FROM STDIN ({options})") as copy:
                     while chunk := f.read(1 << 20):
                         copy.write(chunk)
             if dataset.AFTER_LOAD:
@@ -256,6 +260,8 @@ def ddl_predictions(server: ShadowServer, snapshot) -> dict[str, dict[str, Any]]
             "work_rules": rules.migration.work, "lock": s.locks.strongest,
             "seconds": s.locks.duration.seconds, "risk": s.risk.level.value,
             "findings": [f.code for f in s.migration.findings],
+            # (speed key, MB) of an index build: B-tree entries / GIN values (locks._index_duration)
+            "work_mb": [list(x) for x in s.locks.duration.work_mb],
         }
         log(f"{d.id} predicted: {s.migration.work} ({s.migration.work_source}), rules={rules.migration.work}")
     return out
@@ -315,12 +321,19 @@ def calibrate(snapshot, ddl_pred, ddl_act, dml_pred, dml_act) -> dict[str, Any]:
         if act["work"] in {"scan", "index_build", "rewrite"} and act["seconds"] > 0.05:
             t = sizes[d.table]
             size = t.total_size_bytes if act["work"] == "rewrite" and t.total_size_bytes else t.size_bytes
-            per_work.setdefault(act["work"], []).append(size / 1024 / 1024 / act["seconds"])
+            work, mb = act["work"], size / 1024 / 1024
+            work_mb = ddl_pred[d.id].get("work_mb") or []
+            if work == "index_build" and len(work_mb) == 1:
+                # B-tree / GIN: the MB the model divides by these speeds, over the whole run (as calibrate.py)
+                key, mb = work_mb[0]
+                work = _WORK_OF_KEY[key]
+            per_work.setdefault(work, []).append(mb / act["seconds"])
     rows_per_s = [((a["rows"] or 0) + (a["cascade_rows"] or 0)) / a["seconds"]
                   for a in dml_act.values() if (a["rows"] or 0) >= 1000 and a["seconds"] > 0]
     return {
         "mb_per_s": {w: {"measured_median": statistics.median(v), "samples": len(v),
-                         "current_default": THROUGHPUT_MB_PER_S[Work(w)]} for w, v in per_work.items()},
+                         "current_default": getattr(DEFAULT_THROUGHPUT, _THROUGHPUT_KEYS[w])}
+                     for w, v in per_work.items()},
         "dml_rows_per_s": {"measured_median": statistics.median(rows_per_s) if rows_per_s else None,
                            "samples": len(rows_per_s), "current_default": DML_ROWS_PER_S},
     }
@@ -416,7 +429,9 @@ SAFETY_FACTOR = 0.5
 # Notes that warn a row estimate may be off (shown in the DML table).
 _ESTIMATE_NOTES = {"CORRELATED_PREDICATES", "COLUMN_COMPARISON_ESTIMATE", "ESTIMATE_MAY_BE_LOW",
                    "EXT_STATS_NOT_IN_SHADOW"}
-_THROUGHPUT_KEYS = {"scan": "scan_mb_per_s", "index_build": "index_build_mb_per_s", "rewrite": "rewrite_mb_per_s"}
+_THROUGHPUT_KEYS = {"scan": "scan_mb_per_s", "index_key": "index_key_mb_per_s", "gin": "gin_mb_per_s",
+                    "index_build": "index_build_mb_per_s", "rewrite": "rewrite_mb_per_s"}
+_WORK_OF_KEY = {v: k for k, v in _THROUGHPUT_KEYS.items()}
 
 
 def suggested_throughput(calibration: dict[str, Any]) -> str:

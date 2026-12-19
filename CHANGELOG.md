@@ -1,5 +1,23 @@
 # Changelog
 
+## Unreleased
+
+### Changed
+
+- Index build durations are a table scan plus the work on the indexed values, not the table's size alone. A
+  B-tree costs rows × (key width + 16 bytes) of entries at `index_key_mb_per_s` (default 15); a GIN index rows ×
+  twice the indexed columns' width at `gin_mb_per_s` (default 5); widths come from `pg_stats.avg_width`, and an
+  expression counts the columns it reads. `CREATE INDEX`, `ADD PRIMARY KEY` / `UNIQUE` and `REINDEX` use it.
+  Other methods keep the table-size figure at `index_build_mb_per_s` and say they are not modelled. On StackSample
+  (PostgreSQL 18, one 1.2 GB table) a B-tree on two integers took 0.44 s, one on the title 1.6 s and a GIN
+  full-text index on the body 72.6 s; the old formula gave all three 25 s, three times too low for the GIN index.
+- `preflight calibrate`, the snapshot's measured speeds and the benchmark's suggestion give `index_key_mb_per_s`
+  and `gin_mb_per_s` for B-tree and GIN builds. An `index_build_mb_per_s` measured or configured before now only
+  applies to other index methods; a B-tree figure that still uses the default says so (run `preflight calibrate`
+  again).
+- An index build with only the index speed measured stays labelled an upper bound: its table scan uses the
+  default scan speed.
+
 ## 0.4.35
 
 ### Added
