@@ -116,7 +116,9 @@ rules **13 / 13**, M3, M10 and M13 now `metadata`. The SF 1 tables above are fro
   Only D7 was estimated below its real duration (15.6 s vs 35.1 s): the planner underestimates its rows 4.5×
   and the report says so (`CORRELATED_PREDICATES`). DDL stays further off: production had run only 1–3
   statements of each kind, so those speeds carry an extra margin; M5 (`CREATE INDEX`) had no other index build
-  to learn from and stayed on the default (16 s vs 1.3 s).
+  to learn from and stayed on the default (16 s vs 1.3 s). With the scan-plus-entries index model (see
+  StackSample below; re-run in `results/sf1.*`) M5 is 13.0 s by default and 8.8 s calibrated, since its scan
+  part uses the measured scan speed; the worst calibrated DDL ratio went from 13.6× to 7.8×.
 - **Expected figure** (since 0.4.32; re-run of the same benchmark, `expected_seconds`): the same leave-one-out
   speeds without the margins, i.e. the median of the other statements' runs.
 
@@ -284,6 +286,45 @@ more than 2× the `CASCADE_FANOUT_RANGE` note gives it with the `ALTER TABLE ...
 - **D3** (a rare product, not in the MCV list) was 7× too high: the planner's estimate for a value outside the
   MCV list is the average of the others.
 
+## Real data with long text: StackSample
+
+The [StackSample](https://www.kaggle.com/datasets/stackoverflow/stacksample) dataset (10% of Stack Overflow's
+questions and answers) has long text: `questions` 1.27 million rows (1,244 MB heap, bodies in TOAST), `answers`
+2.0 million (1,363 MB), `tags` 3.8 million. The data is not in this repository; run `python
+benchmarks/run_benchmark.py --dataset stacksample --data-dir <folder>`. Schema
+([stacksample_schema.sql](stacksample_schema.sql)) and workload of 10 DML, 10 DDL and 5 queries
+([stacksample_workload.py](stacksample_workload.py)) are ours. Full results: [results/stacksample.md](results/stacksample.md).
+
+| Measure | Result |
+|---|---|
+| Same plan in shadow and production | 5/5 |
+| DML rows, median q-error | 1.04 (worst 1.66, D5 `ILIKE '%…%'`) |
+| DDL work (shadow / rules) and lock level | 10/10, 10/10, 10/10 |
+| TOAST updates (D2, D9) and rewrites (M4, M6) | every cautious figure above the real one |
+
+**It found a real error in the index build duration, now fixed.** An index build was costed by the table's
+size alone, so every index on one table got the same figure, whatever it indexed:
+
+| Statement | Real | Before: default / calibrated | Now: default / calibrated / expected |
+|---|---:|---:|---:|
+| M2 GIN `to_tsvector('english', body)` on `questions` | 78.7 s | 24.9 / **6.9** | 425.7 / 246.0 / 61.5 |
+| M1 GIN `to_tsvector('english', title)` on `questions` | 3.8 s | 24.9 / 23.5 | 33.4 / 20.1 / 5.0 |
+| M3 B-tree `tags (tag)` | 1.8 s | 3.2 / **0.9** | 6.8 / 3.5 / 0.9 |
+| M9 B-tree `answers (parent_id, score)` | 0.46 s | 27.3 / 25.8 | 12.2 / 5.6 / 1.4 |
+
+Before, two cautious figures were below the real duration (bold): M2's by 11×, because parsing 1.4 KB bodies
+into tsvectors is most of that build (`to_tsvector` over the column alone took 47 s). Now an index build is a
+table scan plus the work on the indexed values (B-tree: rows × (key width + 16 bytes); GIN: rows × twice the
+columns' `avg_width`), each with its own speed: B-tree entries 74 MB/s and GIN values 30 MB/s on this machine.
+Every default and calibrated figure is now above the real duration. Outside this workload, a hash index on
+`questions (score)` (50 distinct values) took 69 s; hash and the other methods keep the table-size figure and
+say they are not modelled. The Instacart and Olist index builds were not rerun (their data had been deleted);
+on Instacart's M3 the new default figure is ~52 s for 6.7 s real (before: 28.6 s).
+
+M10 (`ALTER COLUMN body TYPE varchar`) was labelled a rewrite in our workload; the tool said metadata and was
+right (text → varchar without a length is binary-coercible). Q3's q-error of 140,553 is the planner's
+(`date_trunc` in `GROUP BY`), the same in shadow and production.
+
 ## Cold cache: Instacart (partial)
 
 The runs above all had a warm cache. This run emptied the caches before every measured statement:
@@ -338,7 +379,7 @@ the case that matters: speeds learned from a warm history, a deploy on a cold se
 - **The data is not dbgen and is uniform.** Real databases more often have skewed distributions and
   correlated columns. D7 shows that the error can then be as large as the planner's. The tool does not fix
   the planner; it only obtains the planner's estimate without touching production. Skewed and correlated
-  data are measured separately (see above), and on two real datasets: Olist (190 MB) and Instacart (2.4 GB).
+  data are measured separately (see above), and on three real datasets: Olist (190 MB), Instacart (2.4 GB) and StackSample (3.2 GB).
 - **One machine, warm cache.** The TPC-H duration measurements include no concurrent load or cold cache.
   The load benchmark above used 8 light worker threads, not a production workload; heavy I/O contention
   would slow the DDL itself, which was not measured.
@@ -357,10 +398,10 @@ concurrent load. This run's suggestion:
 
 ```toml
 [throughput]
-scan_mb_per_s = 810
-index_build_mb_per_s = 310
-rewrite_mb_per_s = 100
-dml_rows_per_s = 46000
+scan_mb_per_s = 820
+index_key_mb_per_s = 40
+rewrite_mb_per_s = 120
+dml_rows_per_s = 47000
 ```
 
 With these values the duration estimates on this machine stay about 2× on the high side. Measuring on hardware

@@ -21,7 +21,7 @@ Example::
 
     [throughput]                    # production speeds for lock-duration estimates
     scan_mb_per_s = 800             # (benchmarks/run_benchmark.py suggests values)
-    index_build_mb_per_s = 300
+    index_key_mb_per_s = 60
     rewrite_mb_per_s = 100
     dml_rows_per_s = 45000
 """

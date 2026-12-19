@@ -7,6 +7,8 @@ off indirectly - FK checks, FK cascades, trigger writes - are included and marke
 
 from __future__ import annotations
 
+import re
+
 from preflight.i18n import msg
 
 from dataclasses import dataclass, field, replace
@@ -15,7 +17,11 @@ from pglast import ast as _ast, parse_sql as _parse_sql
 
 from preflight.analyzers.impact import CascadeNode, ImpactReport
 from preflight.analyzers.lock_catalog import (
+    DEFAULT_KEY_WIDTH,
     DEFAULT_THROUGHPUT,
+    GIN_VALUE_FACTOR,
+    INDEX_TUPLE_OVERHEAD,
+    IndexSpec,
     STATEMENT_LOCKS,
     Throughput,
     LockMode,
@@ -97,6 +103,8 @@ class DurationEstimate:
     # with a cold cache: the duration plus one random disk read per page the plan's index searches read
     # (random_read_ms). None when the plan has no index searches worth it.
     cold_seconds: float | None = None
+    # (speed key, MB) the figure divided, for index builds: calibration turns past runs into speeds with it
+    work_mb: tuple[tuple[str, float], ...] = ()
     random_reads: float | None = None
     # with production's cache hit ratios: the reads the table's history suggests, and the duration with them
     likely_reads: float | None = None
@@ -212,7 +220,8 @@ class LockAnalyzer:
             report.info("WORK_MEASURED", msg(f"Yapılacak iş gölge veritabanında ölçüldü: {_WORK_TR()[measured]}.", f"The work was measured in the shadow database: {_WORK_TR()[measured]}."))
         for note in work_notes:
             report.info("WORK_CAVEAT", note)
-        report.duration = self._duration(work, work_table, impact)
+        specs = self._index_specs(stmt, work_table) if work is Work.INDEX_BUILD else None
+        report.duration = self._duration(work, work_table, impact, specs)
         report.workload = self._blocked_workload(report)
         report.resources = self._resources(stmt, work, work_table, impact, report)
         self._advice(report, ctx)
@@ -634,7 +643,8 @@ class LockAnalyzer:
 
     # ----------------------------------------------------------------- duration & advice
 
-    def _duration(self, work: Work, table: Table | None, impact: ImpactReport | None) -> DurationEstimate:
+    def _duration(self, work: Work, table: Table | None, impact: ImpactReport | None,
+                  specs: list[IndexSpec] | None = None) -> DurationEstimate:
         if work in (Work.NONE, Work.METADATA):
             return DurationEstimate(0.0, work.value, msg("Yalnızca katalog değişikliği: kilit alındıktan sonra anlık.", "Catalog change only: instant once the lock is acquired."), "medium")
         if work is Work.ROWS:
@@ -678,6 +688,10 @@ class LockAnalyzer:
             return estimate
         if work is Work.UNKNOWN or table is None:
             return DurationEstimate(None, work.value, msg("Tablo boyutu veya yapılacak iş bilinmiyor.", "The table size or the work to be done is unknown."), "unknown")
+        if work is Work.INDEX_BUILD and specs:
+            estimate = self._index_duration(specs, table)
+            if estimate is not None:
+                return estimate
         size = table.total_size_bytes if work is Work.REWRITE and table.total_size_bytes else table.size_bytes
         if size is None:
             return DurationEstimate(None, work.value, msg("Tablo boyutu bilinmiyor.", "Table size unknown."), "unknown")
@@ -693,6 +707,111 @@ class LockAnalyzer:
             default_speed=self.throughput.is_default(_SPEED_KEYS[work]),
             expected_seconds=size / 1024 / 1024 / typical if typical else None,
         )
+
+    def _index_specs(self, stmt: ParsedStatement, table: Table | None) -> list[IndexSpec] | None:
+        """The indexes the statement builds; None when not known (the table-size formula is used)."""
+        ddl = stmt.ddl
+        if ddl is None:
+            return None
+        if ddl.operation == "CREATE INDEX":
+            return [IndexSpec((ddl.options.get("method") or "btree").lower(), tuple(ddl.options.get("columns") or ()))]
+        if stmt.statement_type == "REINDEX":
+            if ddl.object_type == "INDEX" and ddl.object_name:
+                found = self.resolver.index(ddl.object_name)
+                indexes = [found[1]] if found else []
+            else:
+                indexes = list(table.indexes) if table is not None else []
+            # REINDEX TABLE rebuilds each index with its own scan of the table
+            return [IndexSpec(i.method.lower(), tuple(i.columns), i.definition) for i in indexes] or None
+        specs = []
+        for sc in ddl.subcommands:
+            d = sc.details
+            if sc.raw_type == "AT_AddConstraint" and not d.get("using_index"):
+                if d.get("constraint_type") in {"PRIMARY", "UNIQUE"}:
+                    specs.append(IndexSpec("btree", tuple(d.get("columns") or ())))
+                elif d.get("constraint_type") == "EXCLUSION":
+                    specs.append(IndexSpec("gist", tuple(d.get("columns") or ())))
+            elif sc.raw_type == "AT_AddColumn" and {"PRIMARY", "UNIQUE"} & set(d.get("constraints") or []):
+                specs.append(IndexSpec("btree", (sc.target,)))
+        return specs or None
+
+    def _key_width(self, table: Table, column: str | None, definition: str | None) -> float:
+        """Average stored width of one key column (pg_stats.avg_width). An expression counts the columns it
+        reads: md5(body) is charged body's width, on the safe side."""
+        stats = {s.attname: s.avg_width for s in table.stats if s.avg_width is not None and not s.inherited}
+        for s in table.stats:   # a partitioned table has only the inherited statistics
+            if s.avg_width is not None:
+                stats.setdefault(s.attname, s.avg_width)
+        names = [c.name for c in table.columns]
+        if column in names:
+            return float(stats.get(column, DEFAULT_KEY_WIDTH))
+        text = column or definition or ""
+        read = [n for n in names if re.search(rf'(?<![\w"]){re.escape(n)}(?![\w"])', text)]
+        return float(sum(stats.get(n, DEFAULT_KEY_WIDTH) for n in read)) or float(DEFAULT_KEY_WIDTH)
+
+    def _index_duration(self, specs: list[IndexSpec], table: Table) -> DurationEstimate | None:
+        """Building an index scans the table, then turns each row's key into index entries.
+
+        Measured on PostgreSQL 18 with StackSample (benchmarks/RESULTS.md, index builds): on one 1.2 GB table a
+        B-tree on two integers took 0.44 s, one on the title 1.6 s, a GIN full-text index on the title 4.1 s and
+        one on the body 72.6 s (47 s of it to_tsvector alone). The table's size alone, the earlier formula,
+        gave all of them the same 25 s. So: B-tree = table MB / scan speed + entry MB / index_key_mb_per_s; GIN =
+        table MB / scan speed + value MB / gin_mb_per_s. Other methods keep the table-size formula and say they
+        are not modelled (a hash index on a column with few values took 69 s there)."""
+        if not table.size_bytes or table.reltuples is None or table.reltuples < 0:
+            return None
+        t = self.throughput
+        rows, table_mb = float(table.reltuples), table.size_bytes / 1024 / 1024
+        seconds, expected, parts, work_mb, unmodelled = 0.0, 0.0, [], [], []
+        default = False
+        for spec in specs:
+            widths = [self._key_width(table, c, spec.definition) for c in spec.columns] or [float(DEFAULT_KEY_WIDTH)]
+            if spec.method in ("btree", "gin"):
+                if spec.method == "btree":
+                    key, mb = "index_key_mb_per_s", rows * (sum(widths) + INDEX_TUPLE_OVERHEAD) / 1024 / 1024
+                    what = msg("girdiler", "entries")
+                else:
+                    key, mb = "gin_mb_per_s", rows * sum(widths) * GIN_VALUE_FACTOR / 1024 / 1024
+                    what = msg("GIN değerleri", "GIN values")
+                rate = getattr(t, key)
+                seconds += table_mb / t.scan_mb_per_s + mb / rate
+                typical_scan, typical = t.typical_for("scan_mb_per_s"), t.typical_for(key)
+                expected = expected + table_mb / typical_scan + mb / typical \
+                    if expected is not None and typical_scan and typical else None
+                default = default or t.is_default(key) or t.is_default("scan_mb_per_s")
+                work_mb.append((key, mb))
+                parts.append(msg(f"{spec.method}: tarama {table_mb:,.1f} MB / {t.scan_mb_per_s:,.0f} MB/sn + {what} "
+                                 f"{mb:,.1f} MB / {rate:,.0f} MB/sn ({t.label_for(key)})",
+                                 f"{spec.method}: scan {table_mb:,.1f} MB / {t.scan_mb_per_s:,.0f} MB/s + {what} "
+                                 f"{mb:,.1f} MB / {rate:,.0f} MB/s ({t.label_for(key)})"))
+            else:
+                rate = t.index_build_mb_per_s
+                seconds += table_mb / rate
+                typical = t.typical_for("index_build_mb_per_s")
+                expected = expected + table_mb / typical if expected is not None and typical else None
+                default = default or t.is_default("index_build_mb_per_s")
+                work_mb.append(("index_build_mb_per_s", table_mb))
+                unmodelled.append(spec.method)
+                parts.append(msg(f"{spec.method}: {table_mb:,.1f} MB / {rate:,.0f} MB/sn ({t.label_for('index_build_mb_per_s')})",
+                                 f"{spec.method}: {table_mb:,.1f} MB / {rate:,.0f} MB/s ({t.label_for('index_build_mb_per_s')})"))
+        basis = msg("indeks oluşturma: ", "index build: ") + "; ".join(parts)
+        if any(k == "index_key_mb_per_s" for k, _ in work_mb) and t.is_default("index_key_mb_per_s") \
+                and not t.is_default("index_build_mb_per_s"):
+            # index_build_mb_per_s was table MB/s for every index before 0.4.36; it now applies to other methods
+            basis += msg(". index_build_mb_per_s artık yalnızca B-tree ve GIN dışındaki indeksler için; B-tree hızı "
+                         "index_key_mb_per_s ('preflight calibrate' yeniden çalıştırın)",
+                         ". index_build_mb_per_s now applies only to indexes other than B-tree and GIN; the B-tree speed is "
+                         "index_key_mb_per_s (run 'preflight calibrate' again)")
+        if unmodelled:
+            methods = ", ".join(sorted(set(unmodelled)))
+            basis += msg(f". Süre modeli yalnızca B-tree ve GIN için ölçüldü; {methods} için tablo boyutuyla kaba bir değer",
+                         f". The duration model is measured for B-tree and GIN only; for {methods} a rough figure from the "
+                         "table size")
+            if "hash" in unmodelled:
+                basis += msg(" (az farklı değerli bir kolonda hash indeks benchmark'ta bu değerin ~3 katı sürdü)",
+                             " (a hash index on a column with few distinct values took ~3x this figure in the benchmark)")
+        return DurationEstimate(seconds, Work.INDEX_BUILD.value, basis, "low", default_speed=default,
+                                expected_seconds=expected or None, work_mb=tuple(work_mb))
 
     def _cold(self, d: DurationEstimate, impact: ImpactReport) -> None:
         """Index searches read pages one at a time. With a warm cache they are in memory; with a cold one

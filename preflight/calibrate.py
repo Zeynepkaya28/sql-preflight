@@ -110,6 +110,8 @@ def calibrate(conn: psycopg.Connection, snapshot: Snapshot, safety_factor: float
     report = CalibrationReport(safety_factor=safety_factor, defaults={
         "scan_mb_per_s": DEFAULT_THROUGHPUT.scan_mb_per_s,
         "index_build_mb_per_s": DEFAULT_THROUGHPUT.index_build_mb_per_s,
+        "index_key_mb_per_s": DEFAULT_THROUGHPUT.index_key_mb_per_s,
+        "gin_mb_per_s": DEFAULT_THROUGHPUT.gin_mb_per_s,
         "rewrite_mb_per_s": DEFAULT_THROUGHPUT.rewrite_mb_per_s,
         "dml_rows_per_s": DEFAULT_THROUGHPUT.dml_rows_per_s,
     })
@@ -161,6 +163,13 @@ def calibrate(conn: psycopg.Connection, snapshot: Snapshot, safety_factor: float
         if mb < min_table_mb:
             small += 1
             continue
+        if work is Work.INDEX_BUILD and sa.locks.duration.work_mb:
+            # B-tree and GIN: the MB of entries / values the model divides (locks._index_duration), over the
+            # whole run. The table scan is in the time too, so the speed comes out low: on the safe side,
+            # as the duration adds the scan again. One index per statement only (REINDEX TABLE: several).
+            if len(sa.locks.duration.work_mb) != 1:
+                continue
+            key, mb = sa.locks.duration.work_mb[0]
         report.samples.append(Sample(key, table.qualified, mb, min_ms / 1000, mb / (min_ms / 1000), calls))
 
     for key in report.defaults:

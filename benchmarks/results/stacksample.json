@@ -1,0 +1,787 @@
+{
+  "sf": null,
+  "title": "StackSample (Kaggle) gerçek Stack Overflow soru ve cevapları",
+  "cold": false,
+  "date": "2026-12-19",
+  "env": {
+    "cpus": 16,
+    "memory_gb": 15.472858428955078,
+    "host": "Windows-11-10.0.26300-SP0"
+  },
+  "timings": {
+    "snapshot": 0.11785509999936039,
+    "shadow_build": 2.6759045999988302
+  },
+  "load": {
+    "seconds": 49.56183249999958,
+    "server_version": "18.7 (Debian 18.7-1.pgdg13+5)",
+    "tables": [
+      {
+        "table": "answers",
+        "rows": 2011349,
+        "heap_bytes": 1428750336,
+        "total_bytes": 1651671040
+      },
+      {
+        "table": "questions",
+        "rows": 1264981,
+        "heap_bytes": 1304428544,
+        "total_bytes": 1511882752
+      },
+      {
+        "table": "tags",
+        "rows": 3750994,
+        "heap_bytes": 166985728,
+        "total_bytes": 224018432
+      }
+    ]
+  },
+  "shadow_report": {
+    "failed": [],
+    "stats_problems": []
+  },
+  "plans": [
+    {
+      "id": "Q1",
+      "same_plan": true,
+      "prod_rows": 10,
+      "shadow_rows": 10,
+      "prod_cost": 46750.88,
+      "shadow_cost": 46750.88,
+      "actual_rows": 10.0,
+      "planner_q_error": 1.0,
+      "seconds": 0.22269990000131656
+    },
+    {
+      "id": "Q2",
+      "same_plan": true,
+      "prod_rows": 10,
+      "shadow_rows": 10,
+      "prod_cost": 173807.09,
+      "shadow_cost": 173638.09,
+      "actual_rows": 10.0,
+      "planner_q_error": 1.0,
+      "seconds": 0.14484820000143372
+    },
+    {
+      "id": "Q3",
+      "same_plan": true,
+      "prod_rows": 1264981,
+      "shadow_rows": 1264981,
+      "prod_cost": 345851.03,
+      "shadow_cost": 345851.03,
+      "actual_rows": 9.0,
+      "planner_q_error": 140553.44444444444,
+      "seconds": 0.49017360000107146
+    },
+    {
+      "id": "P1",
+      "same_plan": true,
+      "prod_rows": 5,
+      "shadow_rows": 5,
+      "prod_cost": 10.35,
+      "shadow_cost": 10.1,
+      "actual_rows": 3.0,
+      "planner_q_error": 1.6666666666666667,
+      "seconds": 0.0013655000002472661
+    },
+    {
+      "id": "P2",
+      "same_plan": true,
+      "prod_rows": 1,
+      "shadow_rows": 1,
+      "prod_cost": 8.45,
+      "shadow_cost": 8.2,
+      "actual_rows": 1.0,
+      "planner_q_error": 1.0,
+      "seconds": 0.0010984999989887
+    }
+  ],
+  "dml": [
+    {
+      "id": "D1",
+      "sql": "UPDATE stacksample.answers SET score = score + 1 WHERE score > 20",
+      "note": "çok indeksli tablo, HOT olmayan UPDATE",
+      "cascade": null,
+      "pred": {
+        "shadow_rows": 29575.0,
+        "live_rows": 29575.0,
+        "confidence": "high",
+        "cascade_rows": 0.0,
+        "seconds": 1.47875,
+        "risk": "yellow",
+        "notes": []
+      },
+      "actual": {
+        "rows": 29160,
+        "cascade_rows": null,
+        "seconds": 1.5713804999995773
+      },
+      "q_shadow": 1.0142318244170097,
+      "q_live": 1.0142318244170097,
+      "q_cascade": null,
+      "calibrated_seconds": 1.7120242093300144,
+      "expected_seconds": 0.8560121046650072
+    },
+    {
+      "id": "D2",
+      "sql": "UPDATE stacksample.answers SET body = body || ' ' WHERE parent_id < 200000",
+      "note": "uzun metni yeniden yazan UPDATE (TOAST)",
+      "cascade": null,
+      "pred": {
+        "shadow_rows": 17038.0,
+        "live_rows": 17040.0,
+        "confidence": "high",
+        "cascade_rows": 0.0,
+        "seconds": 0.8519,
+        "risk": "yellow",
+        "notes": []
+      },
+      "actual": {
+        "rows": 15675,
+        "cascade_rows": null,
+        "seconds": 0.44371589999900607
+      },
+      "q_shadow": 1.0869537480063796,
+      "q_live": 1.0870813397129186,
+      "q_cascade": null,
+      "calibrated_seconds": 0.9864336203924615,
+      "expected_seconds": 0.49321681019623076
+    },
+    {
+      "id": "D3",
+      "sql": "UPDATE stacksample.answers SET owner_user_id = 0 WHERE owner_user_id IS NULL",
+      "note": "IS NULL, indeksli kolon",
+      "cascade": null,
+      "pred": {
+        "shadow_rows": 13744.0,
+        "live_rows": 13744.0,
+        "confidence": "high",
+        "cascade_rows": 0.0,
+        "seconds": 0.6872,
+        "risk": "yellow",
+        "notes": []
+      },
+      "actual": {
+        "rows": 13200,
+        "cascade_rows": null,
+        "seconds": 0.31591669999943406
+      },
+      "q_shadow": 1.0412121212121213,
+      "q_live": 1.0412121212121213,
+      "q_cascade": null,
+      "calibrated_seconds": 0.7955799079819074,
+      "expected_seconds": 0.3977899539909537
+    },
+    {
+      "id": "D4",
+      "sql": "DELETE FROM stacksample.questions WHERE id < 300000",
+      "note": "aralık + iki tabloya cascade",
+      "cascade": [
+        "stacksample.answers",
+        "stacksample.tags"
+      ],
+      "pred": {
+        "shadow_rows": 4926.0,
+        "live_rows": 4981.0,
+        "confidence": "high",
+        "cascade_rows": 22439.310644191493,
+        "seconds": 1.3682655322095747,
+        "risk": "yellow",
+        "notes": [
+          "CASCADE_FANOUT_RANGE"
+        ]
+      },
+      "actual": {
+        "rows": 4148,
+        "cascade_rows": 35200,
+        "seconds": 0.07453320000058739
+      },
+      "q_shadow": 1.1875602700096433,
+      "q_live": 1.2008196721311475,
+      "q_cascade": 1.5686756406267615,
+      "calibrated_seconds": 1.5658275533485457,
+      "expected_seconds": 0.7829137766742729
+    },
+    {
+      "id": "D5",
+      "sql": "UPDATE stacksample.questions SET title = upper(title) WHERE title ILIKE '%python%'",
+      "note": "ILIKE '%…%'",
+      "cascade": null,
+      "pred": {
+        "shadow_rows": 51110.0,
+        "live_rows": 51110.0,
+        "confidence": "high",
+        "cascade_rows": 0.0,
+        "seconds": 10.848833333333333,
+        "risk": "yellow",
+        "notes": [
+          "TARGET_SEQ_SCAN"
+        ]
+      },
+      "actual": {
+        "rows": 30705,
+        "cascade_rows": null,
+        "seconds": 1.8468723000005411
+      },
+      "q_shadow": 1.664549747598111,
+      "q_live": 1.664549747598111,
+      "q_cascade": null,
+      "calibrated_seconds": 4.611540561179619,
+      "expected_seconds": 1.8759637363459647
+    },
+    {
+      "id": "D6",
+      "sql": "DELETE FROM stacksample.tags WHERE tag = 'javascript'",
+      "note": "çarpık eşitlik (MCV)",
+      "cascade": null,
+      "pred": {
+        "shadow_rows": 120907.0,
+        "live_rows": 120907.0,
+        "confidence": "high",
+        "cascade_rows": 0.0,
+        "seconds": 7.1070166666666665,
+        "risk": "yellow",
+        "notes": [
+          "TARGET_SEQ_SCAN"
+        ]
+      },
+      "actual": {
+        "rows": 124155,
+        "cascade_rows": null,
+        "seconds": 0.4676579999995738
+      },
+      "q_shadow": 1.0268636224536214,
+      "q_live": 1.0268636224536214,
+      "q_cascade": null,
+      "calibrated_seconds": 7.202097871219299,
+      "expected_seconds": 3.5460274788806845
+    },
+    {
+      "id": "D7",
+      "sql": "UPDATE stacksample.questions SET score = score + 1 WHERE id IN (SELECT id FROM stacksample.tags WHERE tag = 'postgresql')",
+      "note": "IN (alt sorgu), indeks aramaları",
+      "cascade": null,
+      "pred": {
+        "shadow_rows": 5752.0,
+        "live_rows": 5752.0,
+        "confidence": "high",
+        "cascade_rows": 0.0,
+        "seconds": 1.3492666666666668,
+        "risk": "yellow",
+        "notes": []
+      },
+      "actual": {
+        "rows": 5941,
+        "cascade_rows": null,
+        "seconds": 0.2516723999997339
+      },
+      "q_shadow": 1.0328581363004172,
+      "q_live": 1.0328581363004172,
+      "q_cascade": null,
+      "calibrated_seconds": 0.5522463575620039,
+      "expected_seconds": 0.22110172205203707
+    },
+    {
+      "id": "D8",
+      "sql": "DELETE FROM stacksample.answers WHERE creation_date < '2010-01-01'",
+      "note": "tarih aralığı, çok indeksli tablodan silme",
+      "cascade": null,
+      "pred": {
+        "shadow_rows": 116341.0,
+        "live_rows": 116341.0,
+        "confidence": "high",
+        "cascade_rows": 0.0,
+        "seconds": 5.81705,
+        "risk": "yellow",
+        "notes": []
+      },
+      "actual": {
+        "rows": 117356,
+        "cascade_rows": null,
+        "seconds": 0.10929070000020147
+      },
+      "q_shadow": 1.0087243534093742,
+      "q_live": 1.0087243534093742,
+      "q_cascade": null,
+      "calibrated_seconds": 6.734566308243159,
+      "expected_seconds": 3.3672831541215795
+    },
+    {
+      "id": "D9",
+      "sql": "UPDATE stacksample.answers SET body = left(body, 200) WHERE score < 0",
+      "note": "uzun metni kısaltan UPDATE (TOAST)",
+      "cascade": null,
+      "pred": {
+        "shadow_rows": 34602.0,
+        "live_rows": 34602.0,
+        "confidence": "high",
+        "cascade_rows": 0.0,
+        "seconds": 1.7301,
+        "risk": "yellow",
+        "notes": []
+      },
+      "actual": {
+        "rows": 35046,
+        "cascade_rows": null,
+        "seconds": 1.1110497000008763
+      },
+      "q_shadow": 1.0128316282295822,
+      "q_live": 1.0128316282295822,
+      "q_cascade": null,
+      "calibrated_seconds": 2.003011155422838,
+      "expected_seconds": 1.001505577711419
+    },
+    {
+      "id": "D10",
+      "sql": "UPDATE stacksample.questions SET closed_date = creation_date WHERE closed_date IS NULL AND score < -2",
+      "note": "iki koşul (null_frac + histogram)",
+      "cascade": null,
+      "pred": {
+        "shadow_rows": 15545.0,
+        "live_rows": 15545.0,
+        "confidence": "high",
+        "cascade_rows": 0.0,
+        "seconds": 9.070583333333333,
+        "risk": "yellow",
+        "notes": [
+          "CORRELATED_PREDICATES",
+          "TARGET_SEQ_SCAN"
+        ]
+      },
+      "actual": {
+        "rows": 10218,
+        "cascade_rows": null,
+        "seconds": 0.552701700000398
+      },
+      "q_shadow": 1.5213348991974947,
+      "q_live": 1.5213348991974947,
+      "q_cascade": null,
+      "calibrated_seconds": 2.5988856629511647,
+      "expected_seconds": 0.8696362872317376
+    }
+  ],
+  "ddl": [
+    {
+      "id": "M1",
+      "sql": "CREATE INDEX questions_title_fts ON stacksample.questions USING gin (to_tsvector('english', title))",
+      "expected": "index_build",
+      "pred": {
+        "work_shadow": "index_build",
+        "work_source": "shadow",
+        "work_rules": "index_build",
+        "lock": "SHARE",
+        "seconds": 33.38603505452474,
+        "risk": "red",
+        "findings": [
+          "INDEX_NOT_CONCURRENT"
+        ],
+        "work_mb": [
+          [
+            "gin_mb_per_s",
+            125.46350860595703
+          ]
+        ]
+      },
+      "actual": {
+        "work": "index_build",
+        "lock": "SHARE",
+        "seconds": 3.7883205999987695,
+        "scanned": [
+          "stacksample.questions"
+        ]
+      },
+      "calibrated_seconds": 20.07850956662625,
+      "expected_seconds": 5.019627391656562
+    },
+    {
+      "id": "M2",
+      "sql": "CREATE INDEX questions_body_fts ON stacksample.questions USING gin (to_tsvector('english', body))",
+      "expected": "index_build",
+      "pred": {
+        "work_shadow": "index_build",
+        "work_source": "shadow",
+        "work_rules": "index_build",
+        "lock": "SHARE",
+        "seconds": 425.70077542622886,
+        "risk": "red",
+        "findings": [
+          "INDEX_NOT_CONCURRENT"
+        ],
+        "work_mb": [
+          [
+            "gin_mb_per_s",
+            2087.0372104644775
+          ]
+        ]
+      },
+      "actual": {
+        "work": "index_build",
+        "lock": "SHARE",
+        "seconds": 78.7292581999991,
+        "scanned": [
+          "stacksample.questions"
+        ]
+      },
+      "calibrated_seconds": 246.02955124005226,
+      "expected_seconds": 61.507387810013064
+    },
+    {
+      "id": "M3",
+      "sql": "CREATE INDEX tags_tag ON stacksample.tags (tag)",
+      "expected": "index_build",
+      "pred": {
+        "work_shadow": "index_build",
+        "work_source": "shadow",
+        "work_rules": "index_build",
+        "lock": "SHARE",
+        "seconds": 6.785229288736979,
+        "risk": "yellow",
+        "findings": [
+          "INDEX_NOT_CONCURRENT"
+        ],
+        "work_mb": [
+          [
+            "index_key_mb_per_s",
+            85.85343933105469
+          ]
+        ]
+      },
+      "actual": {
+        "work": "index_build",
+        "lock": "SHARE",
+        "seconds": 1.7618309000008594,
+        "scanned": [
+          "stacksample.tags"
+        ]
+      },
+      "calibrated_seconds": 3.496424649545229,
+      "expected_seconds": 0.8741061623863072
+    },
+    {
+      "id": "M4",
+      "sql": "ALTER TABLE stacksample.answers ALTER COLUMN score TYPE bigint",
+      "expected": "rewrite",
+      "pred": {
+        "work_shadow": "rewrite",
+        "work_source": "shadow",
+        "work_rules": "rewrite",
+        "lock": "ACCESS EXCLUSIVE",
+        "seconds": 39.37890625,
+        "risk": "red",
+        "findings": [
+          "TYPE_CHANGE_REWRITE",
+          "TABLE_REWRITE",
+          "LOCK_TIMEOUT_MISSING"
+        ],
+        "work_mb": []
+      },
+      "actual": {
+        "work": "rewrite",
+        "lock": "ACCESS EXCLUSIVE",
+        "seconds": 7.440870500000528,
+        "scanned": [
+          "stacksample.answers"
+        ]
+      },
+      "calibrated_seconds": 22.234907789162747,
+      "expected_seconds": 5.558726947290687
+    },
+    {
+      "id": "M5",
+      "sql": "ALTER TABLE stacksample.answers ADD CONSTRAINT score_range CHECK (score > -10000)",
+      "expected": "scan",
+      "pred": {
+        "work_shadow": "scan",
+        "work_source": "shadow",
+        "work_rules": "scan",
+        "lock": "ACCESS EXCLUSIVE",
+        "seconds": 9.08375,
+        "risk": "yellow",
+        "findings": [
+          "CHECK_VALIDATION_SCAN",
+          "LOCK_TIMEOUT_MISSING"
+        ],
+        "work_mb": []
+      },
+      "actual": {
+        "work": "scan",
+        "lock": "ACCESS EXCLUSIVE",
+        "seconds": 0.25682489999962854,
+        "scanned": [
+          "stacksample.answers"
+        ]
+      },
+      "calibrated_seconds": 19.469647126163267,
+      "expected_seconds": 4.867411781540817
+    },
+    {
+      "id": "M6",
+      "sql": "CLUSTER stacksample.questions USING questions_pkey",
+      "expected": "rewrite",
+      "pred": {
+        "work_shadow": "rewrite",
+        "work_source": "shadow",
+        "work_rules": "rewrite",
+        "lock": "ACCESS EXCLUSIVE",
+        "seconds": 36.04609375,
+        "risk": "red",
+        "findings": [
+          "TABLE_REWRITE",
+          "LOCK_TIMEOUT_MISSING"
+        ],
+        "work_mb": []
+      },
+      "actual": {
+        "work": "rewrite",
+        "lock": "ACCESS EXCLUSIVE",
+        "seconds": 5.245888299999933,
+        "scanned": [
+          "stacksample.questions"
+        ]
+      },
+      "calibrated_seconds": 26.419063552725877,
+      "expected_seconds": 6.604765888181469
+    },
+    {
+      "id": "M7",
+      "sql": "ALTER TABLE stacksample.questions ADD COLUMN note text",
+      "expected": "metadata",
+      "pred": {
+        "work_shadow": "metadata",
+        "work_source": "shadow",
+        "work_rules": "metadata",
+        "lock": "ACCESS EXCLUSIVE",
+        "seconds": 0.0,
+        "risk": "yellow",
+        "findings": [
+          "LOCK_TIMEOUT_MISSING"
+        ],
+        "work_mb": []
+      },
+      "actual": {
+        "work": "metadata",
+        "lock": "ACCESS EXCLUSIVE",
+        "seconds": 0.0011318999986542622,
+        "scanned": []
+      },
+      "calibrated_seconds": 0.0,
+      "expected_seconds": null
+    },
+    {
+      "id": "M8",
+      "sql": "ALTER TABLE stacksample.tags ADD CONSTRAINT tags_question_fk FOREIGN KEY (id) REFERENCES stacksample.questions",
+      "expected": "scan",
+      "pred": {
+        "work_shadow": "scan",
+        "work_source": "shadow",
+        "work_rules": "scan",
+        "lock": "SHARE ROW EXCLUSIVE",
+        "seconds": 1.0616666666666668,
+        "risk": "yellow",
+        "findings": [
+          "FK_VALIDATION_SCAN"
+        ],
+        "work_mb": []
+      },
+      "actual": {
+        "work": "scan",
+        "lock": "SHARE ROW EXCLUSIVE",
+        "seconds": 0.5876458000002458,
+        "scanned": [
+          "stacksample.tags",
+          "stacksample.questions"
+        ]
+      },
+      "calibrated_seconds": 0.11563495145140132,
+      "expected_seconds": 0.02890873786285033
+    },
+    {
+      "id": "M9",
+      "sql": "CREATE INDEX answers_parent_score ON stacksample.answers (parent_id, score)",
+      "expected": "index_build",
+      "pred": {
+        "work_shadow": "index_build",
+        "work_source": "shadow",
+        "work_rules": "index_build",
+        "lock": "SHARE",
+        "seconds": 12.152825012207032,
+        "risk": "red",
+        "findings": [
+          "INDEX_NOT_CONCURRENT"
+        ],
+        "work_mb": [
+          [
+            "index_key_mb_per_s",
+            46.03612518310547
+          ]
+        ]
+      },
+      "actual": {
+        "work": "index_build",
+        "lock": "SHARE",
+        "seconds": 0.4611672000010003,
+        "scanned": [
+          "stacksample.answers"
+        ]
+      },
+      "calibrated_seconds": 5.545192846392501,
+      "expected_seconds": 1.3862982115981253
+    },
+    {
+      "id": "M10",
+      "sql": "ALTER TABLE stacksample.questions ALTER COLUMN body TYPE varchar",
+      "expected": "metadata",
+      "pred": {
+        "work_shadow": "metadata",
+        "work_source": "shadow",
+        "work_rules": "metadata",
+        "lock": "ACCESS EXCLUSIVE",
+        "seconds": 0.0,
+        "risk": "yellow",
+        "findings": [
+          "LOCK_TIMEOUT_MISSING"
+        ],
+        "work_mb": []
+      },
+      "actual": {
+        "work": "metadata",
+        "lock": "ACCESS EXCLUSIVE",
+        "seconds": 0.0029221000004326925,
+        "scanned": []
+      },
+      "calibrated_seconds": 0.0,
+      "expected_seconds": null
+    }
+  ],
+  "summary": {
+    "dml_calibrated_ratio": {
+      "n": 10,
+      "median": 2.5076339357977693,
+      "p90": 25.069678751480637,
+      "max": 61.620671367561414,
+      "within_2x": 0.2,
+      "within_10x": 0.7
+    },
+    "ddl_calibrated_ratio": {
+      "n": 8,
+      "median": 5.059025733740448,
+      "p90": 31.15968944327218,
+      "max": 75.80903224800798,
+      "within_2x": 0.125,
+      "within_10x": 0.75
+    },
+    "calibrated_under": [
+      "M8"
+    ],
+    "dml_expected_ratio": {
+      "n": 10,
+      "median": 1.4162944072737318,
+      "p90": 12.534839375740319,
+      "max": 30.810335683780707,
+      "within_2x": 0.7,
+      "within_10x": 0.8
+    },
+    "ddl_expected_ratio": {
+      "n": 8,
+      "median": 1.6770862775743598,
+      "p90": 19.36486624951992,
+      "max": 20.327618687061747,
+      "within_2x": 0.5,
+      "within_10x": 0.75
+    },
+    "expected_under": [
+      "D1",
+      "D7",
+      "D9",
+      "M2",
+      "M3",
+      "M4",
+      "M8"
+    ],
+    "default_under": [
+      "D1"
+    ],
+    "dml_q_shadow": {
+      "n": 10,
+      "median": 1.0370351287562691,
+      "p90": 1.5356563840375563,
+      "max": 1.664549747598111,
+      "within_2x": 1.0,
+      "within_10x": 1.0
+    },
+    "dml_q_live": {
+      "n": 10,
+      "median": 1.0370351287562691,
+      "p90": 1.5356563840375563,
+      "max": 1.664549747598111,
+      "within_2x": 1.0,
+      "within_10x": 1.0
+    },
+    "cascade_q": {
+      "n": 1,
+      "median": 1.5686756406267615,
+      "p90": 1.5686756406267615,
+      "max": 1.5686756406267615,
+      "within_2x": 1.0,
+      "within_10x": 1.0
+    },
+    "planner_q": {
+      "n": 5,
+      "median": 1.0,
+      "p90": 84332.73333333335,
+      "max": 140553.44444444444,
+      "within_2x": 0.8,
+      "within_10x": 0.8
+    },
+    "dml_seconds_ratio": {
+      "n": 10,
+      "median": 5.617683875658447,
+      "p90": 21.84456746550306,
+      "max": 53.2254803015195,
+      "within_2x": 0.3,
+      "within_10x": 0.6
+    },
+    "ddl_seconds_ratio": {
+      "n": 8,
+      "median": 6.139226201782084,
+      "p90": 29.057451688342084,
+      "max": 35.369428743136424,
+      "within_2x": 0.125,
+      "within_10x": 0.75
+    },
+    "plans_same": 1.0,
+    "ddl_work_shadow_accuracy": 1.0,
+    "ddl_work_rules_accuracy": 1.0,
+    "ddl_lock_accuracy": 1.0
+  },
+  "calibration": {
+    "mb_per_s": {
+      "gin": {
+        "measured_median": 29.813772680012953,
+        "samples": 2,
+        "current_default": 5.0
+      },
+      "index_key": {
+        "measured_median": 74.27745393631686,
+        "samples": 2,
+        "current_default": 15.0
+      },
+      "rewrite": {
+        "measured_median": 243.27097259947487,
+        "samples": 2,
+        "current_default": 40.0
+      },
+      "scan": {
+        "measured_median": 2788.2054439897665,
+        "samples": 2,
+        "current_default": 150.0
+      }
+    },
+    "dml_rows_per_s": {
+      "measured_median": 33434.900865554635,
+      "samples": 10,
+      "current_default": 20000.0
+    }
+  }
+}

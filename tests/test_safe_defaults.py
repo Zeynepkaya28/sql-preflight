@@ -78,12 +78,12 @@ def _basis(result):
 def test_measured_speeds_are_used_unless_configured(snapshot):
     default = analyze_script(DDL, snapshot)
     measured = copy.deepcopy(snapshot)
-    measured.throughput = {"values": {"index_build_mb_per_s": 5000.0}, "samples": {"index_build_mb_per_s": 4}}
+    measured.throughput = {"values": {"index_key_mb_per_s": 5000.0}, "samples": {"index_key_mb_per_s": 4}}
     fast = analyze_script(DDL, measured)
     assert fast.statements[0].locks.duration.seconds < default.statements[0].locks.duration.seconds
     assert "5,000 MB" in _basis(fast) and ("measured" in _basis(fast) or "ölçüldü" in _basis(fast))
     # explicit [throughput] settings win over the measurement
-    configured = Throughput(index_build_mb_per_s=7.0, source=".preflight.toml [throughput]")
+    configured = Throughput(index_key_mb_per_s=7.0, source=".preflight.toml [throughput]")
     slow = analyze_script(DDL, measured, throughput=configured)
     assert ".preflight.toml" in _basis(slow)
 
@@ -120,8 +120,8 @@ def busy_history(pg_container):
 def test_snapshot_measures_speeds(busy_history):
     snap = take_snapshot(busy_history.dsn("postgres"), schemas=["public"])
     assert snap.throughput is not None
-    assert snap.throughput["samples"]["index_build_mb_per_s"] == 3
-    assert snap.throughput["values"]["index_build_mb_per_s"] > 0
+    assert snap.throughput["samples"]["index_key_mb_per_s"] == 3
+    assert snap.throughput["values"]["index_key_mb_per_s"] > 0
     assert any(n.code == "THROUGHPUT_MEASURED" for n in snap.notes)
 
 
@@ -150,7 +150,7 @@ def test_least_privilege_role_measures_speeds_with_the_workload_function(busy_hi
         conn.execute("ALTER ROLE pf_thr_wl PASSWORD 'pf_thr_wl'")
     measured = take_snapshot(hosted("pf_thr_wl"), schemas=["public"])
     assert measured.throughput is not None
-    assert measured.throughput["samples"]["index_build_mb_per_s"] == 3
+    assert measured.throughput["samples"]["index_key_mb_per_s"] == 3
     with psycopg.connect(hosted("pf_thr_wl"), autocommit=True) as conn:
         texts = [r[0] for r in conn.execute("SELECT query FROM preflight_stats.durations()").fetchall()]
         # only DDL and UPDATE/DELETE: no SELECTs, no role management

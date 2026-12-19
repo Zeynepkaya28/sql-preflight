@@ -243,8 +243,14 @@ içerir. Örnekler:
   içindeyse, `LOCK TABLE` dışındaysa hata olarak raporlanır.
 - **Süre tahmini kabadır** (`confidence: low`). DDL için tablo boyutu bir throughput değerine bölünür,
   DML için satır sayısı bir satır/sn değerine bölünür; satırları bulmak için planın sıralı taradığı her
-  tablonun tam okunması da eklenir. Varsayılanlar bilerek temkinlidir: tarama
-  150 MB/sn, indeks 50 MB/sn, yeniden yazım 40 MB/sn, DML 20.000 satır/sn. Benchmark'ta
+  tablonun tam okunması da eklenir. İndeks oluşturma, tablo taraması artı indekslenen değerler üzerindeki iştir:
+  B-tree için satır × (anahtar genişliği + 16 bayt) indeks girdisi; GIN için satır × indekslenen kolonların
+  genişliğinin iki katı (`pg_stats.avg_width` sıkıştırılmış boyuttur; oluşturma metni ayrıştırır). Bir ifade
+  okuduğu kolonlarla sayılır. Diğer türler (hash, GiST, SP-GiST, BRIN) tablo boyutuna dayalı değeri korur ve rapor
+  bunların modellenmediğini söyler. StackSample'da 1,2 GB'lık bir tabloda iki tamsayı üzerindeki B-tree 0,44 sn,
+  gövde üzerindeki GIN tam metin indeksi 72,6 sn sürdü; yalnızca tablo boyutu ikisine de aynı 25 sn'yi vermişti.
+  Varsayılanlar bilerek temkinlidir: tarama 150 MB/sn, B-tree girdileri 15 MB/sn, GIN değerleri 5 MB/sn, diğer
+  indeksler 50 MB/sn, yeniden yazım 40 MB/sn, DML 20.000 satır/sn. Benchmark'ta
   ([benchmarks/RESULTS.tr.md](benchmarks/RESULTS.tr.md)) gerçek süreler bu varsayımlara göre 3–15 kat daha kısa
   çıktı; ölçüm sıcak önbellekte ve eşzamanlı yük olmadan yapıldı. Bu yüzden varsayılan bir hızla hesaplanan süre
   üst sınır olarak gösterilir (`en çok ~…`); kilit riskinin gerekçesi de bunu ve canlının hızlarının nasıl
@@ -281,7 +287,9 @@ içerir. Örnekler:
   ```toml
   [throughput]
   scan_mb_per_s = 800
-  index_build_mb_per_s = 300
+  index_key_mb_per_s = 60       # B-tree: tablo taramasından sonra saniyede indeks girdisi (MB)
+  gin_mb_per_s = 30             # GIN: saniyede indekslenen değer (MB)
+  index_build_mb_per_s = 300    # diğer indeks türleri: saniyede tablo MB'ı
   rewrite_mb_per_s = 100
   dml_rows_per_s = 45000
   random_read_ms = 0.5
@@ -984,7 +992,7 @@ preflight calibrate --dsn-env PREFLIGHT_DSN
 ```
 
 ```
-  index_build_mb_per_s: 6 örnek (app.orders, app.events) → önerilen 240 (varsayılan 50)
+  index_key_mb_per_s: 6 örnek (app.orders, app.events) → önerilen 40 (varsayılan 15)
   rewrite_mb_per_s: 2 örnek (app.users) → önerilen 85 (varsayılan 40)
   dml_rows_per_s: 11 örnek (app.events, app.orders) → önerilen 38.000 (varsayılan 20.000)
   scan_mb_per_s: örnek yok (varsayılan 150 kalır)

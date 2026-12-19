@@ -74,7 +74,8 @@ def test_example_config_documents_throughput():
 def test_duration_scales_with_throughput(snapshot):
     sql = "CREATE INDEX orders_status ON shop.orders (status)"
     default = analyze_script(sql, snapshot).statements[0].locks.duration
-    fast = analyze_script(sql, snapshot, throughput=Throughput(index_build_mb_per_s=500, source="test")) \
+    fast = analyze_script(sql, snapshot, throughput=Throughput(index_key_mb_per_s=150, scan_mb_per_s=1500,
+                                                               source="test")) \
         .statements[0].locks.duration
     assert default.seconds == pytest.approx(fast.seconds * 10)
     assert "varsayılan" in default.basis and "(test)" in fast.basis
@@ -89,7 +90,7 @@ def test_check_and_ci_read_throughput_from_config(snapshot, tmp_path, monkeypatc
     snap = tmp_path / "snap.json"
     snapshot.save(snap)
     (tmp_path / "m.sql").write_text("CREATE INDEX orders_status ON shop.orders (status);", encoding="utf-8")
-    (tmp_path / ".preflight.toml").write_text("[throughput]\nindex_build_mb_per_s = 500\n", encoding="utf-8")
+    (tmp_path / ".preflight.toml").write_text("[throughput]\nindex_key_mb_per_s = 500\n", encoding="utf-8")
     monkeypatch.chdir(tmp_path)
 
     result = runner.invoke(app, ["check", "m.sql", "--snapshot", str(snap), "--json"])
@@ -105,5 +106,5 @@ def test_check_and_ci_read_throughput_from_config(snapshot, tmp_path, monkeypatc
     stmt = report["files"][0]["analysis"]["statements"][0]
     assert "500 MB/sn" in stmt["locks"]["duration"]["basis"]
 
-    (tmp_path / ".preflight.toml").write_text("[throughput]\nindex_build_mb_per_s = 0\n", encoding="utf-8")
+    (tmp_path / ".preflight.toml").write_text("[throughput]\nindex_key_mb_per_s = 0\n", encoding="utf-8")
     assert runner.invoke(app, ["check", "m.sql", "--snapshot", str(snap)]).exit_code == EXIT_INPUT_ERROR

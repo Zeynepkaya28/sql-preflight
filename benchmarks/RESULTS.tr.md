@@ -117,7 +117,9 @@ Yukarıdaki SF 1 tabloları önceki çalışmaya aittir.
   Gerçek süresinin altında tahmin edilen tek ifade D7 (15,6 sn, gerçek 35,1 sn): planlayıcı satırlarını 4,5 kat
   az tahmin ediyor ve rapor bunu söylüyor (`CORRELATED_PREDICATES`). DDL daha uzak kalıyor: canlı her türden
   yalnızca 1–3 ifade çalıştırmıştı, bu hızlara ek pay uygulanıyor; M5 (`CREATE INDEX`) için öğrenilecek başka
-  indeks oluşturma yoktu, varsayılanda kaldı (16 sn, gerçek 1,3 sn).
+  indeks oluşturma yoktu, varsayılanda kaldı (16 sn, gerçek 1,3 sn). Tarama artı girdiler indeks modeliyle (aşağıda StackSample;
+  `results/sf1.*` yeniden çalıştırıldı) M5 varsayılanla 13,0 sn, kalibre 8,8 sn; tarama kısmı ölçülen tarama
+  hızını kullanıyor. En kötü kalibre DDL oranı 13,6 kattan 7,8 kata indi.
 - **Beklenen değer** (0.4.32'den beri; aynı benchmark'ın yeniden çalıştırılması, `expected_seconds`): aynı
   leave-one-out hızları paysız, yani diğer ifadelerin çalışmalarının medyanı.
 
@@ -286,6 +288,46 @@ yüksek risk eşiğini aşıyorsa `CASCADE_MAY_BE_HIGHER` 🟡 verir.
 - **D3** (MCV listesinde olmayan nadir bir ürün) 7 kat yüksek: planlayıcı MCV dışındaki bir değeri diğerlerinin
   ortalamasıyla tahmin eder.
 
+## Uzun metinli gerçek veri: StackSample
+
+[StackSample](https://www.kaggle.com/datasets/stackoverflow/stacksample) veri seti (Stack Overflow soru ve
+cevaplarının %10'u) uzun metin içerir: `questions` 1,27 milyon satır (1.244 MB heap, gövdeler TOAST'ta),
+`answers` 2,0 milyon (1.363 MB), `tags` 3,8 milyon. Veri bu depoda yok; `python benchmarks/run_benchmark.py
+--dataset stacksample --data-dir <klasör>` ile çalıştırın. Şema ([stacksample_schema.sql](stacksample_schema.sql))
+ve 10 DML, 10 DDL, 5 sorgudan oluşan iş yükü ([stacksample_workload.py](stacksample_workload.py)) bizimdir. Tüm
+sonuçlar: [results/stacksample.md](results/stacksample.md).
+
+| Ölçüt | Sonuç |
+|---|---|
+| Gölgede ve canlıda aynı plan | 5/5 |
+| DML satırları, medyan q-error | 1,04 (en kötü 1,66, D5 `ILIKE '%…%'`) |
+| DDL işi (gölge / kurallar) ve kilit seviyesi | 10/10, 10/10, 10/10 |
+| TOAST güncellemeleri (D2, D9) ve yeniden yazımlar (M4, M6) | her temkinli değer gerçeğin üstünde |
+
+**İndeks oluşturma süresinde gerçek bir hata buldu, düzeltildi.** İndeks oluşturma yalnızca tablo boyutuyla
+hesaplanıyordu; bu yüzden aynı tablodaki her indeks, neyi indekslerse indekslesin, aynı değeri alıyordu:
+
+| İfade | Gerçek | Önce: varsayılan / kalibre | Şimdi: varsayılan / kalibre / beklenen |
+|---|---:|---:|---:|
+| M2 `questions` üzerinde GIN `to_tsvector('english', body)` | 78,7 sn | 24,9 / **6,9** | 425,7 / 246,0 / 61,5 |
+| M1 `questions` üzerinde GIN `to_tsvector('english', title)` | 3,8 sn | 24,9 / 23,5 | 33,4 / 20,1 / 5,0 |
+| M3 B-tree `tags (tag)` | 1,8 sn | 3,2 / **0,9** | 6,8 / 3,5 / 0,9 |
+| M9 B-tree `answers (parent_id, score)` | 0,46 sn | 27,3 / 25,8 | 12,2 / 5,6 / 1,4 |
+
+Önceden iki temkinli değer gerçek sürenin altındaydı (kalın): M2'ninki 11 kat, çünkü 1,4 KB'lık gövdeleri
+tsvector'a ayrıştırmak bu işin çoğunu oluşturuyor (yalnızca kolon üzerinde `to_tsvector` 47 sn sürdü). Artık
+indeks oluşturma, tablo taraması artı indekslenen değerler üzerindeki iştir (B-tree: satır × (anahtar genişliği +
+16 bayt); GIN: satır × kolonların `avg_width` değerinin iki katı) ve her birinin kendi hızı vardır: bu makinede
+B-tree girdileri 74 MB/sn, GIN değerleri 30 MB/sn. Artık her varsayılan ve kalibre değer gerçek sürenin
+üstünde. Bu iş yükünün dışında `questions (score)` üzerindeki bir hash indeksi (50 farklı değer) 69 sn sürdü;
+hash ve diğer türler tablo boyutuna dayalı değeri korur ve modellenmediklerini söyler. Instacart ve Olist'in
+indeks oluşturmaları yeniden çalıştırılmadı (verileri silinmişti); Instacart'ın M3'ünde yeni varsayılan değer
+gerçek 6,7 sn'ye karşı ~52 sn (önce: 28,6 sn).
+
+M10 (`ALTER COLUMN body TYPE varchar`) iş yükümüzde yeniden yazım olarak etiketlenmişti; araç metadata dedi ve
+haklıydı (uzunluksuz text → varchar ikili uyumludur). Q3'ün 140.553'lük q-error'ü planlayıcınındır (`GROUP BY`
+içinde `date_trunc`), gölgede ve canlıda aynıdır.
+
 ## Soğuk önbellek: Instacart (kısmi)
 
 Yukarıdaki tüm çalıştırmalar sıcak önbellekteydi. Bu çalıştırma her ölçülen ifadeden önce önbellekleri boşalttı:
@@ -341,7 +383,7 @@ deploy soğuk bir sunucuda.
 - **Veri dbgen değil ve üniform.** Gerçek veritabanlarında eğik dağılımlar ve ilişkili kolonlar daha sık
   görülür. D7, bu durumda hatanın planlayıcının hatası kadar büyüyebileceğini gösteriyor. Araç planlayıcıyı
   düzeltmiyor; yalnızca onun tahminini canlıya dokunmadan alıyor. Çarpık ve ilişkili veri ayrıca ölçüldü
-  (yukarıda) ve iki gerçek veri setinde: Olist (190 MB) ve Instacart (2,4 GB).
+  (yukarıda) ve üç gerçek veri setinde: Olist (190 MB), Instacart (2,4 GB) ve StackSample (3,2 GB).
 - **Tek makine ve sıcak önbellek.** TPC-H süre ölçümleri eşzamanlı yük ve soğuk önbellek içermiyor.
   Yukarıdaki yük benchmark'ı 8 hafif iş parçacığı kullandı, gerçek bir canlı iş yükü değil; yoğun G/Ç
   rekabeti DDL'in kendisini yavaşlatır, bu ölçülmedi.
@@ -359,10 +401,10 @@ ve eşzamanlı yük olmadan yapılır. Bu çalıştırmanın önerisi:
 
 ```toml
 [throughput]
-scan_mb_per_s = 810
-index_build_mb_per_s = 310
-rewrite_mb_per_s = 100
-dml_rows_per_s = 46000
+scan_mb_per_s = 820
+index_key_mb_per_s = 40
+rewrite_mb_per_s = 120
+dml_rows_per_s = 47000
 ```
 
 Bu değerlerle süre tahminleri bu makinede yaklaşık 2 kat fazla tahmin yönünde kalır. Değerleri canlıya benzer

@@ -22,10 +22,12 @@ blocked_queries_red = 10000
 disk_gb_yellow = 10              # ifade çalışırken gereken ek disk
 
 # Kilit süresi tahminlerinde kullanılan canlı sunucu hızları. Varsayılanlar bilerek temkinlidir
-# (tarama 150 MB/sn, indeks 50, yeniden yazım 40, DML 20.000 satır/sn). Kendi donanımınız için
+# (tarama 150 MB/sn, B-tree girdileri 15, GIN değerleri 5, diğer indeksler 50, yeniden yazım 40, DML 20.000 satır/sn). Kendi donanımınız için
 # 'python benchmarks/run_benchmark.py' çalıştırın; rapor bu bölümü hazır olarak üretir.
 # [throughput]
 # scan_mb_per_s = 800
-# index_build_mb_per_s = 300
+# index_key_mb_per_s = 60      # B-tree: tablo taramasından sonra saniyede indeks girdisi (MB)
+# gin_mb_per_s = 30            # GIN: saniyede indekslenen değer (MB; to_tsvector dahil)
+# index_build_mb_per_s = 300    # diğer indeks türleri (hash, GiST, BRIN): saniyede tablo MB'ı
 # rewrite_mb_per_s = 100
 # dml_rows_per_s = 45000
