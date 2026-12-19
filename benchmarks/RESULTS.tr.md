@@ -328,6 +328,49 @@ M10 (`ALTER COLUMN body TYPE varchar`) iş yükümüzde yeniden yazım olarak et
 haklıydı (uzunluksuz text → varchar ikili uyumludur). Q3'ün 140.553'lük q-error'ü planlayıcınındır (`GROUP BY`
 içinde `date_trunc`), gölgede ve canlıda aynıdır.
 
+## İlişkili kolonlu gerçek veri: 2015 ABD uçuş gecikmeleri
+
+[2015 Flight Delays and Cancellations](https://www.kaggle.com/datasets/usdot/flight-delays) veri seti 5,8 milyon
+uçuş içerir (902 MB heap) ve kolonları birbirine bağlıdır: iptal nedeni yalnızca iptal edilen uçuşlarda vardır,
+kalkış ve varış gecikmeleri birlikte hareket eder, bir havayolu çoğunlukla kendi merkezlerinden uçar. Veri bu
+depoda yok; `python benchmarks/run_benchmark.py --dataset flights --data-dir <klasör>` ile çalıştırın. Şema
+([flights_schema.sql](flights_schema.sql)) ve 12 DML, 12 DDL, 6 sorgudan oluşan iş yükü
+([flights_workload.py](flights_workload.py)) bizimdir. Tüm sonuçlar: [results/flights.md](results/flights.md).
+
+| Ölçüt | Sonuç |
+|---|---|
+| Gölgede ve canlıda aynı plan | 6/6 |
+| DML satırları, medyan q-error | 3,85 (planlayıcının kendisi: ilişkili kolonlar) |
+| DDL işi (gölge / kurallar) ve kilit seviyesi | 12/12, 12/12, 12/12 |
+| Süre, medyan oran: varsayılan → kalibre | DML 7,8 → 3,3 kat, DDL 5,5 → 3,8 kat |
+
+**İki gerçek hata buldu, düzeltildi.**
+
+1. *İlişkili bir tahminin ne kadar düşük olabileceği.* Planlayıcı koşulların seçiciliklerini çarpar; araç tahminin
+   en çok 5 kat düşük olabileceğini söylüyordu. Burada çok daha fazlaydı: 5 kat bu satır sayılarının hiçbirine
+   ulaşmadı ve D1'in üst süre değeri gerçek sürenin altında kaldı:
+
+   | İfade | Tahmin → gerçek satır | Kalibre / üst değer / gerçek (sn), önce → şimdi |
+   |---|---:|---:|
+   | D1 `origin_airport = 'JFK' AND airline = 'B6'` | 4.366 → 40.455 (9 kat) | 0,18 / 0,9 → 0,17 / 3,8 / 1,78 |
+   | D2 `cancelled = 1 AND cancellation_reason = 'B'` | 766 → 48.851 (64 kat) | 1,90 / 9,5 → 1,85 / 3,7 / 0,63 |
+   | D3 `arrival_delay > 120 AND departure_delay > 120` | 2.249 → 101.955 (45 kat) | 1,97 / 9,9 → 1,90 / 6,3 / 3,11 |
+   | D12 `month = 10 AND origin_airport ~ '^[0-9]'` | 38.364 → 486.165 (13 kat) | 3,6 / 18 → 3,3 / 20,5 / 1,15 |
+
+   Tüm koşulları sağlayan satırlar, en seçici koşulu tek başına sağlayanlardan fazla olamaz; planlayıcı tek bir
+   koşulu o kolonun istatistiğinden iyi tahmin eder. Artık her eşitlik ya da aralık koşulu tek başına `EXPLAIN`
+   edilir ve en küçük tahmin üst değer olur. Üst süre değeri artık yalnızca satırlarla büyüyen kısmı çarpar:
+   satırları bulan tam tarama dahil tüm değeri çarpmak D2'ye gerçek 0,63 sn için 122 sn vermişti.
+2. *BRIN ve hash aynı hızı paylaşıyordu.* İkisi de diğer indeks türlerinin hızını kullanıyordu. BRIN 902 MB'ı
+   0,27 sn'de, hash 9,3 sn'de oluşturdu; BRIN çalışmasından kalibre edilen hash değeri 1,1 sn çıktı, yani 9 kat
+   düşük. BRIN oluşturma artık bir tablo taramasıdır ve kalibrasyon örneği vermez (her satırı kontrol eden bir
+   taramadan hızlı okur: tarama örneği olarak kalibre M7 indeks değerini gerçeğin altına düşürdü). Öğrenecek başka hash
+   oluşturma olmadığından hash varsayılan değerde kalır: 9,1 sn için 18 sn.
+
+Her temkinli DDL değeri gerçek sürenin üstünde. Planlayıcının fazla tahmin ettiği yerlerde fazla tahmin kalıyor:
+D5 (`distance > 2000 AND air_time < 200`: 323.949 tahmin, 2 gerçek), D9 (`IN (SELECT ...)`: 6 kat yüksek) ve
+değeri tablonun tüm satırlarını sayan kısmi indeks M10 (0,24 sn için 10,9 sn).
+
 ## Soğuk önbellek: Instacart (kısmi)
 
 Yukarıdaki tüm çalıştırmalar sıcak önbellekteydi. Bu çalıştırma her ölçülen ifadeden önce önbellekleri boşalttı:
@@ -383,7 +426,8 @@ deploy soğuk bir sunucuda.
 - **Veri dbgen değil ve üniform.** Gerçek veritabanlarında eğik dağılımlar ve ilişkili kolonlar daha sık
   görülür. D7, bu durumda hatanın planlayıcının hatası kadar büyüyebileceğini gösteriyor. Araç planlayıcıyı
   düzeltmiyor; yalnızca onun tahminini canlıya dokunmadan alıyor. Çarpık ve ilişkili veri ayrıca ölçüldü
-  (yukarıda) ve üç gerçek veri setinde: Olist (190 MB), Instacart (2,4 GB) ve StackSample (3,2 GB).
+  (yukarıda) ve dört gerçek veri setinde: Olist (190 MB), Instacart (2,4 GB), StackSample (3,2 GB) ve 2015 ABD uçuş
+  gecikmeleri (1,2 GB).
 - **Tek makine ve sıcak önbellek.** TPC-H süre ölçümleri eşzamanlı yük ve soğuk önbellek içermiyor.
   Yukarıdaki yük benchmark'ı 8 hafif iş parçacığı kullandı, gerçek bir canlı iş yükü değil; yoğun G/Ç
   rekabeti DDL'in kendisini yavaşlatır, bu ölçülmedi.

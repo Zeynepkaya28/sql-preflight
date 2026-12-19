@@ -4,6 +4,7 @@
     python benchmarks/run_benchmark.py --dataset olist --data-dir <folder with the Olist CSVs>
     python benchmarks/run_benchmark.py --dataset instacart --data-dir <folder with the Instacart CSVs>
     python benchmarks/run_benchmark.py --dataset stacksample --data-dir <folder with the StackSample CSVs>
+    python benchmarks/run_benchmark.py --dataset flights --data-dir <folder with the flight delay CSVs>
     python benchmarks/run_benchmark.py --dataset instacart --data-dir <...> --cold   # cold cache
 
 With --cold every measured statement starts with empty caches: PostgreSQL's shared buffers are emptied
@@ -68,11 +69,13 @@ from preflight.metadata import connect_readonly, take_snapshot  # noqa: E402
 from preflight.shadow import ShadowDatabase, ShadowExplainSource, ShadowServer  # noqa: E402
 import instacart_workload  # noqa: E402
 import olist_workload  # noqa: E402
+import flights_workload  # noqa: E402
 import stacksample_workload  # noqa: E402
 import workload  # noqa: E402
 
 # The dataset being run; main() switches these for --dataset olist / instacart.
-REAL_DATASETS = {"olist": olist_workload, "instacart": instacart_workload, "stacksample": stacksample_workload}
+REAL_DATASETS = {"olist": olist_workload, "instacart": instacart_workload, "stacksample": stacksample_workload,
+                 "flights": flights_workload}
 SCHEMA, DML, DDL, QUERIES = workload.SCHEMA, workload.DML, workload.DDL, workload.QUERIES
 
 PROD_ARGS = ["-c", "shared_buffers=1GB", "-c", "maintenance_work_mem=512MB", "-c", "max_wal_size=8GB",
@@ -200,6 +203,8 @@ def dml_predictions(dsn: str, snapshot, shadow: ShadowDatabase) -> dict[str, dic
                 "confidence": s.impact.modifications[0].estimate.confidence,
                 "cascade_rows": s.impact.total_cascade_rows(),
                 "seconds": s.locks.duration.seconds if s.locks and s.locks.duration else None,
+                # the higher figure when the row estimate may be too low (correlated conditions)
+                "upper_seconds": s.locks.duration.upper_seconds if s.locks and s.locks.duration else None,
                 "risk": s.risk.level.value,
                 "notes": sorted({n.code for n in [*s.notes, *s.impact.notes]}),
             }
@@ -309,7 +314,7 @@ def calibrated_durations(dsn: str, snapshot) -> dict[str, tuple[float | None, fl
             finally:
                 snapshot.throughput = None
             d = s.locks.duration if s.locks else None
-            out[sid] = (d.seconds, d.expected_seconds) if d else (None, None)
+            out[sid] = (d.seconds, d.expected_seconds, d.upper_seconds) if d else (None, None, None)
     return out
 
 
@@ -323,6 +328,8 @@ def calibrate(snapshot, ddl_pred, ddl_act, dml_pred, dml_act) -> dict[str, Any]:
             size = t.total_size_bytes if act["work"] == "rewrite" and t.total_size_bytes else t.size_bytes
             work, mb = act["work"], size / 1024 / 1024
             work_mb = ddl_pred[d.id].get("work_mb") or []
+            if work == "index_build" and work_mb and work_mb[0][0] == "scan_mb_per_s":
+                continue        # BRIN: as calibrate.py, no sample
             if work == "index_build" and len(work_mb) == 1:
                 # B-tree / GIN: the MB the model divides by these speeds, over the whole run (as calibrate.py)
                 key, mb = work_mb[0]
@@ -506,6 +513,7 @@ def main() -> None:
         "q_cascade": q_error(dml_pred[w.id]["cascade_rows"], dml_act[w.id]["cascade_rows"]) if w.cascade else None,
         "calibrated_seconds": calibrated.get(w.id, (None, None))[0],
         "expected_seconds": calibrated.get(w.id, (None, None))[1],
+        "calibrated_upper_seconds": calibrated.get(w.id, (None, None, None))[2],
     } for w in DML]
     result["ddl"] = [{"id": d.id, "sql": d.sql, "expected": d.expected, "pred": ddl_pred[d.id], "actual": ddl_act[d.id],
                       "calibrated_seconds": calibrated.get(d.id, (None, None))[0],

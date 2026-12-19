@@ -168,10 +168,25 @@ def test_a_row_estimate_that_may_be_low_gives_a_longer_duration_too(admin_dsn, c
     # Instacart D6 (benchmarks/RESULTS.md): rows 16x too low, so the calibrated duration was below the real one
     sa = _analyze(admin_dsn, cz, "UPDATE cz.t SET pad = 'y' WHERE a = 5 AND b = 5")
     d = sa.locks.duration
+    rows = sa.impact.modifications[0].estimate.rows
     assert "CORRELATED_PREDICATES" in _codes(sa)
-    assert sa.impact.rows_may_be_low_by == pytest.approx(5.0)
-    assert d.upper_seconds == pytest.approx(d.seconds * 5.0)
-    assert "5x" in d.basis or "5 kata" in d.basis
+    # the most selective condition alone (a = 5: 1% of the rows) bounds the rows from above
+    factor = sa.impact.rows_may_be_low_by
+    assert factor == pytest.approx(ROWS / 100 / rows, rel=0.1)
+    # only the row-dependent part grows: the full scan that finds the rows (no index on a, b) does not
+    assert d.rows_seconds < d.seconds
+    assert d.upper_seconds == pytest.approx(d.seconds + d.rows_seconds * (factor - 1))
+    assert f"{factor:.3g}x" in d.basis or f"{factor:.3g} kata" in d.basis
+    with psycopg.connect(admin_dsn) as conn:
+        real = conn.execute("SELECT count(*) FROM cz.t WHERE a = 5 AND b = 5").fetchone()[0]
+    assert rows * factor >= real > rows * 5        # the old fixed 5x figure did not reach the real count
+
+
+@pytest.mark.postgres
+def test_the_bound_is_in_the_note(admin_dsn, cz):
+    sa = _analyze(admin_dsn, cz, "UPDATE cz.t SET pad = 'y' WHERE a = 5 AND b = 5")
+    note = next(n for n in sa.impact.notes if n.code == "CORRELATED_PREDICATES")
+    assert "most selective condition alone" in note.message or "En seçici koşul" in note.message
 
 
 @pytest.mark.postgres
@@ -185,11 +200,11 @@ def test_a_comparison_can_at_most_reach_the_whole_table(admin_dsn, cz):
 @pytest.mark.postgres
 def test_the_longer_duration_can_make_row_locks_yellow(admin_dsn, cz):
     sql = "UPDATE cz.t SET pad = 'y' WHERE a = 5 AND b = 5"
-    seconds = _analyze(admin_dsn, cz, sql).locks.duration.seconds
+    d = _analyze(admin_dsn, cz, sql).locks.duration
     # the red threshold between the estimate and the higher figure
-    sa = _analyze(admin_dsn, cz, sql, thresholds=RiskThresholds(lock_seconds_red=seconds * 3))
+    sa = _analyze(admin_dsn, cz, sql, thresholds=RiskThresholds(lock_seconds_red=(d.seconds + d.upper_seconds) / 2))
     reasons = [r for r in sa.risk.reasons if r.code == "LONG_ROW_LOCKS"]
     assert reasons and reasons[0].level.value == "yellow"
     plain = _analyze(admin_dsn, cz, "UPDATE cz.t SET pad = 'y' WHERE id < 10",
-                     thresholds=RiskThresholds(lock_seconds_red=seconds * 3))
+                     thresholds=RiskThresholds(lock_seconds_red=(d.seconds + d.upper_seconds) / 2))
     assert not any(r.code == "LONG_ROW_LOCKS" for r in plain.risk.reasons)

@@ -1,5 +1,21 @@
 # Changelog
 
+## Unreleased
+
+### Changed
+
+- Correlated conditions: how low the row estimate can be is now the most selective condition's own estimate (each
+  equality or range condition `EXPLAIN`ed alone), not a fixed 5×. Rows matching every condition are at most the
+  rows matching any one of them. On the 2015 US flight delays the estimates were 9×, 45× and 64× too low; the 5×
+  figure covered none of the three, and the upper duration figure now covers the real duration of each (D2: 766
+  rows estimated, 48,851 real).
+  Without an estimate source, or with only `LIKE`-like conditions, 5× stays.
+- The higher duration figure scales only the part that grows with the rows; the full scan that finds them takes
+  as long either way (flight delays D2: 3.7 s instead of 122 s, for 0.63 s real).
+- A BRIN index build is a table scan. Sharing the other methods' speed with hash, which took 9.3 s where BRIN took
+  0.27 s on the same table, made the calibrated hash figure 9× too low. BRIN builds give no calibration sample:
+  they read faster than a scan that checks each row.
+
 ## 0.4.36
 
 ### Changed

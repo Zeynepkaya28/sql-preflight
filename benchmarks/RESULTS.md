@@ -325,6 +325,49 @@ M10 (`ALTER COLUMN body TYPE varchar`) was labelled a rewrite in our workload; t
 right (text → varchar without a length is binary-coercible). Q3's q-error of 140,553 is the planner's
 (`date_trunc` in `GROUP BY`), the same in shadow and production.
 
+## Real data with correlated columns: 2015 US flight delays
+
+The [2015 Flight Delays and Cancellations](https://www.kaggle.com/datasets/usdot/flight-delays) dataset has
+5.8 million flights (902 MB heap) whose columns depend on each other: a cancellation reason exists only for
+cancelled flights, departure and arrival delays move together, an airline flies mostly from its hubs. The data is
+not in this repository; run `python benchmarks/run_benchmark.py --dataset flights --data-dir <folder>`. Schema
+([flights_schema.sql](flights_schema.sql)) and workload of 12 DML, 12 DDL and 6 queries
+([flights_workload.py](flights_workload.py)) are ours. Full results: [results/flights.md](results/flights.md).
+
+| Measure | Result |
+|---|---|
+| Same plan in shadow and production | 6/6 |
+| DML rows, median q-error | 3.85 (the planner's own: correlated columns) |
+| DDL work (shadow / rules) and lock level | 12/12, 12/12, 12/12 |
+| Duration, median ratio: defaults → calibrated | DML 7.8× → 3.3×, DDL 5.5× → 3.8× |
+
+**It found two real errors, now fixed.**
+
+1. *How low a correlated estimate can be.* The planner multiplies the conditions' selectivities; the tool said
+   the estimate could be up to 5× too low. Here it was far more: 5× reached none of these row counts, and D1's
+   upper duration figure stayed below the real duration:
+
+   | Statement | Estimated → real rows | Calibrated / upper figure / real (s), before → now |
+   |---|---:|---:|
+   | D1 `origin_airport = 'JFK' AND airline = 'B6'` | 4,366 → 40,455 (9×) | 0.18 / 0.9 → 0.17 / 3.8 / 1.78 |
+   | D2 `cancelled = 1 AND cancellation_reason = 'B'` | 766 → 48,851 (64×) | 1.90 / 9.5 → 1.85 / 3.7 / 0.63 |
+   | D3 `arrival_delay > 120 AND departure_delay > 120` | 2,249 → 101,955 (45×) | 1.97 / 9.9 → 1.90 / 6.3 / 3.11 |
+   | D12 `month = 10 AND origin_airport ~ '^[0-9]'` | 38,364 → 486,165 (13×) | 3.6 / 18 → 3.3 / 20.5 / 1.15 |
+
+   Rows matching every condition are at most the rows matching the most selective one alone, and the planner
+   estimates one condition well from that column's statistics. Each equality or range condition is now
+   `EXPLAIN`ed alone and the smallest estimate is the upper figure. The upper duration figure now also scales
+   only the part that grows with the rows: scaling the whole figure, the full scan that finds the rows included,
+   gave D2 122 s for 0.63 s real.
+2. *BRIN and hash shared a speed.* Both used the speed for other index methods. BRIN took 0.27 s for 902 MB and
+   hash 9.3 s, so the hash figure calibrated from the BRIN run was 1.1 s: 9× too low. A BRIN build is now a table
+   scan, and gives no calibration sample (it reads faster than a scan that checks each row: as a scan sample it
+   made the calibrated M7 index figure fall below the real one). With no other hash build to learn from, hash keeps the default figure: 18 s for 9.1 s.
+
+Every cautious DDL figure is above the real duration. Overestimates remain where the planner overestimates: D5
+(`distance > 2000 AND air_time < 200`: 323,949 estimated, 2 real) and D9 (`IN (SELECT ...)`: 6× too high), and the
+partial index M10, whose figure counts every row of the table (10.9 s for 0.24 s).
+
 ## Cold cache: Instacart (partial)
 
 The runs above all had a warm cache. This run emptied the caches before every measured statement:
@@ -379,7 +422,8 @@ the case that matters: speeds learned from a warm history, a deploy on a cold se
 - **The data is not dbgen and is uniform.** Real databases more often have skewed distributions and
   correlated columns. D7 shows that the error can then be as large as the planner's. The tool does not fix
   the planner; it only obtains the planner's estimate without touching production. Skewed and correlated
-  data are measured separately (see above), and on three real datasets: Olist (190 MB), Instacart (2.4 GB) and StackSample (3.2 GB).
+  data are measured separately (see above), and on four real datasets: Olist (190 MB), Instacart (2.4 GB), StackSample (3.2 GB) and the 2015 US flight
+  delays (1.2 GB).
 - **One machine, warm cache.** The TPC-H duration measurements include no concurrent load or cold cache.
   The load benchmark above used 8 light worker threads, not a production workload; heavy I/O contention
   would slow the DDL itself, which was not measured.

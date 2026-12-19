@@ -170,6 +170,10 @@ def calibrate(conn: psycopg.Connection, snapshot: Snapshot, safety_factor: float
             if len(sa.locks.duration.work_mb) != 1:
                 continue
             key, mb = sa.locks.duration.work_mb[0]
+            if key == "scan_mb_per_s":
+                # BRIN reads the table faster than a scan that checks every row (flight delays: 3,300 MB/s
+                # against 2,100 for a CHECK): as a scan sample it made later scan figures too low
+                continue
         report.samples.append(Sample(key, table.qualified, mb, min_ms / 1000, mb / (min_ms / 1000), calls))
 
     for key in report.defaults:

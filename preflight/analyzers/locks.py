@@ -103,6 +103,8 @@ class DurationEstimate:
     # with a cold cache: the duration plus one random disk read per page the plan's index searches read
     # (random_read_ms). None when the plan has no index searches worth it.
     cold_seconds: float | None = None
+    # DML: the part of ``seconds`` that grows with the row count (the full scans that find the rows do not)
+    rows_seconds: float | None = None
     # (speed key, MB) the figure divided, for index builds: calibration turns past runs into speeds with it
     work_mb: tuple[tuple[str, float], ...] = ()
     random_reads: float | None = None
@@ -658,6 +660,7 @@ class LockAnalyzer:
             row_triggers = sum(1 for t in impact.triggers if t.level == "ROW")
             rate = self.throughput.dml_rows_per_s
             seconds = total / rate * (1 + 0.5 * row_triggers)
+            rows_seconds = seconds
             typical = self.throughput.typical_for("dml_rows_per_s")
             expected = total / typical * (1 + 0.5 * row_triggers) if typical else None
             basis = (msg(f"~{total:,.0f} satır / {rate:,.0f} satır/sn ({self.throughput.label_for('dml_rows_per_s')})", f"~{total:,.0f} rows / {rate:,.0f} rows/s ({self.throughput.label_for('dml_rows_per_s')})")
@@ -683,7 +686,7 @@ class LockAnalyzer:
                              f"({self.throughput.label_for('scan_mb_per_s')})")
                 default_speed = default_speed or self.throughput.is_default("scan_mb_per_s")
             estimate = DurationEstimate(seconds, work.value, basis, "low", default_speed=default_speed,
-                                        expected_seconds=expected)
+                                        expected_seconds=expected, rows_seconds=rows_seconds)
             self._cold(estimate, impact)
             return estimate
         if work is Work.UNKNOWN or table is None:
@@ -766,7 +769,20 @@ class LockAnalyzer:
         default = False
         for spec in specs:
             widths = [self._key_width(table, c, spec.definition) for c in spec.columns] or [float(DEFAULT_KEY_WIDTH)]
-            if spec.method in ("btree", "gin"):
+            if spec.method == "brin":
+                # a BRIN build reads the table once and writes one small summary per block range
+                # (https://www.postgresql.org/docs/18/brin.html#BRIN-OPERATION): a table scan. On the flight delays
+                # (benchmarks/RESULTS.md) 902 MB took 0.27 s; sharing a speed with hash, whose build took 9.3 s on
+                # the same table, made the calibrated hash figure 9x too low.
+                rate = t.scan_mb_per_s
+                seconds += table_mb / rate
+                typical_scan = t.typical_for("scan_mb_per_s")
+                expected = expected + table_mb / typical_scan if expected is not None and typical_scan else None
+                default = default or t.is_default("scan_mb_per_s")
+                work_mb.append(("scan_mb_per_s", table_mb))
+                parts.append(msg(f"brin: tarama {table_mb:,.1f} MB / {rate:,.0f} MB/sn ({t.label_for('scan_mb_per_s')})",
+                                 f"brin: scan {table_mb:,.1f} MB / {rate:,.0f} MB/s ({t.label_for('scan_mb_per_s')})"))
+            elif spec.method in ("btree", "gin"):
                 if spec.method == "btree":
                     key, mb = "index_key_mb_per_s", rows * (sum(widths) + INDEX_TUPLE_OVERHEAD) / 1024 / 1024
                     what = msg("girdiler", "entries")
@@ -804,8 +820,8 @@ class LockAnalyzer:
                          "index_key_mb_per_s (run 'preflight calibrate' again)")
         if unmodelled:
             methods = ", ".join(sorted(set(unmodelled)))
-            basis += msg(f". Süre modeli yalnızca B-tree ve GIN için ölçüldü; {methods} için tablo boyutuyla kaba bir değer",
-                         f". The duration model is measured for B-tree and GIN only; for {methods} a rough figure from the "
+            basis += msg(f". Süre modeli yalnızca B-tree, GIN ve BRIN için ölçüldü; {methods} için tablo boyutuyla kaba bir değer",
+                         f". The duration model is measured for B-tree, GIN and BRIN only; for {methods} a rough figure from the "
                          "table size")
             if "hash" in unmodelled:
                 basis += msg(" (az farklı değerli bir kolonda hash indeks benchmark'ta bu değerin ~3 katı sürdü)",

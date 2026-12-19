@@ -87,3 +87,12 @@ def test_an_old_index_build_speed_alone_is_pointed_out(ib):
     old = Throughput(index_build_mb_per_s=300, source=".preflight.toml [throughput]")
     d = _d(ib, "CREATE INDEX x ON ib.posts (title);", old)
     assert "index_key_mb_per_s" in d.basis and d.default_speed
+
+
+def test_brin_is_a_table_scan(ib):
+    # sharing the "other methods" speed with hash made the calibrated hash figure 9x too low on the flight delays
+    d = _d(ib, "CREATE INDEX x ON ib.posts USING brin (id);")
+    table_mb = ib.table("posts", "ib").size_bytes / 1024 / 1024
+    assert d.seconds == pytest.approx(table_mb / 1000)
+    assert d.work_mb == (("scan_mb_per_s", pytest.approx(table_mb)),)
+    assert "brin" in d.basis and "B-tree" not in d.basis
