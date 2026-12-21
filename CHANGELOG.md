@@ -1,5 +1,20 @@
 # Changelog
 
+## Unreleased
+
+### Changed
+
+- Correlated conditions inside `column IN (SELECT ... FROM t WHERE a AND b)` are found too. The statement's rows
+  follow the subquery's, so the subquery's own bound (its most selective condition alone) is how low the
+  statement's estimate can be, and the duration gets the higher figure. On the Yelp reviews
+  `city = 'Philadelphia' AND state = 'PA'` in such a subquery made an UPDATE's estimate 6.4× too low (151,115 rows
+  for 967,517) with no note, and its duration fell below the real one even with the default speeds (37 s for
+  49 s). It now gets `CORRELATED_PREDICATES` and an upper figure of 64 s.
+
+### Added
+
+- The Yelp Open Dataset benchmark (7 million reviews, 6.2 GB): `--dataset yelp`.
+
 ## 0.4.37
 
 ### Changed

@@ -5,6 +5,7 @@
     python benchmarks/run_benchmark.py --dataset instacart --data-dir <folder with the Instacart CSVs>
     python benchmarks/run_benchmark.py --dataset stacksample --data-dir <folder with the StackSample CSVs>
     python benchmarks/run_benchmark.py --dataset flights --data-dir <folder with the flight delay CSVs>
+    python benchmarks/run_benchmark.py --dataset yelp --data-dir <folder with the Yelp files converted to CSV>
     python benchmarks/run_benchmark.py --dataset instacart --data-dir <...> --cold   # cold cache
 
 With --cold every measured statement starts with empty caches: PostgreSQL's shared buffers are emptied
@@ -70,12 +71,13 @@ from preflight.shadow import ShadowDatabase, ShadowExplainSource, ShadowServer  
 import instacart_workload  # noqa: E402
 import olist_workload  # noqa: E402
 import flights_workload  # noqa: E402
+import yelp_workload  # noqa: E402
 import stacksample_workload  # noqa: E402
 import workload  # noqa: E402
 
 # The dataset being run; main() switches these for --dataset olist / instacart.
 REAL_DATASETS = {"olist": olist_workload, "instacart": instacart_workload, "stacksample": stacksample_workload,
-                 "flights": flights_workload}
+                 "flights": flights_workload, "yelp": yelp_workload}
 SCHEMA, DML, DDL, QUERIES = workload.SCHEMA, workload.DML, workload.DDL, workload.QUERIES
 
 PROD_ARGS = ["-c", "shared_buffers=1GB", "-c", "maintenance_work_mem=512MB", "-c", "max_wal_size=8GB",

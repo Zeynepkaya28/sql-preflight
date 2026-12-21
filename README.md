@@ -197,8 +197,9 @@ Every entry in `notes` has a machine-readable `code` and a `message` in the sele
   be: rows matching every condition are at most the rows matching the most selective one alone, so each equality
   or range condition is estimated alone (a plain `EXPLAIN`) and the smallest estimate is the upper figure; without
   an estimate source, or with only `LIKE`-like conditions, it is 5×. On the 2015 US flight delays the estimates
-  were 9×, 45× and 64× too low and the upper figure covered each. If the upper figure would exceed the high-risk
-  threshold, `ESTIMATE_MAY_BE_LOW` gives 🟡. The suggestion leaves out
+  were 9×, 45× and 64× too low and the upper figure covered each. The same is done for the conditions of a
+  `column IN (SELECT ... FROM t WHERE ...)` subquery, whose rows the statement's follow (Yelp reviews: 6.4× too low,
+  covered). If the upper figure would exceed the high-risk threshold, `ESTIMATE_MAY_BE_LOW` gives 🟡. The suggestion leaves out
   `mcv` on purpose; we measured it on PostgreSQL 18. `dependencies` estimates every combination well. With `mcv`
   added the result depends on the `ANALYZE` sample: combinations in the MCV list are estimated well, the others
   as if there were no statistics (3 rows for a real ~286). If production already has extended statistics, the

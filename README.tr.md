@@ -204,8 +204,9 @@ içerir. Örnekler:
   düşük olabileceği: tüm koşulları sağlayan satırlar, en seçici koşulu tek başına sağlayanlardan fazla olamaz;
   bu yüzden her eşitlik ya da aralık koşulu tek başına tahmin edilir (düz bir `EXPLAIN`) ve en küçük tahmin üst
   değer olur. Tahmin kaynağı yoksa ya da yalnızca `LIKE` benzeri koşullar varsa 5 kat kullanılır. 2015 ABD uçuş
-  gecikmelerinde tahminler 9, 45 ve 64 kat düşüktü; üst değer her birini kapsadı. Üst değer yüksek risk eşiğini
-  aşacaksa `ESTIMATE_MAY_BE_LOW` 🟡 verilir. Öneride `mcv`
+  gecikmelerinde tahminler 9, 45 ve 64 kat düşüktü; üst değer her birini kapsadı. Aynısı bir
+  `kolon IN (SELECT ... FROM t WHERE ...)` alt sorgusunun koşulları için de yapılır; ifadenin satırları alt sorgununkileri
+  izler (Yelp yorumları: 6,4 kat düşük, kapsandı). Üst değer yüksek risk eşiğini aşacaksa `ESTIMATE_MAY_BE_LOW` 🟡 verilir. Öneride `mcv`
   yoktur; bunu PostgreSQL 18'de ölçtük. `dependencies` her kombinasyonu doğru tahmin ediyor. `mcv`
   eklenince sonuç `ANALYZE` örneklemine bağlı kalıyor: MCV listesine giren kombinasyonlar doğru, girmeyenler
   istatistik hiç yokmuş gibi tahmin ediliyor (gerçek ~286 satır için 3). Canlıda zaten

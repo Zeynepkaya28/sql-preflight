@@ -34,16 +34,29 @@ So each condition is EXPLAINed alone (``single_condition_bound``) and the smalle
 figure. A fixed factor was used before and was far too small on real data: the 2015 US flight delays
 (benchmarks/RESULTS.md) were 9x, 45x and 64x too low with correlated columns, and the single-condition bound
 the upper duration figure covered every one (D2: 766 rows estimated, 48,851 real).
+
+The same holds inside ``column IN (SELECT ... FROM t WHERE a AND b)``: the statement's rows grow with the
+subquery's, so the subquery's own bound (``subquery_bound``) is how low the statement's estimate can be. On the
+Yelp reviews (benchmarks/RESULTS.md) ``city = 'Philadelphia' AND state = 'PA'`` in such a subquery made the
+UPDATE's estimate 6.4x too low and its duration fell below the real one even with the default speeds.
 """
 
 from __future__ import annotations
+
+from dataclasses import dataclass
+from typing import Callable
+
+from pglast import ast, parse_sql
+from pglast.parser import ParseError
+from pglast.stream import RawStream
 
 from preflight.i18n import msg
 
 from preflight.common import Note, Severity
 from preflight.analyzers.estimates import EstimateError, EstimateSource, check_explainable
 from preflight.metadata.models import Snapshot, Table
-from preflight.parser.models import ParsedStatement
+from preflight.parser.models import ParsedStatement, TableRef
+from preflight.parser.parse import parse
 
 # Several correlated conditions: a fixed factor (measured 9.5x for ranges, 51x for equalities;
 # the benchmark's worst DML case was 4.5x), used only to say a threshold may be crossed.
@@ -98,6 +111,91 @@ def single_condition_bound(stmt: ParsedStatement, table: Table, source: Estimate
         if rows > 0:
             best = rows if best is None else min(best, rows)
     return best
+
+
+@dataclass(frozen=True)
+class SubqueryBound:
+    """Correlated conditions in a ``column IN (SELECT ...)`` subquery of the statement's WHERE."""
+
+    statement: ParsedStatement      # the subquery, parsed
+    table: Table                    # the one table it reads
+    rows: float                     # the planner's estimate of the subquery
+    bound: float                    # its most selective condition alone
+
+    @property
+    def factor(self) -> float:
+        return max(1.0, self.bound / self.rows) if self.rows > 0 else 1.0
+
+
+_ANY_SUBLINK = 2      # pg_query SubLinkType: EXISTS 0, ALL 1, ANY 2 (IN / = ANY)
+
+
+def _in_subqueries(stmt: ParsedStatement) -> list[str]:
+    """The SELECTs of the ``... IN (SELECT ...)`` conjuncts."""
+    out = []
+    for cond in stmt.where:
+        if cond.kind != "other" or "SELECT" not in cond.expression.upper():
+            continue
+        try:
+            node = parse_sql("SELECT 1 WHERE " + cond.expression)[0].stmt.whereClause
+        except ParseError:
+            continue
+        if isinstance(node, ast.SubLink) and int(node.subLinkType) == _ANY_SUBLINK and node.subselect is not None:
+            out.append(RawStream()(node.subselect))
+    return out
+
+
+def subquery_bound(stmt: ParsedStatement, resolve: Callable[[TableRef], Table | None],
+                   source: EstimateSource | None) -> SubqueryBound | None:
+    """The largest bound of an ``IN (SELECT ...)`` subquery that reads one table with several AND-ed
+    single-column conditions; None if there is none or nothing could be estimated."""
+    if source is None or not stmt.has_where:
+        return None
+    best = None
+    for sql in _in_subqueries(stmt):
+        parsed = parse(sql)
+        if not parsed.ok or len(parsed.statements) != 1:
+            continue
+        inner = parsed.statements[0]
+        if len(inner.tables_read) != 1:
+            continue
+        table = resolve(inner.tables_read[0])
+        if table is None or len(_single_columns(inner, table)) < 2:
+            continue
+        try:
+            check_explainable(sql)
+            rows = float(source.explain(sql, generic=False).get("Plan", {}).get("Plan Rows", 0))
+        except EstimateError:
+            continue
+        bound = single_condition_bound(inner, table, source)
+        if rows <= 0 or bound is None:
+            continue
+        found = SubqueryBound(inner, table, rows, bound)
+        if best is None or found.factor > best.factor:
+            best = found
+    return best
+
+
+def subquery_notes(found: SubqueryBound, snapshot: Snapshot, rows: float, target: Table,
+                   estimate_source: str | None, rows_red: float) -> list[Note]:
+    """CORRELATED_PREDICATES for the subquery's table, saying the statement's rows follow it."""
+    notes = correlation_notes(found.statement, found.table, snapshot, found.rows, estimate_source,
+                              float("inf"), found.bound)
+    factor = found.factor
+    out = []
+    for n in notes:
+        if n.code == "CORRELATED_PREDICATES":
+            n = Note(n.code, n.message + msg(
+                f" Bu koşullar bir IN (SELECT ...) alt sorgusunda: değiştirilen satırlar da aynı oranda, "
+                f"{factor:.3g} kata kadar fazla olabilir.",
+                f" These conditions are in an IN (SELECT ...) subquery: the rows changed can be as many times "
+                f"higher, up to {factor:.3g}x."), n.severity)
+        out.append(n)
+    if factor > 1:
+        low = _may_be_low(rows, rows_red, factor, target.reltuples)
+        if low:
+            out.append(low)
+    return out
 
 
 def _column_comparisons(stmt: ParsedStatement, table: Table) -> list[str]:

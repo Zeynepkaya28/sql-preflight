@@ -20,7 +20,13 @@ from preflight.analyzers.lock_catalog import CacheStats, LockMode, Throughput
 from preflight.analyzers.locks import LockAnalyzer, LockReport, ScriptContext, TableLock, fmt_seconds
 from preflight.analyzers.migration import MigrationAnalyzer, MigrationReport, measured_work
 from preflight.analyzers.batching import batched_alternative
-from preflight.analyzers.correlation import correlation_notes, single_condition_bound, underestimate_factor
+from preflight.analyzers.correlation import (
+    correlation_notes,
+    single_condition_bound,
+    subquery_bound,
+    subquery_notes,
+    underestimate_factor,
+)
 from preflight.analyzers.plan_compare import (
     baseline_plans,
     detect_stats_lost,
@@ -345,6 +351,11 @@ def _correlation(sa: StatementAnalysis, resolver: Resolver, thresholds: RiskThre
     notes = correlation_notes(sa.statement, table, resolver.snapshot, rows, source, thresholds.rows_red, bound)
     sa.impact.notes.extend(notes)
     factor = underestimate_factor(sa.statement, table, notes, rows, bound)
+    # correlated conditions in an IN (SELECT ...) subquery: the statement's rows follow the subquery's
+    inner = subquery_bound(sa.statement, resolver.table, estimates) if rows is not None else None
+    if inner is not None and inner.factor > 1:
+        sa.impact.notes.extend(subquery_notes(inner, resolver.snapshot, rows, table, source, thresholds.rows_red))
+        factor = max(factor or 1.0, inner.factor)
     if factor and rows and table.reltuples > 0:
         # no more rows than the table has
         sa.impact.rows_may_be_low_by = max(1.0, min(rows * factor, table.reltuples) / rows) \

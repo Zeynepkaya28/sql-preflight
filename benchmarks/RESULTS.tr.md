@@ -371,6 +371,46 @@ Her temkinli DDL değeri gerçek sürenin üstünde. Planlayıcının fazla tahm
 D5 (`distance > 2000 AND air_time < 200`: 323.949 tahmin, 2 gerçek), D9 (`IN (SELECT ...)`: 6 kat yüksek) ve
 değeri tablonun tüm satırlarını sayan kısmi indeks M10 (0,24 sn için 10,9 sn).
 
+## Uzun metin ve jsonb içeren gerçek veri: Yelp
+
+[Yelp Open Dataset](https://www.kaggle.com/datasets/yelp-dataset/yelp-dataset) 7 milyon yorum (4,5 GB heap,
+indeksler ve TOAST ile 5,3 GB), 2 milyon kullanıcı ve jsonb nitelikli 150.000 işletme içerir. JSON dosyaları önce
+CSV'ye çevrilir; `users.friends` (3 GB kullanıcı kimliği) yerine yalnızca sayısı yüklenir. Veri bu depoda yok;
+`python benchmarks/run_benchmark.py --dataset yelp --data-dir <klasör>` ile çalıştırın. Şema
+([yelp_schema.sql](yelp_schema.sql)) ve 12 DML, 12 DDL, 6 sorgudan oluşan iş yükü
+([yelp_workload.py](yelp_workload.py)) bizimdir. Tüm sonuçlar: [results/yelp.md](results/yelp.md).
+
+| Ölçüt | Sonuç |
+|---|---|
+| Gölgede ve canlıda aynı plan | 6/6 |
+| DML satırları, medyan q-error | 1,12 (en kötüsü planlayıcının kendisi: ilişkili iki aralıkta 302 kat) |
+| DDL işi (gölge / kurallar) ve kilit seviyesi | 12/12, 12/12, 12/12 |
+| Süre, medyan oran: varsayılan → kalibre | DML 1,9 → 2,4 kat, DDL 15,7 → 3,9 kat |
+
+**Bir gerçek hata buldu, düzeltildi.** D1,
+`IN (SELECT business_id FROM yelp.business WHERE city = 'Philadelphia' AND state = 'PA')` içindeki işletmelerin
+yorumlarını günceller. Şehir eyaleti belirler; planlayıcı iki seçiciliği çarptı ve alt sorgunun 3.347 işletmesi
+gerçekte 14.567 çıktı: UPDATE'in tahmini 967.517 satır için 151.115 oldu. Hiçbir not bunu söylemedi, çünkü ilişkili
+koşullar ifadenin kendi WHERE'inde değil alt sorgudaydı; süre varsayılan hızlarla bile gerçeğin altında kaldı
+(49,2 sn için 37,4 sn; kalibre 16,8 sn). Alt sorgunun koşulları artık ifadeninkiler gibi sınırlanıyor:
+`CORRELATED_PREDICATES` onları adlandırıyor ve üst değer gerçek 46,7 sn için 64 sn.
+
+İfade düzeyindeki sınır diğerlerinde tuttu: D3 (`review_count > 1000 AND fans > 100`) 302 kat düşüktü ve kalibre
+değeri 0,34 sn için 0,22 sn idi, ama üst değer (0,42 sn) kapsadı; D2 (tek yıldızla bir LIKE, 8 kat düşük: 23 sn için
+100 sn) ve D9 da öyle.
+
+Kalanlar:
+
+- D11 (`user_id IN (SELECT user_id FROM yelp.users WHERE review_count > 3000)`): birkaç kullanıcı binlerce yorum
+  yazıyor, planlayıcı kullanıcı başına yorumu ortalama sayıyor. Tahmin 16.646 satır için 554 oldu ve not çıkmadı;
+  varsayılan değer (2,0 sn) gerçek 0,31 sn'yi kapsadı, kalibre değer (0,27 sn) kapsamadı.
+- M3, tam metin GIN indeksi (`to_tsvector('english', text)`), modelin kolon genişliği olarak saydığı bir CPU işi:
+  tahminden 55 kat hızlı oluşan bir jsonb GIN indeksinden öğrenilen kalibre değer 3,2 sn için 1,0 sn oldu.
+  Varsayılan değer (23 sn) kapsadı.
+- Fazla tahminler: `md5(text)` ifade indeksi 32 baytlık özet yerine metnin genişliğiyle sayılıyor (10,5 sn için
+  267 sn), jsonb GIN indeksi jsonb'nin genişliğiyle (0,24 sn için 23 sn). Bu tablonun heap'i sıcak önbellekte
+  yaklaşık 5 GB/sn okunuyor; varsayılan tarama hızı (150 MB/sn) burada 30 kat yavaş, kalibrasyon bunu 4 kata indiriyor.
+
 ## Soğuk önbellek: Instacart (kısmi)
 
 Yukarıdaki tüm çalıştırmalar sıcak önbellekteydi. Bu çalıştırma her ölçülen ifadeden önce önbellekleri boşalttı:
@@ -426,8 +466,8 @@ deploy soğuk bir sunucuda.
 - **Veri dbgen değil ve üniform.** Gerçek veritabanlarında eğik dağılımlar ve ilişkili kolonlar daha sık
   görülür. D7, bu durumda hatanın planlayıcının hatası kadar büyüyebileceğini gösteriyor. Araç planlayıcıyı
   düzeltmiyor; yalnızca onun tahminini canlıya dokunmadan alıyor. Çarpık ve ilişkili veri ayrıca ölçüldü
-  (yukarıda) ve dört gerçek veri setinde: Olist (190 MB), Instacart (2,4 GB), StackSample (3,2 GB) ve 2015 ABD uçuş
-  gecikmeleri (1,2 GB).
+  (yukarıda) ve beş gerçek veri setinde: Olist (190 MB), Instacart (2,4 GB), StackSample (3,2 GB), 2015 ABD uçuş
+  gecikmeleri (1,2 GB) ve Yelp (6,2 GB).
 - **Tek makine ve sıcak önbellek.** TPC-H süre ölçümleri eşzamanlı yük ve soğuk önbellek içermiyor.
   Yukarıdaki yük benchmark'ı 8 hafif iş parçacığı kullandı, gerçek bir canlı iş yükü değil; yoğun G/Ç
   rekabeti DDL'in kendisini yavaşlatır, bu ölçülmedi.

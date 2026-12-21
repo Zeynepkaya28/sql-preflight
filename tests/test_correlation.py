@@ -170,9 +170,14 @@ def test_a_row_estimate_that_may_be_low_gives_a_longer_duration_too(admin_dsn, c
     d = sa.locks.duration
     rows = sa.impact.modifications[0].estimate.rows
     assert "CORRELATED_PREDICATES" in _codes(sa)
-    # the most selective condition alone (a = 5: 1% of the rows) bounds the rows from above
+    # the most selective condition alone (a = 5 or b = 5: about 1% of the rows each, as the ANALYZE sample saw
+    # it) bounds the rows from above
     factor = sa.impact.rows_may_be_low_by
-    assert factor == pytest.approx(ROWS / 100 / rows, rel=0.1)
+    with psycopg.connect(admin_dsn) as conn:
+        alone = min(conn.execute(f"EXPLAIN (FORMAT JSON) SELECT 1 FROM cz.t WHERE {c} = 5").fetchone()[0][0]
+                    ["Plan"]["Plan Rows"] for c in ("a", "b"))
+    assert alone == pytest.approx(ROWS / 100, rel=0.3)
+    assert factor == pytest.approx(alone / rows)
     # only the row-dependent part grows: the full scan that finds the rows (no index on a, b) does not
     assert d.rows_seconds < d.seconds
     assert d.upper_seconds == pytest.approx(d.seconds + d.rows_seconds * (factor - 1))
@@ -208,3 +213,29 @@ def test_the_longer_duration_can_make_row_locks_yellow(admin_dsn, cz):
     plain = _analyze(admin_dsn, cz, "UPDATE cz.t SET pad = 'y' WHERE id < 10",
                      thresholds=RiskThresholds(lock_seconds_red=(d.seconds + d.upper_seconds) / 2))
     assert not any(r.code == "LONG_ROW_LOCKS" for r in plain.risk.reasons)
+
+
+@pytest.mark.postgres
+def test_correlated_conditions_in_an_in_subquery_bound_the_rows(admin_dsn, cz):
+    # the Yelp reviews' D1 (benchmarks/RESULTS.md): city and state in an IN (SELECT ...) made the UPDATE's estimate
+    # 6.4x too low, and nothing said so
+    sql = "UPDATE cz.t SET pad = 'y' WHERE id IN (SELECT id FROM cz.t WHERE a = 5 AND b = 5)"
+    sa = _analyze(admin_dsn, cz, sql)
+    rows = sa.impact.modifications[0].estimate.rows
+    assert "CORRELATED_PREDICATES" in _codes(sa)
+    note = _note(sa, "CORRELATED_PREDICATES")
+    assert "IN (SELECT ...)" in note
+    factor = sa.impact.rows_may_be_low_by
+    with psycopg.connect(admin_dsn) as conn:
+        real = conn.execute("SELECT count(*) FROM cz.t WHERE a = 5 AND b = 5").fetchone()[0]
+    assert real > rows * 5                     # far more than the estimate
+    assert rows * factor >= real
+    d = sa.locks.duration
+    assert d.upper_seconds > d.seconds
+
+
+@pytest.mark.postgres
+def test_a_subquery_with_one_condition_gets_no_bound(admin_dsn, cz):
+    sa = _analyze(admin_dsn, cz, "UPDATE cz.t SET pad = 'y' WHERE id IN (SELECT id FROM cz.t WHERE a = 5)")
+    assert "CORRELATED_PREDICATES" not in _codes(sa)
+    assert sa.impact.rows_may_be_low_by is None
