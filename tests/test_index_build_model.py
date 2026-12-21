@@ -9,7 +9,7 @@ from __future__ import annotations
 import psycopg
 import pytest
 
-from preflight.analyzers.lock_catalog import INDEX_TUPLE_OVERHEAD, Throughput
+from preflight.analyzers.lock_catalog import HASH_DUPLICATE_SECONDS, INDEX_TUPLE_OVERHEAD, Throughput
 from preflight.analyzers.pipeline import analyze_script
 from preflight.metadata import take_snapshot
 
@@ -68,10 +68,49 @@ def test_an_expression_counts_the_columns_it_reads(ib):
 
 
 def test_other_methods_keep_the_table_size_and_say_so(ib):
-    d = _d(ib, "CREATE INDEX x ON ib.posts USING hash (score);")
+    d = _d(ib, "CREATE INDEX x ON ib.posts USING hash (id);")       # unique: no duplicate cost to speak of
     table_mb = ib.table("posts", "ib").size_bytes / 1024 / 1024
-    assert d.seconds == pytest.approx(table_mb / 100)
+    assert d.seconds == pytest.approx(table_mb / 100, rel=0.01)
     assert "B-tree" in d.basis and "hash" in d.basis
+
+
+def test_a_hash_index_on_repeated_values_costs_their_square(ib):
+    # 50 values of 1,000 rows: 50 * 1000^2 * HASH_DUPLICATE_SECONDS on top of the table-size figure
+    unique = _d(ib, "CREATE INDEX x ON ib.posts USING hash (id);")
+    repeated = _d(ib, "CREATE INDEX x ON ib.posts USING hash (score);")
+    assert repeated.seconds - unique.seconds == pytest.approx(50 * 1000 ** 2 * HASH_DUPLICATE_SECONDS, rel=0.15)
+    assert "equal keys" in repeated.basis or "eşit anahtarlar" in repeated.basis
+
+
+@pytest.fixture(scope="module")
+def hz(admin_dsn):
+    # the NYC taxi trips (benchmarks/RESULTS.md): a hash index on a column where one value fills almost every row
+    with psycopg.connect(admin_dsn, autocommit=True) as conn:
+        conn.execute("DROP SCHEMA IF EXISTS hz CASCADE")
+        conn.execute("CREATE SCHEMA hz")
+        conn.execute("CREATE TABLE hz.t AS SELECT g AS u, (CASE WHEN g % 50 = 0 THEN g % 7 ELSE 1 END) AS k "
+                     "FROM generate_series(1, 300000) g")
+        conn.execute("VACUUM ANALYZE hz.t")
+    yield take_snapshot(admin_dsn, schemas=["hz"], measure_throughput=False)
+    with psycopg.connect(admin_dsn, autocommit=True) as conn:
+        conn.execute("DROP SCHEMA hz CASCADE")
+
+
+def test_a_hash_index_on_one_common_value_is_far_slower(admin_dsn, hz):
+    def build(col):
+        with psycopg.connect(admin_dsn) as conn:
+            start = conn.execute("SELECT clock_timestamp()").fetchone()[0]
+            conn.execute(f"CREATE INDEX ON hz.t USING hash ({col})")
+            took = (conn.execute("SELECT clock_timestamp()").fetchone()[0] - start).total_seconds()
+            conn.rollback()
+        return took
+    real_common, real_unique = build("k"), build("u")
+    assert real_common > 3 * real_unique                     # the square, measured
+    common = _d(hz, "CREATE INDEX x ON hz.t USING hash (k);")
+    unique = _d(hz, "CREATE INDEX x ON hz.t USING hash (u);")
+    # ~294k rows of one value: ~17 s of duplicate cost, where the table-size figure alone is a fraction of a second
+    assert common.seconds > 50 * unique.seconds
+    assert common.seconds > real_common
 
 
 def test_constraints_and_reindex_build_btree_entries(ib):

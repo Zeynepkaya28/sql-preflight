@@ -239,3 +239,21 @@ def test_a_subquery_with_one_condition_gets_no_bound(admin_dsn, cz):
     sa = _analyze(admin_dsn, cz, "UPDATE cz.t SET pad = 'y' WHERE id IN (SELECT id FROM cz.t WHERE a = 5)")
     assert "CORRELATED_PREDICATES" not in _codes(sa)
     assert sa.impact.rows_may_be_low_by is None
+
+
+@pytest.mark.postgres
+def test_a_range_on_one_column_is_bounded_as_a_whole(admin_dsn, cz):
+    # the NYC taxi trips' D6 (benchmarks/RESULTS.md): pickup >= 08:00 AND pickup < 09:00 taken one end at a time
+    # bounded 6,051 estimated rows by 10 million, and a false ESTIMATE_MAY_BE_LOW followed
+    sql = ("UPDATE cz.t SET pad = 'y' WHERE committed >= 100 AND committed < 110 "
+           "AND shipped >= 100 AND shipped < 140")
+    sa = _analyze(admin_dsn, cz, sql)
+    rows = sa.impact.modifications[0].estimate.rows
+    factor = sa.impact.rows_may_be_low_by or 1.0
+    with psycopg.connect(admin_dsn) as conn:
+        real = conn.execute(f"SELECT count(*) FROM cz.t WHERE {sql.split('WHERE ', 1)[1]}").fetchone()[0]
+        window = conn.execute("SELECT count(*) FROM cz.t WHERE committed >= 100 AND committed < 110").fetchone()[0]
+    # the bound is the planner's own estimate of the window, from a histogram of the ANALYZE sample: close to
+    # the real count, not above it for certain
+    assert rows * factor >= 0.8 * real
+    assert rows * factor < 3 * window      # one end alone (committed < 110) is ~11 times the window

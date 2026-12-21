@@ -359,6 +359,18 @@ GIN_VALUE_FACTOR = 2.0
 DEFAULT_KEY_WIDTH = 32
 
 
+# A hash index puts equal keys in one bucket; an insert walks that bucket's overflow chain from its primary page
+# until a page has room (_hash_doinsert, src/backend/access/hash/hashinsert.c), so n equal keys cost ~n^2 page
+# visits. The documentation calls hash indexes "most suitable for unique, nearly unique data or data with a low
+# number of rows per hash bucket" (https://www.postgresql.org/docs/18/hash-index.html). Measured on PostgreSQL 18
+# (one int column, 6 values): 160k rows 0.94 s, 320k 2.8 s, 640k 12.2 s - about this many seconds per
+# (rows of one value)^2, summed over the values; 1,000 values took 0.7 s for 640k rows. On the NYC taxi trips
+# (benchmarks/RESULTS.md) a hash index on ratecode_id (97% one value, 22M rows) had done 9% after 2.5 hours,
+# slower than this constant says (~26 hours in all): its 430 MB bucket chain did not fit in shared buffers. So
+# the figure is a lower bound.
+HASH_DUPLICATE_SECONDS = 2.0e-10
+
+
 @dataclass(frozen=True)
 class IndexSpec:
     """An index a statement builds: its method and key columns (a plain column name, an expression's

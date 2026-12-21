@@ -368,6 +368,53 @@ Every cautious DDL figure is above the real duration. Overestimates remain where
 (`distance > 2000 AND air_time < 200`: 323,949 estimated, 2 real) and D9 (`IN (SELECT ...)`: 6× too high), and the
 partial index M10, whose figure counts every row of the table (10.9 s for 0.24 s).
 
+## Real data with dependent numbers and timestamps: NYC taxi trips
+
+The [NYC yellow taxi trips](https://www.kaggle.com/datasets/elemento/nyc-yellow-taxi-trip-data) of January and
+February 2016: 22.3 million trips, 3.3 GB heap (4.2 GB with indexes). Fares follow distances and rate codes (a JFK
+trip has a flat $52 fare), drop-off follows pickup by minutes, and trips without a GPS fix have both coordinates 0.
+The data is not in this repository; run `python benchmarks/run_benchmark.py --dataset taxi --data-dir <folder>`
+with the two monthly CSVs. Schema ([taxi_schema.sql](taxi_schema.sql)) and workload of 12 DML, 12 DDL and 6
+queries ([taxi_workload.py](taxi_workload.py)) are ours. Full results: [results/taxi.md](results/taxi.md).
+
+| Measure | Result |
+|---|---|
+| Same plan in shadow and production | 6/6 |
+| DML rows, median q-error | 29 (the planner's own: 56×, 57× and 60× for dependent conditions) |
+| DDL work (shadow / rules) and lock level | 12/12, 12/12, 12/12 |
+| Duration, median ratio: defaults → calibrated | DML 6.3× → 4.8×, DDL 8.3× → 3.6× |
+
+**It found two real errors, now fixed.**
+
+1. *A hash index on one common value.* M9 was first `CREATE INDEX ... USING hash (ratecode_id)`: 97% of the trips
+   have rate code 1. After 2.5 hours `pg_stat_progress_create_index` showed 1,988,358 of 22,288,907 tuples done
+   and the statement was cancelled. The table-size figure for it was ~66 s. A hash index puts equal keys in one
+   bucket, and each insert walks that bucket's overflow chain from its primary page until a page has room
+   (`_hash_doinsert`, src/backend/access/hash/hashinsert.c); the documentation calls hash indexes most suitable
+   for "unique, nearly unique data or data with a low number of rows per hash bucket"
+   ([hash-index.html](https://www.postgresql.org/docs/18/hash-index.html)). Measured on PostgreSQL 18 with one
+   column of 6 values: 160k rows 0.94 s, 320k 2.8 s, 640k 12.2 s, while 1,000 values took 0.7 s for 640k. The model
+   now adds ~2·10⁻¹⁰ s per (rows of one value)², from `pg_stats`, as a lower bound: ~26 hours here (the real build
+   was slower still, as its 430 MB bucket chain outgrew shared buffers). The basis suggests a B-tree or a partial
+   index leaving out the common value. M9 is now a hash index on the pickup time (few rows per value): 23.9 s
+   real, 66.8 s predicted.
+2. *A range on one column bounded one end at a time.* D6 has `pickup >= '08:00' AND pickup < '09:00' AND
+   dropoff < '09:00'`. Each end alone matches about half the table, so the correlated-conditions bound was
+   10 million rows for an estimate of 5,802 (real: 15,592): an upper duration of 1,323 s for 0.15 s and a false
+   `ESTIMATE_MAY_BE_LOW`. The conditions on one column are now estimated together: the upper figure is 1.3 s.
+
+The bound held on the dependent conditions: D1 (`ratecode_id = 2 AND fare_amount = 52`, 56× too low), D2 (57×) and
+D11 (`pickup_longitude = 0 AND pickup_latitude = 0`, 60×) all had calibrated figures below the real duration
+(D1: 10.3 s for 12.4 s) and upper figures above it (56.9 s).
+
+What remains:
+
+- M3, a B-tree on two `numeric` columns: 29.3 s real, 22.3 s calibrated (the default 60 s covers it). Comparing
+  numerics costs more CPU than the timestamps the speed was learned from; the model sees only the width.
+- Overestimates, safe: `dropoff < pickup` (D8) gets the planner's fixed 1/3, 7.4 million rows for 67, and
+  `payment_type IN (SELECT ... 'Dispute')` (D12) the average share of a payment type, 3.7 million for 27,792.
+  The blizzard of 23 January (D5) had 78,133 trips where the histogram expected 160,953.
+
 ## Real data with long text and jsonb: Yelp
 
 The [Yelp Open Dataset](https://www.kaggle.com/datasets/yelp-dataset/yelp-dataset) has 7 million reviews
@@ -462,8 +509,8 @@ the case that matters: speeds learned from a warm history, a deploy on a cold se
 - **The data is not dbgen and is uniform.** Real databases more often have skewed distributions and
   correlated columns. D7 shows that the error can then be as large as the planner's. The tool does not fix
   the planner; it only obtains the planner's estimate without touching production. Skewed and correlated
-  data are measured separately (see above), and on five real datasets: Olist (190 MB), Instacart (2.4 GB), StackSample (3.2 GB), the 2015 US flight
-  delays (1.2 GB) and Yelp (6.2 GB).
+  data are measured separately (see above), and on six real datasets: Olist (190 MB), Instacart (2.4 GB), StackSample (3.2 GB), the 2015 US flight
+  delays (1.2 GB), Yelp (6.2 GB) and the NYC taxi trips (4.2 GB).
 - **One machine, warm cache.** The TPC-H duration measurements include no concurrent load or cold cache.
   The load benchmark above used 8 light worker threads, not a production workload; heavy I/O contention
   would slow the DDL itself, which was not measured.
