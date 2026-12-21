@@ -1,0 +1,946 @@
+{
+  "sf": null,
+  "title": "NYC sarı taksi yolculukları 2016 (Kaggle) gerçek veri",
+  "cold": false,
+  "date": "2026-12-21",
+  "env": {
+    "cpus": 16,
+    "memory_gb": 15.472854614257812,
+    "host": "Windows-11-10.0.26300-SP0"
+  },
+  "timings": {
+    "snapshot": 0.17984470000010333,
+    "shadow_build": 3.101275799999712
+  },
+  "load": {
+    "seconds": 188.32978750000257,
+    "server_version": "18.7 (Debian 18.7-1.pgdg13+5)",
+    "tables": [
+      {
+        "table": "trips",
+        "rows": 22290196,
+        "heap_bytes": 3487563776,
+        "total_bytes": 4409237504
+      },
+      {
+        "table": "payment_types",
+        "rows": 6,
+        "heap_bytes": 8192,
+        "total_bytes": 65536
+      }
+    ]
+  },
+  "shadow_report": {
+    "failed": [],
+    "stats_problems": []
+  },
+  "plans": [
+    {
+      "id": "Q1",
+      "same_plan": true,
+      "prod_rows": 4,
+      "shadow_rows": 4,
+      "prod_cost": 566043.13,
+      "shadow_cost": 566043.13,
+      "actual_rows": 5.0,
+      "planner_q_error": 1.25,
+      "seconds": 2.6941435000007914
+    },
+    {
+      "id": "Q2",
+      "same_plan": true,
+      "prod_rows": 7906,
+      "shadow_rows": 7906,
+      "prod_cost": 566832.32,
+      "shadow_cost": 566832.32,
+      "actual_rows": 440850.0,
+      "planner_q_error": 55.76144700227675,
+      "seconds": 0.7792380999999295
+    },
+    {
+      "id": "Q3",
+      "same_plan": true,
+      "prod_rows": 543,
+      "shadow_rows": 543,
+      "prod_cost": 566096.03,
+      "shadow_cost": 566096.03,
+      "actual_rows": 31008.0,
+      "planner_q_error": 57.10497237569061,
+      "seconds": 1.1262941999993927
+    },
+    {
+      "id": "Q4",
+      "same_plan": true,
+      "prod_rows": 5826,
+      "shadow_rows": 5826,
+      "prod_cost": 566624.32,
+      "shadow_cost": 566624.32,
+      "actual_rows": 347046.0,
+      "planner_q_error": 59.56848609680741,
+      "seconds": 0.6157550999996602
+    },
+    {
+      "id": "P1",
+      "same_plan": true,
+      "prod_rows": 1,
+      "shadow_rows": 1,
+      "prod_cost": 8.46,
+      "shadow_cost": 8.21,
+      "actual_rows": 1.0,
+      "planner_q_error": 1.0,
+      "seconds": 0.00145899999915855
+    },
+    {
+      "id": "P2",
+      "same_plan": true,
+      "prod_rows": 299,
+      "shadow_rows": 299,
+      "prod_cost": 208.39,
+      "shadow_cost": 208.14,
+      "actual_rows": 318.0,
+      "planner_q_error": 1.0635451505016722,
+      "seconds": 0.001476300003560027
+    }
+  ],
+  "dml": [
+    {
+      "id": "D1",
+      "sql": "UPDATE taxi.trips SET extra = 0 WHERE ratecode_id = 2 AND fare_amount = 52",
+      "note": "bağımlı eşitlikler: JFK sabit ücreti",
+      "cascade": null,
+      "pred": {
+        "shadow_rows": 7906.0,
+        "live_rows": 7906.0,
+        "confidence": "high",
+        "cascade_rows": 0.0,
+        "seconds": 22.56863333333333,
+        "upper_seconds": 43.051833333333335,
+        "risk": "yellow",
+        "notes": [
+          "CORRELATED_PREDICATES",
+          "TARGET_SEQ_SCAN"
+        ]
+      },
+      "actual": {
+        "rows": 440850,
+        "cascade_rows": null,
+        "seconds": 12.373348400000395
+      },
+      "q_shadow": 55.76144700227675,
+      "q_live": 55.76144700227675,
+      "q_cascade": null,
+      "calibrated_seconds": 10.332554180232599,
+      "expected_seconds": 2.8077408306789406,
+      "calibrated_upper_seconds": 56.88468756329353
+    },
+    {
+      "id": "D2",
+      "sql": "DELETE FROM taxi.trips WHERE trip_distance > 20 AND fare_amount > 60",
+      "note": "bağımlı aralıklar: uzun yol ve yüksek ücret",
+      "cascade": null,
+      "pred": {
+        "shadow_rows": 543.0,
+        "live_rows": 543.0,
+        "confidence": "high",
+        "cascade_rows": 0.0,
+        "seconds": 22.20048333333333,
+        "upper_seconds": 26.81958333333333,
+        "risk": "yellow",
+        "notes": [
+          "CORRELATED_PREDICATES",
+          "TARGET_SEQ_SCAN"
+        ]
+      },
+      "actual": {
+        "rows": 31008,
+        "cascade_rows": null,
+        "seconds": 3.206264500000543
+      },
+      "q_shadow": 57.10497237569061,
+      "q_live": 57.10497237569061,
+      "q_cascade": null,
+      "calibrated_seconds": 9.49588784085962,
+      "expected_seconds": 2.3894076609924517,
+      "calibrated_upper_seconds": 19.993762150078556
+    },
+    {
+      "id": "D3",
+      "sql": "UPDATE taxi.trips SET tolls_amount = 0 WHERE payment_type = 1 AND tip_amount > 20",
+      "note": "bağımlı koşullar: bahşiş yalnızca kartla kaydedilir",
+      "cascade": null,
+      "pred": {
+        "shadow_rows": 16629.0,
+        "live_rows": 16629.0,
+        "confidence": "high",
+        "cascade_rows": 0.0,
+        "seconds": 23.004783333333332,
+        "upper_seconds": 23.418033333333334,
+        "risk": "yellow",
+        "notes": [
+          "CORRELATED_PREDICATES",
+          "TARGET_SEQ_SCAN"
+        ]
+      },
+      "actual": {
+        "rows": 15834,
+        "cascade_rows": null,
+        "seconds": 4.077999999997701
+      },
+      "q_shadow": 1.0502084122773778,
+      "q_live": 1.0502084122773778,
+      "q_cascade": null,
+      "calibrated_seconds": 11.323748718147524,
+      "expected_seconds": 3.3033380996364032,
+      "calibrated_upper_seconds": 12.263015390230406
+    },
+    {
+      "id": "D4",
+      "sql": "DELETE FROM taxi.payment_types WHERE id = 3",
+      "note": "tek satır + büyük cascade",
+      "cascade": [
+        "taxi.trips"
+      ],
+      "pred": {
+        "shadow_rows": 1.0,
+        "live_rows": 1.0,
+        "confidence": "high",
+        "cascade_rows": 69843.0,
+        "seconds": 3.4922520833333333,
+        "upper_seconds": null,
+        "risk": "yellow",
+        "notes": []
+      },
+      "actual": {
+        "rows": 1,
+        "cascade_rows": 78593,
+        "seconds": 0.8309590999997454
+      },
+      "q_shadow": 1.0,
+      "q_live": 1.0,
+      "q_cascade": 1.1252809873573586,
+      "calibrated_seconds": 7.936654348363374,
+      "expected_seconds": 3.9683216341743126,
+      "calibrated_upper_seconds": null
+    },
+    {
+      "id": "D5",
+      "sql": "UPDATE taxi.trips SET extra = extra + 0 WHERE tpep_pickup_datetime >= '2016-01-23' AND tpep_pickup_datetime < '2016-01-24'",
+      "note": "histogramın göremediği gün (kar fırtınası)",
+      "cascade": null,
+      "pred": {
+        "shadow_rows": 160953.0,
+        "live_rows": 160953.0,
+        "confidence": "high",
+        "cascade_rows": 0.0,
+        "seconds": 8.04765,
+        "upper_seconds": null,
+        "risk": "yellow",
+        "notes": []
+      },
+      "actual": {
+        "rows": 78133,
+        "cascade_rows": null,
+        "seconds": 0.7739870000004885
+      },
+      "q_shadow": 2.059987457284374,
+      "q_live": 2.059987457284374,
+      "q_cascade": null,
+      "calibrated_seconds": 18.289907363466664,
+      "expected_seconds": 9.144953681733332,
+      "calibrated_upper_seconds": null
+    },
+    {
+      "id": "D6",
+      "sql": "UPDATE taxi.trips SET extra = extra + 0 WHERE tpep_pickup_datetime >= '2016-02-01 08:00' AND tpep_pickup_datetime < '2016-02-01 09:00' AND tpep_dropoff_datetime < '2016-02-01 09:00'",
+      "note": "bağımlı aralıklar: iki zaman damgası",
+      "cascade": null,
+      "pred": {
+        "shadow_rows": 5802.0,
+        "live_rows": 5802.0,
+        "confidence": "high",
+        "cascade_rows": 0.0,
+        "seconds": 0.2901,
+        "upper_seconds": 0.5861000000000001,
+        "risk": "green",
+        "notes": [
+          "CORRELATED_PREDICATES"
+        ]
+      },
+      "actual": {
+        "rows": 15592,
+        "cascade_rows": null,
+        "seconds": 0.15363989999968908
+      },
+      "q_shadow": 2.6873491899345052,
+      "q_live": 2.6873491899345052,
+      "q_cascade": null,
+      "calibrated_seconds": 0.6593127053004632,
+      "expected_seconds": 0.3296563526502316,
+      "calibrated_upper_seconds": 1.3319782903863087
+    },
+    {
+      "id": "D7",
+      "sql": "DELETE FROM taxi.trips WHERE passenger_count = 0",
+      "note": "nadir değer",
+      "cascade": null,
+      "pred": {
+        "shadow_rows": 2972.0,
+        "live_rows": 2972.0,
+        "confidence": "high",
+        "cascade_rows": 0.0,
+        "seconds": 22.32193333333333,
+        "upper_seconds": null,
+        "risk": "yellow",
+        "notes": [
+          "TARGET_SEQ_SCAN"
+        ]
+      },
+      "actual": {
+        "rows": 1041,
+        "cascade_rows": null,
+        "seconds": 1.9573305000012624
+      },
+      "q_shadow": 2.8549471661863595,
+      "q_live": 2.8549471661863595,
+      "q_cascade": null,
+      "calibrated_seconds": 9.771847356424189,
+      "expected_seconds": 2.5273874187747367,
+      "calibrated_upper_seconds": null
+    },
+    {
+      "id": "D8",
+      "sql": "DELETE FROM taxi.trips WHERE tpep_dropoff_datetime < tpep_pickup_datetime",
+      "note": "iki kolonun karşılaştırılması",
+      "cascade": null,
+      "pred": {
+        "shadow_rows": 7430065.0,
+        "live_rows": 7430065.0,
+        "confidence": "high",
+        "cascade_rows": 0.0,
+        "seconds": 393.6765833333333,
+        "upper_seconds": 1136.6830833333333,
+        "risk": "red",
+        "notes": [
+          "COLUMN_COMPARISON_ESTIMATE",
+          "TARGET_SEQ_SCAN"
+        ]
+      },
+      "actual": {
+        "rows": 67,
+        "cascade_rows": null,
+        "seconds": 1.876623700001801
+      },
+      "q_shadow": 110896.49253731343,
+      "q_live": 110896.49253731343,
+      "q_cascade": null,
+      "calibrated_seconds": 853.749630238554,
+      "expected_seconds": 424.51627885983964,
+      "calibrated_upper_seconds": 2542.3806006401633
+    },
+    {
+      "id": "D9",
+      "sql": "UPDATE taxi.trips SET store_and_fwd_flag = 'N' WHERE store_and_fwd_flag = 'Y'",
+      "note": "nadir değer (MCV)",
+      "cascade": null,
+      "pred": {
+        "shadow_rows": 135227.0,
+        "live_rows": 135227.0,
+        "confidence": "high",
+        "cascade_rows": 0.0,
+        "seconds": 28.934683333333332,
+        "upper_seconds": null,
+        "risk": "yellow",
+        "notes": [
+          "TARGET_SEQ_SCAN"
+        ]
+      },
+      "actual": {
+        "rows": 128755,
+        "cascade_rows": null,
+        "seconds": 5.488128600001801
+      },
+      "q_shadow": 1.0502660090870257,
+      "q_live": 1.0502660090870257,
+      "q_cascade": null,
+      "calibrated_seconds": 24.80068474563857,
+      "expected_seconds": 10.041806113381927,
+      "calibrated_upper_seconds": null
+    },
+    {
+      "id": "D10",
+      "sql": "UPDATE taxi.trips SET extra = extra + 0 WHERE vendor_id = 1 AND passenger_count = 6",
+      "note": "iki koşul (kontrol)",
+      "cascade": null,
+      "pred": {
+        "shadow_rows": 335543.0,
+        "live_rows": 335543.0,
+        "confidence": "high",
+        "cascade_rows": 0.0,
+        "seconds": 38.95048333333333,
+        "upper_seconds": 57.76333333333333,
+        "risk": "yellow",
+        "notes": [
+          "CORRELATED_PREDICATES",
+          "TARGET_SEQ_SCAN"
+        ]
+      },
+      "actual": {
+        "rows": 2818,
+        "cascade_rows": null,
+        "seconds": 2.1788620999977866
+      },
+      "q_shadow": 119.07132718239886,
+      "q_live": 119.07132718239886,
+      "q_cascade": null,
+      "calibrated_seconds": 47.56357858285303,
+      "expected_seconds": 21.42325303198916,
+      "calibrated_upper_seconds": 90.31961378282517
+    },
+    {
+      "id": "D11",
+      "sql": "DELETE FROM taxi.trips WHERE pickup_longitude = 0 AND pickup_latitude = 0",
+      "note": "bağımlı eşitlikler: GPS yok",
+      "cascade": null,
+      "pred": {
+        "shadow_rows": 5826.0,
+        "live_rows": 5826.0,
+        "confidence": "high",
+        "cascade_rows": 0.0,
+        "seconds": 22.46463333333333,
+        "upper_seconds": 40.19123333333333,
+        "risk": "yellow",
+        "notes": [
+          "CORRELATED_PREDICATES",
+          "TARGET_SEQ_SCAN"
+        ]
+      },
+      "actual": {
+        "rows": 347046,
+        "cascade_rows": null,
+        "seconds": 5.217482000000018
+      },
+      "q_shadow": 59.56848609680741,
+      "q_live": 59.56848609680741,
+      "q_cascade": null,
+      "calibrated_seconds": 10.096196795313563,
+      "expected_seconds": 2.689562138219424,
+      "calibrated_upper_seconds": 50.38343288829944
+    },
+    {
+      "id": "D12",
+      "sql": "UPDATE taxi.trips SET extra = extra + 0 WHERE payment_type IN (SELECT id FROM taxi.payment_types WHERE name = 'Dispute')",
+      "note": "IN (alt sorgu), tek koşul",
+      "cascade": null,
+      "pred": {
+        "shadow_rows": 3715033.0,
+        "live_rows": 3715033.0,
+        "confidence": "high",
+        "cascade_rows": 0.0,
+        "seconds": 207.92503541666667,
+        "upper_seconds": null,
+        "risk": "red",
+        "notes": [
+          "TARGET_SEQ_SCAN"
+        ]
+      },
+      "actual": {
+        "rows": 27792,
+        "cascade_rows": null,
+        "seconds": 3.376114700000471
+      },
+      "q_shadow": 133.67274755325275,
+      "q_live": 133.67274755325275,
+      "q_cascade": null,
+      "calibrated_seconds": 431.59196686177006,
+      "expected_seconds": 213.4374416314403,
+      "calibrated_upper_seconds": null
+    }
+  ],
+  "ddl": [
+    {
+      "id": "M1",
+      "sql": "CREATE INDEX trips_dropoff ON taxi.trips (tpep_dropoff_datetime)",
+      "expected": "index_build",
+      "pred": {
+        "work_shadow": "index_build",
+        "work_source": "shadow",
+        "work_rules": "index_build",
+        "lock": "SHARE",
+        "seconds": 56.18547322591146,
+        "risk": "red",
+        "findings": [
+          "INDEX_NOT_CONCURRENT"
+        ],
+        "work_mb": [
+          [
+            "index_key_mb_per_s",
+            510.1820983886719
+          ]
+        ]
+      },
+      "actual": {
+        "work": "index_build",
+        "lock": "SHARE",
+        "seconds": 5.930104400002165,
+        "scanned": [
+          "taxi.trips"
+        ]
+      },
+      "calibrated_seconds": 21.975255643749435,
+      "expected_seconds": 8.629091562437358
+    },
+    {
+      "id": "M2",
+      "sql": "CREATE INDEX trips_pickup_brin ON taxi.trips USING brin (tpep_pickup_datetime)",
+      "expected": "index_build",
+      "pred": {
+        "work_shadow": "index_build",
+        "work_source": "shadow",
+        "work_rules": "index_build",
+        "lock": "SHARE",
+        "seconds": 22.173333333333332,
+        "risk": "red",
+        "findings": [
+          "INDEX_NOT_CONCURRENT"
+        ],
+        "work_mb": [
+          [
+            "scan_mb_per_s",
+            3326.0
+          ]
+        ]
+      },
+      "actual": {
+        "work": "index_build",
+        "lock": "SHARE",
+        "seconds": 1.5693264000001363,
+        "scanned": [
+          "taxi.trips"
+        ]
+      },
+      "calibrated_seconds": 9.434145037749433,
+      "expected_seconds": 2.3585362594373582
+    },
+    {
+      "id": "M3",
+      "sql": "CREATE INDEX trips_fare_total ON taxi.trips (fare_amount, total_amount)",
+      "expected": "index_build",
+      "pred": {
+        "work_shadow": "index_build",
+        "work_source": "shadow",
+        "work_rules": "index_build",
+        "lock": "SHARE",
+        "seconds": 60.43699071248372,
+        "risk": "red",
+        "findings": [
+          "INDEX_NOT_CONCURRENT"
+        ],
+        "work_mb": [
+          [
+            "index_key_mb_per_s",
+            573.9548606872559
+          ]
+        ]
+      },
+      "actual": {
+        "work": "index_build",
+        "lock": "SHARE",
+        "seconds": 29.27444689999902,
+        "scanned": [
+          "taxi.trips"
+        ]
+      },
+      "calibrated_seconds": 22.30015904574943,
+      "expected_seconds": 8.791543263437358
+    },
+    {
+      "id": "M4",
+      "sql": "ALTER TABLE taxi.trips ALTER COLUMN passenger_count TYPE int",
+      "expected": "rewrite",
+      "pred": {
+        "work_shadow": "rewrite",
+        "work_source": "shadow",
+        "work_rules": "rewrite",
+        "lock": "ACCESS EXCLUSIVE",
+        "seconds": 105.1244140625,
+        "risk": "red",
+        "findings": [
+          "TYPE_CHANGE_REWRITE",
+          "TABLE_REWRITE",
+          "LOCK_TIMEOUT_MISSING"
+        ],
+        "work_mb": []
+      },
+      "actual": {
+        "work": "rewrite",
+        "lock": "ACCESS EXCLUSIVE",
+        "seconds": 42.055270000000746,
+        "scanned": [
+          "taxi.trips"
+        ]
+      },
+      "calibrated_seconds": 173.210379892,
+      "expected_seconds": 43.302594973
+    },
+    {
+      "id": "M5",
+      "sql": "ALTER TABLE taxi.trips ADD CONSTRAINT fare_sane CHECK (fare_amount > -1000)",
+      "expected": "scan",
+      "pred": {
+        "work_shadow": "scan",
+        "work_source": "shadow",
+        "work_rules": "scan",
+        "lock": "ACCESS EXCLUSIVE",
+        "seconds": 22.173333333333332,
+        "risk": "red",
+        "findings": [
+          "CHECK_VALIDATION_SCAN",
+          "LOCK_TIMEOUT_MISSING"
+        ],
+        "work_mb": []
+      },
+      "actual": {
+        "work": "scan",
+        "lock": "ACCESS EXCLUSIVE",
+        "seconds": 2.7793466999974044,
+        "scanned": [
+          "taxi.trips"
+        ]
+      },
+      "calibrated_seconds": 8.526728728,
+      "expected_seconds": 2.131682182
+    },
+    {
+      "id": "M6",
+      "sql": "ALTER TABLE taxi.trips ALTER COLUMN tpep_pickup_datetime SET NOT NULL",
+      "expected": "scan",
+      "pred": {
+        "work_shadow": "scan",
+        "work_source": "shadow",
+        "work_rules": "scan",
+        "lock": "ACCESS EXCLUSIVE",
+        "seconds": 22.173333333333332,
+        "risk": "red",
+        "findings": [
+          "NOT_NULL_SCAN",
+          "LOCK_TIMEOUT_MISSING"
+        ],
+        "work_mb": []
+      },
+      "actual": {
+        "work": "scan",
+        "lock": "ACCESS EXCLUSIVE",
+        "seconds": 2.2451084000022092,
+        "scanned": [
+          "taxi.trips"
+        ]
+      },
+      "calibrated_seconds": 10.55769748,
+      "expected_seconds": 2.63942437
+    },
+    {
+      "id": "M7",
+      "sql": "ALTER TABLE taxi.trips ADD COLUMN duration interval GENERATED ALWAYS AS (tpep_dropoff_datetime - tpep_pickup_datetime) STORED",
+      "expected": "rewrite",
+      "pred": {
+        "work_shadow": "rewrite",
+        "work_source": "shadow",
+        "work_rules": "rewrite",
+        "lock": "ACCESS EXCLUSIVE",
+        "seconds": 105.1244140625,
+        "risk": "red",
+        "findings": [
+          "ADD_COLUMN_REWRITE",
+          "TABLE_REWRITE",
+          "LOCK_TIMEOUT_MISSING"
+        ],
+        "work_mb": []
+      },
+      "actual": {
+        "work": "rewrite",
+        "lock": "ACCESS EXCLUSIVE",
+        "seconds": 45.561715700001514,
+        "scanned": [
+          "taxi.trips"
+        ]
+      },
+      "calibrated_seconds": 159.868777364,
+      "expected_seconds": 39.967194341
+    },
+    {
+      "id": "M8",
+      "sql": "CREATE INDEX trips_no_charge ON taxi.trips (tpep_pickup_datetime) WHERE payment_type = 3",
+      "expected": "index_build",
+      "pred": {
+        "work_shadow": "index_build",
+        "work_source": "shadow",
+        "work_rules": "index_build",
+        "lock": "SHARE",
+        "seconds": 56.18547322591146,
+        "risk": "red",
+        "findings": [
+          "INDEX_NOT_CONCURRENT"
+        ],
+        "work_mb": [
+          [
+            "index_key_mb_per_s",
+            510.1820983886719
+          ]
+        ]
+      },
+      "actual": {
+        "work": "index_build",
+        "lock": "SHARE",
+        "seconds": 1.4126447999988159,
+        "scanned": [
+          "taxi.trips"
+        ]
+      },
+      "calibrated_seconds": 21.975255643749435,
+      "expected_seconds": 8.629091562437358
+    },
+    {
+      "id": "M9",
+      "sql": "CREATE INDEX trips_pickup_hash ON taxi.trips USING hash (tpep_pickup_datetime)",
+      "expected": "index_build",
+      "pred": {
+        "work_shadow": "index_build",
+        "work_source": "shadow",
+        "work_rules": "index_build",
+        "lock": "SHARE",
+        "seconds": 66.79880970664034,
+        "risk": "red",
+        "findings": [
+          "INDEX_NOT_CONCURRENT"
+        ],
+        "work_mb": [
+          [
+            "index_build_mb_per_s",
+            3326.0
+          ]
+        ]
+      },
+      "actual": {
+        "work": "index_build",
+        "lock": "SHARE",
+        "seconds": 23.87934640000094,
+        "scanned": [
+          "taxi.trips"
+        ]
+      },
+      "calibrated_seconds": 66.79880970664034,
+      "expected_seconds": null
+    },
+    {
+      "id": "M10",
+      "sql": "CREATE INDEX trips_pickup_hour ON taxi.trips (date_trunc('hour', tpep_pickup_datetime))",
+      "expected": "index_build",
+      "pred": {
+        "work_shadow": "index_build",
+        "work_source": "shadow",
+        "work_rules": "index_build",
+        "lock": "SHARE",
+        "seconds": 56.18547322591146,
+        "risk": "red",
+        "findings": [
+          "INDEX_NOT_CONCURRENT"
+        ],
+        "work_mb": [
+          [
+            "index_key_mb_per_s",
+            510.1820983886719
+          ]
+        ]
+      },
+      "actual": {
+        "work": "index_build",
+        "lock": "SHARE",
+        "seconds": 6.590525100000377,
+        "scanned": [
+          "taxi.trips"
+        ]
+      },
+      "calibrated_seconds": 20.870601933749434,
+      "expected_seconds": 8.076764707437357
+    },
+    {
+      "id": "M11",
+      "sql": "ALTER TABLE taxi.trips ADD COLUMN note text",
+      "expected": "metadata",
+      "pred": {
+        "work_shadow": "metadata",
+        "work_source": "shadow",
+        "work_rules": "metadata",
+        "lock": "ACCESS EXCLUSIVE",
+        "seconds": 0.0,
+        "risk": "yellow",
+        "findings": [
+          "LOCK_TIMEOUT_MISSING"
+        ],
+        "work_mb": []
+      },
+      "actual": {
+        "work": "metadata",
+        "lock": "ACCESS EXCLUSIVE",
+        "seconds": 0.001618499998585321,
+        "scanned": []
+      },
+      "calibrated_seconds": 0.0,
+      "expected_seconds": null
+    },
+    {
+      "id": "M12",
+      "sql": "ALTER TABLE taxi.trips ALTER COLUMN store_and_fwd_flag TYPE varchar",
+      "expected": "metadata",
+      "pred": {
+        "work_shadow": "metadata",
+        "work_source": "shadow",
+        "work_rules": "metadata",
+        "lock": "ACCESS EXCLUSIVE",
+        "seconds": 0.0,
+        "risk": "yellow",
+        "findings": [
+          "LOCK_TIMEOUT_MISSING"
+        ],
+        "work_mb": []
+      },
+      "actual": {
+        "work": "metadata",
+        "lock": "ACCESS EXCLUSIVE",
+        "seconds": 0.0012267999991308898,
+        "scanned": []
+      },
+      "calibrated_seconds": 0.0,
+      "expected_seconds": null
+    }
+  ],
+  "summary": {
+    "dml_calibrated_ratio": {
+      "n": 12,
+      "median": 4.755702684645631,
+      "p90": 117.41626804165789,
+      "max": 454.93917093647207,
+      "within_2x": 0.16666666666666666,
+      "within_10x": 0.6666666666666666
+    },
+    "ddl_calibrated_ratio": {
+      "n": 10,
+      "median": 3.607275789093907,
+      "p90": 6.966040776339742,
+      "max": 15.556108403023785,
+      "within_2x": 0.1,
+      "within_10x": 0.9
+    },
+    "calibrated_under": [
+      "D1",
+      "M3"
+    ],
+    "dml_expected_ratio": {
+      "n": 12,
+      "median": 3.2762563467834633,
+      "p90": 58.07939720110538,
+      "max": 226.21278781645583,
+      "within_2x": 0.4166666666666667,
+      "within_10x": 0.75
+    },
+    "ddl_expected_ratio": {
+      "n": 9,
+      "median": 1.3038278986737828,
+      "p90": 3.8855663521755046,
+      "max": 6.108465172876148,
+      "within_2x": 0.7777777777777778,
+      "within_10x": 1.0
+    },
+    "expected_under": [
+      "D1",
+      "D2",
+      "D3",
+      "D11",
+      "M3",
+      "M5",
+      "M7"
+    ],
+    "default_under": [],
+    "dml_q_shadow": {
+      "n": 12,
+      "median": 29.308197084231555,
+      "p90": 132.21260551616737,
+      "max": 110896.49253731343,
+      "within_2x": 0.25,
+      "within_10x": 0.5
+    },
+    "dml_q_live": {
+      "n": 12,
+      "median": 29.308197084231555,
+      "p90": 132.21260551616737,
+      "max": 110896.49253731343,
+      "within_2x": 0.25,
+      "within_10x": 0.5
+    },
+    "cascade_q": {
+      "n": 1,
+      "median": 1.1252809873573586,
+      "p90": 1.1252809873573586,
+      "max": 1.1252809873573586,
+      "within_2x": 1.0,
+      "within_10x": 1.0
+    },
+    "planner_q": {
+      "n": 6,
+      "median": 28.505723501138377,
+      "p90": 58.33672923624901,
+      "max": 59.56848609680741,
+      "within_2x": 0.5,
+      "within_10x": 0.5
+    },
+    "dml_seconds_ratio": {
+      "n": 12,
+      "median": 6.282644309919016,
+      "p90": 57.21602167160367,
+      "max": 209.7791812673769,
+      "within_2x": 0.16666666666666666,
+      "within_10x": 0.5833333333333334
+    },
+    "ddl_seconds_ratio": {
+      "n": 10,
+      "median": 8.251541581298056,
+      "p90": 16.69360876739791,
+      "max": 39.77324889169489,
+      "within_2x": 0.0,
+      "within_10x": 0.8
+    },
+    "plans_same": 1.0,
+    "ddl_work_shadow_accuracy": 1.0,
+    "ddl_work_rules_accuracy": 1.0,
+    "ddl_lock_accuracy": 1.0
+  },
+  "calibration": {
+    "mb_per_s": {
+      "index_key": {
+        "measured_median": 81.72200757272552,
+        "samples": 4,
+        "current_default": 15.0
+      },
+      "rewrite": {
+        "measured_median": 96.13939758997208,
+        "samples": 2,
+        "current_default": 40.0
+      },
+      "scan": {
+        "measured_median": 1339.0635217436293,
+        "samples": 2,
+        "current_default": 150.0
+      },
+      "index_build": {
+        "measured_median": 139.283544209563,
+        "samples": 1,
+        "current_default": 50.0
+      }
+    },
+    "dml_rows_per_s": {
+      "measured_median": 16565.85283465521,
+      "samples": 10,
+      "current_default": 20000.0
+    }
+  }
+}

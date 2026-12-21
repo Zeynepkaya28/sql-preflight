@@ -252,7 +252,10 @@ içerir. Örnekler:
   tablonun tam okunması da eklenir. İndeks oluşturma, tablo taraması artı indekslenen değerler üzerindeki iştir:
   B-tree için satır × (anahtar genişliği + 16 bayt) indeks girdisi; GIN için satır × indekslenen kolonların
   genişliğinin iki katı (`pg_stats.avg_width` sıkıştırılmış boyuttur; oluşturma metni ayrıştırır). Bir ifade
-  okuduğu kolonlarla sayılır. BRIN bir tablo taramasıdır. Diğer türler (hash, GiST, SP-GiST) tablo boyutuna dayalı değeri korur ve rapor
+  okuduğu kolonlarla sayılır. BRIN bir tablo taramasıdır. Tekrarlanan değerlerdeki hash indeksine bunların karesi
+  de eklenir: her ekleme kovanın taşma zincirini yürür, n satırlı bir değer ~n² sayfa ziyareti tutar (NYC taksi
+  yolculuklarında tek değerli 22 milyon satırda saatler sürdü); rapor bunu alt sınır olarak verir ve B-tree önerir.
+  Diğer türler (hash, GiST, SP-GiST) tablo boyutuna dayalı değeri korur ve rapor
   bunların modellenmediğini söyler. StackSample'da 1,2 GB'lık bir tabloda iki tamsayı üzerindeki B-tree 0,44 sn,
   gövde üzerindeki GIN tam metin indeksi 72,6 sn sürdü; yalnızca tablo boyutu ikisine de aynı 25 sn'yi vermişti.
   Varsayılanlar bilerek temkinlidir: tarama 150 MB/sn, B-tree girdileri 15 MB/sn, GIN değerleri 5 MB/sn, diğer

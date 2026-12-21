@@ -371,6 +371,54 @@ Her temkinli DDL değeri gerçek sürenin üstünde. Planlayıcının fazla tahm
 D5 (`distance > 2000 AND air_time < 200`: 323.949 tahmin, 2 gerçek), D9 (`IN (SELECT ...)`: 6 kat yüksek) ve
 değeri tablonun tüm satırlarını sayan kısmi indeks M10 (0,24 sn için 10,9 sn).
 
+## Bağımlı sayılar ve zaman damgaları içeren gerçek veri: NYC taksi yolculukları
+
+[NYC sarı taksi yolculuklarının](https://www.kaggle.com/datasets/elemento/nyc-yellow-taxi-trip-data) Ocak ve Şubat
+2016 bölümü: 22,3 milyon yolculuk, 3,3 GB heap (indekslerle 4,2 GB). Ücretler mesafeyi ve tarife kodunu izler (JFK
+yolculuğunun sabit ücreti 52 dolar), bırakış zamanı alış zamanını dakikalarla izler, GPS'i olmayan yolculuklarda
+iki koordinat da 0'dır. Veri bu depoda yok; iki aylık CSV ile
+`python benchmarks/run_benchmark.py --dataset taxi --data-dir <klasör>` çalıştırın. Şema
+([taxi_schema.sql](taxi_schema.sql)) ve 12 DML, 12 DDL, 6 sorgudan oluşan iş yükü
+([taxi_workload.py](taxi_workload.py)) bizimdir. Tüm sonuçlar: [results/taxi.md](results/taxi.md).
+
+| Ölçüt | Sonuç |
+|---|---|
+| Gölgede ve canlıda aynı plan | 6/6 |
+| DML satırları, medyan q-error | 29 (planlayıcının kendisi: bağımlı koşullarda 56, 57 ve 60 kat) |
+| DDL işi (gölge / kurallar) ve kilit seviyesi | 12/12, 12/12, 12/12 |
+| Süre, medyan oran: varsayılan → kalibre | DML 6,3 → 4,8 kat, DDL 8,3 → 3,6 kat |
+
+**İki gerçek hata buldu, düzeltildi.**
+
+1. *Tek bir sık değerdeki hash indeksi.* M9 önce `CREATE INDEX ... USING hash (ratecode_id)` idi: yolculukların
+   %97'sinin tarife kodu 1. 2,5 saat sonra `pg_stat_progress_create_index` 22.288.907 satırdan 1.988.358'ini
+   işlenmiş gösteriyordu ve ifade iptal edildi. Tablo boyutuna dayalı değer ~66 sn idi. Hash indeksi eşit
+   anahtarları tek kovaya koyar ve her ekleme, bir sayfada yer bulana kadar o kovanın taşma zincirini birincil
+   sayfadan başlayarak yürür (`_hash_doinsert`, src/backend/access/hash/hashinsert.c); belgeler hash indekslerini
+   en çok "unique, nearly unique data or data with a low number of rows per hash bucket" için uygun sayar
+   ([hash-index.html](https://www.postgresql.org/docs/18/hash-index.html)). PostgreSQL 18'de 6 değerli tek kolonla
+   ölçüldü: 160 bin satır 0,94 sn, 320 bin 2,8 sn, 640 bin 12,2 sn; 1.000 değer 640 bin satırda 0,7 sn sürdü. Model
+   artık `pg_stats`'tan (bir değerin satırları)² başına ~2·10⁻¹⁰ sn ekliyor ve bunu alt sınır olarak veriyor:
+   burada ~26 saat (gerçek oluşturma daha da yavaştı, 430 MB'lık kova zinciri shared buffers'a sığmadı). Dayanak
+   B-tree ya da sık değeri dışlayan kısmi indeks öneriyor. M9 artık alış zamanı üzerinde bir hash indeksi (değer
+   başına az satır): gerçek 23,9 sn, tahmin 66,8 sn.
+2. *Tek kolondaki aralığın uçları ayrı ayrı sınırlanıyordu.* D6'da `pickup >= '08:00' AND pickup < '09:00' AND
+   dropoff < '09:00'` var. Her uç tek başına tablonun yaklaşık yarısını tutuyor; bu yüzden ilişkili koşul sınırı
+   5.802 tahmin için 10 milyon satır oldu (gerçek: 15.592): 0,15 sn için 1.323 sn üst süre ve yanlış bir
+   `ESTIMATE_MAY_BE_LOW`. Bir kolonun koşulları artık birlikte tahmin ediliyor: üst değer 1,3 sn.
+
+Sınır bağımlı koşullarda tuttu: D1 (`ratecode_id = 2 AND fare_amount = 52`, 56 kat düşük), D2 (57 kat) ve D11
+(`pickup_longitude = 0 AND pickup_latitude = 0`, 60 kat) kalibre değerleri gerçek sürenin altındaydı (D1: 12,4 sn
+için 10,3 sn), üst değerleri üstündeydi (56,9 sn).
+
+Kalanlar:
+
+- M3, iki `numeric` kolon üzerinde B-tree: gerçek 29,3 sn, kalibre 22,3 sn (varsayılan 60 sn kapsıyor). numeric
+  karşılaştırmak, hızın öğrenildiği zaman damgalarından daha çok CPU harcıyor; model yalnızca genişliği görüyor.
+- Güvenli yöndeki fazla tahminler: `dropoff < pickup` (D8) planlayıcının sabit 1/3'ünü alıyor, 67 satır için
+  7,4 milyon; `payment_type IN (SELECT ... 'Dispute')` (D12) bir ödeme türünün ortalama payını, 27.792 için
+  3,7 milyon. 23 Ocak kar fırtınasında (D5) histogramın beklediği 160.953 yerine 78.133 yolculuk vardı.
+
 ## Uzun metin ve jsonb içeren gerçek veri: Yelp
 
 [Yelp Open Dataset](https://www.kaggle.com/datasets/yelp-dataset/yelp-dataset) 7 milyon yorum (4,5 GB heap,
@@ -466,8 +514,8 @@ deploy soğuk bir sunucuda.
 - **Veri dbgen değil ve üniform.** Gerçek veritabanlarında eğik dağılımlar ve ilişkili kolonlar daha sık
   görülür. D7, bu durumda hatanın planlayıcının hatası kadar büyüyebileceğini gösteriyor. Araç planlayıcıyı
   düzeltmiyor; yalnızca onun tahminini canlıya dokunmadan alıyor. Çarpık ve ilişkili veri ayrıca ölçüldü
-  (yukarıda) ve beş gerçek veri setinde: Olist (190 MB), Instacart (2,4 GB), StackSample (3,2 GB), 2015 ABD uçuş
-  gecikmeleri (1,2 GB) ve Yelp (6,2 GB).
+  (yukarıda) ve altı gerçek veri setinde: Olist (190 MB), Instacart (2,4 GB), StackSample (3,2 GB), 2015 ABD uçuş
+  gecikmeleri (1,2 GB), Yelp (6,2 GB) ve NYC taksi yolculukları (4,2 GB).
 - **Tek makine ve sıcak önbellek.** TPC-H süre ölçümleri eşzamanlı yük ve soğuk önbellek içermiyor.
   Yukarıdaki yük benchmark'ı 8 hafif iş parçacığı kullandı, gerçek bir canlı iş yükü değil; yoğun G/Ç
   rekabeti DDL'in kendisini yavaşlatır, bu ölçülmedi.

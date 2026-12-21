@@ -20,6 +20,7 @@ from preflight.analyzers.lock_catalog import (
     DEFAULT_KEY_WIDTH,
     DEFAULT_THROUGHPUT,
     GIN_VALUE_FACTOR,
+    HASH_DUPLICATE_SECONDS,
     INDEX_TUPLE_OVERHEAD,
     IndexSpec,
     STATEMENT_LOCKS,
@@ -752,6 +753,28 @@ class LockAnalyzer:
         read = [n for n in names if re.search(rf'(?<![\w"]){re.escape(n)}(?![\w"])', text)]
         return float(sum(stats.get(n, DEFAULT_KEY_WIDTH) for n in read)) or float(DEFAULT_KEY_WIDTH)
 
+    @staticmethod
+    def _hash_duplicate_seconds(table: Table, spec: IndexSpec) -> float:
+        """The extra time of a hash index on one column whose values repeat: HASH_DUPLICATE_SECONDS per (rows
+        of one value)^2, from pg_stats - the most common values' frequencies, the rest spread evenly over the
+        remaining distinct values. NULLs are not indexed. 0 without statistics."""
+        if len(spec.columns) != 1 or not table.reltuples or table.reltuples <= 0:
+            return 0.0
+        col = spec.columns[0]
+        s = next((s for s in table.stats if s.attname == col and not s.inherited), None) \
+            or next((s for s in table.stats if s.attname == col), None)
+        if s is None or s.n_distinct is None:
+            return 0.0
+        rows = float(table.reltuples)
+        distinct = s.n_distinct if s.n_distinct > 0 else -s.n_distinct * rows
+        freqs = s.most_common_freqs or []
+        squares = sum((f * rows) ** 2 for f in freqs)
+        rest_rows = rows * max(0.0, 1.0 - sum(freqs) - (s.null_frac or 0.0))
+        rest_distinct = distinct - len(freqs)
+        if rest_rows > 0 and rest_distinct >= 1:
+            squares += rest_rows ** 2 / rest_distinct
+        return HASH_DUPLICATE_SECONDS * squares
+
     def _index_duration(self, specs: list[IndexSpec], table: Table) -> DurationEstimate | None:
         """Building an index scans the table, then turns each row's key into index entries.
 
@@ -802,6 +825,18 @@ class LockAnalyzer:
                                  f"{mb:,.1f} MB / {rate:,.0f} MB/s ({t.label_for(key)})"))
             else:
                 rate = t.index_build_mb_per_s
+                if spec.method == "hash":
+                    dup = self._hash_duplicate_seconds(table, spec)
+                    if dup:
+                        seconds += dup
+                        expected = expected + dup if expected is not None else None
+                        parts.append(msg(f"hash: eşit anahtarlar en az ~{dup:,.0f} sn (bir değerin satır sayısının "
+                                         "karesiyle büyür, kova zinciri belleğe sığmazsa daha da yavaş; az farklı "
+                                         "değerli kolonda B-tree ya da sık değeri dışlayan kısmi indeks kullanın)",
+                                         f"hash: equal keys at least ~{dup:,.0f} s (grows with the square of one "
+                                         "value's rows, slower still once a bucket's chain outgrows memory; on a "
+                                         "column with few distinct values use a B-tree, or a partial index that "
+                                         "leaves out the common value)"))
                 seconds += table_mb / rate
                 typical = t.typical_for("index_build_mb_per_s")
                 expected = expected + table_mb / typical if expected is not None and typical else None
@@ -823,9 +858,6 @@ class LockAnalyzer:
             basis += msg(f". Süre modeli yalnızca B-tree, GIN ve BRIN için ölçüldü; {methods} için tablo boyutuyla kaba bir değer",
                          f". The duration model is measured for B-tree, GIN and BRIN only; for {methods} a rough figure from the "
                          "table size")
-            if "hash" in unmodelled:
-                basis += msg(" (az farklı değerli bir kolonda hash indeks benchmark'ta bu değerin ~3 katı sürdü)",
-                             " (a hash index on a column with few distinct values took ~3x this figure in the benchmark)")
         return DurationEstimate(seconds, Work.INDEX_BUILD.value, basis, "low", default_speed=default,
                                 expected_seconds=expected or None, work_mb=tuple(work_mb))
 

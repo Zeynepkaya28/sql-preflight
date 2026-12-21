@@ -1,5 +1,23 @@
 # Changelog
 
+## Unreleased
+
+### Changed
+
+- A hash index on a column whose values repeat is costed by their square: an insert walks its bucket's overflow
+  chain, so one value's n rows cost about n² page visits (`_hash_doinsert`, hashinsert.c). The figure comes from
+  `pg_stats` (most common values' frequencies, `n_distinct`) and is a lower bound. On the NYC taxi trips a hash
+  index on `ratecode_id` (97% one value, 22 million rows) had done 9% after 2.5 hours and was cancelled; the
+  table-size figure said ~66 s. It now says at least ~26 hours, and the basis suggests a B-tree or a partial
+  index that leaves out the common value.
+- Correlated conditions: the conditions on one column are estimated together for the upper figure. One end of a
+  range at a time (`pickup >= 08:00`, then `pickup < 09:00`) bounded 5,802 estimated rows by 10 million on the
+  taxi trips and gave a false `ESTIMATE_MAY_BE_LOW`; the upper figure is now 0.6 s for 0.15 s real, not 1,323 s.
+
+### Added
+
+- The NYC yellow taxi benchmark (January and February 2016, 22 million trips): `--dataset taxi`.
+
 ## 0.4.38
 
 ### Changed

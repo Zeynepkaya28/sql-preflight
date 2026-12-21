@@ -242,7 +242,10 @@ Every entry in `notes` has a machine-readable `code` and a `message` in the sele
   find the rows. An index build is a table scan plus the work on the indexed values: for a B-tree, rows ×
   (key width + 16 bytes) of index entries; for GIN, rows × twice the indexed columns' width (`pg_stats.avg_width`
   is the compressed size; the build parses the text). An expression counts the columns it reads. Other methods
-  (hash, GiST, SP-GiST) keep the table-size figure and the report says they are not modelled; BRIN is a table scan. On StackSample
+  (hash, GiST, SP-GiST) keep the table-size figure and the report says they are not modelled; BRIN is a table scan.
+  A hash index on repeated values also gets their square: each insert walks the bucket's overflow chain, so a
+  value with n rows costs ~n² page visits (on the NYC taxi trips one with 22 million rows of one value ran for
+  hours); the report gives this as a lower bound and suggests a B-tree. On StackSample
   one 1.2 GB table took 0.44 s for a B-tree on two integers and 72.6 s for a GIN full-text index on the body; the
   table size alone gave both the same 25 s. The defaults are deliberately conservative: scan 150 MB/s, B-tree
   entries 15 MB/s, GIN values 5 MB/s, other indexes 50 MB/s, rewrite 40 MB/s, DML 20,000 rows/s. In the benchmark real durations were 3–15× shorter (measured

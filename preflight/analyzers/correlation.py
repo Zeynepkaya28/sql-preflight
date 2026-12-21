@@ -88,7 +88,10 @@ def single_condition_bound(stmt: ParsedStatement, table: Table, source: Estimate
     if source is None or not stmt.has_where:
         return None
     names = {c.name for c in table.columns}
-    best = None
+    # the conditions on one column go together: the planner estimates a range's two ends from the one histogram
+    # (on the NYC taxi trips, pickup >= 08:00 AND pickup < 09:00 taken one end at a time bounded 6,051 estimated
+    # rows by 10 million)
+    groups: dict[tuple[str, str], list[str]] = {}
     for cond in stmt.where:
         cols = {_column(c) for c in cond.columns}
         # equality and range conditions only: the planner estimates them from the column's MCV list and
@@ -100,8 +103,11 @@ def single_condition_bound(stmt: ParsedStatement, table: Table, source: Estimate
         aliases = {c.rsplit(".", 1)[0] for c in cond.columns if "." in c}
         if len(aliases) > 1:
             continue
-        alias = f" AS {next(iter(aliases))}" if aliases else ""
-        sql = f"SELECT 1 FROM {table.qualified}{alias} WHERE {cond.expression}"
+        groups.setdefault((next(iter(cols)), next(iter(aliases), "")), []).append(cond.expression)
+    best = None
+    for (_, alias_name), expressions in groups.items():
+        alias = f" AS {alias_name}" if alias_name else ""
+        sql = f"SELECT 1 FROM {table.qualified}{alias} WHERE " + " AND ".join(f"({e})" for e in expressions)
         try:
             check_explainable(sql)
             plan = source.explain(sql, generic=False)
