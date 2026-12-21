@@ -368,6 +368,46 @@ Every cautious DDL figure is above the real duration. Overestimates remain where
 (`distance > 2000 AND air_time < 200`: 323,949 estimated, 2 real) and D9 (`IN (SELECT ...)`: 6× too high), and the
 partial index M10, whose figure counts every row of the table (10.9 s for 0.24 s).
 
+## Real data with long text and jsonb: Yelp
+
+The [Yelp Open Dataset](https://www.kaggle.com/datasets/yelp-dataset/yelp-dataset) has 7 million reviews
+(4.5 GB heap, 5.3 GB with indexes and TOAST), 2 million users and 150,000 businesses with jsonb attributes. The
+JSON files are converted to CSV first; `users.friends` (3 GB of user ids) is replaced by its count. The data is
+not in this repository; run `python benchmarks/run_benchmark.py --dataset yelp --data-dir <folder>`. Schema
+([yelp_schema.sql](yelp_schema.sql)) and workload of 12 DML, 12 DDL and 6 queries
+([yelp_workload.py](yelp_workload.py)) are ours. Full results: [results/yelp.md](results/yelp.md).
+
+| Measure | Result |
+|---|---|
+| Same plan in shadow and production | 6/6 |
+| DML rows, median q-error | 1.12 (worst: the planner's own, 302× for two correlated ranges) |
+| DDL work (shadow / rules) and lock level | 12/12, 12/12, 12/12 |
+| Duration, median ratio: defaults → calibrated | DML 1.9× → 2.4×, DDL 15.7× → 3.9× |
+
+**It found one real error, now fixed.** D1 updates the reviews of businesses in
+`IN (SELECT business_id FROM yelp.business WHERE city = 'Philadelphia' AND state = 'PA')`. A city decides its
+state, the planner multiplied the two selectivities, and the subquery's 3,347 businesses were really 14,567: the
+UPDATE's estimate was 151,115 rows for 967,517. No note said so, because the correlated conditions were in the
+subquery, not in the statement's own WHERE, and the duration fell below the real one even with the default
+speeds (37.4 s for 49.2 s; calibrated 16.8 s). The subquery's conditions are now bounded like the statement's
+own: `CORRELATED_PREDICATES` names them, and the upper figure is 64 s for 46.7 s real.
+
+The statement-level bound held on the rest: D3 (`review_count > 1000 AND fans > 100`) was 302× too low and its
+calibrated figure 0.22 s for 0.34 s, but the upper figure, 0.42 s, covered it; so did D2 (a LIKE with one star,
+8× too low: 100 s for 23 s) and D9.
+
+What remains:
+
+- D11 (`user_id IN (SELECT user_id FROM yelp.users WHERE review_count > 3000)`): a few users write thousands of
+  reviews, and the planner counts the reviews per user as the average. The estimate was 554 rows for 16,646, with
+  no note; the default figure (2.0 s) covered the real 0.31 s, the calibrated one (0.27 s) did not.
+- M3, a full-text GIN index (`to_tsvector('english', text)`), is CPU work the model charges as the column's width:
+  the calibrated figure, learned from a jsonb GIN index that built 55× faster than predicted, was 1.0 s for 3.2 s.
+  The default figure (23 s) covered it.
+- Overestimates: an expression index on `md5(text)` is charged the text's width, not the 32-byte hash (267 s for
+  10.5 s), and a jsonb GIN index the jsonb's width (23 s for 0.24 s). The heap of this table is read at about
+  5 GB/s with a warm cache, so the default scan speed (150 MB/s) is 30× slow here; calibration brings it to 4×.
+
 ## Cold cache: Instacart (partial)
 
 The runs above all had a warm cache. This run emptied the caches before every measured statement:
@@ -422,8 +462,8 @@ the case that matters: speeds learned from a warm history, a deploy on a cold se
 - **The data is not dbgen and is uniform.** Real databases more often have skewed distributions and
   correlated columns. D7 shows that the error can then be as large as the planner's. The tool does not fix
   the planner; it only obtains the planner's estimate without touching production. Skewed and correlated
-  data are measured separately (see above), and on four real datasets: Olist (190 MB), Instacart (2.4 GB), StackSample (3.2 GB) and the 2015 US flight
-  delays (1.2 GB).
+  data are measured separately (see above), and on five real datasets: Olist (190 MB), Instacart (2.4 GB), StackSample (3.2 GB), the 2015 US flight
+  delays (1.2 GB) and Yelp (6.2 GB).
 - **One machine, warm cache.** The TPC-H duration measurements include no concurrent load or cold cache.
   The load benchmark above used 8 light worker threads, not a production workload; heavy I/O contention
   would slow the DDL itself, which was not measured.

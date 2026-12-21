@@ -208,3 +208,29 @@ def test_the_longer_duration_can_make_row_locks_yellow(admin_dsn, cz):
     plain = _analyze(admin_dsn, cz, "UPDATE cz.t SET pad = 'y' WHERE id < 10",
                      thresholds=RiskThresholds(lock_seconds_red=(d.seconds + d.upper_seconds) / 2))
     assert not any(r.code == "LONG_ROW_LOCKS" for r in plain.risk.reasons)
+
+
+@pytest.mark.postgres
+def test_correlated_conditions_in_an_in_subquery_bound_the_rows(admin_dsn, cz):
+    # the Yelp reviews' D1 (benchmarks/RESULTS.md): city and state in an IN (SELECT ...) made the UPDATE's estimate
+    # 6.4x too low, and nothing said so
+    sql = "UPDATE cz.t SET pad = 'y' WHERE id IN (SELECT id FROM cz.t WHERE a = 5 AND b = 5)"
+    sa = _analyze(admin_dsn, cz, sql)
+    rows = sa.impact.modifications[0].estimate.rows
+    assert "CORRELATED_PREDICATES" in _codes(sa)
+    note = _note(sa, "CORRELATED_PREDICATES")
+    assert "IN (SELECT ...)" in note
+    factor = sa.impact.rows_may_be_low_by
+    with psycopg.connect(admin_dsn) as conn:
+        real = conn.execute("SELECT count(*) FROM cz.t WHERE a = 5 AND b = 5").fetchone()[0]
+    assert real > rows * 5                     # far more than the estimate
+    assert rows * factor >= real
+    d = sa.locks.duration
+    assert d.upper_seconds > d.seconds
+
+
+@pytest.mark.postgres
+def test_a_subquery_with_one_condition_gets_no_bound(admin_dsn, cz):
+    sa = _analyze(admin_dsn, cz, "UPDATE cz.t SET pad = 'y' WHERE id IN (SELECT id FROM cz.t WHERE a = 5)")
+    assert "CORRELATED_PREDICATES" not in _codes(sa)
+    assert sa.impact.rows_may_be_low_by is None

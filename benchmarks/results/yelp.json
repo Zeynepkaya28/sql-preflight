@@ -1,0 +1,979 @@
+{
+  "sf": null,
+  "title": "Yelp Open Dataset (Kaggle) gerçek veri",
+  "cold": false,
+  "date": "2026-12-21",
+  "env": {
+    "cpus": 16,
+    "memory_gb": 15.472854614257812,
+    "host": "Windows-11-10.0.26300-SP0"
+  },
+  "timings": {
+    "snapshot": 0.08157090000077005,
+    "shadow_build": 3.9652360000000044
+  },
+  "load": {
+    "seconds": 110.85030129999996,
+    "server_version": "18.7 (Debian 18.7-1.pgdg13+5)",
+    "tables": [
+      {
+        "table": "review",
+        "rows": 6976012,
+        "heap_bytes": 4690345984,
+        "total_bytes": 5573206016
+      },
+      {
+        "table": "users",
+        "rows": 1988090,
+        "heap_bytes": 309592064,
+        "total_bytes": 390463488
+      },
+      {
+        "table": "tip",
+        "rows": 908915,
+        "heap_bytes": 153092096,
+        "total_bytes": 184139776
+      },
+      {
+        "table": "checkin",
+        "rows": 131930,
+        "heap_bytes": 77332480,
+        "total_bytes": 161955840
+      },
+      {
+        "table": "business",
+        "rows": 150346,
+        "heap_bytes": 109117440,
+        "total_bytes": 116424704
+      }
+    ]
+  },
+  "shadow_report": {
+    "failed": [],
+    "stats_problems": []
+  },
+  "plans": [
+    {
+      "id": "Q1",
+      "same_plan": true,
+      "prod_rows": 10,
+      "shadow_rows": 10,
+      "prod_cost": 639817.77,
+      "shadow_cost": 639817.77,
+      "actual_rows": 10.0,
+      "planner_q_error": 1.0,
+      "seconds": 1.4467752000000473
+    },
+    {
+      "id": "Q2",
+      "same_plan": true,
+      "prod_rows": 11007,
+      "shadow_rows": 11007,
+      "prod_cost": 618252.77,
+      "shadow_cost": 618252.77,
+      "actual_rows": 89940.0,
+      "planner_q_error": 8.171163804851458,
+      "seconds": 8.078079399999297
+    },
+    {
+      "id": "Q3",
+      "same_plan": true,
+      "prod_rows": 4,
+      "shadow_rows": 4,
+      "prod_cost": 51217.96,
+      "shadow_cost": 51217.96,
+      "actual_rows": 1208.0,
+      "planner_q_error": 302.0,
+      "seconds": 0.1456067000008261
+    },
+    {
+      "id": "Q4",
+      "same_plan": true,
+      "prod_rows": 3347,
+      "shadow_rows": 3347,
+      "prod_cost": 14321.54,
+      "shadow_cost": 14321.41,
+      "actual_rows": 14567.0,
+      "planner_q_error": 4.3522557514191815,
+      "seconds": 0.010839999999916472
+    },
+    {
+      "id": "P1",
+      "same_plan": true,
+      "prod_rows": 1,
+      "shadow_rows": 1,
+      "prod_cost": 8.44,
+      "shadow_cost": 8.19,
+      "actual_rows": 1.0,
+      "planner_q_error": 1.0,
+      "seconds": 0.0009787000008145696
+    },
+    {
+      "id": "P2",
+      "same_plan": true,
+      "prod_rows": 20,
+      "shadow_rows": 20,
+      "prod_cost": 647.93,
+      "shadow_cost": 647.68,
+      "actual_rows": 20.0,
+      "planner_q_error": 1.0,
+      "seconds": 0.0035296000005473616
+    }
+  ],
+  "dml": [
+    {
+      "id": "D1",
+      "sql": "UPDATE yelp.review SET useful = useful + 1 WHERE business_id IN (SELECT business_id FROM yelp.business WHERE city = 'Philadelphia' AND state = 'PA')",
+      "note": "bağımlı kolonlar (şehir ve eyalet) alt sorguda",
+      "cascade": null,
+      "pred": {
+        "shadow_rows": 155300.0,
+        "live_rows": 155300.0,
+        "confidence": "high",
+        "cascade_rows": 0.0,
+        "seconds": 37.58541666666667,
+        "upper_seconds": 64.09592010257943,
+        "risk": "yellow",
+        "notes": [
+          "CORRELATED_PREDICATES",
+          "TARGET_SEQ_SCAN"
+        ]
+      },
+      "actual": {
+        "rows": 967517,
+        "cascade_rows": null,
+        "seconds": 46.64876129999993
+      },
+      "q_shadow": 6.229987121699936,
+      "q_live": 6.229987121699936,
+      "q_cascade": null,
+      "calibrated_seconds": 17.14536835293357,
+      "expected_seconds": 7.737137388871415,
+      "calibrated_upper_seconds": 64.2708394021008
+    },
+    {
+      "id": "D2",
+      "sql": "DELETE FROM yelp.review WHERE stars = 1 AND text ILIKE '%terrible%'",
+      "note": "bağımlı koşullar: tek yıldız ve LIKE",
+      "cascade": null,
+      "pred": {
+        "shadow_rows": 11007.0,
+        "live_rows": 11007.0,
+        "confidence": "high",
+        "cascade_rows": 0.0,
+        "seconds": 30.37076666666667,
+        "upper_seconds": 84.30306666666667,
+        "risk": "yellow",
+        "notes": [
+          "CORRELATED_PREDICATES",
+          "ESTIMATE_MAY_BE_LOW",
+          "TARGET_SEQ_SCAN"
+        ]
+      },
+      "actual": {
+        "rows": 89940,
+        "cascade_rows": null,
+        "seconds": 23.17156689999956
+      },
+      "q_shadow": 8.171163804851458,
+      "q_live": 8.171163804851458,
+      "q_cascade": null,
+      "calibrated_seconds": 4.320484725511455,
+      "expected_seconds": 1.3246955751603573,
+      "calibrated_upper_seconds": 100.19134187373437
+    },
+    {
+      "id": "D3",
+      "sql": "UPDATE yelp.users SET fans = 0 WHERE review_count > 1000 AND fans > 100",
+      "note": "bağımlı aralıklar: çok yorum ve çok takipçi",
+      "cascade": null,
+      "pred": {
+        "shadow_rows": 4.0,
+        "live_rows": 4.0,
+        "confidence": "high",
+        "cascade_rows": 0.0,
+        "seconds": 1.9685333333333332,
+        "upper_seconds": 2.0794333333333332,
+        "risk": "green",
+        "notes": [
+          "CORRELATED_PREDICATES",
+          "TARGET_SEQ_SCAN"
+        ]
+      },
+      "actual": {
+        "rows": 1208,
+        "cascade_rows": null,
+        "seconds": 0.34480169999915233
+      },
+      "q_shadow": 302.0,
+      "q_live": 302.0,
+      "q_cascade": null,
+      "calibrated_seconds": 0.2209598279813983,
+      "expected_seconds": 0.05532861909206246,
+      "calibrated_upper_seconds": 0.41672573752344855
+    },
+    {
+      "id": "D4",
+      "sql": "DELETE FROM yelp.business WHERE state = 'NV'",
+      "note": "küçük tablo + büyük cascade",
+      "cascade": [
+        "yelp.review",
+        "yelp.tip"
+      ],
+      "pred": {
+        "shadow_rows": 7347.0,
+        "live_rows": 7347.0,
+        "confidence": "high",
+        "cascade_rows": 391761.99153286417,
+        "seconds": 20.64919957664321,
+        "upper_seconds": null,
+        "risk": "yellow",
+        "notes": [
+          "CASCADE_FANOUT_RANGE",
+          "TARGET_SEQ_SCAN"
+        ]
+      },
+      "actual": {
+        "rows": 7715,
+        "cascade_rows": 483734,
+        "seconds": 11.70982499999991
+      },
+      "q_shadow": 1.0500884714849599,
+      "q_live": 1.0500884714849599,
+      "q_cascade": 1.2347650115501838,
+      "calibrated_seconds": 35.46359352532576,
+      "expected_seconds": 17.71235838289865,
+      "calibrated_upper_seconds": null
+    },
+    {
+      "id": "D5",
+      "sql": "UPDATE yelp.review SET cool = 0 WHERE date < '2010-01-01'",
+      "note": "tarih aralığı, indeksli",
+      "cascade": null,
+      "pred": {
+        "shadow_rows": 152094.0,
+        "live_rows": 152094.0,
+        "confidence": "high",
+        "cascade_rows": 0.0,
+        "seconds": 7.6047,
+        "upper_seconds": null,
+        "risk": "yellow",
+        "notes": []
+      },
+      "actual": {
+        "rows": 142683,
+        "cascade_rows": null,
+        "seconds": 6.551842699999725
+      },
+      "q_shadow": 1.065957402073127,
+      "q_live": 1.065957402073127,
+      "q_cascade": null,
+      "calibrated_seconds": 13.518221223716877,
+      "expected_seconds": 6.759110611858438,
+      "calibrated_upper_seconds": null
+    },
+    {
+      "id": "D6",
+      "sql": "UPDATE yelp.review SET text = upper(text) WHERE business_id IN (SELECT business_id FROM yelp.business WHERE city = 'Tucson')",
+      "note": "TOAST'taki metni yeniden yazma",
+      "cascade": null,
+      "pred": {
+        "shadow_rows": 431332.0,
+        "live_rows": 431332.0,
+        "confidence": "high",
+        "cascade_rows": 0.0,
+        "seconds": 51.38701666666667,
+        "upper_seconds": null,
+        "risk": "yellow",
+        "notes": [
+          "TARGET_SEQ_SCAN"
+        ]
+      },
+      "actual": {
+        "rows": 404880,
+        "cascade_rows": null,
+        "seconds": 19.082856600000014
+      },
+      "q_shadow": 1.065332938154515,
+      "q_live": 1.065332938154515,
+      "q_cascade": null,
+      "calibrated_seconds": 41.67923445854943,
+      "expected_seconds": 20.004070441679342,
+      "calibrated_upper_seconds": null
+    },
+    {
+      "id": "D7",
+      "sql": "DELETE FROM yelp.tip WHERE compliment_count > 0",
+      "note": "nadir değer",
+      "cascade": null,
+      "pred": {
+        "shadow_rows": 10240.0,
+        "live_rows": 10240.0,
+        "confidence": "high",
+        "cascade_rows": 0.0,
+        "seconds": 1.4853333333333334,
+        "upper_seconds": null,
+        "risk": "yellow",
+        "notes": [
+          "TARGET_SEQ_SCAN"
+        ]
+      },
+      "actual": {
+        "rows": 10539,
+        "cascade_rows": null,
+        "seconds": 0.15891199999987293
+      },
+      "q_shadow": 1.02919921875,
+      "q_live": 1.02919921875,
+      "q_cascade": null,
+      "calibrated_seconds": 1.0169882910708623,
+      "expected_seconds": 0.48122204035270144,
+      "calibrated_upper_seconds": null
+    },
+    {
+      "id": "D8",
+      "sql": "UPDATE yelp.business SET is_open = 0 WHERE categories LIKE '%Restaurants%' AND city = 'Philadelphia'",
+      "note": "LIKE + eşitlik",
+      "cascade": null,
+      "pred": {
+        "shadow_rows": 4961.0,
+        "live_rows": 4961.0,
+        "confidence": "high",
+        "cascade_rows": 0.0,
+        "seconds": 0.24805,
+        "upper_seconds": 0.7386999999999999,
+        "risk": "green",
+        "notes": [
+          "CORRELATED_PREDICATES"
+        ]
+      },
+      "actual": {
+        "rows": 5852,
+        "cascade_rows": null,
+        "seconds": 0.27026850000038394
+      },
+      "q_shadow": 1.1796008869179602,
+      "q_live": 1.1796008869179602,
+      "q_cascade": null,
+      "calibrated_seconds": 0.43985266179262295,
+      "expected_seconds": 0.21992633089631147,
+      "calibrated_upper_seconds": 1.3098938168361642
+    },
+    {
+      "id": "D9",
+      "sql": "UPDATE yelp.users SET elite = '' WHERE elite <> '' AND yelping_since < '2010-01-01'",
+      "note": "bağımlı koşullar: elit ve eski üye",
+      "cascade": null,
+      "pred": {
+        "shadow_rows": 5472.0,
+        "live_rows": 5472.0,
+        "confidence": "high",
+        "cascade_rows": 0.0,
+        "seconds": 2.2419333333333333,
+        "upper_seconds": 8.061433333333333,
+        "risk": "green",
+        "notes": [
+          "CORRELATED_PREDICATES",
+          "TARGET_SEQ_SCAN"
+        ]
+      },
+      "actual": {
+        "rows": 19329,
+        "cascade_rows": null,
+        "seconds": 1.2061874999999418
+      },
+      "q_shadow": 3.53234649122807,
+      "q_live": 3.53234649122807,
+      "q_cascade": null,
+      "calibrated_seconds": 0.7035476203896318,
+      "expected_seconds": 0.2966225152961792,
+      "calibrated_upper_seconds": 10.975849483447785
+    },
+    {
+      "id": "D10",
+      "sql": "UPDATE yelp.review SET funny = 0 WHERE stars = 5 AND cool = 0",
+      "note": "iki koşul (kontrol)",
+      "cascade": null,
+      "pred": {
+        "shadow_rows": 2462688.0,
+        "live_rows": 2462688.0,
+        "confidence": "high",
+        "cascade_rows": 0.0,
+        "seconds": 152.95481666666666,
+        "upper_seconds": 189.94316666666666,
+        "risk": "red",
+        "notes": [
+          "CORRELATED_PREDICATES",
+          "TARGET_SEQ_SCAN"
+        ]
+      },
+      "actual": {
+        "rows": 2412577,
+        "cascade_rows": null,
+        "seconds": 82.39061449999917
+      },
+      "q_shadow": 1.020770736022104,
+      "q_live": 1.020770736022104,
+      "q_cascade": null,
+      "calibrated_seconds": 222.22753636918696,
+      "expected_seconds": 110.27822139699812,
+      "calibrated_upper_seconds": 287.97854933259214
+    },
+    {
+      "id": "D11",
+      "sql": "DELETE FROM yelp.review WHERE user_id IN (SELECT user_id FROM yelp.users WHERE review_count > 3000)",
+      "note": "IN (alt sorgu), yoğun kullanıcılar",
+      "cascade": null,
+      "pred": {
+        "shadow_rows": 554.0,
+        "live_rows": 554.0,
+        "confidence": "high",
+        "cascade_rows": 0.0,
+        "seconds": 1.9960333333333333,
+        "upper_seconds": null,
+        "risk": "green",
+        "notes": []
+      },
+      "actual": {
+        "rows": 16646,
+        "cascade_rows": null,
+        "seconds": 0.3144514000005074
+      },
+      "q_shadow": 30.04693140794224,
+      "q_live": 30.04693140794224,
+      "q_cascade": null,
+      "calibrated_seconds": 0.269812643270198,
+      "expected_seconds": 0.0797550267364623,
+      "calibrated_upper_seconds": null
+    },
+    {
+      "id": "D12",
+      "sql": "UPDATE yelp.business SET is_open = 1 WHERE attributes ? 'WiFi'",
+      "note": "jsonb ? (istatistik yok)",
+      "cascade": null,
+      "pred": {
+        "shadow_rows": 53671.0,
+        "live_rows": 53671.0,
+        "confidence": "high",
+        "cascade_rows": 0.0,
+        "seconds": 3.3773,
+        "upper_seconds": null,
+        "risk": "yellow",
+        "notes": [
+          "TARGET_SEQ_SCAN"
+        ]
+      },
+      "actual": {
+        "rows": 56914,
+        "cascade_rows": null,
+        "seconds": 1.172992499999964
+      },
+      "q_shadow": 1.060423692496879,
+      "q_live": 1.060423692496879,
+      "q_cascade": null,
+      "calibrated_seconds": 4.836336911734183,
+      "expected_seconds": 2.3987300761028596,
+      "calibrated_upper_seconds": null
+    }
+  ],
+  "ddl": [
+    {
+      "id": "M1",
+      "sql": "CREATE INDEX review_stars ON yelp.review (stars)",
+      "expected": "index_build",
+      "pred": {
+        "work_shadow": "index_build",
+        "work_source": "shadow",
+        "work_rules": "index_build",
+        "lock": "SHARE",
+        "seconds": 38.690874633789065,
+        "risk": "red",
+        "findings": [
+          "INDEX_NOT_CONCURRENT"
+        ],
+        "work_mb": [
+          [
+            "index_key_mb_per_s",
+            133.05686950683594
+          ]
+        ]
+      },
+      "actual": {
+        "work": "index_build",
+        "lock": "SHARE",
+        "seconds": 1.7199807999995755,
+        "scanned": [
+          "yelp.review"
+        ]
+      },
+      "calibrated_seconds": 7.884523309530417,
+      "expected_seconds": 3.1067148671698384
+    },
+    {
+      "id": "M2",
+      "sql": "CREATE INDEX business_attributes ON yelp.business USING gin (attributes)",
+      "expected": "index_build",
+      "pred": {
+        "work_shadow": "index_build",
+        "work_source": "shadow",
+        "work_rules": "index_build",
+        "lock": "SHARE",
+        "seconds": 22.8891471862793,
+        "risk": "red",
+        "findings": [
+          "INDEX_NOT_CONCURRENT"
+        ],
+        "work_mb": [
+          [
+            "gin_mb_per_s",
+            110.97698593139648
+          ]
+        ]
+      },
+      "actual": {
+        "work": "index_build",
+        "lock": "SHARE",
+        "seconds": 0.23024979999991046,
+        "scanned": [
+          "yelp.business"
+        ]
+      },
+      "calibrated_seconds": 12.216764968359174,
+      "expected_seconds": 3.0541912420897934
+    },
+    {
+      "id": "M3",
+      "sql": "CREATE INDEX tip_text_fts ON yelp.tip USING gin (to_tsvector('english', text))",
+      "expected": "index_build",
+      "pred": {
+        "work_shadow": "index_build",
+        "work_source": "shadow",
+        "work_rules": "index_build",
+        "lock": "SHARE",
+        "seconds": 23.163640950520833,
+        "risk": "red",
+        "findings": [
+          "INDEX_NOT_CONCURRENT"
+        ],
+        "work_mb": [
+          [
+            "gin_mb_per_s",
+            110.9515380859375
+          ]
+        ]
+      },
+      "actual": {
+        "work": "index_build",
+        "lock": "SHARE",
+        "seconds": 3.1740067000000636,
+        "scanned": [
+          "yelp.tip"
+        ]
+      },
+      "calibrated_seconds": 0.9862062009914343,
+      "expected_seconds": 0.24655155024785858
+    },
+    {
+      "id": "M4",
+      "sql": "ALTER TABLE yelp.review ALTER COLUMN useful TYPE bigint",
+      "expected": "rewrite",
+      "pred": {
+        "work_shadow": "rewrite",
+        "work_source": "shadow",
+        "work_rules": "rewrite",
+        "lock": "ACCESS EXCLUSIVE",
+        "seconds": 132.8755859375,
+        "risk": "red",
+        "findings": [
+          "TYPE_CHANGE_REWRITE",
+          "TABLE_REWRITE",
+          "LOCK_TIMEOUT_MISSING"
+        ],
+        "work_mb": []
+      },
+      "actual": {
+        "work": "rewrite",
+        "lock": "ACCESS EXCLUSIVE",
+        "seconds": 36.95517579999978,
+        "scanned": [
+          "yelp.review"
+        ]
+      },
+      "calibrated_seconds": 155.2288940047704,
+      "expected_seconds": 38.8072235011926
+    },
+    {
+      "id": "M5",
+      "sql": "ALTER TABLE yelp.review ADD CONSTRAINT review_stars_range CHECK (stars BETWEEN 1 AND 5)",
+      "expected": "scan",
+      "pred": {
+        "work_shadow": "scan",
+        "work_source": "shadow",
+        "work_rules": "scan",
+        "lock": "ACCESS EXCLUSIVE",
+        "seconds": 29.820416666666667,
+        "risk": "red",
+        "findings": [
+          "CHECK_VALIDATION_SCAN",
+          "LOCK_TIMEOUT_MISSING"
+        ],
+        "work_mb": []
+      },
+      "actual": {
+        "work": "scan",
+        "lock": "ACCESS EXCLUSIVE",
+        "seconds": 0.856224299999667,
+        "scanned": [
+          "yelp.review"
+        ]
+      },
+      "calibrated_seconds": 3.3955406760000004,
+      "expected_seconds": 0.8488851690000001
+    },
+    {
+      "id": "M6",
+      "sql": "ALTER TABLE yelp.review ALTER COLUMN date SET NOT NULL",
+      "expected": "scan",
+      "pred": {
+        "work_shadow": "scan",
+        "work_source": "shadow",
+        "work_rules": "scan",
+        "lock": "ACCESS EXCLUSIVE",
+        "seconds": 29.820416666666667,
+        "risk": "red",
+        "findings": [
+          "NOT_NULL_SCAN",
+          "LOCK_TIMEOUT_MISSING"
+        ],
+        "work_mb": []
+      },
+      "actual": {
+        "work": "scan",
+        "lock": "ACCESS EXCLUSIVE",
+        "seconds": 0.8834975000008853,
+        "scanned": [
+          "yelp.review"
+        ]
+      },
+      "calibrated_seconds": 3.290484356,
+      "expected_seconds": 0.822621089
+    },
+    {
+      "id": "M7",
+      "sql": "CREATE INDEX review_business_date ON yelp.review (business_id, date)",
+      "expected": "index_build",
+      "pred": {
+        "work_shadow": "index_build",
+        "work_source": "shadow",
+        "work_rules": "index_build",
+        "lock": "SHARE",
+        "seconds": 50.66599288940429,
+        "risk": "red",
+        "findings": [
+          "INDEX_NOT_CONCURRENT"
+        ],
+        "work_mb": [
+          [
+            "index_key_mb_per_s",
+            312.68364334106445
+          ]
+        ]
+      },
+      "actual": {
+        "work": "index_build",
+        "lock": "SHARE",
+        "seconds": 5.655391600000257,
+        "scanned": [
+          "yelp.review"
+        ]
+      },
+      "calibrated_seconds": 11.067726887681482,
+      "expected_seconds": 4.698316656245371
+    },
+    {
+      "id": "M8",
+      "sql": "ALTER TABLE yelp.users ADD COLUMN veteran boolean GENERATED ALWAYS AS (yelping_since < '2010-01-01') STORED",
+      "expected": "rewrite",
+      "pred": {
+        "work_shadow": "rewrite",
+        "work_source": "shadow",
+        "work_rules": "rewrite",
+        "lock": "ACCESS EXCLUSIVE",
+        "seconds": 9.309375,
+        "risk": "yellow",
+        "findings": [
+          "ADD_COLUMN_REWRITE",
+          "TABLE_REWRITE",
+          "LOCK_TIMEOUT_MISSING"
+        ],
+        "work_mb": []
+      },
+      "actual": {
+        "work": "rewrite",
+        "lock": "ACCESS EXCLUSIVE",
+        "seconds": 2.9304677999998603,
+        "scanned": [
+          "yelp.users"
+        ]
+      },
+      "calibrated_seconds": 9.88670010888903,
+      "expected_seconds": 2.4716750272222576
+    },
+    {
+      "id": "M9",
+      "sql": "CREATE INDEX review_text_md5 ON yelp.review (md5(text))",
+      "expected": "index_build",
+      "pred": {
+        "work_shadow": "index_build",
+        "work_source": "shadow",
+        "work_rules": "index_build",
+        "lock": "SHARE",
+        "seconds": 267.992213083903,
+        "risk": "red",
+        "findings": [
+          "INDEX_NOT_CONCURRENT"
+        ],
+        "work_mb": [
+          [
+            "index_key_mb_per_s",
+            3572.576946258545
+          ]
+        ]
+      },
+      "actual": {
+        "work": "index_build",
+        "lock": "SHARE",
+        "seconds": 9.862908200000675,
+        "scanned": [
+          "yelp.review"
+        ]
+      },
+      "calibrated_seconds": 125.30391302353041,
+      "expected_seconds": 61.81640972416984
+    },
+    {
+      "id": "M10",
+      "sql": "ALTER TABLE yelp.review ADD COLUMN lang text DEFAULT 'en'",
+      "expected": "metadata",
+      "pred": {
+        "work_shadow": "metadata",
+        "work_source": "shadow",
+        "work_rules": "metadata",
+        "lock": "ACCESS EXCLUSIVE",
+        "seconds": 0.0,
+        "risk": "yellow",
+        "findings": [
+          "LOCK_TIMEOUT_MISSING"
+        ],
+        "work_mb": []
+      },
+      "actual": {
+        "work": "metadata",
+        "lock": "ACCESS EXCLUSIVE",
+        "seconds": 0.0009933000001183245,
+        "scanned": []
+      },
+      "calibrated_seconds": 0.0,
+      "expected_seconds": null
+    },
+    {
+      "id": "M11",
+      "sql": "CREATE INDEX business_categories ON yelp.business (categories)",
+      "expected": "index_build",
+      "pred": {
+        "work_shadow": "index_build",
+        "work_source": "shadow",
+        "work_rules": "index_build",
+        "lock": "SHARE",
+        "seconds": 1.4202143351236978,
+        "risk": "yellow",
+        "findings": [
+          "INDEX_NOT_CONCURRENT"
+        ],
+        "work_mb": [
+          [
+            "index_key_mb_per_s",
+            10.896965026855469
+          ]
+        ]
+      },
+      "actual": {
+        "work": "index_build",
+        "lock": "SHARE",
+        "seconds": 0.35570019999977376,
+        "scanned": [
+          "yelp.business"
+        ]
+      },
+      "calibrated_seconds": 0.3469870978633314,
+      "expected_seconds": 0.1540551691674341
+    },
+    {
+      "id": "M12",
+      "sql": "ALTER TABLE yelp.review ALTER COLUMN text SET STORAGE EXTERNAL",
+      "expected": "metadata",
+      "pred": {
+        "work_shadow": "metadata",
+        "work_source": "shadow",
+        "work_rules": "metadata",
+        "lock": "ACCESS EXCLUSIVE",
+        "seconds": 0.0,
+        "risk": "yellow",
+        "findings": [
+          "LOCK_TIMEOUT_MISSING"
+        ],
+        "work_mb": []
+      },
+      "actual": {
+        "work": "metadata",
+        "lock": "ACCESS EXCLUSIVE",
+        "seconds": 0.0009142999997493462,
+        "scanned": []
+      },
+      "calibrated_seconds": 0.0,
+      "expected_seconds": null
+    }
+  ],
+  "summary": {
+    "dml_calibrated_ratio": {
+      "n": 12,
+      "median": 2.4406812961460203,
+      "p90": 5.239175745488348,
+      "max": 6.3996947434534555,
+      "within_2x": 0.3333333333333333,
+      "within_10x": 1.0
+    },
+    "ddl_calibrated_ratio": {
+      "n": 10,
+      "median": 3.8450492177400935,
+      "p90": 16.73997866891795,
+      "max": 53.05874301894692,
+      "within_2x": 0.2,
+      "within_10x": 0.8
+    },
+    "calibrated_under": [
+      "D1",
+      "D2",
+      "D3",
+      "D9",
+      "D11",
+      "M3",
+      "M11"
+    ],
+    "dml_expected_ratio": {
+      "n": 12,
+      "median": 2.5365979830269563,
+      "p90": 6.211618428945705,
+      "max": 17.491993884855088,
+      "within_2x": 0.4166666666666667,
+      "within_10x": 0.9166666666666666
+    },
+    "ddl_expected_ratio": {
+      "n": 10,
+      "median": 1.5049778312187505,
+      "p90": 12.912710994668798,
+      "max": 13.26468575473673,
+      "within_2x": 0.6,
+      "within_10x": 0.8
+    },
+    "expected_under": [
+      "D1",
+      "D2",
+      "D3",
+      "D8",
+      "D9",
+      "D11",
+      "M3",
+      "M5",
+      "M6",
+      "M7",
+      "M8",
+      "M11"
+    ],
+    "default_under": [
+      "D1",
+      "D8"
+    ],
+    "dml_q_shadow": {
+      "n": 12,
+      "median": 1.1227791444955435,
+      "p90": 27.859354647633168,
+      "max": 302.0,
+      "within_2x": 0.5833333333333334,
+      "within_10x": 0.8333333333333334
+    },
+    "dml_q_live": {
+      "n": 12,
+      "median": 1.1227791444955435,
+      "p90": 27.859354647633168,
+      "max": 302.0,
+      "within_2x": 0.5833333333333334,
+      "within_10x": 0.8333333333333334
+    },
+    "cascade_q": {
+      "n": 1,
+      "median": 1.2347650115501838,
+      "p90": 1.2347650115501838,
+      "max": 1.2347650115501838,
+      "within_2x": 1.0,
+      "within_10x": 1.0
+    },
+    "planner_q": {
+      "n": 6,
+      "median": 2.6761278757095908,
+      "p90": 155.08558190242573,
+      "max": 302.0,
+      "within_2x": 0.5,
+      "within_10x": 0.8333333333333334
+    },
+    "dml_seconds_ratio": {
+      "n": 12,
+      "median": 1.8575765581810666,
+      "p90": 6.283819423791255,
+      "max": 9.346892200302817,
+      "within_2x": 0.5833333333333334,
+      "within_10x": 1.0
+    },
+    "ddl_seconds_ratio": {
+      "n": 10,
+      "median": 15.726914438828278,
+      "p90": 41.286034726863186,
+      "max": 99.41006327166495,
+      "within_2x": 0.0,
+      "within_10x": 0.5
+    },
+    "plans_same": 1.0,
+    "ddl_work_shadow_accuracy": 1.0,
+    "ddl_work_rules_accuracy": 1.0,
+    "ddl_lock_accuracy": 1.0
+  },
+  "calibration": {
+    "mb_per_s": {
+      "index_key": {
+        "measured_median": 66.32449276500513,
+        "samples": 4,
+        "current_default": 15.0
+      },
+      "gin": {
+        "measured_median": 258.47072955592614,
+        "samples": 2,
+        "current_default": 5.0
+      },
+      "rewrite": {
+        "measured_median": 135.44683753231186,
+        "samples": 2,
+        "current_default": 40.0
+      },
+      "scan": {
+        "measured_median": 5143.537401872874,
+        "samples": 2,
+        "current_default": 150.0
+      }
+    },
+    "dml_rows_per_s": {
+      "measured_median": 21715.039654935506,
+      "samples": 12,
+      "current_default": 20000.0
+    }
+  }
+}
