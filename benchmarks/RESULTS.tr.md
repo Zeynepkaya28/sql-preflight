@@ -459,6 +459,33 @@ Kalanlar:
   267 sn), jsonb GIN indeksi jsonb'nin genişliğiyle (0,24 sn için 23 sn). Bu tablonun heap'i sıcak önbellekte
   yaklaşık 5 GB/sn okunuyor; varsayılan tarama hızı (150 MB/sn) burada 30 kat yavaş, kalibrasyon bunu 4 kata indiriyor.
 
+## Eşzamanlı yük altında: TPC-H SF 1
+
+`run_benchmark.py --load N`, her ifade ölçülürken canlı sunucunun ayrı bir veritabanında N pgbench istemcisi
+çalıştırır (yerleşik TPC-B benzeri betik: okuma, güncelleme, ekleme;
+[pgbench](https://www.postgresql.org/docs/18/pgbench.html)); veri ölçek 50'de 750 MB. İstemciler sunucunun 16
+CPU'sunu, diskini, WAL'ını ve 1 GB shared buffers'ını paylaşır, tablolarını değil. Snapshot ve tahminler yük
+başlamadan alınır. Aynı gün, aynı makine: [sf1-load0.md](results/sf1-load0.md) (yüksüz), [sf1-load8.md](results/sf1-load8.md),
+[sf1-load32.md](results/sf1-load32.md).
+
+| Arka plan | İşlem hızı | Yüksüze göre yavaşlama: medyan | p90 | En kötü | Varsayılan değer ≥ gerçek | Sessiz geçmişten kalibre üst değer ≥ gerçek |
+|---|---:|---:|---:|---:|---:|---:|
+| 8 istemci | 1.749 tps | 1,2 kat | 1,6 kat | 1,8 kat (D11) | 15/16 | 16/16 |
+| 32 istemci | 4.965 tps | 1,6 kat | 2,0 kat | 2,9 kat (D10) | 15/16 | 16/16 |
+
+50 ms ve daha uzun ifadeler; yalnızca metadata değiştiren DDL'ler dışarıda.
+
+- **Pay bunu karşılıyor.** Sessiz bir sunucunun geçmişinden, snapshot'ın uyguladığı payla kalibre edilen hızlar
+  32 istemcide bile 16 ifadenin hepsinde gerçek sürenin üstünde kaldı. `pg_stat_activity`'den okunan bir yük
+  çarpanı eklenmedi: zaten tutan değerleri iki katına çıkarırdı.
+- **DML, DDL'den çok yavaşlıyor.** UPDATE ve DELETE'ler WAL ve buffer için yarıştı: 32 istemcide 1,5–2,9 kat.
+  `maintenance_work_mem` ile çalışıp kendi dosyalarını yazan indeks oluşturma ve yeniden yazmalar 1,1–1,7 kat
+  yavaşladı.
+- **Tek ıska yükten değil.** D7 yüksüzken de varsayılan değerin altında (sessizde 65,8 sn, tahmin 38,6 sn);
+  kalibrasyon onu kapsıyor.
+- Ölçülmeyenler: makinenin CPU sayısını aşan yük (en ağırı 16 CPU'da 32 istemci), başka makinelerle paylaşılan
+  disk ve uzun işlemlerin arkasında kilit beklemeleri (yukarıdaki kilit benchmark'ına bakın).
+
 ## Soğuk önbellek: Instacart (kısmi)
 
 Yukarıdaki tüm çalıştırmalar sıcak önbellekteydi. Bu çalıştırma her ölçülen ifadeden önce önbellekleri boşalttı:
@@ -516,9 +543,9 @@ deploy soğuk bir sunucuda.
   düzeltmiyor; yalnızca onun tahminini canlıya dokunmadan alıyor. Çarpık ve ilişkili veri ayrıca ölçüldü
   (yukarıda) ve altı gerçek veri setinde: Olist (190 MB), Instacart (2,4 GB), StackSample (3,2 GB), 2015 ABD uçuş
   gecikmeleri (1,2 GB), Yelp (6,2 GB) ve NYC taksi yolculukları (4,2 GB).
-- **Tek makine ve sıcak önbellek.** TPC-H süre ölçümleri eşzamanlı yük ve soğuk önbellek içermiyor.
-  Yukarıdaki yük benchmark'ı 8 hafif iş parçacığı kullandı, gerçek bir canlı iş yükü değil; yoğun G/Ç
-  rekabeti DDL'in kendisini yavaşlatır, bu ölçülmedi.
+- **Tek makine.** Süreler tek makinede ölçüldü. Eşzamanlı yük altında (pgbench, 16 CPU'da en çok 32 istemci)
+  ifadeler en çok 2,9 kat yavaşladı ve kalibre değerler yine tuttu; soğuk önbellek Instacart'ın bir bölümünde
+  ölçüldü. İkisi de gerçek bir canlı iş yükü değil.
 - **Küçük örneklem.** 12 DML, 13 DDL ve 9 sorgu, yönü göstermek için yeterli ama istatistiksel güven aralığı
   vermek için değil.
 - **Geri alınan transaction'lar.** DML ve DDL ölçümleri geri alınan transaction'larda yapıldı. Yapılan iş

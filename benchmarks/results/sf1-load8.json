@@ -1,0 +1,1002 @@
+{
+  "sf": 1.0,
+  "title": "TPC-H biçimli veri, SF 1 — 8 eşzamanlı istemci yükü",
+  "cold": false,
+  "load_clients": 8,
+  "date": "2026-12-21",
+  "env": {
+    "cpus": 16,
+    "memory_gb": 15.472850799560547,
+    "host": "Windows-11-10.0.26300-SP0"
+  },
+  "timings": {
+    "snapshot": 0.11443969999982073,
+    "shadow_build": 5.790661400000317
+  },
+  "load": {
+    "seconds": 116.95521559999997,
+    "server_version": "18.7 (Debian 18.7-1.pgdg13+5)",
+    "tables": [
+      {
+        "table": "lineitem",
+        "rows": 5995046,
+        "heap_bytes": 837828608,
+        "total_bytes": 1186340864
+      },
+      {
+        "table": "orders",
+        "rows": 1497200,
+        "heap_bytes": 327680000,
+        "total_bytes": 440623104
+      },
+      {
+        "table": "partsupp",
+        "rows": 800000,
+        "heap_bytes": 54616064,
+        "total_bytes": 81657856
+      },
+      {
+        "table": "part",
+        "rows": 200000,
+        "heap_bytes": 26869760,
+        "total_bytes": 31416320
+      },
+      {
+        "table": "customer",
+        "rows": 150000,
+        "heap_bytes": 18817024,
+        "total_bytes": 23306240
+      },
+      {
+        "table": "supplier",
+        "rows": 10000,
+        "heap_bytes": 1171456,
+        "total_bytes": 1449984
+      },
+      {
+        "table": "nation",
+        "rows": 25,
+        "heap_bytes": 8192,
+        "total_bytes": 57344
+      },
+      {
+        "table": "region",
+        "rows": 5,
+        "heap_bytes": 8192,
+        "total_bytes": 57344
+      }
+    ]
+  },
+  "shadow_report": {
+    "failed": [],
+    "stats_problems": []
+  },
+  "plans": [
+    {
+      "id": "Q1",
+      "same_plan": true,
+      "prod_rows": 6,
+      "shadow_rows": 6,
+      "prod_cost": 189895.84,
+      "shadow_cost": 189895.84,
+      "actual_rows": 3.0,
+      "planner_q_error": 2.0,
+      "seconds": 1.280130399999507
+    },
+    {
+      "id": "Q3",
+      "same_plan": true,
+      "prod_rows": 10,
+      "shadow_rows": 10,
+      "prod_cost": 193005.78,
+      "shadow_cost": 178006.28,
+      "actual_rows": 10.0,
+      "planner_q_error": 1.0,
+      "seconds": 0.8702498000002379
+    },
+    {
+      "id": "Q5",
+      "same_plan": true,
+      "prod_rows": 25,
+      "shadow_rows": 25,
+      "prod_cost": 111632.38,
+      "shadow_cost": 100524.63,
+      "actual_rows": 5.0,
+      "planner_q_error": 5.0,
+      "seconds": 0.5925502000000051
+    },
+    {
+      "id": "Q6",
+      "same_plan": true,
+      "prod_rows": 1,
+      "shadow_rows": 1,
+      "prod_cost": 156774.99,
+      "shadow_cost": 156774.74,
+      "actual_rows": 1.0,
+      "planner_q_error": 1.0,
+      "seconds": 0.5332310000003417
+    },
+    {
+      "id": "Q10",
+      "same_plan": true,
+      "prod_rows": 20,
+      "shadow_rows": 20,
+      "prod_cost": 195350.83,
+      "shadow_cost": 195350.58,
+      "actual_rows": 20.0,
+      "planner_q_error": 1.0,
+      "seconds": 0.6220884000003934
+    },
+    {
+      "id": "Q12",
+      "same_plan": true,
+      "prod_rows": 7,
+      "shadow_rows": 7,
+      "prod_cost": 179665.9,
+      "shadow_cost": 176556.9,
+      "actual_rows": 2.0,
+      "planner_q_error": 3.5,
+      "seconds": 0.5460717000005388
+    },
+    {
+      "id": "Q14",
+      "same_plan": true,
+      "prod_rows": 1,
+      "shadow_rows": 1,
+      "prod_cost": 107719.47,
+      "shadow_cost": 107719.22,
+      "actual_rows": 1.0,
+      "planner_q_error": 1.0,
+      "seconds": 0.184274600000208
+    },
+    {
+      "id": "P1",
+      "same_plan": true,
+      "prod_rows": 1,
+      "shadow_rows": 1,
+      "prod_cost": 8.45,
+      "shadow_cost": 8.2,
+      "actual_rows": 1.0,
+      "planner_q_error": 1.0,
+      "seconds": 0.0011389999999664724
+    },
+    {
+      "id": "P2",
+      "same_plan": true,
+      "prod_rows": 1,
+      "shadow_rows": 1,
+      "prod_cost": 8.45,
+      "shadow_cost": 8.2,
+      "actual_rows": 0.0,
+      "planner_q_error": 1.0,
+      "seconds": 0.0009321999996245722
+    }
+  ],
+  "background": {
+    "clients": 8,
+    "tps": 1748.9731317112955,
+    "active_at_end": 5
+  },
+  "dml": [
+    {
+      "id": "D1",
+      "sql": "UPDATE tpch.orders SET o_comment = 'x' WHERE o_orderdate BETWEEN '1995-01-01' AND '1995-01-31'",
+      "note": "tarih aralığı (histogram)",
+      "cascade": null,
+      "pred": {
+        "shadow_rows": 18265.0,
+        "live_rows": 18265.0,
+        "confidence": "high",
+        "cascade_rows": 0.0,
+        "seconds": 0.91325,
+        "upper_seconds": null,
+        "risk": "yellow",
+        "notes": []
+      },
+      "actual": {
+        "rows": 19535,
+        "cascade_rows": null,
+        "seconds": 0.5865013000002364
+      },
+      "q_shadow": 1.0695318915959486,
+      "q_live": 1.0695318915959486,
+      "q_cascade": null,
+      "calibrated_seconds": 1.791365375214201,
+      "expected_seconds": 0.8956826876071005,
+      "calibrated_upper_seconds": null
+    },
+    {
+      "id": "D2",
+      "sql": "DELETE FROM tpch.lineitem WHERE l_shipdate < '1992-03-01'",
+      "note": "aralığın ucu (histogram kenarı)",
+      "cascade": null,
+      "pred": {
+        "shadow_rows": 43243.0,
+        "live_rows": 43597.0,
+        "confidence": "high",
+        "cascade_rows": 0.0,
+        "seconds": 2.16215,
+        "upper_seconds": null,
+        "risk": "yellow",
+        "notes": []
+      },
+      "actual": {
+        "rows": 36570,
+        "cascade_rows": null,
+        "seconds": 0.5361986999996589
+      },
+      "q_shadow": 1.1824719715613892,
+      "q_live": 1.1921520371889527,
+      "q_cascade": null,
+      "calibrated_seconds": 2.3029501261636756,
+      "expected_seconds": 1.1514750630818378,
+      "calibrated_upper_seconds": null
+    },
+    {
+      "id": "D3",
+      "sql": "UPDATE tpch.lineitem SET l_discount = l_discount + 0.01 WHERE l_shipmode = 'AIR' AND l_quantity > 45",
+      "note": "iki bağımsız koşul (MCV + histogram)",
+      "cascade": null,
+      "pred": {
+        "shadow_rows": 81913.0,
+        "live_rows": 81913.0,
+        "confidence": "high",
+        "cascade_rows": 0.0,
+        "seconds": 9.422420833333334,
+        "upper_seconds": 34.91232083333333,
+        "risk": "yellow",
+        "notes": [
+          "CORRELATED_PREDICATES",
+          "TARGET_SEQ_SCAN"
+        ]
+      },
+      "actual": {
+        "rows": 85561,
+        "cascade_rows": null,
+        "seconds": 4.697268100000656
+      },
+      "q_shadow": 1.0445350554856982,
+      "q_live": 1.0445350554856982,
+      "q_cascade": null,
+      "calibrated_seconds": 7.465036689290285,
+      "expected_seconds": 3.7325183446451424,
+      "calibrated_upper_seconds": 34.39415015937773
+    },
+    {
+      "id": "D4",
+      "sql": "DELETE FROM tpch.orders WHERE o_custkey = 4242",
+      "note": "eşitlik (n_distinct) + küçük cascade",
+      "cascade": "tpch.lineitem",
+      "pred": {
+        "shadow_rows": 11.0,
+        "live_rows": 11.0,
+        "confidence": "high",
+        "cascade_rows": 44.04588966069997,
+        "seconds": 0.0027522944830349985,
+        "upper_seconds": null,
+        "risk": "green",
+        "notes": []
+      },
+      "actual": {
+        "rows": 19,
+        "cascade_rows": 68,
+        "seconds": 0.004163100000369013
+      },
+      "q_shadow": 1.7272727272727273,
+      "q_live": 1.7272727272727273,
+      "q_cascade": 1.5438443978275034,
+      "calibrated_seconds": 0.00528664528143079,
+      "expected_seconds": 0.002643322640715395,
+      "calibrated_upper_seconds": null
+    },
+    {
+      "id": "D5",
+      "sql": "DELETE FROM tpch.orders WHERE o_orderdate < '1992-02-01'",
+      "note": "aralık + büyük cascade",
+      "cascade": "tpch.lineitem",
+      "pred": {
+        "shadow_rows": 18215.0,
+        "live_rows": 18215.0,
+        "confidence": "high",
+        "cascade_rows": 72935.98910633182,
+        "seconds": 4.557549455316591,
+        "upper_seconds": null,
+        "risk": "yellow",
+        "notes": []
+      },
+      "actual": {
+        "rows": 19399,
+        "cascade_rows": 77603,
+        "seconds": 1.44110290000026
+      },
+      "q_shadow": 1.0650013724951963,
+      "q_live": 1.0650013724951963,
+      "q_cascade": 1.0639877644884508,
+      "calibrated_seconds": 8.939452838635393,
+      "expected_seconds": 4.469726419317697,
+      "calibrated_upper_seconds": null
+    },
+    {
+      "id": "D6",
+      "sql": "UPDATE tpch.customer c SET c_acctbal = 0 FROM tpch.nation n WHERE c.c_nationkey = n.n_nationkey AND n.n_name = 'GERMANY'",
+      "note": "join'li UPDATE",
+      "cascade": null,
+      "pred": {
+        "shadow_rows": 6000.0,
+        "live_rows": 6000.0,
+        "confidence": "high",
+        "cascade_rows": 0.0,
+        "seconds": 0.30005208333333333,
+        "upper_seconds": null,
+        "risk": "green",
+        "notes": []
+      },
+      "actual": {
+        "rows": 5924,
+        "cascade_rows": null,
+        "seconds": 0.14177139999992505
+      },
+      "q_shadow": 1.012829169480081,
+      "q_live": 1.012829169480081,
+      "q_cascade": null,
+      "calibrated_seconds": 0.3226697811448562,
+      "expected_seconds": 0.1613348905724281,
+      "calibrated_upper_seconds": null
+    },
+    {
+      "id": "D7",
+      "sql": "UPDATE tpch.lineitem SET l_comment = 'late' WHERE l_receiptdate > l_commitdate AND l_shipdate > l_commitdate",
+      "note": "ilişkili kolonlar (planlayıcı bağımsızlık varsayar)",
+      "cascade": null,
+      "pred": {
+        "shadow_rows": 666116.0,
+        "live_rows": 666116.0,
+        "confidence": "high",
+        "cascade_rows": 0.0,
+        "seconds": 38.63257083333333,
+        "upper_seconds": 305.0789708333333,
+        "risk": "yellow",
+        "notes": [
+          "COLUMN_COMPARISON_ESTIMATE",
+          "ESTIMATE_MAY_BE_LOW",
+          "TARGET_SEQ_SCAN"
+        ]
+      },
+      "actual": {
+        "rows": 3021340,
+        "cascade_rows": null,
+        "seconds": 73.57872629999929
+      },
+      "q_shadow": 4.535756534897826,
+      "q_live": 4.535756534897826,
+      "q_cascade": null,
+      "calibrated_seconds": 38.32445217064739,
+      "expected_seconds": 19.162226085323695,
+      "calibrated_upper_seconds": 319.8107425799841
+    },
+    {
+      "id": "D8",
+      "sql": "DELETE FROM tpch.partsupp WHERE ps_availqty < 100",
+      "note": "aralık",
+      "cascade": null,
+      "pred": {
+        "shadow_rows": 8067.0,
+        "live_rows": 8067.0,
+        "confidence": "high",
+        "cascade_rows": 0.0,
+        "seconds": 0.7505895833333334,
+        "upper_seconds": null,
+        "risk": "green",
+        "notes": [
+          "TARGET_SEQ_SCAN"
+        ]
+      },
+      "actual": {
+        "rows": 7884,
+        "cascade_rows": null,
+        "seconds": 0.10075870000036957
+      },
+      "q_shadow": 1.0232115677321156,
+      "q_live": 1.0232115677321156,
+      "q_cascade": null,
+      "calibrated_seconds": 0.6306863362639235,
+      "expected_seconds": 0.3153431681319617,
+      "calibrated_upper_seconds": null
+    },
+    {
+      "id": "D9",
+      "sql": "UPDATE tpch.part SET p_retailprice = p_retailprice * 1.1 WHERE p_type LIKE '%BRASS'",
+      "note": "LIKE '%…' (varsayılan seçicilik)",
+      "cascade": null,
+      "pred": {
+        "shadow_rows": 40757.0,
+        "live_rows": 40757.0,
+        "confidence": "high",
+        "cascade_rows": 0.0,
+        "seconds": 2.2086833333333336,
+        "upper_seconds": null,
+        "risk": "yellow",
+        "notes": [
+          "TARGET_SEQ_SCAN"
+        ]
+      },
+      "actual": {
+        "rows": 40004,
+        "cascade_rows": null,
+        "seconds": 0.477768499999911
+      },
+      "q_shadow": 1.0188231176882312,
+      "q_live": 1.0188231176882312,
+      "q_cascade": null,
+      "calibrated_seconds": 2.253524264828509,
+      "expected_seconds": 1.1267621324142545,
+      "calibrated_upper_seconds": null
+    },
+    {
+      "id": "D10",
+      "sql": "UPDATE tpch.orders SET o_orderpriority = '1-URGENT' WHERE o_orderkey IN (SELECT l_orderkey FROM tpch.lineitem WHERE l_quantity = 50 AND l_discount = 0.10)",
+      "note": "IN (alt sorgu) / semi-join",
+      "cascade": null,
+      "pred": {
+        "shadow_rows": 10202.0,
+        "live_rows": 10202.0,
+        "confidence": "high",
+        "cascade_rows": 0.0,
+        "seconds": 7.920204166666666,
+        "upper_seconds": 13.015454166666666,
+        "risk": "yellow",
+        "notes": [
+          "CORRELATED_PREDICATES",
+          "TARGET_SEQ_SCAN"
+        ]
+      },
+      "actual": {
+        "rows": 10965,
+        "cascade_rows": null,
+        "seconds": 1.7373736999998073
+      },
+      "q_shadow": 1.0747892570084296,
+      "q_live": 1.0747892570084296,
+      "q_cascade": null,
+      "calibrated_seconds": 3.677038169921289,
+      "expected_seconds": 1.8385190849606445,
+      "calibrated_upper_seconds": 9.060008455415158
+    },
+    {
+      "id": "D11",
+      "sql": "UPDATE tpch.customer SET c_mktsegment = 'X' WHERE c_mktsegment = 'BUILDING' AND c_acctbal > 9000",
+      "note": "MCV + histogram kuyruğu",
+      "cascade": null,
+      "pred": {
+        "shadow_rows": 2704.0,
+        "live_rows": 2704.0,
+        "confidence": "high",
+        "cascade_rows": 0.0,
+        "seconds": 0.25483541666666665,
+        "upper_seconds": 0.7967354166666667,
+        "risk": "green",
+        "notes": [
+          "CORRELATED_PREDICATES",
+          "TARGET_SEQ_SCAN"
+        ]
+      },
+      "actual": {
+        "rows": 2644,
+        "cascade_rows": null,
+        "seconds": 0.15205770000011398
+      },
+      "q_shadow": 1.0226928895612708,
+      "q_live": 1.0226928895612708,
+      "q_cascade": null,
+      "calibrated_seconds": 0.21590046032461577,
+      "expected_seconds": 0.10795023016230788,
+      "calibrated_upper_seconds": 0.7987426019845542
+    },
+    {
+      "id": "D12",
+      "sql": "DELETE FROM tpch.lineitem WHERE l_orderkey = 7",
+      "note": "birincil anahtar öneki",
+      "cascade": null,
+      "pred": {
+        "shadow_rows": 5.0,
+        "live_rows": 5.0,
+        "confidence": "high",
+        "cascade_rows": 0.0,
+        "seconds": 0.00025,
+        "upper_seconds": null,
+        "risk": "green",
+        "notes": []
+      },
+      "actual": {
+        "rows": 3,
+        "cascade_rows": null,
+        "seconds": 0.006891299999551848
+      },
+      "q_shadow": 1.6666666666666667,
+      "q_live": 1.6666666666666667,
+      "q_cascade": null,
+      "calibrated_seconds": 0.0002641119003352993,
+      "expected_seconds": 0.00013205595016764965,
+      "calibrated_upper_seconds": null
+    }
+  ],
+  "ddl": [
+    {
+      "id": "M1",
+      "sql": "ALTER TABLE tpch.orders ADD COLUMN o_note text DEFAULT 'x'",
+      "expected": "metadata",
+      "pred": {
+        "work_shadow": "metadata",
+        "work_source": "shadow",
+        "work_rules": "metadata",
+        "lock": "ACCESS EXCLUSIVE",
+        "seconds": 0.0,
+        "risk": "yellow",
+        "findings": [
+          "LOCK_TIMEOUT_MISSING"
+        ],
+        "work_mb": []
+      },
+      "actual": {
+        "work": "metadata",
+        "lock": "ACCESS EXCLUSIVE",
+        "seconds": 0.002511200000299141,
+        "scanned": []
+      },
+      "calibrated_seconds": 0.0,
+      "expected_seconds": null
+    },
+    {
+      "id": "M2",
+      "sql": "ALTER TABLE tpch.orders ADD COLUMN o_uuid uuid DEFAULT gen_random_uuid()",
+      "expected": "rewrite",
+      "pred": {
+        "work_shadow": "rewrite",
+        "work_source": "shadow",
+        "work_rules": "rewrite",
+        "lock": "ACCESS EXCLUSIVE",
+        "seconds": 10.5052734375,
+        "risk": "red",
+        "findings": [
+          "ADD_COLUMN_REWRITE",
+          "TABLE_REWRITE",
+          "LOCK_TIMEOUT_MISSING"
+        ],
+        "work_mb": []
+      },
+      "actual": {
+        "work": "rewrite",
+        "lock": "ACCESS EXCLUSIVE",
+        "seconds": 5.0581639000001815,
+        "scanned": [
+          "tpch.orders"
+        ]
+      },
+      "calibrated_seconds": 13.704204540458653,
+      "expected_seconds": 3.426051135114663
+    },
+    {
+      "id": "M3",
+      "sql": "ALTER TABLE tpch.lineitem ALTER COLUMN l_quantity TYPE numeric(16,2)",
+      "expected": "metadata",
+      "pred": {
+        "work_shadow": "metadata",
+        "work_source": "shadow",
+        "work_rules": "metadata",
+        "lock": "ACCESS EXCLUSIVE",
+        "seconds": 0.0,
+        "risk": "yellow",
+        "findings": [
+          "LOCK_TIMEOUT_MISSING"
+        ],
+        "work_mb": []
+      },
+      "actual": {
+        "work": "metadata",
+        "lock": "ACCESS EXCLUSIVE",
+        "seconds": 0.003107300000010582,
+        "scanned": []
+      },
+      "calibrated_seconds": 0.0,
+      "expected_seconds": null
+    },
+    {
+      "id": "M4",
+      "sql": "ALTER TABLE tpch.orders ALTER COLUMN o_shippriority TYPE bigint",
+      "expected": "rewrite",
+      "pred": {
+        "work_shadow": "rewrite",
+        "work_source": "shadow",
+        "work_rules": "rewrite",
+        "lock": "ACCESS EXCLUSIVE",
+        "seconds": 10.5052734375,
+        "risk": "red",
+        "findings": [
+          "TYPE_CHANGE_REWRITE",
+          "TABLE_REWRITE",
+          "LOCK_TIMEOUT_MISSING"
+        ],
+        "work_mb": []
+      },
+      "actual": {
+        "work": "rewrite",
+        "lock": "ACCESS EXCLUSIVE",
+        "seconds": 3.0683427000003576,
+        "scanned": [
+          "tpch.orders"
+        ]
+      },
+      "calibrated_seconds": 17.57108733110383,
+      "expected_seconds": 4.392771832775957
+    },
+    {
+      "id": "M5",
+      "sql": "CREATE INDEX lineitem_receipt ON tpch.lineitem (l_receiptdate)",
+      "expected": "index_build",
+      "pred": {
+        "work_shadow": "index_build",
+        "work_source": "shadow",
+        "work_rules": "index_build",
+        "lock": "SHARE",
+        "seconds": 12.949866027832032,
+        "risk": "red",
+        "findings": [
+          "INDEX_NOT_CONCURRENT"
+        ],
+        "work_mb": [
+          [
+            "index_key_mb_per_s",
+            114.34642791748047
+          ]
+        ]
+      },
+      "actual": {
+        "work": "index_build",
+        "lock": "SHARE",
+        "seconds": 2.9112234999993234,
+        "scanned": [
+          "tpch.lineitem"
+        ]
+      },
+      "calibrated_seconds": 10.761239442975842,
+      "expected_seconds": null
+    },
+    {
+      "id": "M6",
+      "sql": "ALTER TABLE tpch.customer ADD CONSTRAINT c_bal CHECK (c_acctbal > -10000)",
+      "expected": "scan",
+      "pred": {
+        "work_shadow": "scan",
+        "work_source": "shadow",
+        "work_rules": "scan",
+        "lock": "ACCESS EXCLUSIVE",
+        "seconds": 0.11963541666666666,
+        "risk": "yellow",
+        "findings": [
+          "CHECK_VALIDATION_SCAN",
+          "LOCK_TIMEOUT_MISSING"
+        ],
+        "work_mb": []
+      },
+      "actual": {
+        "work": "scan",
+        "lock": "ACCESS EXCLUSIVE",
+        "seconds": 0.036951500000213855,
+        "scanned": [
+          "tpch.customer"
+        ]
+      },
+      "calibrated_seconds": 0.09616606890990345,
+      "expected_seconds": 0.024041517227475863
+    },
+    {
+      "id": "M7",
+      "sql": "ALTER TABLE tpch.orders ALTER COLUMN o_comment SET NOT NULL",
+      "expected": "scan",
+      "pred": {
+        "work_shadow": "scan",
+        "work_source": "shadow",
+        "work_rules": "scan",
+        "lock": "ACCESS EXCLUSIVE",
+        "seconds": 2.0833333333333335,
+        "risk": "yellow",
+        "findings": [
+          "NOT_NULL_SCAN",
+          "LOCK_TIMEOUT_MISSING"
+        ],
+        "work_mb": []
+      },
+      "actual": {
+        "work": "scan",
+        "lock": "ACCESS EXCLUSIVE",
+        "seconds": 0.2909938000002512,
+        "scanned": [
+          "tpch.orders"
+        ]
+      },
+      "calibrated_seconds": 2.713788527187636,
+      "expected_seconds": 0.678447131796909
+    },
+    {
+      "id": "M8",
+      "sql": "ALTER TABLE tpch.lineitem ADD CONSTRAINT l_part_fk FOREIGN KEY (l_partkey) REFERENCES tpch.part",
+      "expected": "scan",
+      "pred": {
+        "work_shadow": "scan",
+        "work_source": "shadow",
+        "work_rules": "scan",
+        "lock": "SHARE ROW EXCLUSIVE",
+        "seconds": 5.326770833333334,
+        "risk": "yellow",
+        "findings": [
+          "FK_VALIDATION_SCAN"
+        ],
+        "work_mb": []
+      },
+      "actual": {
+        "work": "scan",
+        "lock": "SHARE ROW EXCLUSIVE",
+        "seconds": 1.9426010999995924,
+        "scanned": [
+          "tpch.lineitem",
+          "tpch.part"
+        ]
+      },
+      "calibrated_seconds": 4.019964044698893,
+      "expected_seconds": 1.0049910111747233
+    },
+    {
+      "id": "M9",
+      "sql": "ALTER TABLE tpch.lineitem ADD CONSTRAINT l_disc CHECK (l_discount >= 0) NOT VALID",
+      "expected": "metadata",
+      "pred": {
+        "work_shadow": "metadata",
+        "work_source": "shadow",
+        "work_rules": "metadata",
+        "lock": "ACCESS EXCLUSIVE",
+        "seconds": 0.0,
+        "risk": "yellow",
+        "findings": [
+          "LOCK_TIMEOUT_MISSING"
+        ],
+        "work_mb": []
+      },
+      "actual": {
+        "work": "metadata",
+        "lock": "ACCESS EXCLUSIVE",
+        "seconds": 0.0017627999995966093,
+        "scanned": []
+      },
+      "calibrated_seconds": 0.0,
+      "expected_seconds": null
+    },
+    {
+      "id": "M10",
+      "sql": "ALTER TABLE tpch.customer ALTER COLUMN c_comment TYPE varchar(200)",
+      "expected": "metadata",
+      "pred": {
+        "work_shadow": "metadata",
+        "work_source": "shadow",
+        "work_rules": "metadata",
+        "lock": "ACCESS EXCLUSIVE",
+        "seconds": 0.0,
+        "risk": "yellow",
+        "findings": [
+          "LOCK_TIMEOUT_MISSING"
+        ],
+        "work_mb": []
+      },
+      "actual": {
+        "work": "metadata",
+        "lock": "ACCESS EXCLUSIVE",
+        "seconds": 0.00247990000025311,
+        "scanned": []
+      },
+      "calibrated_seconds": 0.0,
+      "expected_seconds": null
+    },
+    {
+      "id": "M11",
+      "sql": "ALTER TABLE tpch.orders ADD CONSTRAINT o_cmt_nn NOT NULL o_comment NOT VALID",
+      "expected": "metadata",
+      "pred": {
+        "work_shadow": "metadata",
+        "work_source": "shadow",
+        "work_rules": "metadata",
+        "lock": "ACCESS EXCLUSIVE",
+        "seconds": 0.0,
+        "risk": "yellow",
+        "findings": [
+          "LOCK_TIMEOUT_MISSING"
+        ],
+        "work_mb": []
+      },
+      "actual": {
+        "work": "metadata",
+        "lock": "ACCESS EXCLUSIVE",
+        "seconds": 0.0026312999998481246,
+        "scanned": []
+      },
+      "calibrated_seconds": 0.0,
+      "expected_seconds": null
+    },
+    {
+      "id": "M12",
+      "sql": "CLUSTER tpch.part USING part_pkey",
+      "expected": "rewrite",
+      "pred": {
+        "work_shadow": "rewrite",
+        "work_source": "shadow",
+        "work_rules": "rewrite",
+        "lock": "ACCESS EXCLUSIVE",
+        "seconds": 0.7490234375,
+        "risk": "yellow",
+        "findings": [
+          "TABLE_REWRITE",
+          "LOCK_TIMEOUT_MISSING"
+        ],
+        "work_mb": []
+      },
+      "actual": {
+        "work": "rewrite",
+        "lock": "ACCESS EXCLUSIVE",
+        "seconds": 0.27873470000031375,
+        "scanned": [
+          "tpch.part"
+        ]
+      },
+      "calibrated_seconds": 1.0885522218050363,
+      "expected_seconds": 0.2721380554512591
+    },
+    {
+      "id": "M13",
+      "sql": "ALTER TABLE tpch.lineitem ALTER COLUMN l_comment TYPE text",
+      "expected": "metadata",
+      "pred": {
+        "work_shadow": "metadata",
+        "work_source": "shadow",
+        "work_rules": "metadata",
+        "lock": "ACCESS EXCLUSIVE",
+        "seconds": 0.0,
+        "risk": "yellow",
+        "findings": [
+          "LOCK_TIMEOUT_MISSING"
+        ],
+        "work_mb": []
+      },
+      "actual": {
+        "work": "metadata",
+        "lock": "ACCESS EXCLUSIVE",
+        "seconds": 0.0035359000003154506,
+        "scanned": []
+      },
+      "calibrated_seconds": 0.0,
+      "expected_seconds": null
+    }
+  ],
+  "summary": {
+    "dml_calibrated_ratio": {
+      "n": 12,
+      "median": 2.6651555327571037,
+      "p90": 6.253756377340598,
+      "max": 6.891299999551848,
+      "within_2x": 0.3333333333333333,
+      "within_10x": 1.0
+    },
+    "ddl_calibrated_ratio": {
+      "n": 7,
+      "median": 3.696466259968822,
+      "p90": 7.166316566034022,
+      "max": 9.325932467239141,
+      "within_2x": 0.0,
+      "within_10x": 1.0
+    },
+    "calibrated_under": [
+      "D7"
+    ],
+    "dml_expected_ratio": {
+      "n": 12,
+      "median": 1.8612139532352316,
+      "p90": 3.7687703846349825,
+      "max": 6.891299999551848,
+      "within_2x": 0.5,
+      "within_10x": 1.0
+    },
+    "ddl_expected_ratio": {
+      "n": 6,
+      "median": 1.506685047719026,
+      "p90": 2.1322184116301304,
+      "max": 2.3314831168097854,
+      "within_2x": 0.8333333333333334,
+      "within_10x": 1.0
+    },
+    "expected_under": [
+      "D3",
+      "D7",
+      "D11",
+      "M2",
+      "M6",
+      "M8",
+      "M12"
+    ],
+    "default_under": [
+      "D7"
+    ],
+    "dml_q_shadow": {
+      "n": 12,
+      "median": 1.0672666320455724,
+      "p90": 1.7212121212121212,
+      "max": 4.535756534897826,
+      "within_2x": 0.9166666666666666,
+      "within_10x": 1.0
+    },
+    "dml_q_live": {
+      "n": 12,
+      "median": 1.0672666320455724,
+      "p90": 1.7212121212121212,
+      "max": 4.535756534897826,
+      "within_2x": 0.9166666666666666,
+      "within_10x": 1.0
+    },
+    "cascade_q": {
+      "n": 2,
+      "median": 1.303916081157977,
+      "p90": 1.495858734493598,
+      "max": 1.5438443978275034,
+      "within_2x": 1.0,
+      "within_10x": 1.0
+    },
+    "planner_q": {
+      "n": 9,
+      "median": 1.0,
+      "p90": 3.8000000000000003,
+      "max": 5.0,
+      "within_2x": 0.7777777777777778,
+      "within_10x": 1.0
+    },
+    "dml_seconds_ratio": {
+      "n": 12,
+      "median": 2.63949636305748,
+      "p90": 6.66446153479284,
+      "max": 7.4493774069195045,
+      "within_2x": 0.3333333333333333,
+      "within_10x": 1.0
+    },
+    "ddl_seconds_ratio": {
+      "n": 7,
+      "median": 3.2376335646989776,
+      "p90": 5.532702762236938,
+      "max": 7.159373613223151,
+      "within_2x": 0.0,
+      "within_10x": 1.0
+    },
+    "plans_same": 1.0,
+    "ddl_work_shadow_accuracy": 1.0,
+    "ddl_work_rules_accuracy": 1.0,
+    "ddl_lock_accuracy": 1.0
+  },
+  "calibration": {
+    "mb_per_s": {
+      "rewrite": {
+        "measured_median": 107.48908370563936,
+        "samples": 3,
+        "current_default": 40.0
+      },
+      "index_key": {
+        "measured_median": 39.277790907330555,
+        "samples": 1,
+        "current_default": 15.0
+      },
+      "scan": {
+        "measured_median": 742.6091448866954,
+        "samples": 2,
+        "current_default": 150.0
+      }
+    },
+    "dml_rows_per_s": {
+      "measured_median": 41424.131464962345,
+      "samples": 10,
+      "current_default": 20000.0
+    }
+  }
+}
