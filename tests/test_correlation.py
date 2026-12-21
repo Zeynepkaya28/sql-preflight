@@ -170,9 +170,14 @@ def test_a_row_estimate_that_may_be_low_gives_a_longer_duration_too(admin_dsn, c
     d = sa.locks.duration
     rows = sa.impact.modifications[0].estimate.rows
     assert "CORRELATED_PREDICATES" in _codes(sa)
-    # the most selective condition alone (a = 5: 1% of the rows) bounds the rows from above
+    # the most selective condition alone (a = 5 or b = 5: about 1% of the rows each, as the ANALYZE sample saw
+    # it) bounds the rows from above
     factor = sa.impact.rows_may_be_low_by
-    assert factor == pytest.approx(ROWS / 100 / rows, rel=0.1)
+    with psycopg.connect(admin_dsn) as conn:
+        alone = min(conn.execute(f"EXPLAIN (FORMAT JSON) SELECT 1 FROM cz.t WHERE {c} = 5").fetchone()[0][0]
+                    ["Plan"]["Plan Rows"] for c in ("a", "b"))
+    assert alone == pytest.approx(ROWS / 100, rel=0.3)
+    assert factor == pytest.approx(alone / rows)
     # only the row-dependent part grows: the full scan that finds the rows (no index on a, b) does not
     assert d.rows_seconds < d.seconds
     assert d.upper_seconds == pytest.approx(d.seconds + d.rows_seconds * (factor - 1))
