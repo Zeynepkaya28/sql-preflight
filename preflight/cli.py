@@ -23,7 +23,27 @@ from preflight.output import (
     render_snapshot_summary,
 )
 
-app = typer.Typer(
+
+def _tolerate_code_page() -> None:
+    # A console whose code page cannot encode the risk emoji (e.g. cp1254 on Windows) would
+    # otherwise crash with UnicodeEncodeError after the analysis is done, or in --help; degrade to '?'.
+    for stream in (sys.stdout, sys.stderr):
+        encoding = (getattr(stream, "encoding", None) or "").lower().replace("-", "")
+        if encoding != "utf8" and hasattr(stream, "reconfigure"):
+            try:
+                stream.reconfigure(errors="replace")
+            except (ValueError, OSError):  # pragma: no cover - detached / closed streams
+                pass
+
+
+class _App(typer.Typer):
+    def __call__(self, *args, **kwargs):
+        # Typer prints --help and usage errors itself, before any command (and its _console()) runs
+        _tolerate_code_page()
+        return super().__call__(*args, **kwargs)
+
+
+app = _App(
     name="preflight",
     help=msg("SQL PreFlight: SQL ifadelerinin canlı veritabanındaki etkisini canlı veriye dokunmadan simüle eder.", "SQL PreFlight: simulates the production impact of SQL statements without touching production data."),
     no_args_is_help=True,
@@ -54,15 +74,7 @@ def _write_exports(findings, sarif: Path | None, codequality: Path | None) -> No
 
 
 def _console() -> Console:
-    # A console whose code page cannot encode the risk emoji (e.g. cp1254 on Windows) would
-    # otherwise crash with UnicodeEncodeError after the analysis is done; degrade to '?'.
-    for stream in (sys.stdout, sys.stderr):
-        encoding = (getattr(stream, "encoding", None) or "").lower().replace("-", "")
-        if encoding != "utf8" and hasattr(stream, "reconfigure"):
-            try:
-                stream.reconfigure(errors="replace")
-            except (ValueError, OSError):  # pragma: no cover - detached / closed streams
-                pass
+    _tolerate_code_page()
     return Console(highlight=False)
 
 

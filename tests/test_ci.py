@@ -432,6 +432,16 @@ def test_cli_ci_no_files_and_bad_config(tmp_path):
     assert runner.invoke(app, ["ci", "--root", str(tmp_path)]).exit_code == EXIT_INPUT_ERROR
 
 
+@pytest.mark.parametrize("args", [["--help"], ["check", "--help"], ["--lang", "en", "check", "--help"]])
+def test_help_does_not_crash_on_a_non_utf8_code_page(args):
+    """Typer prints the help itself, before a command runs: `preflight --help > help.txt` on Turkish Windows."""
+    env = {**os.environ, "PYTHONIOENCODING": "cp1254", "PYTHONUTF8": "0"}
+    proc = subprocess.run([sys.executable, "-c", "from preflight.cli import app; app()", *args],
+                          capture_output=True, env=env)
+    assert proc.returncode == 0, proc.stderr.decode("cp1254", "replace")[-500:]
+    assert b"--help" in proc.stdout
+
+
 def test_cli_survives_a_console_without_emoji(tmp_path):
     """A non-UTF-8 console (cp1254 on Turkish Windows) must not crash on the risk emoji."""
     sql = tmp_path / "q.sql"
