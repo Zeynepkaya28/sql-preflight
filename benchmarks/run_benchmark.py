@@ -8,6 +8,7 @@
     python benchmarks/run_benchmark.py --dataset yelp --data-dir <folder with the Yelp files converted to CSV>
     python benchmarks/run_benchmark.py --dataset taxi --data-dir <folder with the 2016-01 and 2016-02 taxi CSVs>
     python benchmarks/run_benchmark.py --dataset instacart --data-dir <...> --cold   # cold cache
+    python benchmarks/run_benchmark.py --sf 1 --load 8   # 8 concurrent pgbench clients during the measurements
 
 With --cold every measured statement starts with empty caches: PostgreSQL's shared buffers are emptied
 with pg_buffercache_evict_all() (PostgreSQL 18,
@@ -15,6 +16,11 @@ https://www.postgresql.org/docs/18/pgbuffercache.html#PGBUFFERCACHE-PG-BUFFERCAC
 kernel page cache of the Docker host with a privileged ``echo 3 > /proc/sys/vm/drop_caches``. Emptying
 the shared buffers alone is not enough: a 1.5M-row scan took 31 ms after it and 242 ms after both
 (measured on PostgreSQL 18). Results go to ``<dataset>-cold.json`` / ``.md``.
+
+With --load N, N pgbench clients run the built-in TPC-B-like script (reads, updates and inserts;
+https://www.postgresql.org/docs/18/pgbench.html) against a separate database on the production server
+while every statement is measured: they share its CPUs, disk, WAL and shared buffers, not its tables.
+The predictions and the snapshot are taken before the load starts. Results go to ``<stem>-loadN``.
 Caution: on Docker Desktop (Windows, 16 GB) the Instacart run took the whole Docker VM down at D10, and
 every other container on the machine stopped with it. Run it where no other containers matter.
 
@@ -217,6 +223,32 @@ def dml_predictions(dsn: str, snapshot, shadow: ShadowDatabase) -> dict[str, dic
 
 
 COLD = False   # --cold: empty the caches before every measured statement
+LOAD_SCALE = 50   # pgbench scale factor: 50 x 100,000 accounts, ~750 MB, as large as the shared buffers
+
+
+def start_load(container: str, dsn: str, clients: int) -> None:
+    """Fill a separate database with pgbench's tables and start ``clients`` clients on it in the background."""
+    with psycopg.connect(dsn, autocommit=True) as c:
+        c.execute("CREATE DATABASE loadgen")
+    subprocess.run(["docker", "exec", "-u", "postgres", container, "pgbench", "-i", "-q", "-s", str(LOAD_SCALE),
+                    "loadgen"], check=True, capture_output=True)
+    subprocess.run(["docker", "exec", "-d", "-u", "postgres", container, "pgbench", "-n", "-c", str(clients),
+                    "-j", str(clients), "-T", "86400", "loadgen"], check=True)
+    time.sleep(10)   # let the clients connect and warm up
+
+
+def load_stats(dsn: str) -> tuple[int, int]:
+    """(transactions committed in loadgen so far, its active sessions now)."""
+    with psycopg.connect(dsn, autocommit=True) as c:
+        commits = c.execute("SELECT xact_commit FROM pg_stat_database WHERE datname = 'loadgen'").fetchone()
+        active = c.execute("SELECT count(*) FROM pg_stat_activity WHERE datname = 'loadgen' AND state = 'active'"
+                           ).fetchone()[0]
+    return (commits[0] if commits else 0), active
+
+
+def stop_load(dsn: str) -> None:
+    with psycopg.connect(dsn, autocommit=True) as c:
+        c.execute("SELECT pg_terminate_backend(pid) FROM pg_stat_activity WHERE datname = 'loadgen'")
 
 
 def drop_caches(dsn: str) -> None:
@@ -466,6 +498,8 @@ def main() -> None:
     ap.add_argument("--data-dir", type=Path, help="folder with the dataset's CSV files (real datasets)")
     ap.add_argument("--out-dir", type=Path, default=Path(__file__).parent / "results")
     ap.add_argument("--cold", action="store_true", help="empty the caches before every measured statement")
+    ap.add_argument("--load", type=int, default=0, metavar="N",
+                    help="run N concurrent pgbench clients on the production server during the measurements")
     args = ap.parse_args()
     global SCHEMA, DML, DDL, QUERIES, COLD
     COLD = args.cold
@@ -479,8 +513,10 @@ def main() -> None:
                                      check=True).stdout)
     result: dict[str, Any] = {"sf": args.sf if args.dataset == "tpch" else None,
                               "title": ((W.TITLE if W else f"TPC-H biçimli veri, SF {args.sf:g}")
-                                        + (" — soğuk önbellek" if args.cold else "")) if (W or args.cold) else None,
-                              "cold": args.cold,
+                                        + (" — soğuk önbellek" if args.cold else "")
+                                        + (f" — {args.load} eşzamanlı istemci yükü" if args.load else ""))
+                             if (W or args.cold or args.load) else None,
+                              "cold": args.cold, "load_clients": args.load,
                               "date": dt.date.today().isoformat(),
                               "env": {"cpus": info.get("NCPU"), "memory_gb": info.get("MemTotal", 0) / 2**30,
                                       "host": platform.platform()}, "timings": {}}
@@ -505,8 +541,18 @@ def main() -> None:
         with psycopg.connect(dsn, autocommit=True) as c:
             c.execute("CREATE EXTENSION IF NOT EXISTS pg_stat_statements")
             c.execute("SELECT pg_stat_statements_reset()")
+        if args.load:
+            log(f"starting {args.load} pgbench clients …")
+            start_load(prod.name, dsn, args.load)
+            commits0, t_load = load_stats(dsn)[0], time.perf_counter()
         ddl_act = ddl_actuals(dsn)
         dml_act = dml_actuals(dsn)
+        if args.load:
+            commits1, active = load_stats(dsn)
+            result["background"] = {"clients": args.load, "tps": (commits1 - commits0) / (time.perf_counter() - t_load),
+                                    "active_at_end": active}
+            stop_load(dsn)
+            log(f"background load: {result['background']['tps']:.0f} tps")
         log("calibrated durations (leave-one-out) …")
         calibrated = calibrated_durations(dsn, snapshot)
 
@@ -558,7 +604,8 @@ def main() -> None:
         "ddl_lock_accuracy": sum(d["pred"]["lock"] == d["actual"]["lock"] for d in result["ddl"]) / len(DDL),
     }
     result["calibration"] = calibrate(snapshot, ddl_pred, ddl_act, dml_pred, dml_act)
-    stem = (f"sf{args.sf:g}" if args.dataset == "tpch" else args.dataset) + ("-cold" if args.cold else "")
+    stem = ((f"sf{args.sf:g}" if args.dataset == "tpch" else args.dataset) + ("-cold" if args.cold else "")
+            + (f"-load{args.load}" if args.load else ""))
     (args.out_dir / f"{stem}.json").write_text(json.dumps(result, indent=2, ensure_ascii=False, default=str),
                                                encoding="utf-8")
     write_markdown(args.out_dir / f"{stem}.md", result)

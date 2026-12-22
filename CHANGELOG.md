@@ -1,5 +1,14 @@
 # Changelog
 
+## Unreleased
+
+### Added
+
+- `run_benchmark.py --load N` runs N pgbench clients on the production server's own CPUs, disk and shared
+  buffers while every statement is measured. On TPC-H SF 1, 8 clients (1,749 tps) made the statements a median
+  1.2× slower, 32 clients (4,965 tps) 1.6× and at most 2.9×. Speeds calibrated from a quiet history still covered
+  all 16 measurable statements under 32 clients, so no load factor was added to the model.
+
 ## 0.4.39
 
 ### Changed

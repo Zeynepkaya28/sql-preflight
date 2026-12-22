@@ -455,6 +455,31 @@ What remains:
   10.5 s), and a jsonb GIN index the jsonb's width (23 s for 0.24 s). The heap of this table is read at about
   5 GB/s with a warm cache, so the default scan speed (150 MB/s) is 30× slow here; calibration brings it to 4×.
 
+## Under concurrent load: TPC-H SF 1
+
+`run_benchmark.py --load N` starts N pgbench clients (the built-in TPC-B-like script: reads, updates and
+inserts; [pgbench](https://www.postgresql.org/docs/18/pgbench.html)) on a separate database of the production
+server, 750 MB at scale 50, while every statement is measured. They share its 16 CPUs, its disk, its WAL and its
+1 GB of shared buffers, not its tables. The snapshot and the predictions are taken before the load starts.
+Same day, same machine: [sf1-load0.md](results/sf1-load0.md) (quiet), [sf1-load8.md](results/sf1-load8.md), [sf1-load32.md](results/sf1-load32.md).
+
+| Background | Throughput | Slower than quiet: median | p90 | Worst | Default figure ≥ real | Quiet-calibrated upper ≥ real |
+|---|---:|---:|---:|---:|---:|---:|
+| 8 clients | 1,749 tps | 1.2× | 1.6× | 1.8× (D11) | 15/16 | 16/16 |
+| 32 clients | 4,965 tps | 1.6× | 2.0× | 2.9× (D10) | 15/16 | 16/16 |
+
+Statements of 50 ms and longer; metadata-only DDL left out.
+
+- **The margin covers it.** Speeds calibrated from the history of a quiet server, with the margin a snapshot
+  applies, stayed above the real duration for all 16 statements even with 32 clients. A load factor read from
+  `pg_stat_activity` was not added: it would have doubled figures that already hold.
+- **DML slows more than DDL.** UPDATEs and DELETEs competed for WAL and buffers: 1.5–2.9× with 32 clients. Index
+  builds and rewrites, which run with `maintenance_work_mem` and write their own files, were 1.1–1.7× slower.
+- **The one miss is not the load's.** D7 is under the default figure with no load too (65.8 s quiet, 38.6 s
+  predicted); calibration covers it.
+- Not measured: load beyond the machine's CPUs (32 clients on 16 CPUs was the heaviest), a disk shared with
+  other machines, and lock waits behind long transactions (see the lock benchmark above).
+
 ## Cold cache: Instacart (partial)
 
 The runs above all had a warm cache. This run emptied the caches before every measured statement:
@@ -511,9 +536,9 @@ the case that matters: speeds learned from a warm history, a deploy on a cold se
   the planner; it only obtains the planner's estimate without touching production. Skewed and correlated
   data are measured separately (see above), and on six real datasets: Olist (190 MB), Instacart (2.4 GB), StackSample (3.2 GB), the 2015 US flight
   delays (1.2 GB), Yelp (6.2 GB) and the NYC taxi trips (4.2 GB).
-- **One machine, warm cache.** The TPC-H duration measurements include no concurrent load or cold cache.
-  The load benchmark above used 8 light worker threads, not a production workload; heavy I/O contention
-  would slow the DDL itself, which was not measured.
+- **One machine.** The durations were measured on one machine. Under concurrent load (pgbench, up to 32
+  clients on 16 CPUs) statements were up to 2.9× slower and the calibrated figures still held; a cold cache was
+  measured on part of Instacart. Neither is a production workload.
 - **Small sample.** 12 DML, 13 DDL and 9 queries are enough to show the direction, not to give statistical
   confidence intervals.
 - **Rolled-back transactions.** DML and DDL were measured in transactions that were rolled back. The work
