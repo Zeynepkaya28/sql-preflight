@@ -439,7 +439,8 @@ def test_help_does_not_crash_on_a_non_utf8_code_page(args):
     proc = subprocess.run([sys.executable, "-c", "from preflight.cli import app; app()", *args],
                           capture_output=True, env=env)
     assert proc.returncode == 0, proc.stderr.decode("cp1254", "replace")[-500:]
-    assert b"--help" in proc.stdout
+    # in GitHub Actions Typer forces colors, which split the option name
+    assert b"--help" in re.sub(rb"\x1b\[[0-9;]*m", b"", proc.stdout)
 
 
 def test_cli_survives_a_console_without_emoji(tmp_path):
