@@ -22,7 +22,7 @@ editörde gösterir. Tüm analizi `preflight` CLI'si yapar; eklenti onu çalış
 
 ## Kurulum
 
-1. CLI'yi kurun: `pip install "git+https://github.com/Zeynepkaya28/sql-preflight"` (veya depoyu klonlayıp `pip install -e .`).
+1. CLI'yi kurun: `pip install sql-preflight` (veya depoyu klonlayıp `pip install -e .`).
 2. Eklentiyi derleyin: `npm install && npm run compile`. VS Code'da *Run Extension* ile çalıştırın veya
    `npx @vscode/vsce package` ile `.vsix` üretip kurun.
 

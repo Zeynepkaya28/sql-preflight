@@ -1,5 +1,11 @@
 # Changelog
 
+## Unreleased
+
+### Changed
+
+- The package is on PyPI: `pip install sql-preflight`.
+
 ## 0.4.40
 
 ### Added

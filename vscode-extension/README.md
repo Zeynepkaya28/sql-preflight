@@ -25,7 +25,7 @@ them**. All analysis is done by the `preflight` CLI; the extension runs it and d
 
 ## Installation
 
-1. Install the CLI: `pip install "git+https://github.com/Zeynepkaya28/sql-preflight@v0"` (or clone the
+1. Install the CLI: `pip install sql-preflight` (or clone the
    repository and run `pip install -e .`).
 2. Build the extension: `npm install && npm run compile`. Start it in VS Code with *Run Extension*, or
    build a `.vsix` with `npx @vscode/vsce package` and install that.

@@ -68,13 +68,11 @@ structure are the same in both languages.
 Python 3.12+ is required.
 
 ```bash
-pip install "git+https://github.com/Zeynepkaya28/sql-preflight@v0"
+pip install sql-preflight
 ```
 
-> **Not on PyPI yet.** Until the first PyPI release is published by this repository's release workflow,
-> do not `pip install sql-preflight` from PyPI: the name is not ours yet, and a package someone else
-> registers under it would run on your machine. After the release, `pip install sql-preflight` works and
-> its build provenance can be verified (below).
+The package is on [PyPI](https://pypi.org/project/sql-preflight/) from 0.4.40 on; its build provenance can be
+verified (below). The command is `preflight`.
 
 or the container image (linux/amd64, linux/arm64):
 
