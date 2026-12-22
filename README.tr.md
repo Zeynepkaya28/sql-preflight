@@ -1179,6 +1179,12 @@ vscode-extension/  VS Code eklentisi (TypeScript; CLI'yi çağırır)
 benchmarks/    TPC-H biçimli benchmark (run_benchmark.py) ve sonuç raporu (RESULTS.tr.md)
 ```
 
+## Geri bildirim: tahmin doğru muydu?
+
+Süre modeli tek makinede, birkaç veri setiyle ölçüldü. Kontrol ettiğiniz bir ifadeyi sonra çalıştırdıysanız tahmin
+edilen ve gerçek süreyi [bu formla](https://github.com/Zeynepkaya28/sql-preflight/issues/new?template=estimate.yml) bildirin.
+Tutan tahminler de işe yarar. Kayıtlar herkese açıktır: tablo ve kolon adlarını değiştirin, snapshot eklemeyin.
+
 ## Testler
 
 ```bash

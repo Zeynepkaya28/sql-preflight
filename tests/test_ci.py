@@ -648,3 +648,21 @@ def test_publish_workflow_only_runs_on_published_releases():
     assert "password" not in str(pypi)             # trusted publishing: no token
     assert pypi["if"] == "vars.PYPI_PUBLISH == 'true'"   # off until a PyPI publisher is configured
     assert "if" not in wf["jobs"]["image"]
+
+
+def test_estimate_issue_form_is_valid_and_linked():
+    """GitHub drops an invalid form without an error; the README links would then open an empty issue."""
+    form = yaml.safe_load((ROOT / ".github" / "ISSUE_TEMPLATE" / "estimate.yml").read_text(encoding="utf-8"))
+    assert form["name"] and form["description"]
+    fields = [f for f in form["body"] if f["type"] != "markdown"]
+    ids, labels = [f["id"] for f in fields], [f["attributes"]["label"] for f in fields]
+    assert len(set(ids)) == len(ids) and len(set(labels)) == len(labels)
+    assert {f["type"] for f in fields} <= {"input", "textarea", "dropdown", "checkboxes"}
+    required = {f["id"] for f in fields if f.get("validations", {}).get("required")}
+    assert {"statement", "predicted", "actual"} <= required
+    for f in fields:
+        if f["type"] == "dropdown":     # unquoted None / Yes / No would not be strings
+            assert all(isinstance(o, str) for o in f["attributes"]["options"])
+    assert next(f for f in fields if f["id"] == "privacy")["attributes"]["options"][0]["required"] is True
+    for readme in ("README.md", "README.tr.md"):
+        assert "issues/new?template=estimate.yml" in (ROOT / readme).read_text(encoding="utf-8")

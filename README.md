@@ -1151,6 +1151,12 @@ benchmarks/    TPC-H-shaped benchmark (run_benchmark.py) and results (RESULTS.md
 prototypes/    statistics transfer prototype and its results
 ```
 
+## Feedback: was the estimate right?
+
+The duration model was measured on a few datasets on one machine. If you ran a statement after checking it, tell us
+the predicted and the real duration with [this form](https://github.com/Zeynepkaya28/sql-preflight/issues/new?template=estimate.yml).
+Good estimates help too. Issues are public: replace table and column names, and do not attach a snapshot.
+
 ## Tests
 
 ```bash
