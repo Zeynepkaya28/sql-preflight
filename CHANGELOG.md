@@ -1,5 +1,16 @@
 # Changelog
 
+## Unreleased
+
+### Changed
+
+- The package is on PyPI: `pip install sql-preflight`.
+
+### Fixed
+
+- `preflight --help` no longer crashes when its output is redirected on a console with a non-UTF-8 code page (e.g.
+  Turkish Windows); the risk emoji are written as `?` there.
+
 ## 0.4.40
 
 ### Added

@@ -73,13 +73,11 @@ iki dilde de aynıdır.
 Python 3.12+ gerekir.
 
 ```bash
-pip install "git+https://github.com/Zeynepkaya28/sql-preflight@v0"
+pip install sql-preflight
 ```
 
-> **Henüz PyPI'da değil.** Bu deponun sürüm iş akışı ilk PyPI sürümünü yayınlayana kadar PyPI'dan
-> `pip install sql-preflight` yapmayın: ad henüz bize ait değil ve başkasının bu adla kaydedeceği bir paket
-> makinenizde çalışır. Sürümden sonra `pip install sql-preflight` çalışır ve derleme kaydı doğrulanabilir
-> (aşağıda).
+Paket 0.4.40'tan itibaren [PyPI'da](https://pypi.org/project/sql-preflight/); derleme kaydı doğrulanabilir
+(aşağıda). Komutun adı `preflight`.
 
 ya da container imajı (linux/amd64, linux/arm64):
 
