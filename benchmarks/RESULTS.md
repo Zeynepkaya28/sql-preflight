@@ -409,8 +409,18 @@ D11 (`pickup_longitude = 0 AND pickup_latitude = 0`, 60×) all had calibrated fi
 
 What remains:
 
-- M3, a B-tree on two `numeric` columns: 29.3 s real, 22.3 s calibrated (the default 60 s covers it). Comparing
-  numerics costs more CPU than the timestamps the speed was learned from; the model sees only the width.
+- M3, a B-tree on two `numeric` columns, was above its calibrated figure (29.3 s real, 22.3 s calibrated): comparing
+  numerics costs more CPU than the timestamps the speed was learned from. **Fixed since:** the model adds bytes per
+  `numeric` and text key column. In a rerun M3 took 18.0 s for a calibrated 42.2 s (typical 17.7 s). The computer
+  slept during M4 of that rerun, so its later durations are not used and the tables here are from the first run.
+
+  | B-tree key, 8 million rows, PostgreSQL 18 | Seconds (two runs) |
+  |---|---:|
+  | integer / bigint / timestamp | 1.2-1.4 |
+  | numeric (random / few distinct) | 2.5-2.7 / 3.2-3.3 |
+  | two numerics, few distinct | 5.5-5.6 |
+  | 12-character text, en_US.utf8 | 6.4-6.6 |
+  | the same, `COLLATE "C"` | 1.7-1.8 |
 - Overestimates, safe: `dropoff < pickup` (D8) gets the planner's fixed 1/3, 7.4 million rows for 67, and
   `payment_type IN (SELECT ... 'Dispute')` (D12) the average share of a payment type, 3.7 million for 27,792.
   The blizzard of 23 January (D5) had 78,133 trips where the histogram expected 160,953.

@@ -413,8 +413,19 @@ için 10,3 sn), üst değerleri üstündeydi (56,9 sn).
 
 Kalanlar:
 
-- M3, iki `numeric` kolon üzerinde B-tree: gerçek 29,3 sn, kalibre 22,3 sn (varsayılan 60 sn kapsıyor). numeric
-  karşılaştırmak, hızın öğrenildiği zaman damgalarından daha çok CPU harcıyor; model yalnızca genişliği görüyor.
+- M3, iki `numeric` kolon üzerinde B-tree, kalibre değerini aşmıştı (gerçek 29,3 sn, kalibre 22,3 sn): numeric
+  karşılaştırmak, hızın öğrenildiği zaman damgalarından daha çok CPU harcıyor. **Sonradan düzeltildi:** model her
+  `numeric` ve metin anahtar kolonu için bayt ekliyor. Yeniden çalıştırmada M3 18,0 sn sürdü, kalibre değer
+  42,2 sn (tipik 17,7 sn). O çalıştırmada M4 sırasında bilgisayar uykuya geçti; sonraki süreler kullanılmadı,
+  buradaki tablolar ilk çalıştırmadandır.
+
+  | B-tree anahtarı, 8 milyon satır, PostgreSQL 18 | Saniye (iki ölçüm) |
+  |---|---:|
+  | integer / bigint / timestamp | 1,2-1,4 |
+  | numeric (rastgele / az farklı değer) | 2,5-2,7 / 3,2-3,3 |
+  | iki numeric, az farklı değer | 5,5-5,6 |
+  | 12 karakterlik metin, en_US.utf8 | 6,4-6,6 |
+  | aynısı, `COLLATE "C"` | 1,7-1,8 |
 - Güvenli yöndeki fazla tahminler: `dropoff < pickup` (D8) planlayıcının sabit 1/3'ünü alıyor, 67 satır için
   7,4 milyon; `payment_type IN (SELECT ... 'Dispute')` (D12) bir ödeme türünün ortalama payını, 27.792 için
   3,7 milyon. 23 Ocak kar fırtınasında (D5) histogramın beklediği 160.953 yerine 78.133 yolculuk vardı.

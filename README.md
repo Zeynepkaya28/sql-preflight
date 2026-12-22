@@ -240,7 +240,8 @@ Every entry in `notes` has a machine-readable `code` and a `message` in the sele
 - **Duration estimates are rough** (`confidence: low`). For DDL the table size is divided by a throughput value,
   for DML the row count by a rows/s value, plus a full read of every table the plan scans sequentially to
   find the rows. An index build is a table scan plus the work on the indexed values: for a B-tree, rows ×
-  (key width + 16 bytes) of index entries; for GIN, rows × twice the indexed columns' width (`pg_stats.avg_width`
+  (key width + 16 bytes) of index entries, plus 32 bytes per `numeric` and 64 per text key column, which are
+  slower to compare (not text in the C collation: `COLLATE "C"`, `text_pattern_ops`); for GIN, rows × twice the indexed columns' width (`pg_stats.avg_width`
   is the compressed size; the build parses the text). An expression counts the columns it reads. Other methods
   (hash, GiST, SP-GiST) keep the table-size figure and the report says they are not modelled; BRIN is a table scan.
   A hash index on repeated values also gets their square: each insert walks the bucket's overflow chain, so a
@@ -604,6 +605,10 @@ preflight gate migrations/V42__add_column.sql --dsn-env PREFLIGHT_DSN && psql -f
   `CREATE INDEX ON ONLY` (catalog only, instant) were measured in `pg_locks` on PostgreSQL 18.
 - Transaction age, state and application name come from the `setup-role --activity` function, which returns no
   query texts. A privileged role uses `pg_stat_activity`. Without either, the `ACTIVITY_HIDDEN` note is added.
+- With 8 or more sessions running a statement in this database (the median of the samples), a `SERVER_BUSY`
+  warning says the migration may take longer than predicted: the durations do not include other load. 8 is the
+  smallest load the [benchmark](benchmarks/RESULTS.md) measured. It does not change the verdict or the exit code,
+  and it does not know what is usual on your server or how many CPUs it has.
 - Exit code: `0` safe to run now, `1` wait. Read-only; it never touches any session.
 
 ### `preflight rollback` — rollback script

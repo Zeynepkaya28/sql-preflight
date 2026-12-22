@@ -250,7 +250,9 @@ içerir. Örnekler:
 - **Süre tahmini kabadır** (`confidence: low`). DDL için tablo boyutu bir throughput değerine bölünür,
   DML için satır sayısı bir satır/sn değerine bölünür; satırları bulmak için planın sıralı taradığı her
   tablonun tam okunması da eklenir. İndeks oluşturma, tablo taraması artı indekslenen değerler üzerindeki iştir:
-  B-tree için satır × (anahtar genişliği + 16 bayt) indeks girdisi; GIN için satır × indekslenen kolonların
+  B-tree için satır × (anahtar genişliği + 16 bayt) indeks girdisi, ayrıca karşılaştırması
+  daha yavaş olan her `numeric` anahtar kolonu için 32, her metin kolonu için 64 bayt (C sıralamasındaki metin
+  hariç: `COLLATE "C"`, `text_pattern_ops`); GIN için satır × indekslenen kolonların
   genişliğinin iki katı (`pg_stats.avg_width` sıkıştırılmış boyuttur; oluşturma metni ayrıştırır). Bir ifade
   okuduğu kolonlarla sayılır. BRIN bir tablo taramasıdır. Tekrarlanan değerlerdeki hash indeksine bunların karesi
   de eklenir: her ekleme kovanın taşma zincirini yürür, n satırlı bir değer ~n² sayfa ziyareti tutar (NYC taksi
@@ -624,6 +626,10 @@ preflight gate migrations/V42__add_column.sql --dsn-env PREFLIGHT_DSN && psql -f
 - Transaction yaşı, durum ve uygulama adı `setup-role --activity` fonksiyonundan alınır. Bu fonksiyon sorgu
   metni döndürmez. Yetkili bir rolde `pg_stat_activity` kullanılır. İkisi de yoksa `ACTIVITY_HIDDEN`
   notu eklenir.
+- Bu veritabanında 8 ya da daha fazla oturum ifade çalıştırıyorsa (örneklerin medyanı) `SERVER_BUSY` uyarısı,
+  migration'ın tahminden uzun sürebileceğini söyler: süreler diğer yükü içermez. 8,
+  [benchmark'ın](benchmarks/RESULTS.tr.md) ölçtüğü en küçük yüktür. Kararı ve çıkış kodunu değiştirmez;
+  sunucunuzda neyin olağan olduğunu ve kaç CPU bulunduğunu bilmez.
 - Çıkış kodu: `0` şimdi çalıştırılabilir, `1` bekleyin. Salt-okunurdur; hiçbir oturuma dokunmaz.
 
 ### `preflight rollback` — geri alma betiği

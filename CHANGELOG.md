@@ -10,6 +10,17 @@
   1.2× slower, 32 clients (4,965 tps) 1.6× and at most 2.9×. With speeds
   calibrated from a quiet history, the upper figure still covered all 16 measurable statements under 32 clients;
   the main figure covered 13 (15 with no load). No load factor was added to the model.
+- `preflight gate` counts the sessions running a statement in the database and adds a `SERVER_BUSY` warning at 8
+  or more: predicted durations do not include other load. The verdict does not change.
+
+### Changed
+
+- A B-tree key column costs by its type, not only its width: 32 extra bytes per row for `numeric`, 64 for text in
+  a collation other than C. On PostgreSQL 18, 8 million rows took 1.2-1.4 s for an integer or timestamp, 2.5-3.3 s
+  for a numeric, 5.5 s for two numerics and 6.4 s for 12-character text (1.7 s with `COLLATE "C"`). B-tree figures
+  on such columns go up, others stay. The snapshot records whether the database's collation is byte-ordered; an
+  older snapshot is assumed not to be. On the NYC taxi trips an index on two numerics is now covered by the
+  calibrated figure (18.0 s real, 42.2 s predicted; before 29.3 s and 22.3 s).
 
 ## 0.4.39
 

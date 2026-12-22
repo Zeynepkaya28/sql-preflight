@@ -569,6 +569,14 @@ def plain_index_columns(stmt: ast.IndexStmt) -> bool:
         for e in stmt.indexParams or ())
 
 
+def _byte_order(e: ast.IndexElem) -> bool:
+    """Whether the index compares this column's text byte by byte: COLLATE "C" / "POSIX", or a *_pattern_ops
+    operator class (https://www.postgresql.org/docs/18/indexes-opclass.html)."""
+    collation = e.collation[-1].sval if e.collation else None
+    opclass = e.opclass[-1].sval if e.opclass else ""
+    return collation in {"C", "POSIX"} or opclass.endswith("_pattern_ops")
+
+
 def _alter_subcommand(cmd: ast.AlterTableCmd) -> DdlSubcommand:
     raw = _enum_name(cmd.subtype) or "?"
     action = _ALTER_ACTION_OVERRIDES.get(raw) or _camel_to_words(raw.removeprefix("AT_"))
@@ -644,6 +652,7 @@ def _describe(stmt: ast.Node) -> tuple[str, StatementCategory, DdlInfo | None, l
                 "custom_equality": any(e.collation or e.opclass for e in stmt.indexParams or ()),
                 "method": stmt.accessMethod,
                 "columns": cols,
+                "byte_order": [_byte_order(e) for e in stmt.indexParams or ()],
                 "partial_predicate": _deparse(stmt.whereClause) if stmt.whereClause else None,
                 "if_not_exists": bool(stmt.if_not_exists),
                 "plain_columns": plain_index_columns(stmt),
