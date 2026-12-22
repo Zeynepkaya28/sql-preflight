@@ -11,7 +11,7 @@ from typer.testing import CliRunner
 
 from preflight.analyzers.pipeline import analyze_script
 from preflight.cli import EXIT_RISK, app
-from preflight.gate import check_gate
+from preflight.gate import BUSY_SESSIONS, check_gate
 from preflight.metadata import connect_readonly
 from preflight.metadata.role import setup_role_sql
 
@@ -152,3 +152,30 @@ def test_prepared_transaction_holding_a_lock_is_a_blocker(prepared_dsn):
         with psycopg.connect(prepared_dsn, autocommit=True) as c:
             c.execute("ROLLBACK PREPARED 'pf_test'")
     assert _gate(prepared_dsn, snap, ALTER).verdict == "go"
+
+
+def test_a_busy_server_is_pointed_out(admin_dsn, snapshot):
+    # the load benchmark: the main figure was too low for 3 of 16 statements with 32 clients
+    quiet = _gate(admin_dsn, snapshot, ALTER)
+    assert quiet.active_sessions < BUSY_SESSIONS and "SERVER_BUSY" not in {n.code for n in quiet.notes}
+    with contextlib.ExitStack() as stack:
+        conns = [stack.enter_context(psycopg.connect(admin_dsn, autocommit=True)) for _ in range(BUSY_SESSIONS)]
+        for conn in conns:
+            conn.pgconn.send_query(b"SELECT pg_sleep(20)")
+        time.sleep(0.3)
+        busy = _gate(admin_dsn, snapshot, ALTER)
+        for conn in conns:
+            conn.pgconn.get_cancel().cancel()
+            while conn.pgconn.get_result() is not None:
+                pass
+    assert busy.active_sessions >= BUSY_SESSIONS
+    note = next(n for n in busy.notes if n.code == "SERVER_BUSY")
+    assert str(busy.active_sessions) in note.message
+    assert busy.verdict == "go"        # a warning, not a blocker
+
+
+def test_an_idle_connection_is_not_load(admin_dsn, snapshot):
+    with contextlib.ExitStack() as stack:
+        for _ in range(BUSY_SESSIONS):
+            stack.enter_context(psycopg.connect(admin_dsn, autocommit=True))
+        assert "SERVER_BUSY" not in {n.code for n in _gate(admin_dsn, snapshot, ALTER).notes}

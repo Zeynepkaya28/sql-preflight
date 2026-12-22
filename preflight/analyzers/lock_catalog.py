@@ -357,6 +357,14 @@ INDEX_TUPLE_OVERHEAD = 16
 GIN_VALUE_FACTOR = 2.0
 # key width when pg_stats has none (statistics not readable, or the column never analyzed)
 DEFAULT_KEY_WIDTH = 32
+# Sorting is most of a B-tree build, and some types compare slower than their width says: numeric calls a
+# function, text in a linguistic collation the C library's strcoll. Counted as extra key bytes per column, so
+# one speed fits all types. Measured on PostgreSQL 18 (8M rows, 512 MB maintenance_work_mem, two runs):
+# integer, bigint and timestamp 1.2-1.4 s; numeric 2.5-3.3 s, two repeating numerics 5.5-5.6 s; 12-character
+# text 6.4-6.6 s in en_US.utf8 and 1.7 s with COLLATE "C"; 8-character repeating text 3.6-3.8 s and 2.0 s.
+# At the integers' speed that is 19-34 bytes per numeric and 39-83 per text column.
+NUMERIC_KEY_EXTRA = 32
+TEXT_KEY_EXTRA = 64
 
 
 # A hash index puts equal keys in one bucket; an insert walks that bucket's overflow chain from its primary page
@@ -379,6 +387,8 @@ class IndexSpec:
     method: str
     columns: tuple[str | None, ...]
     definition: str | None = None
+    byte_order: tuple[bool, ...] = ()     # per column: its text is compared byte by byte (COLLATE "C")
+    n_key_columns: int | None = None      # the columns after these are INCLUDE columns: stored, not sorted
 
 
 @dataclass(frozen=True)
@@ -433,9 +443,9 @@ class Throughput:
     # index methods other than B-tree and GIN (hash, GiST, SP-GiST, BRIN): table MB per second. Their build
     # time is not modelled further; the report says so.
     index_build_mb_per_s: float = 50.0
-    # B-tree build after the table scan: MB of index entries (rows x (key width + INDEX_TUPLE_OVERHEAD))
-    # sorted and written per second. StackSample on the benchmark machine: 60-70 MB/s for text keys,
-    # more for integers (benchmarks/RESULTS.md, index builds); the default is about 4x slower.
+    # B-tree build after the table scan: MB of index entries (rows x (key width + INDEX_TUPLE_OVERHEAD), plus
+    # NUMERIC_KEY_EXTRA / TEXT_KEY_EXTRA) sorted and written per second. About 110-170 MB/s on the benchmark
+    # machine; the default is about 8x slower, as for a table scan.
     index_key_mb_per_s: float = 15.0
     # GIN build after the table scan: MB of indexed values (rows x avg_width x GIN_VALUE_FACTOR) turned into
     # entries per second; to_tsvector's parsing is most of it. StackSample: 30-36 MB/s; the default is

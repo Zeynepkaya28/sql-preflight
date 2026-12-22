@@ -378,6 +378,9 @@ class Snapshot:
     # this database: {"role": name or None (all roles), "all_databases": bool, "value": ...}. A
     # session of such a role starts with it. None: not captured (older snapshot).
     replication_role_settings: list[dict[str, Any]] | None = None
+    # whether the database's default collation compares text byte by byte (the C locale, or the builtin
+    # provider): sorting text for an index is then ~4x faster. None: not captured (older snapshot).
+    byte_order_collation: bool | None = None
     notes: list[Note] = field(default_factory=list)
 
     def table(self, name: str, schema: str | None = None) -> Table | None:

@@ -21,6 +21,8 @@ from preflight.analyzers.lock_catalog import (
     DEFAULT_THROUGHPUT,
     GIN_VALUE_FACTOR,
     HASH_DUPLICATE_SECONDS,
+    NUMERIC_KEY_EXTRA,
+    TEXT_KEY_EXTRA,
     INDEX_TUPLE_OVERHEAD,
     IndexSpec,
     STATEMENT_LOCKS,
@@ -36,7 +38,7 @@ from preflight.analyzers.lock_catalog import (
 from preflight.analyzers.resolver import Resolver
 from preflight.analyzers.resources import ResourceEstimate, estimate_resources, fmt_bytes
 from preflight.common import Note, Severity
-from preflight.metadata.models import Table
+from preflight.metadata.models import Column, Table
 from preflight.parser.models import ParsedStatement, StatementCategory, TableRef
 
 LONG_LOCK_SECONDS = 1.0
@@ -718,7 +720,8 @@ class LockAnalyzer:
         if ddl is None:
             return None
         if ddl.operation == "CREATE INDEX":
-            return [IndexSpec((ddl.options.get("method") or "btree").lower(), tuple(ddl.options.get("columns") or ()))]
+            return [IndexSpec((ddl.options.get("method") or "btree").lower(), tuple(ddl.options.get("columns") or ()),
+                              byte_order=tuple(ddl.options.get("byte_order") or ()))]
         if stmt.statement_type == "REINDEX":
             if ddl.object_type == "INDEX" and ddl.object_name:
                 found = self.resolver.index(ddl.object_name)
@@ -726,7 +729,10 @@ class LockAnalyzer:
             else:
                 indexes = list(table.indexes) if table is not None else []
             # REINDEX TABLE rebuilds each index with its own scan of the table
-            return [IndexSpec(i.method.lower(), tuple(i.columns), i.definition) for i in indexes] or None
+            return [IndexSpec(i.method.lower(), tuple(i.columns), i.definition,
+                              tuple(re.search(r'COLLATE (pg_catalog\.)?"(C|POSIX)"|_pattern_ops\b',
+                                              i.definition or "") is not None for _ in i.columns),
+                              i.n_key_columns) for i in indexes] or None
         specs = []
         for sc in ddl.subcommands:
             d = sc.details
@@ -752,6 +758,33 @@ class LockAnalyzer:
         text = column or definition or ""
         read = [n for n in names if re.search(rf'(?<![\w"]){re.escape(n)}(?![\w"])', text)]
         return float(sum(stats.get(n, DEFAULT_KEY_WIDTH) for n in read)) or float(DEFAULT_KEY_WIDTH)
+
+    def _compare_extra(self, table: Table, spec: IndexSpec) -> float:
+        """Extra key bytes for the columns that are slow to compare (NUMERIC_KEY_EXTRA, TEXT_KEY_EXTRA). An
+        expression counts as the slowest type it reads: its own type is not known."""
+        total = 0.0
+        for n, column in enumerate(spec.columns):
+            if spec.n_key_columns is not None and n >= spec.n_key_columns:
+                break
+            text = column or spec.definition or ""
+            read = [c for c in table.columns if c.name == column] or [
+                c for c in table.columns if re.search(rf'(?<![\w"]){re.escape(c.name)}(?![\w"])', text)]
+            byte_order = n < len(spec.byte_order) and spec.byte_order[n]
+            total += max((self._type_extra(c, byte_order) for c in read), default=0.0)
+        return total
+
+    def _type_extra(self, column: Column, byte_order: bool) -> float:
+        if column.type.endswith("[]"):
+            return 0.0
+        if column.type.startswith("numeric"):
+            return NUMERIC_KEY_EXTRA
+        if re.match(r"(text|character|citext)\b", column.type):
+            if column.collation:
+                byte_order = byte_order or column.collation.rsplit(".", 1)[-1] in {'"C"', '"POSIX"'}
+            else:       # the database's collation; not captured (older snapshot): the slow one, the safe side
+                byte_order = byte_order or bool(self.resolver.snapshot.byte_order_collation)
+            return 0.0 if byte_order else TEXT_KEY_EXTRA
+        return 0.0
 
     @staticmethod
     def _hash_duplicate_seconds(table: Table, spec: IndexSpec) -> float:
@@ -807,7 +840,8 @@ class LockAnalyzer:
                                  f"brin: scan {table_mb:,.1f} MB / {rate:,.0f} MB/s ({t.label_for('scan_mb_per_s')})"))
             elif spec.method in ("btree", "gin"):
                 if spec.method == "btree":
-                    key, mb = "index_key_mb_per_s", rows * (sum(widths) + INDEX_TUPLE_OVERHEAD) / 1024 / 1024
+                    key = "index_key_mb_per_s"
+                    mb = rows * (sum(widths) + INDEX_TUPLE_OVERHEAD + self._compare_extra(table, spec)) / 1024 / 1024
                     what = msg("girdiler", "entries")
                 else:
                     key, mb = "gin_mb_per_s", rows * sum(widths) * GIN_VALUE_FACTOR / 1024 / 1024
