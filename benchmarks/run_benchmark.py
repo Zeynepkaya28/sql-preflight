@@ -16,13 +16,13 @@ https://www.postgresql.org/docs/18/pgbuffercache.html#PGBUFFERCACHE-PG-BUFFERCAC
 kernel page cache of the Docker host with a privileged ``echo 3 > /proc/sys/vm/drop_caches``. Emptying
 the shared buffers alone is not enough: a 1.5M-row scan took 31 ms after it and 242 ms after both
 (measured on PostgreSQL 18). Results go to ``<dataset>-cold.json`` / ``.md``.
+Caution: on Docker Desktop (Windows, 16 GB) the Instacart run took the whole Docker VM down at D10, and
+every other container on the machine stopped with it. Run it where no other containers matter.
 
 With --load N, N pgbench clients run the built-in TPC-B-like script (reads, updates and inserts;
 https://www.postgresql.org/docs/18/pgbench.html) against a separate database on the production server
 while every statement is measured: they share its CPUs, disk, WAL and shared buffers, not its tables.
 The predictions and the snapshot are taken before the load starts. Results go to ``<stem>-loadN``.
-Caution: on Docker Desktop (Windows, 16 GB) the Instacart run took the whole Docker VM down at D10, and
-every other container on the machine stopped with it. Run it where no other containers matter.
 
 The real datasets are not in this repository: download them from Kaggle
 (olistbr/brazilian-ecommerce, CC BY-NC-SA 4.0; psparks/instacart-market-basket-analysis)

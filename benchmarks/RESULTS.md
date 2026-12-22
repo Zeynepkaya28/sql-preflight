@@ -463,20 +463,26 @@ server, 750 MB at scale 50, while every statement is measured. They share its 16
 1 GB of shared buffers, not its tables. The snapshot and the predictions are taken before the load starts.
 Same day, same machine: [sf1-load0.md](results/sf1-load0.md) (quiet), [sf1-load8.md](results/sf1-load8.md), [sf1-load32.md](results/sf1-load32.md).
 
-| Background | Throughput | Slower than quiet: median | p90 | Worst | Default figure ≥ real | Quiet-calibrated upper ≥ real |
-|---|---:|---:|---:|---:|---:|---:|
-| 8 clients | 1,749 tps | 1.2× | 1.6× | 1.8× (D11) | 15/16 | 16/16 |
-| 32 clients | 4,965 tps | 1.6× | 2.0× | 2.9× (D10) | 15/16 | 16/16 |
+| Background | Throughput | Slower than quiet: median | p90 | Worst | Default figure ≥ real | Quiet-calibrated figure ≥ real | Quiet-calibrated upper ≥ real |
+|---|---:|---:|---:|---:|---:|---:|---:|
+| 8 clients | 1,749 tps | 1.2× | 1.6× | 1.8× (D11) | 15/16 | 15/16 | 16/16 |
+| 32 clients | 4,965 tps | 1.6× | 2.0× | 2.9× (D10) | 15/16 | 13/16 | 16/16 |
 
 Statements of 50 ms and longer; metadata-only DDL left out.
 
-- **The margin covers it.** Speeds calibrated from the history of a quiet server, with the margin a snapshot
-  applies, stayed above the real duration for all 16 statements even with 32 clients. A load factor read from
-  `pg_stat_activity` was not added: it would have doubled figures that already hold.
-- **DML slows more than DDL.** UPDATEs and DELETEs competed for WAL and buffers: 1.5–2.9× with 32 clients. Index
-  builds and rewrites, which run with `maintenance_work_mem` and write their own files, were 1.1–1.7× slower.
-- **The one miss is not the load's.** D7 is under the default figure with no load too (65.8 s quiet, 38.6 s
-  predicted); calibration covers it.
+- **The upper figure held, the main figure not always.** Calibrated from the history of a quiet server, with the
+  margin a snapshot applies, the main figure was under the real duration for three statements with 32 clients:
+  D3 (5.8 s for 6.5 s), D7 (28.9 s for 101.4 s) and D10 (2.8 s for 4.1 s). D3 and D10 were covered with no load,
+  so the load used up their margin. What covers all three is the upper figure (26.2 s, 241.7 s, 7.2 s), and that
+  exists for their uncertain row estimates, not for load. A statement without one has the speed margin alone:
+  M8, a scan, kept 1.2×. No load factor was added to the model.
+- **DML and scans slowed most.** With 32 clients UPDATEs and DELETEs, which compete with pgbench for WAL and
+  buffers, took 0.9–2.9× their quiet time (median 1.8×), table scans 1.6–1.7×, index builds and rewrites
+  1.1–1.3×.
+- **D7 is not the load's miss.** It is under the default and the calibrated main figure with no load too (65.8 s
+  quiet; 38.6 s and 28.9 s predicted).
+- **One run per load level.** With 8 clients 5 of the 16 statements were faster than with none (D8 0.6×), so
+  small differences are noise.
 - Not measured: load beyond the machine's CPUs (32 clients on 16 CPUs was the heaviest), a disk shared with
   other machines, and lock waits behind long transactions (see the lock benchmark above).
 
@@ -537,7 +543,8 @@ the case that matters: speeds learned from a warm history, a deploy on a cold se
   data are measured separately (see above), and on six real datasets: Olist (190 MB), Instacart (2.4 GB), StackSample (3.2 GB), the 2015 US flight
   delays (1.2 GB), Yelp (6.2 GB) and the NYC taxi trips (4.2 GB).
 - **One machine.** The durations were measured on one machine. Under concurrent load (pgbench, up to 32
-  clients on 16 CPUs) statements were up to 2.9× slower and the calibrated figures still held; a cold cache was
+  clients on 16 CPUs) statements were up to 2.9× slower; the calibrated upper figures held, the main ones did
+  not always; a cold cache was
   measured on part of Instacart. Neither is a production workload.
 - **Small sample.** 12 DML, 13 DDL and 9 queries are enough to show the direction, not to give statistical
   confidence intervals.

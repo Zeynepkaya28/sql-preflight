@@ -468,21 +468,26 @@ CPU'sunu, diskini, WAL'ını ve 1 GB shared buffers'ını paylaşır, tabloları
 başlamadan alınır. Aynı gün, aynı makine: [sf1-load0.md](results/sf1-load0.md) (yüksüz), [sf1-load8.md](results/sf1-load8.md),
 [sf1-load32.md](results/sf1-load32.md).
 
-| Arka plan | İşlem hızı | Yüksüze göre yavaşlama: medyan | p90 | En kötü | Varsayılan değer ≥ gerçek | Sessiz geçmişten kalibre üst değer ≥ gerçek |
-|---|---:|---:|---:|---:|---:|---:|
-| 8 istemci | 1.749 tps | 1,2 kat | 1,6 kat | 1,8 kat (D11) | 15/16 | 16/16 |
-| 32 istemci | 4.965 tps | 1,6 kat | 2,0 kat | 2,9 kat (D10) | 15/16 | 16/16 |
+| Arka plan | İşlem hızı | Yüksüze göre yavaşlama: medyan | p90 | En kötü | Varsayılan değer ≥ gerçek | Sessiz geçmişten kalibre değer ≥ gerçek | Sessiz geçmişten kalibre üst değer ≥ gerçek |
+|---|---:|---:|---:|---:|---:|---:|---:|
+| 8 istemci | 1.749 tps | 1,2 kat | 1,6 kat | 1,8 kat (D11) | 15/16 | 15/16 | 16/16 |
+| 32 istemci | 4.965 tps | 1,6 kat | 2,0 kat | 2,9 kat (D10) | 15/16 | 13/16 | 16/16 |
 
 50 ms ve daha uzun ifadeler; yalnızca metadata değiştiren DDL'ler dışarıda.
 
-- **Pay bunu karşılıyor.** Sessiz bir sunucunun geçmişinden, snapshot'ın uyguladığı payla kalibre edilen hızlar
-  32 istemcide bile 16 ifadenin hepsinde gerçek sürenin üstünde kaldı. `pg_stat_activity`'den okunan bir yük
-  çarpanı eklenmedi: zaten tutan değerleri iki katına çıkarırdı.
-- **DML, DDL'den çok yavaşlıyor.** UPDATE ve DELETE'ler WAL ve buffer için yarıştı: 32 istemcide 1,5–2,9 kat.
-  `maintenance_work_mem` ile çalışıp kendi dosyalarını yazan indeks oluşturma ve yeniden yazmalar 1,1–1,7 kat
-  yavaşladı.
-- **Tek ıska yükten değil.** D7 yüksüzken de varsayılan değerin altında (sessizde 65,8 sn, tahmin 38,6 sn);
-  kalibrasyon onu kapsıyor.
+- **Üst değer tuttu, ana değer her zaman tutmadı.** Sessiz bir sunucunun geçmişinden, snapshot'ın uyguladığı payla
+  kalibre edilen ana değer 32 istemcide üç ifadede gerçek sürenin altında kaldı: D3 (6,5 sn için 5,8 sn), D7
+  (101,4 sn için 28,9 sn) ve D10 (4,1 sn için 2,8 sn). D3 ve D10 yüksüzken kapsanıyordu; paylarını yük tüketti.
+  Üçünü de kapsayan üst değer (26,2 sn, 241,7 sn, 7,2 sn), o da yük için değil, belirsiz satır tahminleri için
+  var. Üst değeri olmayan bir ifadenin yalnızca hız payı var: bir tarama olan M8'de 1,2 kat kaldı. Modele yük
+  çarpanı eklenmedi.
+- **En çok DML ve taramalar yavaşladı.** 32 istemcide, pgbench ile WAL ve buffer için yarışan UPDATE ve DELETE'ler
+  yüksüz sürelerinin 0,9–2,9 katı (medyan 1,8), tablo taramaları 1,6–1,7 katı, indeks oluşturma ve yeniden
+  yazmalar 1,1–1,3 katı sürdü.
+- **D7'nin ıskası yükten değil.** Yüksüzken de hem varsayılan hem kalibre ana değerin üstünde (sessizde 65,8 sn;
+  tahminler 38,6 sn ve 28,9 sn).
+- **Her yük düzeyi bir kez ölçüldü.** 8 istemcide 16 ifadenin 5'i yüksüz halinden hızlıydı (D8 0,6 kat); küçük
+  farklar gürültüdür.
 - Ölçülmeyenler: makinenin CPU sayısını aşan yük (en ağırı 16 CPU'da 32 istemci), başka makinelerle paylaşılan
   disk ve uzun işlemlerin arkasında kilit beklemeleri (yukarıdaki kilit benchmark'ına bakın).
 
@@ -544,7 +549,7 @@ deploy soğuk bir sunucuda.
   (yukarıda) ve altı gerçek veri setinde: Olist (190 MB), Instacart (2,4 GB), StackSample (3,2 GB), 2015 ABD uçuş
   gecikmeleri (1,2 GB), Yelp (6,2 GB) ve NYC taksi yolculukları (4,2 GB).
 - **Tek makine.** Süreler tek makinede ölçüldü. Eşzamanlı yük altında (pgbench, 16 CPU'da en çok 32 istemci)
-  ifadeler en çok 2,9 kat yavaşladı ve kalibre değerler yine tuttu; soğuk önbellek Instacart'ın bir bölümünde
+  ifadeler en çok 2,9 kat yavaşladı; kalibre üst değerler tuttu, ana değerler her zaman tutmadı; soğuk önbellek Instacart'ın bir bölümünde
   ölçüldü. İkisi de gerçek bir canlı iş yükü değil.
 - **Küçük örneklem.** 12 DML, 13 DDL ve 9 sorgu, yönü göstermek için yeterli ama istatistiksel güven aralığı
   vermek için değil.
