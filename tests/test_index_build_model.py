@@ -149,8 +149,9 @@ def kt(admin_dsn):
         conn.execute("DROP SCHEMA IF EXISTS kt CASCADE")
         conn.execute("CREATE SCHEMA kt")
         conn.execute("CREATE TABLE kt.t AS SELECT (random() * 2e9)::bigint AS b, (random() * 2e7)::numeric(12,2) AS n, "
-                     "substr(md5(random()::text), 1, 12) AS s, substr(md5(random()::text), 1, 12) COLLATE \"C\" AS c "
-                     "FROM generate_series(1, 400000) g")
+                     "substr(md5(random()::text), 1, 12) AS s, substr(md5(random()::text), 1, 12) COLLATE \"C\" AS c, "
+                     "g % 300 AS i1, g % 299 AS i2, (g % 300)::numeric(12,2) AS n1, (g % 299)::numeric(12,2) AS n2 "
+                     "FROM generate_series(1, 400000) g ORDER BY random()")
         conn.execute("CREATE INDEX t_s ON kt.t (s)")
         conn.execute("CREATE INDEX t_sc ON kt.t (s COLLATE \"C\")")
         conn.execute("CREATE INDEX t_inc ON kt.t (b) INCLUDE (s)")
@@ -193,16 +194,20 @@ def test_text_compared_byte_by_byte_costs_its_width(kt):
 
 
 def test_postgresql_sorts_collated_text_and_numeric_slower(admin_dsn, kt):
-    """The measurement behind the constants, at a small scale: the order, not the exact ratio."""
+    """The measurement behind the constants, at a small scale: the order, not the exact ratio.
+
+    Numeric is measured on two repeating columns, as in the taxi trips' M3. Distinct values are mostly told
+    apart by their abbreviated keys; at this size one such column took 1.04-1.8x a bigint's time in single
+    rounds, two repeating ones 2.2-3.1x two integers'."""
     # interleaved, best of several: a busy moment then slows every kind of key, not one of them
     best: dict[str, float] = {}
     for _ in range(5):
-        for cols in ("b", "n", "s", 's COLLATE "C"'):
+        for cols in ("i1, i2", "n1, n2", "s", 's COLLATE "C"'):
             with psycopg.connect(admin_dsn) as conn:
                 conn.execute("SET max_parallel_maintenance_workers = 0")
                 start = time.perf_counter()
                 conn.execute(f"CREATE INDEX ON kt.t ({cols})")
                 best[cols] = min(best.get(cols, 1e9), time.perf_counter() - start)
                 conn.rollback()
-    assert best["n"] > 1.1 * best["b"], best
+    assert best["n1, n2"] > 1.3 * best["i1, i2"], best
     assert best["s"] > 1.3 * best['s COLLATE "C"'], best
