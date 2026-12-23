@@ -486,6 +486,12 @@ def test_action_inputs_are_wired():
         assert "steps.preflight.outputs." in out["value"]
 
 
+def test_action_reports_in_english_unless_a_language_is_chosen():
+    env = next(s for s in _action()["runs"]["steps"] if s.get("id") == "preflight")["env"]
+    assert env["PREFLIGHT_DEFAULT_LANG"] == "en"
+    assert env["PREFLIGHT_LANG"] == "${{ inputs.lang }}"   # no default of its own: it would beat .preflight.toml
+
+
 def _bash() -> str | None:
     """A POSIX bash. On Windows 'bash' on PATH is usually the WSL launcher, which cannot see
     Windows paths; Git for Windows ships the bash that GitHub's Windows runners use too."""

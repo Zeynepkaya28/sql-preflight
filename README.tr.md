@@ -9,6 +9,41 @@ etkisini canlı veriye dokunmadan simüle eden araç.
 - **CI modu:** Pull request'teki yeni sorgular ve migration'lar analiz edilir, riskli
   değişiklikler engellenir.
 
+## Hızlı başlangıç: GitHub Action
+
+Her pull request'teki SQL dosyalarını kontrol eder, raporu PR'a yorum olarak yazar ve 🔴 riskte kontrolü
+düşürür. Başlamak için veritabanı erişimi ya da gizli değişken gerekmez. `.github/workflows/sql-preflight.yml` olarak kaydedin:
+
+```yaml
+name: SQL PreFlight
+on:
+  pull_request:
+    paths: ["**.sql"]
+permissions:
+  contents: read
+  pull-requests: write   # rapor yorumu
+jobs:
+  preflight:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          fetch-depth: 0   # PR'ın değiştirdiği dosyaları bulmak için
+      - uses: Zeynepkaya28/sql-preflight@v0
+        with:
+          lang: tr         # Action'ın varsayılanı İngilizcedir
+```
+
+Bu en küçük kurulum SQL'i yalnızca ayrıştırır: sözdizimi hatalarını ve `WHERE` içermeyen `DELETE` gibi ifadeleri
+yakalar, neyi analiz edemediğini raporda söyler. **Kilitler, etkilenen satırlar, süreler ve güvenli alternatifler
+için** canlının şema ve istatistiklerinden alınmış bir
+[snapshot](#preflight-snapshot--canlıdan-şema--istatistik-al) gerekir (`snapshot: yol/snapshot.json`); tam iş
+akışları onun nasıl güncel tutulacağını gösterir. Tüm girdiler ve tam iş akışları: [GitHub Action](#github-action).
+
+Komut satırında: `pip install sql-preflight`, ardından `preflight check migration.sql`.
+
+## Canlıya erişim ve doğruluk
+
 > **Canlıdan ne okunur?** Bağlantı her zaman salt-okunurdur, araç yazma yapmaz. Varsayılan olarak yalnızca
 > katalog ve istatistikler okunur, tablo satırları okunmaz. Bunun ötesine geçen üç özellik var, hepsi de
 > ancak siz seçerseniz çalışır:
@@ -65,7 +100,8 @@ export PREFLIGHT_LANG=en                       # ortam değişkeni (--help metin
 ```
 
 ya da `.preflight.toml` içinde `lang = "en"`; GitHub Action'da `lang` girdisi. Öncelik: `--lang` >
-`PREFLIGHT_LANG` > `lang` > Türkçe. Not kodları (ör. `LONG_BLOCKING_LOCK`), JSON alan adları ve rapor yapısı
+`PREFLIGHT_LANG` > `lang` > varsayılan. Varsayılan komut satırında Türkçe, GitHub Action'da İngilizce, VS Code
+eklentisinde editörün dilidir. Not kodları (ör. `LONG_BLOCKING_LOCK`), JSON alan adları ve rapor yapısı
 iki dilde de aynıdır.
 
 ## Kurulum
@@ -835,6 +871,7 @@ reddedilir ve uyarı olarak raporlanır. Yorum, ifadenin hemen üstündeki satı
     snapshot: .preflight/snapshot.json
     queries: db/critical_queries.sql
     fail-on: red
+    lang: tr            # varsayılan: en
 ```
 
 Tam örnekler:

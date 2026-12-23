@@ -1,5 +1,20 @@
 # Changelog
 
+## Unreleased
+
+### Added
+
+- `PREFLIGHT_DEFAULT_LANG`: the language used when `--lang`, `PREFLIGHT_LANG` and `lang` in `.preflight.toml` are
+  all unset. For wrappers; the GitHub Action and the VS Code extension set it.
+- A quick start for the GitHub Action at the top of the README.
+- VS Code extension 0.2.0: English commands, settings and messages (Turkish when VS Code is in Turkish), an icon,
+  a license and a changelog.
+
+### Changed
+
+- **The GitHub Action reports in English by default** (it was Turkish). To keep Turkish, set `lang: tr` in the
+  workflow or `lang = "tr"` in `.preflight.toml`. The command line still defaults to Turkish.
+
 ## 0.4.41
 
 ### Changed

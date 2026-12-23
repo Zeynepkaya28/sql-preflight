@@ -5,6 +5,7 @@
 // the CLI really produces them (tests/test_vscode_contract.py).
 
 import contract from "./contract.json";
+import { language, msg } from "./i18n";
 
 export type Level = "green" | "yellow" | "red";
 
@@ -52,10 +53,12 @@ export interface ReportView {
 export class ReportFormatError extends Error {}
 
 const LEVEL_EMOJI: Record<Level, string> = { green: "🟢", yellow: "🟡", red: "🔴" };
-const LEVEL_LABEL: Record<Level, string> = { green: "Düşük risk", yellow: "Dikkat", red: "Yüksek risk" };
 
 export function levelLabel(level: Level): string {
-  return `${LEVEL_EMOJI[level]} ${LEVEL_LABEL[level]}`;
+  const label = {
+    green: msg("Düşük risk", "Low risk"), yellow: msg("Dikkat", "Caution"), red: msg("Yüksek risk", "High risk"),
+  }[level];
+  return `${LEVEL_EMOJI[level]} ${label}`;
 }
 
 // eslint-disable-next-line @typescript-eslint/no-explicit-any
@@ -66,41 +69,44 @@ export function parseReport(text: string): Json {
   try {
     data = JSON.parse(text);
   } catch (err) {
-    throw new ReportFormatError(`CLI çıktısı JSON değil: ${(err as Error).message}`);
+    throw new ReportFormatError(msg(
+      `CLI çıktısı JSON değil: ${(err as Error).message}`, `The CLI output is not JSON: ${(err as Error).message}`));
   }
   if (typeof data?.report_version !== "number" || data.report_version < contract.minReportVersion) {
-    throw new ReportFormatError(
+    throw new ReportFormatError(msg(
       `Desteklenmeyen rapor sürümü (${data?.report_version}); CLI'yi güncelleyin (en az ${contract.minReportVersion}).`,
-    );
+      `Unsupported report version (${data?.report_version}); update the CLI (at least ${contract.minReportVersion}).`,
+    ));
   }
   return data;
 }
 
 function rows(value: number | null | undefined): string {
   if (value === null || value === undefined) return "?";
-  return "~" + Math.round(value).toLocaleString("tr-TR");
+  return "~" + Math.round(value).toLocaleString(language() === "tr" ? "tr-TR" : "en-US");
 }
 
 function seconds(value: number | null | undefined): string | null {
   if (value === null || value === undefined) return null;
-  if (value === 0) return "anlık";
-  if (value < 1) return "<1 sn";
-  if (value < 120) return `~${Math.round(value)} sn`;
-  return `~${Math.round(value / 60)} dk`;
+  if (value === 0) return msg("anlık", "instant");
+  if (value < 1) return msg("<1 sn", "<1 s");
+  if (value < 120) return `~${Math.round(value)} ${msg("sn", "s")}`;
+  return `~${Math.round(value / 60)} ${msg("dk", "min")}`;
 }
 
 export function lensTitle(st: Json): string {
   const level: Level = st.risk?.level ?? "green";
   const parts = [levelLabel(level)];
   for (const m of st.impact?.modifications ?? []) {
-    parts.push(`${rows(m.estimate?.rows)} satır`);
+    parts.push(`${rows(m.estimate?.rows)} ${msg("satır", "rows")}`);
   }
   if (st.locks?.strongest) {
     const dur = seconds(st.locks?.duration?.seconds);
     parts.push(dur ? `${st.locks.strongest} (${dur})` : st.locks.strongest);
   }
   const alternatives = (st.migration?.findings ?? []).filter((f: Json) => f.alternative?.steps?.length).length;
-  if (alternatives) parts.push(`${alternatives} güvenli alternatif`);
+  if (alternatives) parts.push(msg(`${alternatives} güvenli alternatif`,
+    `${alternatives} safe alternative${alternatives === 1 ? "" : "s"}`));
   return parts.join(" · ");
 }
 
@@ -121,12 +127,14 @@ function statementView(st: Json, lineOffset: number): StatementView {
     }));
   const details: string[] = [];
   for (const m of st.impact?.modifications ?? []) {
-    details.push(`Etkilenecek satır: ${rows(m.estimate?.rows)} (${m.table}, güven: ${m.estimate?.confidence})`);
+    details.push(msg(`Etkilenecek satır: ${rows(m.estimate?.rows)} (${m.table}, güven: ${m.estimate?.confidence})`,
+      `Affected rows: ${rows(m.estimate?.rows)} (${m.table}, confidence: ${m.estimate?.confidence})`));
   }
-  for (const l of (st.locks?.tables ?? []).slice(0, 5)) details.push(`Kilit: ${l.table} — ${l.mode}`);
+  for (const l of (st.locks?.tables ?? []).slice(0, 5)) details.push(`${msg("Kilit", "Lock")}: ${l.table} — ${l.mode}`);
   if (st.migration) {
-    const src = st.migration.work_source === "shadow" ? "gölgede ölçüldü" : "kurallarla tahmin";
-    details.push(`Yapılan iş: ${st.migration.work} (${src})`);
+    const src = st.migration.work_source === "shadow" 
+      ? msg("gölgede ölçüldü", "measured in the shadow") : msg("kurallarla tahmin", "estimated with rules");
+    details.push(`${msg("Yapılan iş", "Work done")}: ${st.migration.work} (${src})`);
   }
   return {
     index: st.index,
@@ -173,7 +181,7 @@ export function toView(data: Json, lineOffset = 0): ReportView {
   }
   const level: Level = data.risk?.level ?? "green";
   const counts = statements.reduce((acc, s) => ({ ...acc, [s.level]: (acc[s.level] ?? 0) + 1 }), {} as Record<string, number>);
-  const summary = `${levelLabel(level)} — ${statements.length} ifade` +
+  const summary = `${levelLabel(level)} — ${statements.length} ${msg("ifade", statements.length === 1 ? "statement" : "statements")}` +
     (counts.red ? `, ${counts.red} 🔴` : "") + (counts.yellow ? `, ${counts.yellow} 🟡` : "");
   return { level, summary, statements, diagnostics };
 }
@@ -208,24 +216,25 @@ export function escapeHtml(value: string): string {
 export function detailsHtml(st: StatementView): string {
   const reasons = st.reasons.map((r) => `<li>${LEVEL_EMOJI[r.level]} ${escapeHtml(r.message)}</li>`).join("");
   const accepted = st.accepted
-    .map((a) => `<li><s>${escapeHtml(a.message)}</s> — <b>gerekçe:</b> ${escapeHtml(a.reason)}</li>`).join("");
+    .map((a) => `<li><s>${escapeHtml(a.message)}</s> — <b>${msg("gerekçe", "reason")}:</b> ${escapeHtml(a.reason)}</li>`).join("");
   const alts = st.alternatives.map((a) => `
-      <h3>Güvenli alternatif — ${escapeHtml(a.title)}</h3>
+      <h3>${msg("Güvenli alternatif", "Safe alternative")} — ${escapeHtml(a.title)}</h3>
       ${a.steps.length ? `<pre>${escapeHtml(a.steps.join("\n"))}</pre>` : ""}
       <p>${escapeHtml(a.explanation)}</p>`).join("");
   const notes = st.notes.map((n) => `<li>${escapeHtml(n.message)} <code>${escapeHtml(n.code)}</code></li>`).join("");
   return `<!DOCTYPE html>
-<html lang="tr"><head><meta charset="utf-8">
+<html lang="${language()}"><head><meta charset="utf-8">
 <meta http-equiv="Content-Security-Policy" content="default-src 'none'; style-src 'unsafe-inline';">
 <style>body{font-family:var(--vscode-font-family);padding:0 1rem}pre{background:var(--vscode-textCodeBlock-background);padding:.5rem;white-space:pre-wrap}</style>
 </head><body>
 <h2>${escapeHtml(levelLabel(st.level))} — #${st.index} ${escapeHtml(st.type)}</h2>
 <pre>${escapeHtml(st.sql)}</pre>
-${reasons ? `<h3>Gerekçeler</h3><ul>${reasons}</ul>` : ""}
+${reasons ? `<h3>${msg("Gerekçeler", "Reasons")}</h3><ul>${reasons}</ul>` : ""}
 ${st.details.length ? `<ul>${st.details.map((d) => `<li>${escapeHtml(d)}</li>`).join("")}</ul>` : ""}
-${accepted ? `<h3>Kabul edilen riskler</h3><ul>${accepted}</ul>` : ""}
+${accepted ? `<h3>${msg("Kabul edilen riskler", "Accepted risks")}</h3><ul>${accepted}</ul>` : ""}
 ${alts}
-${notes ? `<h3>Notlar</h3><ul>${notes}</ul>` : ""}
-<p><small>Risk skoru yapılan analizlerin kapsamıyla sınırlıdır; tek başına güvenlik onayı değildir.</small></p>
+${notes ? `<h3>${msg("Notlar", "Notes")}</h3><ul>${notes}</ul>` : ""}
+<p><small>${msg("Risk skoru yapılan analizlerin kapsamıyla sınırlıdır; tek başına güvenlik onayı değildir.",
+    "The risk score is limited to the scope of the analyses performed; on its own it is not a safety approval.")}</small></p>
 </body></html>`;
 }
