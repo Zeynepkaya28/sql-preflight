@@ -132,7 +132,7 @@ function statementView(st: Json, lineOffset: number): StatementView {
   }
   for (const l of (st.locks?.tables ?? []).slice(0, 5)) details.push(`${msg("Kilit", "Lock")}: ${l.table} — ${l.mode}`);
   if (st.migration) {
-    const src = st.migration.work_source === "shadow" 
+    const src = st.migration.work_source === "shadow"
       ? msg("gölgede ölçüldü", "measured in the shadow") : msg("kurallarla tahmin", "estimated with rules");
     details.push(`${msg("Yapılan iş", "Work done")}: ${st.migration.work} (${src})`);
   }
