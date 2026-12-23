@@ -8,6 +8,7 @@ import * as path from "node:path";
 import * as vscode from "vscode";
 
 import { CliNotFoundError, Settings, checkArgs, describeExit, rollbackArgs, runCli } from "./cli";
+import { msg, setLanguage } from "./i18n";
 import {
   ReportFormatError, ReportView, StatementView, alternativeText, detailsHtml, locateStatement, parseReport, toView,
 } from "./report";
@@ -52,13 +53,15 @@ async function analyze(context: vscode.ExtensionContext, doc: vscode.TextDocumen
   const file = writeTemp(text);
   const args = checkArgs(file, cfg, Boolean(dsn));
   if (!cfg.snapshot && !dsn) {
-    statusBar.text = "$(shield) SQL PreFlight: snapshot yok";
-    statusBar.tooltip = "Etki ve kilit analizi için sqlPreflight.snapshot ayarını veya canlı bağlantıyı tanımlayın.";
+    statusBar.text = `$(shield) SQL PreFlight: ${msg("snapshot yok", "no snapshot")}`;
+    statusBar.tooltip = msg(
+      "Etki ve kilit analizi için sqlPreflight.snapshot ayarını veya canlı bağlantıyı tanımlayın.",
+      "Impact and lock analysis need the sqlPreflight.snapshot setting or a production connection.");
   }
   output.appendLine(`> ${cfg.cliPath} ${args.join(" ")}`);
   try {
     const result = await vscode.window.withProgress(
-      { location: vscode.ProgressLocation.Window, title: "SQL PreFlight analiz ediyor…" },
+      { location: vscode.ProgressLocation.Window, title: msg("SQL PreFlight analiz ediyor…", "SQL PreFlight is analyzing…") },
       () => runCli(cfg.cliPath, args, { dsn, cwd: vscode.workspace.workspaceFolders?.[0]?.uri.fsPath }),
     );
     if (runs.get(key) !== runId) return;          // a newer analysis is running
@@ -89,7 +92,8 @@ function show(doc: vscode.TextDocument, view: ReportView) {
   });
   diagnostics.set(doc.uri, items);
   statusBar.text = `$(shield) ${view.summary}`;
-  statusBar.tooltip = "SQL PreFlight — ayrıntılar için ifadelerin üstündeki satırlara tıklayın";
+  statusBar.tooltip = msg("SQL PreFlight — ayrıntılar için ifadelerin üstündeki satırlara tıklayın",
+    "SQL PreFlight — click the lines above the statements for details");
   statusBar.show();
   lensChanged.fire();
 }
@@ -127,12 +131,15 @@ class AlternativeActions implements vscode.CodeActionProvider {
           doc.positionAt(startOffset + located.end)), alternativeText(alt));
         action.edit = edit;
       } else {
-        action.disabled = { reason: "İfade metni dosyada tek anlamlı bulunamadı; alternatifi ayrıntı panelinden kopyalayın." };
+        action.disabled = { reason: msg(
+          "İfade metni dosyada tek anlamlı bulunamadı; alternatifi ayrıntı panelinden kopyalayın.",
+          "The statement could not be located unambiguously in the file; copy the alternative from the details panel.") };
       }
       actions.push(action);
     }
-    actions.push(Object.assign(new vscode.CodeAction("SQL PreFlight: Ayrıntıları göster", vscode.CodeActionKind.Empty), {
-      command: { command: "sqlPreflight.showDetails", title: "Ayrıntılar", arguments: [doc.uri, st.index] },
+    actions.push(Object.assign(new vscode.CodeAction(
+      `SQL PreFlight: ${msg("Ayrıntıları göster", "Show details")}`, vscode.CodeActionKind.Empty), {
+      command: { command: "sqlPreflight.showDetails", title: msg("Ayrıntılar", "Details"), arguments: [doc.uri, st.index] },
     }));
     return actions;
   }
@@ -151,13 +158,17 @@ async function rollback(context: vscode.ExtensionContext) {
   if (!editor || editor.document.languageId !== "sql") return;
   const dsn = await context.secrets.get(SECRET_KEY);
   if (!dsn) {
-    vscode.window.showWarningMessage("Önce 'SQL PreFlight: Canlı bağlantıyı ayarla' komutuyla salt-okunur bağlantıyı tanımlayın.");
+    vscode.window.showWarningMessage(msg(
+      "Önce 'SQL PreFlight: Canlı bağlantıyı ayarla' komutuyla salt-okunur bağlantıyı tanımlayın.",
+      "First set a read-only connection with the 'SQL PreFlight: Set Production Connection' command."));
     return;
   }
   const consent = await vscode.window.showWarningMessage(
-    "Geri alma betiği için ifadenin değiştireceği satırlar canlı veritabanından OKUNACAK (salt-okunur bağlantı) " +
-    "ve çalışma alanında .preflight-rollback dizinine yazılacak. Bu dizin canlı veri içerir.",
-    { modal: true }, "Satırları oku ve betiği oluştur");
+    msg("Geri alma betiği için ifadenin değiştireceği satırlar canlı veritabanından OKUNACAK (salt-okunur bağlantı) " +
+      "ve çalışma alanında .preflight-rollback dizinine yazılacak. Bu dizin canlı veri içerir.",
+    "To create the rollback script, the rows the statement will change will be READ from the production database " +
+      "(read-only connection) and written to .preflight-rollback in the workspace. That directory will contain production data."),
+    { modal: true }, msg("Satırları oku ve betiği oluştur", "Read the rows and create the script"));
   if (!consent) return;
   const cfg = settings();
   const text = editor.selection.isEmpty ? editor.document.getText() : editor.document.getText(editor.selection);
@@ -166,7 +177,7 @@ async function rollback(context: vscode.ExtensionContext) {
   const file = writeTemp(text);
   try {
     const result = await vscode.window.withProgress(
-      { location: vscode.ProgressLocation.Notification, title: "SQL PreFlight: yedek alınıyor…" },
+      { location: vscode.ProgressLocation.Notification, title: msg("SQL PreFlight: yedek alınıyor…", "SQL PreFlight: backing up…") },
       () => runCli(cfg.cliPath, rollbackArgs(file, outDir, cfg), { dsn, cwd: folder }));
     const problem = describeExit(result) ?? (result.code !== 0 ? result.stdout || result.stderr : null);
     if (problem) throw new Error(problem);
@@ -175,16 +186,19 @@ async function rollback(context: vscode.ExtensionContext) {
     const doc = await vscode.workspace.openTextDocument(summary.script);
     await vscode.window.showTextDocument(doc, vscode.ViewColumn.Beside);
     if (refused.length) {
-      vscode.window.showWarningMessage(`${refused.length} ifade otomatik geri alınamıyor; nedenleri betiğin başında yazıyor.`);
+      vscode.window.showWarningMessage(msg(
+        `${refused.length} ifade otomatik geri alınamıyor; nedenleri betiğin başında yazıyor.`,
+        `Statements that cannot be rolled back automatically: ${refused.length}. The reasons are at the top of the script.`));
     }
   } catch (err) {
-    vscode.window.showErrorMessage(`SQL PreFlight geri alma: ${(err as Error).message}`);
+    vscode.window.showErrorMessage(`${msg("SQL PreFlight geri alma", "SQL PreFlight rollback")}: ${(err as Error).message}`);
   } finally {
     fs.rmSync(path.dirname(file), { recursive: true, force: true });
   }
 }
 
 export function activate(context: vscode.ExtensionContext) {
+  setLanguage(vscode.env.language);
   diagnostics = vscode.languages.createDiagnosticCollection("sql-preflight");
   statusBar = vscode.window.createStatusBarItem(vscode.StatusBarAlignment.Left, 50);
   output = vscode.window.createOutputChannel("SQL PreFlight");
@@ -207,17 +221,19 @@ export function activate(context: vscode.ExtensionContext) {
     vscode.commands.registerCommand("sqlPreflight.rollback", () => rollback(context)),
     vscode.commands.registerCommand("sqlPreflight.setConnection", async () => {
       const value = await vscode.window.showInputBox({
-        prompt: "Canlı veritabanı bağlantısı (yazma yetkisi olmayan bir rol önerilir). Bilgisayarınızın güvenli deposunda saklanır.",
+        prompt: msg(
+          "Canlı veritabanı bağlantısı (yazma yetkisi olmayan bir rol önerilir). Bilgisayarınızın güvenli deposunda saklanır.",
+          "Production database connection (a role without write privileges is recommended). Kept in your computer's secure storage."),
         placeHolder: "postgresql://preflight_ro@db.example.com/prod", password: true, ignoreFocusOut: true,
       });
       if (value) {
         await context.secrets.store(SECRET_KEY, value);
-        vscode.window.showInformationMessage("SQL PreFlight: bağlantı kaydedildi.");
+        vscode.window.showInformationMessage(msg("SQL PreFlight: bağlantı kaydedildi.", "SQL PreFlight: connection saved."));
       }
     }),
     vscode.commands.registerCommand("sqlPreflight.clearConnection", async () => {
       await context.secrets.delete(SECRET_KEY);
-      vscode.window.showInformationMessage("SQL PreFlight: bağlantı silindi.");
+      vscode.window.showInformationMessage(msg("SQL PreFlight: bağlantı silindi.", "SQL PreFlight: connection deleted."));
     }),
     vscode.workspace.onDidSaveTextDocument((doc) => {
       if (vscode.workspace.getConfiguration("sqlPreflight").get<boolean>("analyzeOnSave", true)) {

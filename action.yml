@@ -59,7 +59,7 @@ inputs:
     required: false
     default: "."
   lang:
-    description: "Report and message language: tr | en (empty: 'lang' in .preflight.toml, otherwise tr)."
+    description: "Report and message language: tr | en (empty: 'lang' in .preflight.toml, otherwise en)."
     required: false
     default: ""
 
@@ -118,6 +118,8 @@ runs:
         # other bot's comment is ever taken. Another token without comment-author: any bot account.
         PREFLIGHT_COMMENT_AUTHOR: ${{ inputs.comment-author || (inputs.github-token == github.token && 'github-actions[bot]' || '') }}
         PREFLIGHT_LANG: ${{ inputs.lang }}
+        # Used only when neither the input nor .preflight.toml chooses a language.
+        PREFLIGHT_DEFAULT_LANG: en
       run: |
         set -euo pipefail
         report_dir="${RUNNER_TEMP:-/tmp}"

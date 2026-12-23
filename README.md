@@ -8,6 +8,39 @@ PostgreSQL database, without touching production data.
 - **IDE mode:** developers get an impact report before running a query against production by hand.
 - **CI mode:** new queries and migrations in a pull request are analyzed and risky changes are blocked.
 
+## Quick start: GitHub Action
+
+Checks the SQL files of every pull request, comments the report on it and fails on 🔴. To start, it needs no
+database access and no secrets. Save this as `.github/workflows/sql-preflight.yml`:
+
+```yaml
+name: SQL PreFlight
+on:
+  pull_request:
+    paths: ["**.sql"]
+permissions:
+  contents: read
+  pull-requests: write   # the report comment
+jobs:
+  preflight:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          fetch-depth: 0   # to find the files the pull request changed
+      - uses: Zeynepkaya28/sql-preflight@v0
+```
+
+This minimal setup only parses the SQL: it catches syntax errors and statements such as a `DELETE` without
+`WHERE`, and the report says what it could not analyze. **Locks, affected rows, durations and safe alternatives
+need a [snapshot](#preflight-snapshot--take-schema--statistics-from-production)** of production's schema and
+statistics (`snapshot: path/to/snapshot.json`); the complete workflows show how to keep one fresh. Reports are in English; `lang: tr` switches to
+Turkish. All inputs and complete workflows: [GitHub Action](#github-action).
+
+On the command line: `pip install sql-preflight`, then `preflight --lang en check migration.sql`.
+
+## Access to production and accuracy
+
 > **What it reads from production.** The connection is always read-only and the tool never writes. By
 > default it reads only the catalog and statistics, never table rows. Three features go further, and you
 > opt in to each:
@@ -60,7 +93,8 @@ export PREFLIGHT_LANG=en                       # environment (also the language 
 ```
 
 or `lang = "en"` in `.preflight.toml`; the GitHub Action takes a `lang` input. Precedence: `--lang` >
-`PREFLIGHT_LANG` > `lang` > Turkish. Note codes (e.g. `LONG_BLOCKING_LOCK`), JSON field names and the report
+`PREFLIGHT_LANG` > `lang` > the default. The default is Turkish on the command line, English in the GitHub
+Action and the editor's language in the VS Code extension. Note codes (e.g. `LONG_BLOCKING_LOCK`), JSON field names and the report
 structure are the same in both languages.
 
 ## Installation
@@ -815,7 +849,7 @@ reported as a warning. The comment must be on the lines right above the statemen
     snapshot: .preflight/snapshot.json
     queries: db/critical_queries.sql
     fail-on: red
-    lang: en
+    lang: en            # the default; tr for Turkish
 ```
 
 Complete examples:

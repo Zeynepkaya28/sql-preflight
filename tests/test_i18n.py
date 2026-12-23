@@ -35,6 +35,7 @@ DO $$ BEGIN PERFORM 1; END $$;
 @pytest.fixture(autouse=True)
 def _reset_language(monkeypatch):
     monkeypatch.delenv(i18n.ENV_VAR, raising=False)
+    monkeypatch.delenv(i18n.DEFAULT_ENV_VAR, raising=False)
     i18n._explicit.set(None)
     i18n._configured.set(None)
     yield
@@ -67,6 +68,22 @@ def test_precedence(monkeypatch, tmp_path):
     assert i18n.current() == "tr"                         # environment beats configuration
     i18n.set_language("en")
     assert i18n.current() == "en"                         # --lang beats both
+
+
+def test_a_wrapper_default_never_overrides_a_choice(monkeypatch, tmp_path):
+    monkeypatch.setenv(i18n.DEFAULT_ENV_VAR, "en")
+    assert i18n.current() == "en"
+    monkeypatch.setenv(i18n.ENV_VAR, "")                  # the action passes an empty 'lang' input like this
+    assert i18n.current() == "en"
+    (tmp_path / ".preflight.toml").write_text('lang = "tr"\n', encoding="utf-8")
+    load_config(root=tmp_path)
+    assert i18n.current() == "tr"                         # configuration beats it
+    i18n.set_configured_language(None)
+    monkeypatch.setenv(i18n.ENV_VAR, "tr")
+    assert i18n.current() == "tr"                         # so does PREFLIGHT_LANG
+    monkeypatch.delenv(i18n.ENV_VAR)
+    monkeypatch.setenv(i18n.DEFAULT_ENV_VAR, "de")
+    assert i18n.current() == "tr"                         # an unsupported value is ignored
 
 
 def test_invalid_languages_are_rejected(tmp_path):
