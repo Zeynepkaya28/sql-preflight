@@ -38,7 +38,7 @@ from preflight.analyzers.lock_catalog import (
 from preflight.analyzers.resolver import Resolver
 from preflight.analyzers.resources import ResourceEstimate, estimate_resources, fmt_bytes
 from preflight.common import Note, Severity
-from preflight.metadata.models import Column, Table
+from preflight.metadata.models import Column, Index, Table
 from preflight.parser.models import ParsedStatement, StatementCategory, TableRef
 
 LONG_LOCK_SECONDS = 1.0
@@ -226,6 +226,8 @@ class LockAnalyzer:
         for note in work_notes:
             report.info("WORK_CAVEAT", note)
         specs = self._index_specs(stmt, work_table) if work is Work.INDEX_BUILD else None
+        if specs:
+            work_table = self._with_new_collations(stmt, work_table)
         report.duration = self._duration(work, work_table, impact, specs)
         report.workload = self._blocked_workload(report)
         report.resources = self._resources(stmt, work, work_table, impact, report)
@@ -581,7 +583,8 @@ class LockAnalyzer:
                     locks.add(sub.target, STATEMENT_LOCKS["DETACH PARTITION"], msg("DETACH PARTITION (ayrılan bölüm)", "DETACH PARTITION (detached partition)"))
             old_type = self.resolver.column_type(ddl.target_table, sub.target) \
                 if sub.raw_type == "AT_AlterColumnType" else None
-            w, caveat = alter_subcommand_work(sub.raw_type, sub.details, old_type)
+            change = self.resolver.type_change(ddl.target_table, sub) if old_type else None
+            w, caveat = alter_subcommand_work(sub.raw_type, sub.details, old_type, change.work if change else None)
             if caveat:
                 notes.append(f"{sub.action}" + (f" {sub.target}" if sub.target else "") + f": {caveat}")
             if w is Work.UNKNOWN:
@@ -729,11 +732,9 @@ class LockAnalyzer:
             else:
                 indexes = list(table.indexes) if table is not None else []
             # REINDEX TABLE rebuilds each index with its own scan of the table
-            return [IndexSpec(i.method.lower(), tuple(i.columns), i.definition,
-                              tuple(re.search(r'COLLATE (pg_catalog\.)?"(C|POSIX)"|_pattern_ops\b',
-                                              i.definition or "") is not None for _ in i.columns),
-                              i.n_key_columns) for i in indexes] or None
+            return [self._existing_index_spec(i) for i in indexes] or None
         specs = []
+        rebuilt: list[Index] = []
         for sc in ddl.subcommands:
             d = sc.details
             if sc.raw_type == "AT_AddConstraint" and not d.get("using_index"):
@@ -743,7 +744,30 @@ class LockAnalyzer:
                     specs.append(IndexSpec("gist", tuple(d.get("columns") or ())))
             elif sc.raw_type == "AT_AddColumn" and {"PRIMARY", "UNIQUE"} & set(d.get("constraints") or []):
                 specs.append(IndexSpec("btree", (sc.target,)))
-        return specs or None
+            elif sc.raw_type == "AT_AlterColumnType":
+                change = self.resolver.type_change(ddl.target_table, sc)
+                # an index on two changed columns is rebuilt once
+                rebuilt += [i for i in (change.rebuilt if change else []) if i not in rebuilt]
+        return specs + [self._existing_index_spec(i) for i in rebuilt] or None
+
+    @staticmethod
+    def _existing_index_spec(i: Index) -> IndexSpec:
+        byte_order = re.search(r'COLLATE (pg_catalog\.)?"(C|POSIX)"|_pattern_ops\b', i.definition or "") is not None
+        return IndexSpec(i.method.lower(), tuple(i.columns), i.definition, (byte_order,) * len(i.columns),
+                         i.n_key_columns)
+
+    def _with_new_collations(self, stmt: ParsedStatement, table: Table | None) -> Table | None:
+        """The table with the collations ALTER COLUMN TYPE gives its columns: an index leaving "C" is sorted in
+        the new, slower order."""
+        if table is None or stmt.ddl is None:
+            return table
+        changes = [self.resolver.type_change(stmt.ddl.target_table, s) for s in stmt.ddl.subcommands
+                   if s.raw_type == "AT_AlterColumnType"]
+        new = {c.column.name: c.new_collation for c in changes if c is not None and c.collation_changes}
+        if not new:
+            return table
+        return replace(table, columns=[replace(c, collation=new[c.name]) if c.name in new else c
+                                       for c in table.columns])
 
     def _key_width(self, table: Table, column: str | None, definition: str | None) -> float:
         """Average stored width of one key column (pg_stats.avg_width). An expression counts the columns it

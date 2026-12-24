@@ -1,5 +1,20 @@
 # Changelog
 
+## Unreleased
+
+### Fixed
+
+- `ALTER COLUMN TYPE` that keeps the table's rows (`varchar(n)` → `text`, ...) was always reported as an instant
+  catalog change. PostgreSQL 18 still does work under the ACCESS EXCLUSIVE lock, now reported with its duration:
+  - it rebuilds the column's indexes when the collation changes, also when the statement leaves out the `COLLATE` the
+    column had (`TYPE_CHANGE_INDEX_REBUILD`; the safe alternative keeps the collation);
+  - it rebuilds expression and partial indexes that use the column, and on a partitioned table every index with it;
+  - it scans the table to verify the column's CHECK constraints again (`TYPE_CHANGE_CHECK_SCAN`).
+- With `--shadow`, a statement that only rebuilds existing indexes is an index build (it was a scan), and one that
+  rewrites the partitions of a partitioned table is a rewrite.
+- `TYPE ... COLLATE` is no longer always a rewrite: with the column's own collation nothing is rebuilt. The
+  expand / contract steps for a type change keep the `COLLATE`.
+
 ## 0.4.42
 
 ### Added

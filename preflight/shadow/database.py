@@ -66,6 +66,7 @@ class DdlEffects:
     measured: bool = False
     error: str | None = None
     rewritten: list[str] = field(default_factory=list)   # relations with a new relfilenode
+    rebuilt_indexes: list[str] = field(default_factory=list)   # those of them that are indexes
     scanned: list[str] = field(default_factory=list)     # tables scanned by the statement
     new_indexes: list[str] = field(default_factory=list)
 
@@ -340,6 +341,7 @@ class ShadowDatabase:
                 files_after = self._relfilenodes()
                 scans_after = self._xact_scans()
             effects.rewritten = sorted(n for n, f in files_after.items() if n in files_before and files_before[n] != f)
+            effects.rebuilt_indexes = [n for n in effects.rewritten if files_after[n][1] == "i"]
             effects.scanned = sorted(n for n, s in scans_after.items() if s > scans_before.get(n, 0))
         except psycopg.errors.ActiveSqlTransaction:
             effects.measured = False
@@ -392,13 +394,14 @@ class ShadowDatabase:
         finally:
             timer.cancel()
 
-    def _relfilenodes(self) -> dict[str, int]:
+    def _relfilenodes(self) -> dict[str, tuple[int, str]]:
+        """relation -> (relfilenode, relkind)"""
         rows = self.conn.execute(
-            "SELECT n.nspname || '.' || c.relname, c.relfilenode FROM pg_catalog.pg_class c "
+            "SELECT n.nspname || '.' || c.relname, c.relfilenode, c.relkind::text FROM pg_catalog.pg_class c "
             "JOIN pg_catalog.pg_namespace n ON n.oid = c.relnamespace "
             "WHERE c.relkind IN ('r', 'm', 'i', 't') AND n.nspname NOT IN ('pg_catalog', 'information_schema') "
             "AND n.nspname NOT LIKE 'pg\\_toast%%'").fetchall()
-        return dict(rows)
+        return {name: (node, kind) for name, node, kind in rows}
 
     def _xact_scans(self) -> dict[str, int]:
         rows = self.conn.execute(

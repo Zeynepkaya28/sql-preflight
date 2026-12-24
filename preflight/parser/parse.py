@@ -524,8 +524,8 @@ def _column_def_details(col: ast.ColumnDef) -> dict[str, Any]:
             details["references"] = _range_var(c.pktable).qualified
     if col.raw_default is not None:  # ALTER COLUMN TYPE ... USING expr
         details["using"] = _deparse(col.raw_default)
-    if col.collClause is not None:   # ALTER COLUMN TYPE ... COLLATE: indexes on the column are rebuilt
-        details["collate"] = True
+    if col.collClause is not None:
+        details["collate"] = ".".join('"' + n.sval.replace('"', '""') + '"' for n in col.collClause.collname)
     details["constraints"] = constraints
     details.setdefault("not_null", bool(col.is_not_null))
     details.setdefault("default", None)

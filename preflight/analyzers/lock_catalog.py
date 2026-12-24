@@ -226,6 +226,7 @@ _SERIAL_TYPES = {"serial", "bigserial", "smallserial", "serial4", "serial8", "se
 # for a smaller length or precision, another numeric scale, a limit on an unlimited type
 # (text -> varchar(n), numeric -> numeric(p,s)), char(n), int -> bigint, a USING expression that
 # changes the value, and timestamp -> timestamptz unless TimeZone is UTC.
+# Keeping the rows does not keep everything built on them: see Resolver.type_change.
 _TYPE_ALIASES = {
     "varchar": "character varying", "character varying": "character varying", "text": "text",
     "numeric": "numeric", "decimal": "numeric",
@@ -259,8 +260,8 @@ def _type_parts(text: str | None) -> tuple[str, tuple[int, ...] | None] | None:
 
 def type_change_keeps_rows(old_type: str | None, new_type: str | None) -> bool:
     """True when ALTER COLUMN TYPE from ``old_type`` (pg format_type) to ``new_type`` rewrites
-    neither the table nor the column's indexes on PostgreSQL 18 (measured, see above). False
-    whenever unsure: a rewrite predicted too often is a cautious answer, a missing one is not."""
+    neither the table nor a plain index on the column on PostgreSQL 18, as long as the collation stays
+    (measured, see above). False whenever unsure: a rewrite predicted too often is a cautious answer, a missing one is not."""
     old, new = _type_parts(old_type), _type_parts(new_type)
     if old is None or new is None:
         return False
@@ -284,13 +285,14 @@ def type_change_keeps_rows(old_type: str | None, new_type: str | None) -> bool:
 
 
 def alter_subcommand_work(raw_type: str, details: dict[str, Any],
-                          old_type: str | None = None) -> tuple[Work, str | None]:
+                          old_type: str | None = None, kept_work: Work | None = None) -> tuple[Work, str | None]:
     """Physical work done by an ALTER TABLE subcommand, with an optional caveat.
 
     This is a first approximation used for lock-duration estimates; phase 4's
     migration analyzer refines it (binary-coercible type changes, existing CHECK
     constraints that make SET NOT NULL skip the scan, ...). ``old_type`` is the column's
     type in the snapshot, for ALTER COLUMN TYPE; None when unknown or changed earlier in the script.
+    ``kept_work``: what such a type change still does when it keeps the rows (Resolver.type_change).
     """
     if raw_type == "AT_AddColumn":
         ctype = (details.get("type") or "").lower()
@@ -318,9 +320,9 @@ def alter_subcommand_work(raw_type: str, details: dict[str, Any],
             return Work.SCAN, msg("DEFAULT olmadan NOT NULL kolon, tablo boş değilse hata verir.", "A NOT NULL column without DEFAULT fails if the table is not empty.")
         return Work.METADATA, None
     if raw_type == "AT_AlterColumnType":
-        if not details.get("using") and not details.get("collate") \
+        if kept_work is not None and not details.get("using") \
                 and type_change_keeps_rows(old_type, details.get("type")):
-            return Work.METADATA, None
+            return kept_work, None
         return Work.REWRITE, (
             msg("Tip değişikliği genellikle tabloyu ve indeksleri yeniden yazar; bazı değişiklikler "
             "(ör. varchar(n) büyütme, varchar → text) yazmaz. Kesin sonuç için --shadow ile ölçün.", "A type change usually rewrites the table and its indexes; some changes do not "
