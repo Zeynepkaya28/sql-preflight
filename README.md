@@ -411,10 +411,14 @@ determined:
   NULL)`, `SET NOT NULL` skips the scan.
 - **Without `--shadow` it is estimated by rules**, and the report says `estimated by rules`. For
   `ALTER COLUMN TYPE` the rules compare the column's type in the snapshot with the new one and know the
-  changes PostgreSQL 18 makes without touching the table or its indexes (measured): `varchar(n)` to a longer
+  changes PostgreSQL 18 makes without rewriting the table (measured): `varchar(n)` to a longer
   `varchar`, `varchar` or `text`; `text` to `varchar`; `numeric(p,s)` to `numeric(q,s)` with `q ≥ p` or to
   `numeric`; and `timestamp`, `timestamptz`, `time`, `timetz`, `interval`, `bit varying` to a precision or
-  length that is not smaller. Everything else counts as a rewrite: a `USING` expression, `COLLATE`, a
+  length that is not smaller. Such a change can still take long: PostgreSQL rebuilds the column's indexes when its
+  collation changes (leaving out `COLLATE` resets it to the type's default), always rebuilds expression and
+  partial indexes that use the column and the indexes of a partitioned table, and scans the table for a CHECK
+  constraint on the column. These are reported as an index build or a scan. An index with a `COLLATE` of its own
+  is counted as rebuilt although PostgreSQL keeps it. Everything else counts as a rewrite: a `USING` expression, a
   domain or array type, `timestamp → timestamptz` (no rewrite only when `TimeZone` is UTC), and any column
   whose table an earlier statement of the script changes (type, add, drop, rename).
 - The lock duration estimate uses the measured work.
@@ -431,6 +435,8 @@ really lighter:
 | `NOT_NULL_SCAN` | `SET NOT NULL` full scan | PostgreSQL 18: `ADD CONSTRAINT ... NOT NULL col NOT VALID` + `VALIDATE CONSTRAINT` |
 | `UNIQUE_INDEX_BUILD` | `ADD UNIQUE/PRIMARY KEY` builds the index under a lock | `CREATE UNIQUE INDEX CONCURRENTLY` + `... USING INDEX` |
 | `TYPE_CHANGE_REWRITE` | A type change rewrites the table | Expand/contract: new column, backfill in batches, short rename |
+| `TYPE_CHANGE_INDEX_REBUILD` | A type change keeps the rows but rebuilds indexes (new collation, expression / partial index, partitioned table) | Write the column's `COLLATE`; or build the indexes `CONCURRENTLY` outside the change |
+| `TYPE_CHANGE_CHECK_SCAN` | A type change verifies the column's CHECK constraints again: full scan | Drop and add the constraint `NOT VALID` in the same statement + `VALIDATE CONSTRAINT` |
 | `ADD_COLUMN_REWRITE` | Volatile default / STORED generated column | Add without default + `SET DEFAULT` + backfill in batches; or a PG18 `VIRTUAL` generated column |
 | `TABLE_REWRITE` | `VACUUM FULL`, `CLUSTER`, `SET LOGGED/TABLESPACE` | pg_repack / pg_squeeze or a maintenance window |
 | `REFRESH_BLOCKS_READS`, `DETACH_BLOCKS`, `ATTACH_SCAN` | Materialized view / partition operations | `CONCURRENTLY` variants, a matching CHECK constraint |

@@ -431,11 +431,15 @@ belirlenir:
   açmayabilir. Uygun bir `CHECK (x IS NOT NULL)` varsa `SET NOT NULL` taramayı atlar.
 - **`--shadow` yoksa kurallarla tahmin edilir** ve rapor bunu `kurallarla tahmin` olarak belirtir.
   `ALTER COLUMN TYPE` için kurallar, kolonun snapshot'taki tipini yeni tiple karşılaştırır ve PostgreSQL 18'in
-  tabloya ve indekslerine dokunmadan yaptığı değişiklikleri bilir (ölçüldü): `varchar(n)`'den daha uzun bir
+  tabloyu yeniden yazmadan yaptığı değişiklikleri bilir (ölçüldü): `varchar(n)`'den daha uzun bir
   `varchar`'a, `varchar`'a ya da `text`'e; `text`'ten `varchar`'a; `numeric(p,s)`'den `q ≥ p` olan
   `numeric(q,s)`'ye ya da `numeric`'e; `timestamp`, `timestamptz`, `time`, `timetz`, `interval`, `bit varying`
-  için küçülmeyen bir hassasiyete ya da uzunluğa. Geri kalan her şey yeniden yazım sayılır: `USING` ifadesi,
-  `COLLATE`, domain ya da dizi tipi, `timestamp → timestamptz` (yalnızca `TimeZone` UTC ise yeniden yazmaz) ve
+  için küçülmeyen bir hassasiyete ya da uzunluğa. Böyle bir değişiklik yine de uzun sürebilir: PostgreSQL, collation
+  değişince kolonun indekslerini yeniden kurar (`COLLATE` yazılmazsa tipin varsayılanına döner); kolonu kullanan ifade
+  indekslerini, kısmi indeksleri ve bölümlenmiş tabloların indekslerini her zaman yeniden kurar; kolonda CHECK kısıtı
+  varsa tabloyu tarar. Bunlar indeks oluşturma ya da tarama olarak raporlanır. Kendi `COLLATE`'i olan bir indeks,
+  PostgreSQL onu korusa da yeniden kurulacak sayılır. Geri kalan her şey yeniden yazım sayılır: `USING` ifadesi,
+  domain ya da dizi tipi, `timestamp → timestamptz` (yalnızca `TimeZone` UTC ise yeniden yazmaz) ve
   script'in daha önceki bir ifadesinin kolonlarını değiştirdiği (tip, ekleme, silme, yeniden adlandırma) bir
   tablodaki kolon.
 - Kilit süresi tahmini ölçülen işe göre hesaplanır.
@@ -452,6 +456,8 @@ gerçekten daha hafif oldukları doğrulanır:
 | `NOT_NULL_SCAN` | `SET NOT NULL` tam tarama | PostgreSQL 18: `ADD CONSTRAINT ... NOT NULL col NOT VALID` + `VALIDATE CONSTRAINT` |
 | `UNIQUE_INDEX_BUILD` | `ADD UNIQUE/PRIMARY KEY` indeksi kilit altında kurar | `CREATE UNIQUE INDEX CONCURRENTLY` + `... USING INDEX` |
 | `TYPE_CHANGE_REWRITE` | Tip değişikliği tabloyu yeniden yazar | Expand/contract: yeni kolon, parça parça doldurma, kısa yeniden adlandırma |
+| `TYPE_CHANGE_INDEX_REBUILD` | Tip değişikliği satırları korur ama indeksleri yeniden kurar (yeni collation, ifade / kısmi indeks, bölümlenmiş tablo) | Kolonun `COLLATE`'ini yazın ya da indeksleri değişikliğin dışında `CONCURRENTLY` kurun |
+| `TYPE_CHANGE_CHECK_SCAN` | Tip değişikliği kolonun CHECK kısıtlarını yeniden doğrular: tam tarama | Kısıtı aynı ifadede silip `NOT VALID` ekleyin + `VALIDATE CONSTRAINT` |
 | `ADD_COLUMN_REWRITE` | Volatile default / STORED generated kolon | Varsayılansız ekle + `SET DEFAULT` + parça parça doldur; veya PG18 `VIRTUAL` generated kolon |
 | `TABLE_REWRITE` | `VACUUM FULL`, `CLUSTER`, `SET LOGGED/TABLESPACE` | pg_repack / pg_squeeze veya bakım penceresi |
 | `REFRESH_BLOCKS_READS`, `DETACH_BLOCKS`, `ATTACH_SCAN` | Materialized view / partition işlemleri | `CONCURRENTLY` varyantları, eşleşen CHECK kısıtı |
