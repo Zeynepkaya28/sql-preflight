@@ -214,6 +214,9 @@ class Table:
     rules: list[Rule] = field(default_factory=list)
     stats: list[ColumnStats] = field(default_factory=list)
     workload: TableWorkload | None = None
+    # Tables that inherit from this one directly (CREATE TABLE ... INHERITS), of every schema; not partitions.
+    # None: not captured (older snapshot), then ``parent`` of the other tables is all there is.
+    inheritance_children: list[str] | None = None
 
     @property
     def qualified(self) -> str:

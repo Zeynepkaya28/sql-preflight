@@ -667,6 +667,12 @@ preflight gate migrations/V42__add_column.sql --dsn-env PREFLIGHT_DSN && psql -f
   alt komutu tüm bölümleri de kilitler; gate snapshot'taki bölümleri de kontrol eder. Yalnızca üst tabloda
   kalan alt komutlar (`REPLICA IDENTITY`, `SET TABLESPACE`, `OWNER TO`, satır düzeyi güvenlik, kolon
   seçenekleri, ...) ve `CREATE INDEX ON ONLY` (yalnızca katalog, anlık) PostgreSQL 18'de `pg_locks` ile ölçüldü.
+- Kalıtım alt tabloları (`CREATE TABLE ... INHERITS`), onlara ulaşan her ifadede listelenir: `ONLY` yazılmamış çoğu
+  `ALTER TABLE` alt komutu, `TRUNCATE`, `LOCK TABLE`, `DROP TABLE ... CASCADE`, `VACUUM`, `ANALYZE`, `SELECT`, `UPDATE`,
+  `DELETE` ve `MERGE`. Snapshot'ın kapsamadığı bir şemadaki alt tablo adıyla listelenir ve
+  `INHERITANCE_CHILDREN_NOT_IN_SNAPSHOT` uyarısı verilir.
+- Bölümlenmiş tabloda `SELECT`, `INSERT`, `UPDATE`, `DELETE` ve `MERGE` için yalnızca üst tablo listelenir: hangi
+  bölümlerin kilitleneceği bölüm elemeye (partition pruning) bağlıdır ve bu analiz edilmez. Gate, bu ifadelerde yalnızca bir bölümü tutan oturumu görmez.
 - Transaction yaşı, durum ve uygulama adı `setup-role --activity` fonksiyonundan alınır. Bu fonksiyon sorgu
   metni döndürmez. Yetkili bir rolde `pg_stat_activity` kullanılır. İkisi de yoksa `ACTIVITY_HIDDEN`
   notu eklenir.

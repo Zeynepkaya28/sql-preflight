@@ -211,6 +211,12 @@ def _tables(conn: psycopg.Connection, schemas: list[str] | None, version_num: in
                   JOIN pg_namespace pn ON pn.oid = pc.relnamespace
                  WHERE i.inhrelid = c.oid
                  LIMIT 1) AS parent,
+               ARRAY(SELECT cn.nspname || '.' || cc.relname
+                       FROM pg_inherits i
+                       JOIN pg_class cc ON cc.oid = i.inhrelid
+                       JOIN pg_namespace cn ON cn.oid = cc.relnamespace
+                      WHERE i.inhparent = c.oid AND NOT cc.relispartition AND cc.relpersistence <> 't'
+                      ORDER BY 1) AS inheritance_children,
                {can_read_stats} AS can_read_stats,
                s.last_analyze, s.last_autoanalyze,
                s.n_live_tup, s.n_dead_tup, s.n_mod_since_analyze
@@ -910,6 +916,7 @@ def capture(conn: psycopg.Connection, schemas: list[str] | None = None) -> Snaps
             definitions_incomplete=oid in definitions_locked,
             is_partition=r["is_partition"],
             parent=r["parent"],
+            inheritance_children=list(r["inheritance_children"]),
             replica_identity=r["replica_identity"],
             can_read_stats=r["can_read_stats"],
             reloptions=list(r["reloptions"] or []),

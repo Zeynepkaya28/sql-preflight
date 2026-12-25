@@ -1,5 +1,33 @@
 # Changelog
 
+## Unreleased
+
+### Changed
+
+- Statements on a table with inheritance children (`CREATE TABLE ... INHERITS`) may get a higher risk level: the
+  children's locks and the time spent on them now count.
+
+### Fixed
+
+- Inheritance children were missing from the locks, so `preflight gate` said "go" while another session held one. They
+  are now listed for `ALTER TABLE`, `RENAME COLUMN` / `CONSTRAINT`, `TRUNCATE`, `LOCK TABLE`, `DROP TABLE ... CASCADE`,
+  `VACUUM`, `ANALYZE`, `SELECT`, `UPDATE`, `DELETE` and `MERGE`, each compared with `pg_locks` on PostgreSQL 18.
+  Subcommands that stay on the parent (`OWNER TO`, `SET (...)`, triggers, row level security, ...) do not list them.
+- The duration, disk and WAL estimates left out the children that `ALTER TABLE` and `VACUUM` scan or rewrite.
+- `DROP COLUMN` did not list the table referenced by a foreign key on the column (ACCESS EXCLUSIVE), nor, with
+  `CASCADE`, the tables that reference it.
+- `LOCK TABLE`, `VACUUM` and `ANALYZE` on a partitioned table did not list the partitions.
+- `ALTER TABLE` with several subcommands locks every table it reaches in the strongest mode any of them needs; the
+  partitions were listed with the mode of their own subcommand.
+- `CREATE TABLE ... INHERITS` listed SHARE ROW EXCLUSIVE on the parent; it takes SHARE UPDATE EXCLUSIVE. `NO INHERIT`
+  did not list the parent.
+
+### Added
+
+- The snapshot records the inheritance children of each table, in every schema (`inheritance_children`). An older
+  snapshot still works, but knows only one parent per child: take a new one if a child has several parents.
+- `INHERITANCE_CHILDREN_NOT_IN_SNAPSHOT`: a child outside the snapshot is locked too; what is missing is said.
+
 ## 0.4.47
 
 ### Changed

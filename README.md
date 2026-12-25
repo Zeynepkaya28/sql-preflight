@@ -645,6 +645,12 @@ preflight gate migrations/V42__add_column.sql --dsn-env PREFLIGHT_DSN && psql -f
   table lock every partition too; the gate checks the partitions in the snapshot. Subcommands that stay on the
   parent (`REPLICA IDENTITY`, `SET TABLESPACE`, `OWNER TO`, row level security, column options, ...) and
   `CREATE INDEX ON ONLY` (catalog only, instant) were measured in `pg_locks` on PostgreSQL 18.
+- Inheritance children (`CREATE TABLE ... INHERITS`) are listed for every statement that reaches them: most
+  `ALTER TABLE` subcommands, `TRUNCATE`, `LOCK TABLE`, `DROP TABLE ... CASCADE`, `VACUUM`, `ANALYZE`, `SELECT`,
+  `UPDATE`, `DELETE` and `MERGE` without `ONLY`. A child in a schema the snapshot does not cover is listed by name, with the
+  warning `INHERITANCE_CHILDREN_NOT_IN_SNAPSHOT`.
+- `SELECT`, `INSERT`, `UPDATE`, `DELETE` and `MERGE` on a partitioned table list the parent only: which partitions they
+  lock depends on partition pruning, which is not analyzed. A session that holds only a partition is not seen by the gate for these.
 - Transaction age, state and application name come from the `setup-role --activity` function, which returns no
   query texts. A privileged role uses `pg_stat_activity`. Without either, the `ACTIVITY_HIDDEN` note is added.
 - With 8 or more sessions running a statement in this database (the median of the samples), a `SERVER_BUSY`
