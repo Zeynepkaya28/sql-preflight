@@ -1,0 +1,18 @@
+{
+  "description": "PostgreSQL 18 sorgularının ve migration'larının canlıdaki etkisini çalıştırmadan önce gösterir: risk, satır tahmini, kilitler, güvenli alternatifler ve geri alma betiği.",
+  "untrusted": "SQL PreFlight çalıştırılabilir bir CLI'yi çağırır; güvenilmeyen çalışma alanlarında devre dışıdır.",
+  "command.analyze": "SQL PreFlight: Dosyayı analiz et",
+  "command.analyzeSelection": "SQL PreFlight: Seçimi analiz et",
+  "command.rollback": "SQL PreFlight: Geri alma betiği oluştur (canlıdan okur)",
+  "command.setConnection": "SQL PreFlight: Canlı bağlantıyı ayarla",
+  "command.clearConnection": "SQL PreFlight: Canlı bağlantıyı sil",
+  "setting.cliPath": "preflight komutunun yolu (pip install ile kurulan CLI). Güvenlik için yalnızca kullanıcı ayarlarından değiştirilebilir; bir deponun .vscode/settings.json dosyası bunu değiştiremez.",
+  "setting.snapshot": "'preflight snapshot' ile alınmış snapshot dosyası (çalışma alanına göre yol). Boşsa ve canlı bağlantı varsa snapshot canlıdan alınır.",
+  "setting.estimateSource": "Satır tahminlerinin kaynağı.",
+  "setting.searchPath": "Nitelenmemiş tablo adları için şema sırası, ör. 'app,public'.",
+  "setting.analyzeOnSave": "SQL dosyası kaydedildiğinde otomatik analiz et.",
+  "setting.maxRollbackRows": "Geri alma için ifade başına en fazla yedeklenecek satır.",
+  "setting.estimateSource.none": "Satır tahmini yok: yalnızca snapshot ile analiz (en hızlı).",
+  "setting.estimateSource.shadow": "Gölge veritabanı (Docker gerekir): canlıya bağlanmadan tahmin ve DDL ölçümü.",
+  "setting.estimateSource.live": "Canlıda düz EXPLAIN (salt-okunur bağlantı; kısa kilitler alır, bkz. README)."
+}

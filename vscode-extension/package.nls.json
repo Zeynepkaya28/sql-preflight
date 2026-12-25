@@ -1,0 +1,18 @@
+{
+  "description": "See what a PostgreSQL 18 query or migration will do to production before you run it: risk, row estimates, locks, safe alternatives and a rollback script.",
+  "untrusted": "SQL PreFlight runs an executable CLI; it is disabled in untrusted workspaces.",
+  "command.analyze": "SQL PreFlight: Analyze File",
+  "command.analyzeSelection": "SQL PreFlight: Analyze Selection",
+  "command.rollback": "SQL PreFlight: Create Rollback Script (reads production)",
+  "command.setConnection": "SQL PreFlight: Set Production Connection",
+  "command.clearConnection": "SQL PreFlight: Delete Production Connection",
+  "setting.cliPath": "Path to the preflight command (the CLI installed with pip). For security it can only be changed in user settings; a repository's .vscode/settings.json cannot change it.",
+  "setting.snapshot": "Snapshot file taken with 'preflight snapshot' (path relative to the workspace). If empty and a production connection is set, the snapshot is taken from production.",
+  "setting.estimateSource": "Where row estimates come from.",
+  "setting.searchPath": "Schema order for unqualified table names, e.g. 'app,public'.",
+  "setting.analyzeOnSave": "Analyze an SQL file automatically when it is saved.",
+  "setting.maxRollbackRows": "Maximum rows to back up per statement for a rollback.",
+  "setting.estimateSource.none": "No row estimates: analysis with the snapshot only (fastest).",
+  "setting.estimateSource.shadow": "Shadow database (needs Docker): estimates and measured DDL without connecting to production.",
+  "setting.estimateSource.live": "Plain EXPLAIN on production (read-only connection; takes brief locks, see the README)."
+}

@@ -409,8 +409,18 @@ D11 (`pickup_longitude = 0 AND pickup_latitude = 0`, 60×) all had calibrated fi
 
 What remains:
 
-- M3, a B-tree on two `numeric` columns: 29.3 s real, 22.3 s calibrated (the default 60 s covers it). Comparing
-  numerics costs more CPU than the timestamps the speed was learned from; the model sees only the width.
+- M3, a B-tree on two `numeric` columns, was above its calibrated figure (29.3 s real, 22.3 s calibrated): comparing
+  numerics costs more CPU than the timestamps the speed was learned from. **Fixed since:** the model adds bytes per
+  `numeric` and text key column. In a rerun M3 took 18.0 s for a calibrated 42.2 s (typical 17.7 s). The computer
+  slept during M4 of that rerun, so its later durations are not used and the tables here are from the first run.
+
+  | B-tree key, 8 million rows, PostgreSQL 18 | Seconds (two runs) |
+  |---|---:|
+  | integer / bigint / timestamp | 1.2-1.4 |
+  | numeric (random / few distinct) | 2.5-2.7 / 3.2-3.3 |
+  | two numerics, few distinct | 5.5-5.6 |
+  | 12-character text, en_US.utf8 | 6.4-6.6 |
+  | the same, `COLLATE "C"` | 1.7-1.8 |
 - Overestimates, safe: `dropoff < pickup` (D8) gets the planner's fixed 1/3, 7.4 million rows for 67, and
   `payment_type IN (SELECT ... 'Dispute')` (D12) the average share of a payment type, 3.7 million for 27,792.
   The blizzard of 23 January (D5) had 78,133 trips where the histogram expected 160,953.
@@ -454,6 +464,37 @@ What remains:
 - Overestimates: an expression index on `md5(text)` is charged the text's width, not the 32-byte hash (267 s for
   10.5 s), and a jsonb GIN index the jsonb's width (23 s for 0.24 s). The heap of this table is read at about
   5 GB/s with a warm cache, so the default scan speed (150 MB/s) is 30× slow here; calibration brings it to 4×.
+
+## Under concurrent load: TPC-H SF 1
+
+`run_benchmark.py --load N` starts N pgbench clients (the built-in TPC-B-like script: reads, updates and
+inserts; [pgbench](https://www.postgresql.org/docs/18/pgbench.html)) on a separate database of the production
+server, 750 MB at scale 50, while every statement is measured. They share its 16 CPUs, its disk, its WAL and its
+1 GB of shared buffers, not its tables. The snapshot and the predictions are taken before the load starts.
+Same day, same machine: [sf1-load0.md](results/sf1-load0.md) (quiet), [sf1-load8.md](results/sf1-load8.md), [sf1-load32.md](results/sf1-load32.md).
+
+| Background | Throughput | Slower than quiet: median | p90 | Worst | Default figure ≥ real | Quiet-calibrated figure ≥ real | Quiet-calibrated upper ≥ real |
+|---|---:|---:|---:|---:|---:|---:|---:|
+| 8 clients | 1,749 tps | 1.2× | 1.6× | 1.8× (D11) | 15/16 | 15/16 | 16/16 |
+| 32 clients | 4,965 tps | 1.6× | 2.0× | 2.9× (D10) | 15/16 | 13/16 | 16/16 |
+
+Statements of 50 ms and longer; metadata-only DDL left out.
+
+- **The upper figure held, the main figure not always.** Calibrated from the history of a quiet server, with the
+  margin a snapshot applies, the main figure was under the real duration for three statements with 32 clients:
+  D3 (5.8 s for 6.5 s), D7 (28.9 s for 101.4 s) and D10 (2.8 s for 4.1 s). D3 and D10 were covered with no load,
+  so the load used up their margin. What covers all three is the upper figure (26.2 s, 241.7 s, 7.2 s), and that
+  exists for their uncertain row estimates, not for load. A statement without one has the speed margin alone:
+  M8, a scan, kept 1.2×. No load factor was added to the model.
+- **DML and scans slowed most.** With 32 clients UPDATEs and DELETEs, which compete with pgbench for WAL and
+  buffers, took 0.9–2.9× their quiet time (median 1.8×), table scans 1.6–1.7×, index builds and rewrites
+  1.1–1.3×.
+- **D7 is not the load's miss.** It is under the default and the calibrated main figure with no load too (65.8 s
+  quiet; 38.6 s and 28.9 s predicted).
+- **One run per load level.** With 8 clients 5 of the 16 statements were faster than with none (D8 0.6×), so
+  small differences are noise.
+- Not measured: load beyond the machine's CPUs (32 clients on 16 CPUs was the heaviest), a disk shared with
+  other machines, and lock waits behind long transactions (see the lock benchmark above).
 
 ## Cold cache: Instacart (partial)
 
@@ -511,9 +552,10 @@ the case that matters: speeds learned from a warm history, a deploy on a cold se
   the planner; it only obtains the planner's estimate without touching production. Skewed and correlated
   data are measured separately (see above), and on six real datasets: Olist (190 MB), Instacart (2.4 GB), StackSample (3.2 GB), the 2015 US flight
   delays (1.2 GB), Yelp (6.2 GB) and the NYC taxi trips (4.2 GB).
-- **One machine, warm cache.** The TPC-H duration measurements include no concurrent load or cold cache.
-  The load benchmark above used 8 light worker threads, not a production workload; heavy I/O contention
-  would slow the DDL itself, which was not measured.
+- **One machine.** The durations were measured on one machine. Under concurrent load (pgbench, up to 32
+  clients on 16 CPUs) statements were up to 2.9× slower; the calibrated upper figures held, the main ones did
+  not always; a cold cache was
+  measured on part of Instacart. Neither is a production workload.
 - **Small sample.** 12 DML, 13 DDL and 9 queries are enough to show the direction, not to give statistical
   confidence intervals.
 - **Rolled-back transactions.** DML and DDL were measured in transactions that were rolled back. The work

@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import contextlib
+import json
 import time
 
 import psycopg
@@ -10,13 +11,15 @@ import pytest
 from typer.testing import CliRunner
 
 from preflight.analyzers.pipeline import analyze_script
-from preflight.cli import EXIT_RISK, app
+from preflight.cli import EXIT_INPUT_ERROR, EXIT_RISK, app
 from preflight.gate import check_gate
 from preflight.metadata import connect_readonly
 from preflight.metadata.role import setup_role_sql
+from preflight.scoring import RiskThresholds
 
 pytestmark = pytest.mark.postgres
 runner = CliRunner()
+BUSY_SESSIONS = int(RiskThresholds().busy_sessions_yellow)
 ALTER = "ALTER TABLE shop.users ADD COLUMN gate_x int DEFAULT 1;"
 CONCURRENT = "CREATE INDEX CONCURRENTLY users_gate ON shop.users (status);"
 
@@ -152,3 +155,65 @@ def test_prepared_transaction_holding_a_lock_is_a_blocker(prepared_dsn):
         with psycopg.connect(prepared_dsn, autocommit=True) as c:
             c.execute("ROLLBACK PREPARED 'pf_test'")
     assert _gate(prepared_dsn, snap, ALTER).verdict == "go"
+
+
+def test_a_busy_server_is_pointed_out(admin_dsn, snapshot):
+    # the load benchmark: the main figure was too low for 3 of 16 statements with 32 clients
+    quiet = _gate(admin_dsn, snapshot, ALTER)
+    assert quiet.active_sessions < BUSY_SESSIONS and "SERVER_BUSY" not in {n.code for n in quiet.notes}
+    with contextlib.ExitStack() as stack:
+        conns = [stack.enter_context(psycopg.connect(admin_dsn, autocommit=True)) for _ in range(BUSY_SESSIONS)]
+        for conn in conns:
+            conn.pgconn.send_query(b"SELECT pg_sleep(20)")
+        time.sleep(0.3)
+        busy = _gate(admin_dsn, snapshot, ALTER)
+        for conn in conns:
+            conn.pgconn.get_cancel().cancel()
+            while conn.pgconn.get_result() is not None:
+                pass
+    assert busy.active_sessions >= BUSY_SESSIONS
+    note = next(n for n in busy.notes if n.code == "SERVER_BUSY")
+    assert str(busy.active_sessions) in note.message
+    assert busy.verdict == "go"        # a warning, not a blocker
+
+
+def test_an_idle_connection_is_not_load(admin_dsn, snapshot):
+    with contextlib.ExitStack() as stack:
+        for _ in range(BUSY_SESSIONS):
+            stack.enter_context(psycopg.connect(admin_dsn, autocommit=True))
+        assert "SERVER_BUSY" not in {n.code for n in _gate(admin_dsn, snapshot, ALTER).notes}
+
+
+def test_the_busy_threshold_comes_from_the_configuration(admin_dsn, snapshot, tmp_path, monkeypatch):
+    """What is usual differs per server: 8 sessions are nothing on a large one, a lot on a small one."""
+    (tmp_path / "m.sql").write_text(ALTER, encoding="utf-8")
+    snapshot.save(tmp_path / "s.json")
+    monkeypatch.chdir(tmp_path)
+
+    def codes(*extra):
+        args = ["gate", "m.sql", "--dsn", admin_dsn, "--snapshot", "s.json", "--samples", "1", "--json", *extra]
+        result = runner.invoke(app, args)
+        assert result.exit_code == 0, result.output
+        return {n["code"] for n in json.loads(result.output)["notes"]}
+
+    with psycopg.connect(admin_dsn, autocommit=True) as conn:
+        conn.pgconn.send_query(b"SELECT pg_sleep(20)")
+        time.sleep(0.3)
+        assert "SERVER_BUSY" not in codes()
+        (tmp_path / "low.toml").write_text("[thresholds]\nbusy_sessions_yellow = 1\n", encoding="utf-8")
+        assert "SERVER_BUSY" in codes("--config", "low.toml")
+        (tmp_path / ".preflight.toml").write_text("[thresholds]\nbusy_sessions_yellow = 1\n", encoding="utf-8")
+        assert "SERVER_BUSY" in codes()
+        conn.pgconn.get_cancel().cancel()
+        while conn.pgconn.get_result() is not None:
+            pass
+
+
+@pytest.mark.parametrize("setting", ["busy_session = 1", 'busy_sessions_yellow = "abc"', "busy_sessions_yellow = -5"])
+def test_a_wrong_setting_is_an_input_error(tmp_path, monkeypatch, setting):
+    """Not exit code 1: that means "wait", and would look like a blocked deploy."""
+    (tmp_path / "m.sql").write_text(ALTER, encoding="utf-8")
+    (tmp_path / ".preflight.toml").write_text(f"[thresholds]\n{setting}\n", encoding="utf-8")
+    monkeypatch.chdir(tmp_path)
+    result = runner.invoke(app, ["gate", "m.sql", "--dsn", "postgresql://127.0.0.1:1/x"])
+    assert result.exit_code == EXIT_INPUT_ERROR and "busy_session" in result.output

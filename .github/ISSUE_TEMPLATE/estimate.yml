@@ -1,0 +1,100 @@
+name: Estimate vs. real duration / Tahmin ve gerçek süre
+description: Tell us how long a statement really took / Bir ifadenin gerçekte ne kadar sürdüğünü bildirin
+title: "[estimate] "
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Good estimates help as much as bad ones. Türkçe ya da İngilizce yazabilirsiniz; you can write in Turkish or English.
+
+        **This issue is public.** Replace table and column names (`table_a`, `col_1`) and the values in the SQL. Do not
+        attach a snapshot file (it holds sampled column values), a connection string or a password.
+        **Bu kayıt herkese açıktır.** Tablo ve kolon adlarını ve SQL'deki değerleri değiştirin. Snapshot dosyası (örneklenmiş
+        kolon değerleri içerir), bağlantı adresi ya da parola eklemeyin.
+
+        Do not run a statement on production just to fill in this form; a staging copy is enough.
+        Yalnızca bu formu doldurmak için canlıda ifade çalıştırmayın; staging kopyası yeterli.
+  - type: textarea
+    id: statement
+    attributes:
+      label: Statement / İfade
+      description: With names and values replaced / Adları ve değerleri değiştirilmiş olarak
+      placeholder: CREATE INDEX ON table_a (col_1, col_2);
+      render: sql
+    validations:
+      required: true
+  - type: input
+    id: predicted
+    attributes:
+      label: Predicted duration / Tahmin edilen süre
+      description: The whole "Lock duration" value in the report / Rapordaki "Kilit süresi" değerinin tamamı
+      placeholder: expected ~12 s (warm cache), cautious ~24 s
+    validations:
+      required: true
+  - type: input
+    id: actual
+    attributes:
+      label: Real duration / Gerçek süre
+      description: For example from psql's \timing / Örneğin psql'in \timing çıktısından
+      placeholder: 17.4 s
+    validations:
+      required: true
+  - type: input
+    id: rows
+    attributes:
+      label: Rows changed, predicted and real / Değişen satır, tahmin ve gerçek
+      description: For UPDATE, DELETE and INSERT / UPDATE, DELETE ve INSERT için
+      placeholder: 8,000 / 440,000
+  - type: input
+    id: table_size
+    attributes:
+      label: Table size and rows / Tablo boyutu ve satır sayısı
+      description: Roughly / Yaklaşık
+      placeholder: 3.3 GB, 22 million rows
+    validations:
+      required: true
+  - type: dropdown
+    id: environment
+    attributes:
+      label: Where it ran / Nerede çalıştı
+      options:
+        - Staging or a copy / Staging ya da kopya
+        - Production / Canlı
+        - Local machine / Yerel makine
+    validations:
+      required: true
+  - type: dropdown
+    id: load
+    attributes:
+      label: Other load on the server / Sunucudaki diğer yük
+      options:
+        - None or little / Yok ya da az
+        - Normal / Normal
+        - Heavy / Yoğun
+        - I don't know / Bilmiyorum
+    validations:
+      required: true
+  - type: input
+    id: versions
+    attributes:
+      label: Versions / Sürümler
+      description: preflight --version, and SHOW server_version / preflight --version ve SHOW server_version
+      placeholder: sql-preflight 0.4.45, PostgreSQL 18.1
+    validations:
+      required: true
+  - type: textarea
+    id: notes
+    attributes:
+      label: Anything else / Eklemek istedikleriniz
+      description: >-
+        Server (CPU, memory, disk or cloud service), waits for a lock, or a part of the report that was unclear /
+        Sunucu (CPU, bellek, disk ya da bulut hizmeti), kilit beklemesi ya da raporda anlaşılmayan bir yer
+  - type: checkboxes
+    id: privacy
+    attributes:
+      label: Before you send / Göndermeden önce
+      options:
+        - label: >-
+            I replaced confidential names and values, and attached no snapshot or credentials /
+            Gizli adları ve değerleri değiştirdim; snapshot ya da kimlik bilgisi eklemedim
+          required: true

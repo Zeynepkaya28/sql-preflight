@@ -1,33 +1,34 @@
-# SQL PreFlight proje yapılandırması (depo köküne .preflight.toml olarak koyun)
+# SQL PreFlight project configuration (put it in the repository root as .preflight.toml)
 fail_on = "red"                       # red | yellow | never
-# lang = "en"                        # mesaj dili: tr (varsayılan) | en
+# lang = "en"                        # message language: en | tr (the command line defaults to tr, the GitHub Action to en)
 include = ["migrations/**/*.sql"]
 exclude = ["migrations/archive/**"]
-queries = "db/critical_queries.sql"   # planları migration öncesi/sonrası karşılaştırılır
+queries = "db/critical_queries.sql"   # their plans are compared before / after the migration
 search_path = ["public"]
 shadow = true
 max_snapshot_age_days = 3
 
 [ignore]
-# Ekip olarak kabul edilen riskler: KOD = "gerekçe" (gerekçe zorunlu)
-# FK_NOT_INDEXED = "Alt tablolar 1000 satırın altında."
+# Risks the team accepts: CODE = "reason" (a reason is required)
+# FK_NOT_INDEXED = "The child tables have fewer than 1000 rows."
 
 [thresholds]
 rows_yellow = 10000
 rows_red = 1000000
 lock_seconds_yellow = 1
 lock_seconds_red = 10
-blocked_queries_yellow = 500     # kilit süresince bekleyecek sorgu (pg_stat_statements)
+blocked_queries_yellow = 500     # queries that will wait while the lock is held (pg_stat_statements)
 blocked_queries_red = 10000
-disk_gb_yellow = 10              # ifade çalışırken gereken ek disk
+disk_gb_yellow = 10              # extra disk needed while the statement runs
+busy_sessions_yellow = 8         # 'preflight gate' warns (SERVER_BUSY) from this many running sessions
 
-# Kilit süresi tahminlerinde kullanılan canlı sunucu hızları. Varsayılanlar bilerek temkinlidir
-# (tarama 150 MB/sn, B-tree girdileri 15, GIN değerleri 5, diğer indeksler 50, yeniden yazım 40, DML 20.000 satır/sn). Kendi donanımınız için
-# 'python benchmarks/run_benchmark.py' çalıştırın; rapor bu bölümü hazır olarak üretir.
+# Speeds of the production server, used for lock duration estimates. The defaults are cautious on purpose
+# (scan 150 MB/s, B-tree entries 15, GIN values 5, other indexes 50, rewrite 40, DML 20,000 rows/s). For your own
+# hardware run 'python benchmarks/run_benchmark.py'; its report prints this section ready to paste.
 # [throughput]
 # scan_mb_per_s = 800
-# index_key_mb_per_s = 60      # B-tree: tablo taramasından sonra saniyede indeks girdisi (MB)
-# gin_mb_per_s = 30            # GIN: saniyede indekslenen değer (MB; to_tsvector dahil)
-# index_build_mb_per_s = 300    # diğer indeks türleri (hash, GiST, BRIN): saniyede tablo MB'ı
+# index_key_mb_per_s = 60      # B-tree: index entries per second (MB), after the table scan
+# gin_mb_per_s = 30            # GIN: indexed values per second (MB, including to_tsvector)
+# index_build_mb_per_s = 300    # other index types (hash, GiST, BRIN): table MB per second
 # rewrite_mb_per_s = 100
 # dml_rows_per_s = 45000

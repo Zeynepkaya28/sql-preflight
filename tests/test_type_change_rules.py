@@ -67,7 +67,8 @@ CREATE INDEX ON tc.t (vc); CREATE INDEX ON tc.t (nm); CREATE INDEX ON tc.t (tx);
 ANALYZE tc.t;
 """
 
-# The benchmark's three statements first, then the other side of each boundary.
+# The benchmark's three statements first, then the other side of each boundary. Statements that keep the rows
+# but rebuild indexes or scan the table: tests/test_type_change_rebuilds.py.
 STATEMENTS = [
     "ALTER TABLE tc.t ALTER COLUMN nm TYPE numeric(16,2)",
     "ALTER TABLE tc.t ALTER COLUMN vc TYPE varchar(200)",
@@ -83,7 +84,6 @@ STATEMENTS = [
     "ALTER TABLE tc.t ALTER COLUMN ch TYPE text",
     "ALTER TABLE tc.t ALTER COLUMN i4 TYPE bigint",
     "ALTER TABLE tc.t ALTER COLUMN vc TYPE varchar(20) USING upper(vc)",
-    'ALTER TABLE tc.t ALTER COLUMN tx TYPE text COLLATE "C"',
 ]
 
 
