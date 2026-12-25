@@ -307,6 +307,81 @@ def test_an_index_the_replica_identity_or_a_foreign_key_needs_is_not_dropped(tr)
     assert "DROP INDEX CONCURRENTLY" not in explanation("p", constraint=None, is_primary=False)
 
 
+FK_SETUP = """
+DROP SCHEMA IF EXISTS fkr CASCADE;
+CREATE SCHEMA fkr;
+CREATE TABLE fkr.p (k int PRIMARY KEY, v varchar(10) UNIQUE, o int);
+CREATE TABLE fkr.f (a int CONSTRAINT f_a REFERENCES fkr.p, v varchar(10) CONSTRAINT f_v REFERENCES fkr.p (v), o int, nv int);
+ALTER TABLE fkr.f ADD CONSTRAINT f_nv FOREIGN KEY (nv) REFERENCES fkr.p NOT VALID;
+CREATE TABLE fkr.ne (a int, CONSTRAINT ne_a FOREIGN KEY (a) REFERENCES fkr.p NOT ENFORCED);
+CREATE TABLE fkr.s (id int PRIMARY KEY, parent int CONSTRAINT s_parent REFERENCES fkr.s);
+INSERT INTO fkr.p SELECT g, g::text, g FROM generate_series(1, 200) g;
+INSERT INTO fkr.f SELECT g, g::text, g, g FROM generate_series(1, 200) g;
+INSERT INTO fkr.ne SELECT g FROM generate_series(1, 200) g;
+INSERT INTO fkr.s SELECT g, g FROM generate_series(1, 200) g;
+ANALYZE fkr.p; ANALYZE fkr.f; ANALYZE fkr.ne; ANALYZE fkr.s;
+"""
+
+
+@pytest.fixture(scope="module")
+def fkr(admin_dsn):
+    with psycopg.connect(admin_dsn, autocommit=True) as conn:
+        conn.execute(FK_SETUP)
+    yield take_snapshot(admin_dsn, schemas=["fkr"], measure_throughput=False)
+    with psycopg.connect(admin_dsn, autocommit=True) as conn:
+        conn.execute("DROP SCHEMA fkr CASCADE")
+
+
+@pytest.mark.postgres
+@pytest.mark.parametrize(("table", "action", "verified"), [
+    ("p", "ALTER k TYPE bigint", {"f_a"}),                  # f_nv is NOT VALID, ne_a NOT ENFORCED
+    ("f", "ALTER a TYPE bigint", {"f_a"}),
+    ("p", "ALTER o TYPE bigint", set()),
+    ("f", "ALTER o TYPE bigint", set()),
+    ("f", "ALTER nv TYPE bigint", set()),
+    ("ne", "ALTER a TYPE bigint", set()),
+    ("f", "ALTER v TYPE text", set()),                      # no rewrite
+    ("f", "ALTER v TYPE text, ALTER o TYPE bigint", {"f_v"}),      # rewritten because of another column
+    ("p", "ALTER v TYPE text, ALTER o TYPE bigint", {"f_v"}),
+    ("f", "ALTER a TYPE bigint, ALTER v TYPE char(10)", {"f_a", "f_v"}),
+    ("s", "ALTER id TYPE bigint", {"s_parent"}),
+    ("s", "ALTER id TYPE bigint, ALTER parent TYPE bigint", {"s_parent"}),     # once
+])
+def test_a_rewrite_verifies_the_columns_foreign_keys_again(admin_dsn, fkr, table, action, verified):
+    sql = f"ALTER TABLE fkr.{table} {action}"
+    count = "SELECT sum(seq_scan) FROM pg_stat_xact_user_tables WHERE schemaname = 'fkr'"
+    files = "SELECT relname, relfilenode FROM pg_class WHERE relnamespace = 'fkr'::regnamespace"
+    with psycopg.connect(admin_dsn) as conn:
+        before, old = conn.execute(count).fetchone()[0] or 0, set(conn.execute(files))
+        conn.execute(sql)
+        scans, new = conn.execute(count).fetchone()[0] or 0, set(conn.execute(files))
+        conn.rollback()
+    # one scan writes the table, one builds each index; each foreign key reads its two tables
+    assert scans - before - len(new - old) == 2 * len(verified)
+    sa = analyze_script(sql + ";", fkr).statements[0]
+    notes = [n.message for n in sa.locks.notes if n.code == "FK_VERIFIED_AGAIN"]
+    assert {n for n in ("f_a", "f_v", "f_nv", "ne_a", "s_parent") if any(n in m.replace(",", " ").replace(".", " ").split()
+                                                                       for m in notes)} == verified
+
+
+@pytest.mark.postgres
+def test_the_duration_includes_the_foreign_keys_other_table(fkr):
+    """A small table referenced by a large one: the large one decides how long the lock is held."""
+    def analyze(**f):
+        tables = [dataclasses.replace(t, reltuples=1e8, relpages=1_000_000, size_bytes=8 * 2**30, **f)
+                  if t.name == "f" else t for t in fkr.tables]
+        return analyze_script("ALTER TABLE fkr.p ALTER k TYPE bigint;", dataclasses.replace(fkr, tables=tables)).statements[0]
+
+    sa = analyze()
+    assert sa.locks.duration.seconds > 8 * 1024 / 150 and sa.risk.level.value == "red"
+    alone = dataclasses.replace(fkr, foreign_keys=[])
+    assert analyze_script("ALTER TABLE fkr.p ALTER k TYPE bigint;", alone).statements[0].locks.duration.seconds < 1
+    # a referencing table that is not in the snapshot is said to be missing, not silently left out
+    without = dataclasses.replace(fkr, tables=[t for t in fkr.tables if t.name != "f"])
+    notes = analyze_script("ALTER TABLE fkr.p ALTER k TYPE bigint;", without).statements[0].locks.notes
+    assert "FK_VERIFICATION_NOT_ESTIMATED" in {n.code for n in notes}
+
+
 @pytest.mark.parametrize(("old", "new", "same"), [
     (None, None, True), (None, '"default"', True), (None, '"C"', False),
     ('pg_catalog."C"', None, False), ('pg_catalog."C"', '"C"', True), ('pg_catalog."C"', '"pg_catalog"."C"', True),

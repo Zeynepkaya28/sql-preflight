@@ -1,5 +1,13 @@
 # Changelog
 
+## Unreleased
+
+### Fixed
+
+- A type change that rewrites the table (`int` → `bigint`, ...) verifies the foreign keys on the column again, on
+  either side: PostgreSQL joins the two tables under the lock. The duration now includes it, and `FK_VERIFIED_AGAIN`
+  names the foreign keys. A small table referenced by a large one was estimated far too short.
+
 ## 0.4.45
 
 ### Fixed

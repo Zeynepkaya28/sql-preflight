@@ -233,6 +233,8 @@ class LockAnalyzer:
         report.duration = self._duration(work, work_table, impact, specs)
         if any(c is not None and c.rechecked for c in changes):
             self._add_check_scan(report.duration, work_table)
+        if work is Work.REWRITE and stmt.ddl is not None and work_table is not None:
+            self._add_foreign_keys(stmt.ddl, work_table, report)
         report.workload = self._blocked_workload(report)
         report.resources = self._resources(stmt, work, work_table, impact, report)
         self._advice(report, ctx)
@@ -744,6 +746,59 @@ class LockAnalyzer:
         d.default_speed = d.default_speed or self.throughput.is_default("scan_mb_per_s")
         d.basis += msg(f" + CHECK doğrulaması {mb:,.1f} MB / {rate:,.0f} MB/sn ({label})",
                        f" + CHECK verification {mb:,.1f} MB / {rate:,.0f} MB/s ({label})")
+
+    def _add_foreign_keys(self, ddl: Any, table: Table, report: LockReport) -> None:
+        """A rewrite verifies the foreign keys on a column whose type changes again, whichever side it is on, by
+        joining the two tables. Not NOT VALID or NOT ENFORCED ones, and not without a rewrite (counted on
+        PostgreSQL 18, tests/test_type_change_rebuilds.py).
+
+        The join costs more than the two scans. Timed on PostgreSQL 18 for seven pairs of tables (int, text and
+        uuid keys, 3-5 million rows against 1 thousand to 3 million): per row of either table, as much as 17-30
+        bytes of B-tree entries of the same key. So the rows are charged as index entries (key width +
+        INDEX_TUPLE_OVERHEAD); a small referenced table (3 bytes per row) comes out too slow, the safe side."""
+        d = report.duration
+        altered = {s.target for s in ddl.subcommands if s.raw_type == "AT_AlterColumnType"}
+        fks = {(fk.schema, fk.table, fk.name): fk
+               for fk in [*self.resolver.foreign_keys_from(table), *self.resolver.foreign_keys_referencing(table)]
+               if fk.validated and fk.enforced
+               and ((f"{fk.schema}.{fk.table}" == table.qualified and altered & set(fk.columns))
+                    or (f"{fk.ref_schema}.{fk.ref_table}" == table.qualified and altered & set(fk.ref_columns)))}
+        if not fks or d is None:
+            return
+        t = self.throughput
+        names = ", ".join(sorted(fk.name for fk in fks.values()))
+        scan_mb = entry_mb = 0.0
+        unknown = []
+        for fk in fks.values():
+            for name, columns in ((f"{fk.schema}.{fk.table}", fk.columns), (f"{fk.ref_schema}.{fk.ref_table}", fk.ref_columns)):
+                side = self.resolver.table(name)
+                if side is None or side.size_bytes is None or side.reltuples is None or side.reltuples < 0:
+                    unknown.append(name)
+                    continue
+                scan_mb += side.size_bytes / 1024 / 1024
+                width = sum(self._key_width(side, c, None) for c in columns) + INDEX_TUPLE_OVERHEAD
+                entry_mb += side.reltuples * width / 1024 / 1024
+        report.info("FK_VERIFIED_AGAIN",
+                    msg(f"Tablo yeniden yazıldığı için tipi değişen kolondaki FK'ler yeniden doğrulanır: {names}. İki tablo da "
+                        "kilit altında okunur ve satırları eşleştirilir.",
+                        f"Because the table is rewritten, the foreign keys on the changed column are verified again: {names}. "
+                        "Both tables are read and their rows matched under the lock."))
+        if unknown:
+            report.warn("FK_VERIFICATION_NOT_ESTIMATED",
+                        msg(f"FK doğrulamasının süresi eksik: {', '.join(sorted(set(unknown)))} tablosunun boyutu bilinmiyor.",
+                            f"The foreign key verification is missing from the duration: the size of {', '.join(sorted(set(unknown)))} is unknown."),
+                        incomplete=True)
+        if d.seconds is None or not scan_mb:
+            return
+        d.seconds += scan_mb / t.scan_mb_per_s + entry_mb / t.index_key_mb_per_s
+        scan, key = t.typical_for("scan_mb_per_s"), t.typical_for("index_key_mb_per_s")
+        d.expected_seconds = d.expected_seconds + scan_mb / scan + entry_mb / key \
+            if d.expected_seconds is not None and scan and key else None
+        d.default_speed = d.default_speed or t.is_default("scan_mb_per_s") or t.is_default("index_key_mb_per_s")
+        d.basis += msg(f" + FK doğrulaması: tarama {scan_mb:,.1f} MB / {t.scan_mb_per_s:,.0f} MB/sn + eşleştirme {entry_mb:,.1f} MB / "
+                       f"{t.index_key_mb_per_s:,.0f} MB/sn ({t.label_for('index_key_mb_per_s')})",
+                       f" + foreign key verification: scan {scan_mb:,.1f} MB / {t.scan_mb_per_s:,.0f} MB/s + matching {entry_mb:,.1f} MB / "
+                       f"{t.index_key_mb_per_s:,.0f} MB/s ({t.label_for('index_key_mb_per_s')})")
 
     def _index_specs(self, stmt: ParsedStatement, table: Table | None,
                      changes: list[TypeChange | None]) -> list[IndexSpec] | None:
