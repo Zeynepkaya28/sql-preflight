@@ -1,20 +1,21 @@
 # SQL PreFlight — GitLab CI
 #
-# * preflight:snapshot  zamanlanmış (Schedule) bir pipeline'da canlıdan salt-okunur snapshot alır.
-#                       PREFLIGHT_DSN yalnızca bu işte, korumalı bir değişken/ortam olarak tanımlanır.
-# * preflight           merge request'lerde değişen SQL dosyalarını analiz eder. Canlıya bağlanmaz.
-#                       Bulgular MR'daki "Code Quality" bölümünde görünür; tam rapor artifact olarak
-#                       eklenir; 🔴 riskte iş başarısız olur.
+# * preflight:snapshot  takes a read-only snapshot of production in a scheduled pipeline.
+#                       Define PREFLIGHT_DSN for this job only, as a protected variable / environment.
+# * preflight           analyzes the changed SQL files in merge requests. It does not connect to production.
+#                       Findings appear in the merge request's "Code Quality" section, the full report is
+#                       an artifact, and the job fails on 🔴 risk.
 #
-# 'merge_request_event' pipeline'ları fork'tan gelen MR'larda varsayılan olarak hedef projenin
-# değişkenlerini görmez; snapshot artifact'ı da bu yüzden ayrı bir işte üretilir.
+# By default, 'merge_request_event' pipelines of merge requests from forks do not see the target project's
+# variables; that is why a separate job takes the snapshot.
 
 variables:
-  PREFLIGHT_REF: "v0.4.39"          # sabit sürüm (etiket ya da commit SHA)
+  PREFLIGHT_REF: "v0.4.45"          # pinned version (tag or commit SHA)
+  PREFLIGHT_DEFAULT_LANG: "en"      # report language unless .preflight.toml sets 'lang'; "tr" for Turkish
   PIP_DISABLE_PIP_VERSION_CHECK: "1"
 
 .install_preflight: &install_preflight
-  # Bağımlılıklar ve build aracı hash'leriyle kurulur (requirements/*.txt).
+  # Dependencies and the build tool are installed with their hashes (requirements/*.txt).
   - git clone --quiet --depth 1 --branch "$PREFLIGHT_REF" https://github.com/Zeynepkaya28/sql-preflight /tmp/sql-preflight
   - 'pip install --quiet --require-hashes --only-binary :all: -r /tmp/sql-preflight/requirements/build.txt'
   - 'pip install --quiet --require-hashes --only-binary :all: -r /tmp/sql-preflight/requirements/action.txt'
@@ -25,10 +26,10 @@ preflight:snapshot:
   rules:
     - if: $CI_PIPELINE_SOURCE == "schedule"
   environment:
-    name: production-readonly       # PREFLIGHT_DSN bu ortamda, korumalı değişken olarak
+    name: production-readonly       # PREFLIGHT_DSN: a protected variable of this environment
   script:
     - *install_preflight
-    # --redact: kişisel veri içerebilecek kolonların pg_stats örnek değerlerini çıkarır.
+    # --redact removes the pg_stats sample values of columns that may hold personal data.
     - preflight snapshot -o snapshot.json --redact '*.users.email' --redact '*.*.phone'
   artifacts:
     paths: [snapshot.json]
@@ -37,19 +38,19 @@ preflight:snapshot:
 preflight:
   image: python:3.12
   services:
-    - name: docker:27-dind          # gölge veritabanı için
+    - name: docker:27-dind          # for the shadow database
       alias: docker
   variables:
-    DOCKER_HOST: tcp://docker:2375  # SQL PreFlight gölge container'ına bu host üzerinden bağlanır
+    DOCKER_HOST: tcp://docker:2375  # SQL PreFlight reaches the shadow container through this host
     DOCKER_TLS_CERTDIR: ""
-    GIT_DEPTH: "0"                  # base...HEAD karşılaştırması için tam geçmiş
+    GIT_DEPTH: "0"                  # full history, to compare base...HEAD
   rules:
     - if: $CI_PIPELINE_SOURCE == "merge_request_event"
       changes:
         - "**/*.sql"
         - .preflight.toml
   before_script:
-    # yalnızca docker istemcisi (sunucu dind servisinde)
+    # the docker client only (the server is the dind service)
     - curl -fsSL https://download.docker.com/linux/static/stable/x86_64/docker-27.3.1.tgz
       | tar -xz --strip-components=1 -C /usr/local/bin docker/docker
     - *install_preflight
@@ -57,7 +58,7 @@ preflight:
     - >
       curl -fsS -o snapshot.json --header "JOB-TOKEN: $CI_JOB_TOKEN"
       "$CI_API_V4_URL/projects/$CI_PROJECT_ID/jobs/artifacts/$CI_DEFAULT_BRANCH/raw/snapshot.json?job=preflight:snapshot"
-      || { rm -f snapshot.json; echo "Snapshot bulunamadı; analiz snapshot olmadan, sınırlı yapılacak."; }
+      || { rm -f snapshot.json; echo "No snapshot found; the analysis will be limited."; }
     - SNAPSHOT_ARGS=""; if [ -s snapshot.json ]; then SNAPSHOT_ARGS="--snapshot snapshot.json"; fi
     - >
       preflight ci --base-ref "$CI_MERGE_REQUEST_DIFF_BASE_SHA" $SNAPSHOT_ARGS
@@ -65,7 +66,7 @@ preflight:
       --markdown-out preflight-report.md --json-out preflight-report.json
   artifacts:
     when: always
-    expose_as: "SQL PreFlight raporu"
+    expose_as: "SQL PreFlight report"
     paths: [preflight-report.md]
     reports:
       codequality: gl-code-quality-report.json

@@ -48,6 +48,26 @@ def test_config_file(tmp_path):
     assert config.thresholds.rows_red == 500 and config.thresholds.rows_yellow == 10_000
 
 
+@pytest.mark.parametrize("section", ["thresholds", "throughput"])
+@pytest.mark.parametrize("value", ['"abc"', "[1]", "true", "-5", "0", "nan", "-inf"])
+def test_a_setting_that_is_not_a_positive_number_is_an_input_error(tmp_path, section, value):
+    """It ended in a traceback with exit code 1, which means "high risk", or was silently accepted."""
+    key = {"thresholds": "rows_red", "throughput": "scan_mb_per_s"}[section]
+    (tmp_path / "m.sql").write_text("SELECT 1;", encoding="utf-8")
+    for content in (f"[{section}]\n{key} = {value}\n", f"{section} = 5\n"):
+        (tmp_path / "c.toml").write_text(content, encoding="utf-8")
+        result = runner.invoke(app, ["check", str(tmp_path / "m.sql"), "--config", str(tmp_path / "c.toml")])
+        assert result.exit_code == EXIT_INPUT_ERROR and section in result.output, result.output
+
+
+def test_an_infinite_threshold_switches_it_off(tmp_path):
+    (tmp_path / ".preflight.toml").write_text("[thresholds]\nrows_red = inf\n", encoding="utf-8")
+    assert load_config(root=tmp_path).thresholds.rows_red == float("inf")
+    (tmp_path / ".preflight.toml").write_text("[throughput]\nscan_mb_per_s = inf\n", encoding="utf-8")
+    with pytest.raises(ConfigError):
+        load_config(root=tmp_path)
+
+
 def test_example_config_is_valid():
     config = load_config(ROOT / "examples" / ".preflight.toml")
     assert config.queries == "db/critical_queries.sql"
@@ -432,6 +452,17 @@ def test_cli_ci_no_files_and_bad_config(tmp_path):
     assert runner.invoke(app, ["ci", "--root", str(tmp_path)]).exit_code == EXIT_INPUT_ERROR
 
 
+@pytest.mark.parametrize("args", [["--help"], ["check", "--help"], ["--lang", "en", "check", "--help"]])
+def test_help_does_not_crash_on_a_non_utf8_code_page(args):
+    """Typer prints the help itself, before a command runs: `preflight --help > help.txt` on Turkish Windows."""
+    env = {**os.environ, "PYTHONIOENCODING": "cp1254", "PYTHONUTF8": "0"}
+    proc = subprocess.run([sys.executable, "-c", "from preflight.cli import app; app()", *args],
+                          capture_output=True, env=env)
+    assert proc.returncode == 0, proc.stderr.decode("cp1254", "replace")[-500:]
+    # in GitHub Actions Typer forces colors, which split the option name
+    assert b"--help" in re.sub(rb"\x1b\[[0-9;]*m", b"", proc.stdout)
+
+
 def test_cli_survives_a_console_without_emoji(tmp_path):
     """A non-UTF-8 console (cp1254 on Turkish Windows) must not crash on the risk emoji."""
     sql = tmp_path / "q.sql"
@@ -473,6 +504,12 @@ def test_action_inputs_are_wired():
         assert f"inputs.{name}" in env_values, name
     for out in action["outputs"].values():
         assert "steps.preflight.outputs." in out["value"]
+
+
+def test_action_reports_in_english_unless_a_language_is_chosen():
+    env = next(s for s in _action()["runs"]["steps"] if s.get("id") == "preflight")["env"]
+    assert env["PREFLIGHT_DEFAULT_LANG"] == "en"
+    assert env["PREFLIGHT_LANG"] == "${{ inputs.lang }}"   # no default of its own: it would beat .preflight.toml
 
 
 def _bash() -> str | None:
@@ -648,3 +685,21 @@ def test_publish_workflow_only_runs_on_published_releases():
     assert "password" not in str(pypi)             # trusted publishing: no token
     assert pypi["if"] == "vars.PYPI_PUBLISH == 'true'"   # off until a PyPI publisher is configured
     assert "if" not in wf["jobs"]["image"]
+
+
+def test_estimate_issue_form_is_valid_and_linked():
+    """GitHub drops an invalid form without an error; the README links would then open an empty issue."""
+    form = yaml.safe_load((ROOT / ".github" / "ISSUE_TEMPLATE" / "estimate.yml").read_text(encoding="utf-8"))
+    assert form["name"] and form["description"]
+    fields = [f for f in form["body"] if f["type"] != "markdown"]
+    ids, labels = [f["id"] for f in fields], [f["attributes"]["label"] for f in fields]
+    assert len(set(ids)) == len(ids) and len(set(labels)) == len(labels)
+    assert {f["type"] for f in fields} <= {"input", "textarea", "dropdown", "checkboxes"}
+    required = {f["id"] for f in fields if f.get("validations", {}).get("required")}
+    assert {"statement", "predicted", "actual"} <= required
+    for f in fields:
+        if f["type"] == "dropdown":     # unquoted None / Yes / No would not be strings
+            assert all(isinstance(o, str) for o in f["attributes"]["options"])
+    assert next(f for f in fields if f["id"] == "privacy")["attributes"]["options"][0]["required"] is True
+    for readme in ("README.md", "README.tr.md"):
+        assert "issues/new?template=estimate.yml" in (ROOT / readme).read_text(encoding="utf-8")

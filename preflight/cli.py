@@ -12,6 +12,7 @@ from typing import Annotated, Iterator, Optional
 
 import typer
 from rich.console import Console
+from rich.markup import escape
 
 from preflight import __version__
 from preflight.output import (
@@ -23,7 +24,27 @@ from preflight.output import (
     render_snapshot_summary,
 )
 
-app = typer.Typer(
+
+def _tolerate_code_page() -> None:
+    # A console whose code page cannot encode the risk emoji (e.g. cp1254 on Windows) would
+    # otherwise crash with UnicodeEncodeError after the analysis is done, or in --help; degrade to '?'.
+    for stream in (sys.stdout, sys.stderr):
+        encoding = (getattr(stream, "encoding", None) or "").lower().replace("-", "")
+        if encoding != "utf8" and hasattr(stream, "reconfigure"):
+            try:
+                stream.reconfigure(errors="replace")
+            except (ValueError, OSError):  # pragma: no cover - detached / closed streams
+                pass
+
+
+class _App(typer.Typer):
+    def __call__(self, *args, **kwargs):
+        # Typer prints --help and usage errors itself, before any command (and its _console()) runs
+        _tolerate_code_page()
+        return super().__call__(*args, **kwargs)
+
+
+app = _App(
     name="preflight",
     help=msg("SQL PreFlight: SQL ifadelerinin canlı veritabanındaki etkisini canlı veriye dokunmadan simüle eder.", "SQL PreFlight: simulates the production impact of SQL statements without touching production data."),
     no_args_is_help=True,
@@ -54,15 +75,7 @@ def _write_exports(findings, sarif: Path | None, codequality: Path | None) -> No
 
 
 def _console() -> Console:
-    # A console whose code page cannot encode the risk emoji (e.g. cp1254 on Windows) would
-    # otherwise crash with UnicodeEncodeError after the analysis is done; degrade to '?'.
-    for stream in (sys.stdout, sys.stderr):
-        encoding = (getattr(stream, "encoding", None) or "").lower().replace("-", "")
-        if encoding != "utf8" and hasattr(stream, "reconfigure"):
-            try:
-                stream.reconfigure(errors="replace")
-            except (ValueError, OSError):  # pragma: no cover - detached / closed streams
-                pass
+    _tolerate_code_page()
     return Console(highlight=False)
 
 
@@ -144,16 +157,16 @@ def _errors(console: Console) -> Iterator[None]:
     try:
         yield
     except _Fail as exc:
-        console.print(f"[red]✖ {exc}[/red]")
+        console.print(f"[red]✖ {escape(str(exc))}[/red]")
         raise typer.Exit(exc.code)
     except ReadOnlyViolation as exc:
-        console.print(f"[red]✖ {exc}[/red]")
+        console.print(f"[red]✖ {escape(str(exc))}[/red]")
         raise typer.Exit(EXIT_CONNECTION_ERROR)
     except psycopg.Error as exc:
-        console.print(msg(f"[red]✖ Veritabanı hatası: {exc}[/red]", f"[red]✖ Database error: {exc}[/red]"))
+        console.print(msg(f"[red]✖ Veritabanı hatası: {escape(str(exc))}[/red]", f"[red]✖ Database error: {escape(str(exc))}[/red]"))
         raise typer.Exit(EXIT_CONNECTION_ERROR)
     except InputError as exc:
-        console.print(f"[red]✖ {exc}[/red]")
+        console.print(f"[red]✖ {escape(str(exc))}[/red]")
         raise typer.Exit(EXIT_INPUT_ERROR)
 
 
@@ -415,7 +428,7 @@ def setup_role(
     try:
         script = setup_role_sql(role, schema, workload, activity)
     except RoleSqlError as exc:
-        console.print(f"[red]✖ {exc}[/red]")
+        console.print(f"[red]✖ {escape(str(exc))}[/red]")
         raise typer.Exit(EXIT_INPUT_ERROR) from exc
     if output is None:
         _write_stdout(script.rstrip("\n"))
@@ -510,6 +523,10 @@ def gate(
     ] = 2.0,
     samples: Annotated[int, typer.Option("--samples", help=msg("pg_locks kaç kez örneklensin.", "How many times pg_locks is sampled."))] = 3,
     interval: Annotated[float, typer.Option("--interval", help=msg("Örnekler arası süre (sn).", "Time between samples (s)."))] = 1.0,
+    config_path: Annotated[
+        Optional[Path],
+        typer.Option("--config", help=msg("Yapılandırma ([thresholds] busy_sessions_yellow, search_path, lang); varsayılan: ./.preflight.toml", "Configuration ([thresholds] busy_sessions_yellow, search_path, lang); default: ./.preflight.toml")),
+    ] = None,
     json_output: JsonOpt = False,
 ) -> None:
     """Dağıtım anı kontrolü: migration'ın kilitlerini şu an tutan uzun transaction'lar var mı?
@@ -517,19 +534,25 @@ def gate(
     Çıkış kodu 0: şimdi çalıştırılabilir; 1: bekleyin (engelleyen oturumlar var)."""
     from preflight.analyzers.pipeline import analyze_script
     from preflight.common import to_jsonable
+    from preflight.config import ConfigError, load_config
     from preflight.gate import check_gate
     from preflight.metadata import connect_readonly
 
     console = _console()
     with _errors(console):
+        try:
+            config = load_config(config_path, Path("."))
+        except ConfigError as exc:
+            raise _Fail(str(exc), EXIT_INPUT_ERROR) from exc
         dsn = _resolve_dsn(dsn, dsn_env) or os.environ.get("PREFLIGHT_DSN")
         if not dsn:
             raise _Fail(msg("Canlıya bağlantı gerekir: --dsn, --dsn-env veya PREFLIGHT_DSN.", "A production connection is needed: --dsn, --dsn-env or PREFLIGHT_DSN."), EXIT_INPUT_ERROR)
         sql, _ = _read_sql(file)
         snap = _snapshot(snapshot_path, dsn)
-        analysis = analyze_script(sql, snap, search_path=_search_path(search_path))
+        analysis = analyze_script(sql, snap, search_path=_search_path(search_path) or config.search_path)
         with connect_readonly(dsn) as conn:
-            report = check_gate(conn, analysis, samples=samples, interval=interval, lock_timeout_s=lock_timeout)
+            report = check_gate(conn, analysis, samples=samples, interval=interval, lock_timeout_s=lock_timeout,
+                                busy_sessions=config.thresholds.busy_sessions_yellow)
     if json_output:
         _write_stdout(dumps(to_jsonable(report)))
     else:
@@ -555,7 +578,7 @@ f"({who}{age})"))
                           f"{s.state or '?'}); CONCURRENTLY bunu bekler", f"  • pid {s.pid}: transaction open for {s.xact_age:,.0f} s ({s.usename or '?'} / "
 f"{s.state or '?'}); CONCURRENTLY waits for it"))
         for note in report.notes:
-            console.print(f"[yellow]⚠ {note.message}[/yellow]")
+            console.print(f"[yellow]⚠ {escape(note.message)}[/yellow]")
         for line in report.advice:
             console.print(f"[dim]→ {line}[/dim]")
     if report.verdict != "go":
@@ -601,7 +624,7 @@ def calibrate(
 f"(default {default:,.0f})"))
     for note in report.notes:
         style = "yellow" if note.severity.value == "warning" else "dim"
-        console.print(f"[{style}]• {note.message}[/{style}]")
+        console.print(f"[{style}]• {escape(note.message)}[/{style}]")
     if report.suggested:
         console.print(msg("\n.preflight.toml için:\n", "\nFor .preflight.toml:\n"))
         _write_stdout(report.toml())
@@ -675,9 +698,9 @@ f"writes the backup to the {out} directory. Continue?"), default=False):
         console.print(msg(f"{mark} #{plan.statement_index} {plan.statement_type} (satır {plan.line}): ", f"{mark} #{plan.statement_index} {plan.statement_type} (line {plan.line}): ")
                       + (msg(f"{plan.row_count} satır yedeklendi", f"{plan.row_count} rows backed up") if plan.supported else msg("geri alınamaz", "cannot be rolled back")))
         for note in plan.notes:
-            console.print(f"   [yellow]⚠ {note.message}[/yellow]")
+            console.print(f"   [yellow]⚠ {escape(note.message)}[/yellow]")
     for note in package.notes:
-        console.print(f"[yellow]⚠ {note.message}[/yellow]")
+        console.print(f"[yellow]⚠ {escape(note.message)}[/yellow]")
     console.print(msg(f"Geri alma betiği: [bold]{script_path}[/bold]  ·  yedek: {backup_path}", f"Rollback script: [bold]{script_path}[/bold]  ·  backup: {backup_path}"))
     console.print(msg("[dim]Yedek canlı veri içerir; dizine .gitignore eklendi. Betik otomatik çalıştırılmaz.[/dim]", "[dim]The backup contains production data; a .gitignore was added to the directory. The script is not run automatically.[/dim]"))
 
@@ -814,7 +837,7 @@ f" (threshold: {report.fail_on})"))
                     console.print(msg(f"PR yorumu {'güncellendi' if action == 'updated' else 'eklendi'}: {url}", f"PR comment {'updated' if action == 'updated' else 'added'}: {url}"))
             except GitHubError as exc:
                 # Commenting is best effort: the job summary and the exit code still carry the result.
-                console.print(msg(f"[yellow]⚠ PR yorumu yazılamadı: {exc}[/yellow]", f"[yellow]⚠ Could not write the PR comment: {exc}[/yellow]"))
+                console.print(msg(f"[yellow]⚠ PR yorumu yazılamadı: {escape(str(exc))}[/yellow]", f"[yellow]⚠ Could not write the PR comment: {escape(str(exc))}[/yellow]"))
         elif comment:
             console.print(msg("[dim]PR yorumu atlandı (token, depo veya PR numarası yok).[/dim]", "[dim]PR comment skipped (no token, repository or PR number).[/dim]"))
     if report.failed:

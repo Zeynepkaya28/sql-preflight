@@ -21,6 +21,8 @@ from preflight.analyzers.lock_catalog import (
     DEFAULT_THROUGHPUT,
     GIN_VALUE_FACTOR,
     HASH_DUPLICATE_SECONDS,
+    NUMERIC_KEY_EXTRA,
+    TEXT_KEY_EXTRA,
     INDEX_TUPLE_OVERHEAD,
     IndexSpec,
     STATEMENT_LOCKS,
@@ -33,10 +35,10 @@ from preflight.analyzers.lock_catalog import (
     blocked_operations,
     conflicts,
 )
-from preflight.analyzers.resolver import Resolver
+from preflight.analyzers.resolver import Resolver, TypeChange
 from preflight.analyzers.resources import ResourceEstimate, estimate_resources, fmt_bytes
 from preflight.common import Note, Severity
-from preflight.metadata.models import Table
+from preflight.metadata.models import Column, Index, Table
 from preflight.parser.models import ParsedStatement, StatementCategory, TableRef
 
 LONG_LOCK_SECONDS = 1.0
@@ -201,10 +203,11 @@ class LockAnalyzer:
 
     def analyze(
         self, stmt: ParsedStatement, impact: ImpactReport | None, ctx: ScriptContext,
-        measured: Work | None = None,
+        measured: Work | None = None, rebuilt: set[str] | None = None,
     ) -> LockReport | None:
         """``measured``: the work the statement really did in the shadow database (if known);
-        it replaces the rule-based estimate used for the lock duration."""
+        it replaces the rule-based estimate used for the lock duration. ``rebuilt``: the existing
+        indexes it rebuilt there."""
         if stmt.category is StatementCategory.TRANSACTION or stmt.statement_type in {"SET", "RESET", "SHOW"}:
             return None
         report = LockReport(held_until="transaction" if ctx.in_transaction else "statement")
@@ -223,8 +226,15 @@ class LockAnalyzer:
             report.info("WORK_MEASURED", msg(f"Yapılacak iş gölge veritabanında ölçüldü: {_WORK_TR()[measured]}.", f"The work was measured in the shadow database: {_WORK_TR()[measured]}."))
         for note in work_notes:
             report.info("WORK_CAVEAT", note)
-        specs = self._index_specs(stmt, work_table) if work is Work.INDEX_BUILD else None
+        changes = self.resolver.type_changes(stmt.ddl, rebuilt) if work is Work.INDEX_BUILD and stmt.ddl else []
+        specs = self._index_specs(stmt, work_table, changes) if work is Work.INDEX_BUILD else None
+        if specs:
+            work_table = self._with_new_collations(changes, work_table)
         report.duration = self._duration(work, work_table, impact, specs)
+        if any(c is not None and c.rechecked for c in changes):
+            self._add_check_scan(report.duration, work_table)
+        if work is Work.REWRITE and stmt.ddl is not None and work_table is not None:
+            self._add_foreign_keys(stmt.ddl, work_table, report)
         report.workload = self._blocked_workload(report)
         report.resources = self._resources(stmt, work, work_table, impact, report)
         self._advice(report, ctx)
@@ -557,6 +567,17 @@ class LockAnalyzer:
                     if fk.name == sub.target:
                         locks.add(f"{fk.ref_schema}.{fk.ref_table}", STATEMENT_LOCKS["FK_DROP_REFERENCED"],
                                   msg(f"{fk.name} FK'si kaldırılırken referans verilen tablo", f"referenced table while dropping FK {fk.name}"))
+            if sub.raw_type == "AT_AlterColumnType" and table is not None:
+                others = [(fk.name, fk.ref_schema, fk.ref_table) for fk in self.resolver.foreign_keys_from(table)
+                          if sub.target in fk.columns]
+                others += [(fk.name, fk.schema, fk.table) for fk in self.resolver.foreign_keys_referencing(table)
+                           if sub.target in fk.ref_columns]
+                for name, schema, other in others:
+                    if f"{schema}.{other}" == target:
+                        continue
+                    reason = msg(f"{sub.action} {sub.target}: {name} FK'sinin diğer tablosu", f"{sub.action} {sub.target}: other table of FK {name}")
+                    locks.add(f"{schema}.{other}", STATEMENT_LOCKS["FK_COLUMN_TYPE"], reason)
+                    self._to_partitions(TableRef(name=other, schema=schema), STATEMENT_LOCKS["FK_COLUMN_TYPE"], reason, locks, report)
             if sub.raw_type == "AT_AttachPartition" and sub.target:
                 locks.add(sub.target, STATEMENT_LOCKS["ATTACH PARTITION (partition)"], msg("ATTACH PARTITION (eklenen bölüm)", "ATTACH PARTITION (attached partition)"))
                 default = self.resolver.default_partition(table) if ddl.operation == "ALTER TABLE" else None
@@ -579,7 +600,8 @@ class LockAnalyzer:
                     locks.add(sub.target, STATEMENT_LOCKS["DETACH PARTITION"], msg("DETACH PARTITION (ayrılan bölüm)", "DETACH PARTITION (detached partition)"))
             old_type = self.resolver.column_type(ddl.target_table, sub.target) \
                 if sub.raw_type == "AT_AlterColumnType" else None
-            w, caveat = alter_subcommand_work(sub.raw_type, sub.details, old_type)
+            change = self.resolver.type_change(ddl.target_table, sub) if old_type else None
+            w, caveat = alter_subcommand_work(sub.raw_type, sub.details, old_type, change.work if change else None)
             if caveat:
                 notes.append(f"{sub.action}" + (f" {sub.target}" if sub.target else "") + f": {caveat}")
             if w is Work.UNKNOWN:
@@ -712,13 +734,81 @@ class LockAnalyzer:
             expected_seconds=size / 1024 / 1024 / typical if typical else None,
         )
 
-    def _index_specs(self, stmt: ParsedStatement, table: Table | None) -> list[IndexSpec] | None:
+    def _add_check_scan(self, d: DurationEstimate, table: Table | None) -> None:
+        """Each index build reads the table by itself; verifying the CHECK constraints reads it once more, all of
+        them in one scan (scans counted on PostgreSQL 18, tests/test_type_change_rebuilds.py)."""
+        if d.seconds is None or table is None or not table.size_bytes:
+            return
+        mb, rate = table.size_bytes / 1024 / 1024, self.throughput.scan_mb_per_s
+        label, typical = self.throughput.label_for("scan_mb_per_s"), self.throughput.typical_for("scan_mb_per_s")
+        d.seconds += mb / rate
+        d.expected_seconds = d.expected_seconds + mb / typical if d.expected_seconds is not None and typical else None
+        d.default_speed = d.default_speed or self.throughput.is_default("scan_mb_per_s")
+        d.basis += msg(f" + CHECK doğrulaması {mb:,.1f} MB / {rate:,.0f} MB/sn ({label})",
+                       f" + CHECK verification {mb:,.1f} MB / {rate:,.0f} MB/s ({label})")
+
+    def _add_foreign_keys(self, ddl: Any, table: Table, report: LockReport) -> None:
+        """A rewrite verifies the foreign keys on a column whose type changes again, whichever side it is on, by
+        joining the two tables. Not NOT VALID or NOT ENFORCED ones, and not without a rewrite (counted on
+        PostgreSQL 18, tests/test_type_change_rebuilds.py).
+
+        The join costs more than the two scans. Timed on PostgreSQL 18 for seven pairs of tables (int, text and
+        uuid keys, 3-5 million rows against 1 thousand to 3 million): per row of either table, as much as 17-30
+        bytes of B-tree entries of the same key. So the rows are charged as index entries (key width +
+        INDEX_TUPLE_OVERHEAD); a small referenced table (3 bytes per row) comes out too slow, the safe side."""
+        d = report.duration
+        altered = {s.target for s in ddl.subcommands if s.raw_type == "AT_AlterColumnType"}
+        fks = {(fk.schema, fk.table, fk.name): fk
+               for fk in [*self.resolver.foreign_keys_from(table), *self.resolver.foreign_keys_referencing(table)]
+               if fk.validated and fk.enforced
+               and ((f"{fk.schema}.{fk.table}" == table.qualified and altered & set(fk.columns))
+                    or (f"{fk.ref_schema}.{fk.ref_table}" == table.qualified and altered & set(fk.ref_columns)))}
+        if not fks or d is None:
+            return
+        t = self.throughput
+        names = ", ".join(sorted(fk.name for fk in fks.values()))
+        scan_mb = entry_mb = 0.0
+        unknown = []
+        for fk in fks.values():
+            for name, columns in ((f"{fk.schema}.{fk.table}", fk.columns), (f"{fk.ref_schema}.{fk.ref_table}", fk.ref_columns)):
+                side = self.resolver.table(name)
+                if side is None or side.size_bytes is None or side.reltuples is None or side.reltuples < 0:
+                    unknown.append(name)
+                    continue
+                scan_mb += side.size_bytes / 1024 / 1024
+                width = sum(self._key_width(side, c, None) for c in columns) + INDEX_TUPLE_OVERHEAD
+                entry_mb += side.reltuples * width / 1024 / 1024
+        report.info("FK_VERIFIED_AGAIN",
+                    msg(f"Tablo yeniden yazıldığı için tipi değişen kolondaki FK'ler yeniden doğrulanır: {names}. İki tablo da "
+                        "kilit altında okunur ve satırları eşleştirilir.",
+                        f"Because the table is rewritten, the foreign keys on the changed column are verified again: {names}. "
+                        "Both tables are read and their rows matched under the lock."))
+        if unknown:
+            report.warn("FK_VERIFICATION_NOT_ESTIMATED",
+                        msg(f"FK doğrulamasının süresi eksik: {', '.join(sorted(set(unknown)))} tablosunun boyutu bilinmiyor.",
+                            f"The foreign key verification is missing from the duration: the size of {', '.join(sorted(set(unknown)))} is unknown."),
+                        incomplete=True)
+        if d.seconds is None or not scan_mb:
+            return
+        d.seconds += scan_mb / t.scan_mb_per_s + entry_mb / t.index_key_mb_per_s
+        scan, key = t.typical_for("scan_mb_per_s"), t.typical_for("index_key_mb_per_s")
+        d.expected_seconds = d.expected_seconds + scan_mb / scan + entry_mb / key \
+            if d.expected_seconds is not None and scan and key else None
+        d.default_speed = d.default_speed or t.is_default("scan_mb_per_s") or t.is_default("index_key_mb_per_s")
+        d.basis += msg(f" + FK doğrulaması: tarama {scan_mb:,.1f} MB / {t.scan_mb_per_s:,.0f} MB/sn + eşleştirme {entry_mb:,.1f} MB / "
+                       f"{t.index_key_mb_per_s:,.0f} MB/sn ({t.label_for('index_key_mb_per_s')})",
+                       f" + foreign key verification: scan {scan_mb:,.1f} MB / {t.scan_mb_per_s:,.0f} MB/s + matching {entry_mb:,.1f} MB / "
+                       f"{t.index_key_mb_per_s:,.0f} MB/s ({t.label_for('index_key_mb_per_s')})")
+
+    def _index_specs(self, stmt: ParsedStatement, table: Table | None,
+                     changes: list[TypeChange | None]) -> list[IndexSpec] | None:
         """The indexes the statement builds; None when not known (the table-size formula is used)."""
         ddl = stmt.ddl
         if ddl is None:
             return None
         if ddl.operation == "CREATE INDEX":
-            return [IndexSpec((ddl.options.get("method") or "btree").lower(), tuple(ddl.options.get("columns") or ()))]
+            return [IndexSpec((ddl.options.get("method") or "btree").lower(), tuple(ddl.options.get("columns") or ()),
+                              byte_order=tuple(ddl.options.get("byte_order") or ()))]
         if stmt.statement_type == "REINDEX":
             if ddl.object_type == "INDEX" and ddl.object_name:
                 found = self.resolver.index(ddl.object_name)
@@ -726,9 +816,10 @@ class LockAnalyzer:
             else:
                 indexes = list(table.indexes) if table is not None else []
             # REINDEX TABLE rebuilds each index with its own scan of the table
-            return [IndexSpec(i.method.lower(), tuple(i.columns), i.definition) for i in indexes] or None
+            return [self._existing_index_spec(i) for i in indexes] or None
         specs = []
-        for sc in ddl.subcommands:
+        rebuilt: list[Index] = []
+        for sc, change in zip(ddl.subcommands, changes):
             d = sc.details
             if sc.raw_type == "AT_AddConstraint" and not d.get("using_index"):
                 if d.get("constraint_type") in {"PRIMARY", "UNIQUE"}:
@@ -737,7 +828,26 @@ class LockAnalyzer:
                     specs.append(IndexSpec("gist", tuple(d.get("columns") or ())))
             elif sc.raw_type == "AT_AddColumn" and {"PRIMARY", "UNIQUE"} & set(d.get("constraints") or []):
                 specs.append(IndexSpec("btree", (sc.target,)))
-        return specs or None
+            elif sc.raw_type == "AT_AlterColumnType":
+                # an index on two changed columns is rebuilt once
+                rebuilt += [i for i in (change.rebuilt if change else []) if i not in rebuilt]
+        return specs + [self._existing_index_spec(i) for i in rebuilt] or None
+
+    @staticmethod
+    def _existing_index_spec(i: Index) -> IndexSpec:
+        byte_order = re.search(r'COLLATE (pg_catalog\.)?"(C|POSIX)"|_pattern_ops\b', i.definition or "") is not None
+        return IndexSpec(i.method.lower(), tuple(i.columns), i.definition, (byte_order,) * len(i.columns),
+                         i.n_key_columns)
+
+    @staticmethod
+    def _with_new_collations(changes: list[TypeChange | None], table: Table | None) -> Table | None:
+        """The table with the collations ALTER COLUMN TYPE gives its columns: an index leaving "C" is sorted in
+        the new, slower order."""
+        new = {c.column.name: c.new_collation for c in changes if c is not None and c.collation_changes}
+        if not new or table is None:
+            return table
+        return replace(table, columns=[replace(c, collation=new[c.name]) if c.name in new else c
+                                       for c in table.columns])
 
     def _key_width(self, table: Table, column: str | None, definition: str | None) -> float:
         """Average stored width of one key column (pg_stats.avg_width). An expression counts the columns it
@@ -752,6 +862,33 @@ class LockAnalyzer:
         text = column or definition or ""
         read = [n for n in names if re.search(rf'(?<![\w"]){re.escape(n)}(?![\w"])', text)]
         return float(sum(stats.get(n, DEFAULT_KEY_WIDTH) for n in read)) or float(DEFAULT_KEY_WIDTH)
+
+    def _compare_extra(self, table: Table, spec: IndexSpec) -> float:
+        """Extra key bytes for the columns that are slow to compare (NUMERIC_KEY_EXTRA, TEXT_KEY_EXTRA). An
+        expression counts as the slowest type it reads: its own type is not known."""
+        total = 0.0
+        for n, column in enumerate(spec.columns):
+            if spec.n_key_columns is not None and n >= spec.n_key_columns:
+                break
+            text = column or spec.definition or ""
+            read = [c for c in table.columns if c.name == column] or [
+                c for c in table.columns if re.search(rf'(?<![\w"]){re.escape(c.name)}(?![\w"])', text)]
+            byte_order = n < len(spec.byte_order) and spec.byte_order[n]
+            total += max((self._type_extra(c, byte_order) for c in read), default=0.0)
+        return total
+
+    def _type_extra(self, column: Column, byte_order: bool) -> float:
+        if column.type.endswith("[]"):
+            return 0.0
+        if column.type.startswith("numeric"):
+            return NUMERIC_KEY_EXTRA
+        if re.match(r"(text|character|citext)\b", column.type):
+            if column.collation:
+                byte_order = byte_order or column.collation.rsplit(".", 1)[-1] in {'"C"', '"POSIX"'}
+            else:       # the database's collation; not captured (older snapshot): the slow one, the safe side
+                byte_order = byte_order or bool(self.resolver.snapshot.byte_order_collation)
+            return 0.0 if byte_order else TEXT_KEY_EXTRA
+        return 0.0
 
     @staticmethod
     def _hash_duplicate_seconds(table: Table, spec: IndexSpec) -> float:
@@ -807,7 +944,8 @@ class LockAnalyzer:
                                  f"brin: scan {table_mb:,.1f} MB / {rate:,.0f} MB/s ({t.label_for('scan_mb_per_s')})"))
             elif spec.method in ("btree", "gin"):
                 if spec.method == "btree":
-                    key, mb = "index_key_mb_per_s", rows * (sum(widths) + INDEX_TUPLE_OVERHEAD) / 1024 / 1024
+                    key = "index_key_mb_per_s"
+                    mb = rows * (sum(widths) + INDEX_TUPLE_OVERHEAD + self._compare_extra(table, spec)) / 1024 / 1024
                     what = msg("girdiler", "entries")
                 else:
                     key, mb = "gin_mb_per_s", rows * sum(widths) * GIN_VALUE_FACTOR / 1024 / 1024

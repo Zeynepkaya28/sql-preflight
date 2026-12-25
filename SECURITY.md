@@ -37,7 +37,7 @@ Details: [README — Security model](README.md#security-model) ([Türkçe](READM
 - Releases are built automatically from the tag and get a Sigstore-signed build provenance
   attestation. To verify a wheel:
   `gh attestation verify sql_preflight-<version>-py3-none-any.whl --repo Zeynepkaya28/sql-preflight`
-- Uploads to PyPI (once enabled) happen only when a release is published, after the release wheel's
+- Uploads to PyPI happen only when a release is published, after the release wheel's
   attestation is verified, without a token (trusted publishing, OIDC). The container image
   (`ghcr.io`) is also published with a signed provenance attestation; base images are pinned by
   digest and the image runs as a non-root user.

@@ -4,6 +4,8 @@
 
 import { execFile } from "node:child_process";
 
+import { language, msg } from "./i18n";
+
 export const DSN_ENV = "SQL_PREFLIGHT_DSN";
 
 export interface Settings {
@@ -41,7 +43,9 @@ export function rollbackArgs(file: string, outDir: string, settings: Settings): 
 
 export function runCli(cliPath: string, args: string[], options: { cwd?: string; dsn?: string; timeoutMs?: number } = {}):
   Promise<CliResult> {
-  const env: NodeJS.ProcessEnv = { ...process.env, PYTHONIOENCODING: "utf-8" };
+  const env: NodeJS.ProcessEnv = { ...process.env, PYTHONIOENCODING: "utf-8",
+    // report messages in the editor's language, unless PREFLIGHT_LANG or .preflight.toml chooses one
+    PREFLIGHT_DEFAULT_LANG: language() };
   if (options.dsn) env[DSN_ENV] = options.dsn;
   return new Promise((resolve, reject) => {
     execFile(cliPath, args, {
@@ -50,7 +54,9 @@ export function runCli(cliPath: string, args: string[], options: { cwd?: string;
     }, (error, stdout, stderr) => {
       if (error && (error as NodeJS.ErrnoException).code === "ENOENT") {
         reject(new CliNotFoundError(
-          `'${cliPath}' bulunamadı. CLI'yi 'pip install "git+https://github.com/Zeynepkaya28/sql-preflight"' ile kurun veya sqlPreflight.cliPath ayarını düzeltin.`));
+          msg(
+          `'${cliPath}' bulunamadı. CLI'yi 'pip install sql-preflight' ile kurun veya sqlPreflight.cliPath ayarını düzeltin.`,
+          `'${cliPath}' was not found. Install the CLI with 'pip install sql-preflight' or correct the sqlPreflight.cliPath setting.`)));
         return;
       }
       const code = typeof (error as { code?: unknown } | null)?.code === "number" ? (error as { code: number }).code : 0;
@@ -61,10 +67,12 @@ export function runCli(cliPath: string, args: string[], options: { cwd?: string;
 
 /** Exit codes of the CLI (see README). */
 export function describeExit(result: CliResult): string | null {
+  const text = result.stderr || result.stdout;
   switch (result.code) {
     case 0: case 1: case 2: return null;   // report (or syntax errors) is in stdout
-    case 3: return `Veritabanı bağlantı hatası: ${result.stderr || result.stdout}`.trim();
-    case 4: return `Gölge veritabanı başlatılamadı (Docker çalışıyor mu?): ${result.stderr || result.stdout}`.trim();
-    default: return `preflight hata kodu ${result.code}: ${result.stderr || result.stdout}`.trim();
+    case 3: return msg(`Veritabanı bağlantı hatası: ${text}`, `Database connection error: ${text}`).trim();
+    case 4: return msg(`Gölge veritabanı başlatılamadı (Docker çalışıyor mu?): ${text}`,
+      `The shadow database could not be started (is Docker running?): ${text}`).trim();
+    default: return msg(`preflight hata kodu ${result.code}: ${text}`, `preflight error code ${result.code}: ${text}`).trim();
   }
 }

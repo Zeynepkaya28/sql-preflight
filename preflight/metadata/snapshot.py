@@ -700,6 +700,14 @@ def _functions(conn: psycopg.Connection, schemas: list[str] | None) -> list[dict
     )
 
 
+def _byte_order_collation(conn: psycopg.Connection) -> bool:
+    """The builtin provider's locales sort by code point, like C
+    (https://www.postgresql.org/docs/18/locale.html#LOCALE-PROVIDERS)."""
+    return conn.execute(
+        "SELECT datlocprovider = 'b' OR (datlocprovider = 'c' AND datcollate IN ('C', 'POSIX')) "
+        "FROM pg_database WHERE datname = current_database()").fetchone()[0]
+
+
 def _replication_role_settings(conn: psycopg.Connection) -> list[dict[str, Any]]:
     """session_replication_role set per role / database (ALTER ROLE ... [IN DATABASE] SET,
     ALTER DATABASE ... SET) for the current database. pg_db_role_setting is readable without
@@ -1025,6 +1033,7 @@ def capture(conn: psycopg.Connection, schemas: list[str] | None = None) -> Snaps
         functions=[Function(**f) for f in _functions(conn, schemas)],
         function_volatility=_function_volatility(conn),
         replication_role_settings=_replication_role_settings(conn),
+        byte_order_collation=_byte_order_collation(conn),
         views=views,
         sequence_usage=usage,
         publications=publications,

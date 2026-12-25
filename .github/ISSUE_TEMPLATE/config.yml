@@ -1,0 +1,5 @@
+blank_issues_enabled: true
+contact_links:
+  - name: Security vulnerability / Güvenlik açığı
+    url: https://github.com/Zeynepkaya28/sql-preflight/security/policy
+    about: Do not open a public issue; report it privately / Herkese açık kayıt açmayın, özel olarak bildirin

@@ -1,5 +1,107 @@
 # Changelog
 
+## Unreleased
+
+### Fixed
+
+- A type change that rewrites the table (`int` → `bigint`, ...) verifies the foreign keys on the column again, on
+  either side: PostgreSQL joins the two tables under the lock. The duration now includes it, and `FK_VERIFIED_AGAIN`
+  names the foreign keys. A small table referenced by a large one was estimated far too short.
+
+## 0.4.45
+
+### Fixed
+
+- A `[thresholds]` value that is not a number ended in a traceback with exit code 1, which means "high risk"; a
+  negative number, `true` and `nan` were silently accepted. As in `[throughput]`, a value must now be a positive
+  number, and anything else is a configuration error (exit code 2). This includes `0`, which was accepted before;
+  `inf` switches a threshold off. `thresholds = 5` and `throughput = 5` are configuration errors too.
+- Changing the type of a foreign key column, on either side, also takes ACCESS EXCLUSIVE on the other table, even when
+  nothing is rewritten. The report and `preflight gate` left that table out.
+- Command line errors and warnings lost text in square brackets such as `[thresholds]`.
+- `TYPE_CHANGE_INDEX_REBUILD` no longer suggests dropping and rebuilding the index `CONCURRENTLY` where PostgreSQL
+  refuses it (partitioned tables, indexes of a PRIMARY KEY, UNIQUE or EXCLUDE constraint or used by a foreign key) or
+  where it breaks replication (the replica identity). It gives the expand / contract steps instead.
+- When a type change rebuilds an index and also verifies CHECK constraints, the duration includes that extra scan.
+- With `--shadow`, the rebuilt indexes in the message and in the duration are the measured ones, not the rules' (on a
+  partitioned table, the parent's indexes are still named).
+
+## 0.4.44
+
+### Added
+
+- `preflight gate` reads `.preflight.toml` (or `--config`): `busy_sessions_yellow` under `[thresholds]` sets from how
+  many running sessions `SERVER_BUSY` warns (default 8, as before); `search_path` and `lang` apply too. A mistake in
+  the file is now an error (exit code of other input errors) there as well.
+
+### Changed
+
+- The comments and step names in `examples/` are in English. The GitLab example reports in English unless
+  `.preflight.toml` sets `lang`.
+
+## 0.4.43
+
+### Fixed
+
+- `ALTER COLUMN TYPE` that keeps the table's rows (`varchar(n)` → `text`, ...) was always reported as an instant
+  catalog change. PostgreSQL 18 still does work under the ACCESS EXCLUSIVE lock, now reported with its duration:
+  - it rebuilds the column's indexes when the collation changes, also when the statement leaves out the `COLLATE` the
+    column had (`TYPE_CHANGE_INDEX_REBUILD`; the safe alternative keeps the collation);
+  - it rebuilds expression and partial indexes that use the column, and on a partitioned table every index with it;
+  - it scans the table to verify the column's CHECK constraints again (`TYPE_CHANGE_CHECK_SCAN`).
+- With `--shadow`, a statement that only rebuilds existing indexes is an index build (it was a scan), and one that
+  rewrites the partitions of a partitioned table is a rewrite.
+- `TYPE ... COLLATE` is no longer always a rewrite: with the column's own collation nothing is rebuilt. The
+  expand / contract steps for a type change keep the `COLLATE`.
+
+## 0.4.42
+
+### Added
+
+- `PREFLIGHT_DEFAULT_LANG`: the language used when `--lang`, `PREFLIGHT_LANG` and `lang` in `.preflight.toml` are
+  all unset. For wrappers; the GitHub Action and the VS Code extension set it.
+- A quick start for the GitHub Action at the top of the README.
+- VS Code extension 0.2.0: English commands, settings and messages (Turkish when VS Code is in Turkish), an icon,
+  a license and a changelog.
+
+### Changed
+
+- **The GitHub Action reports in English by default** (it was Turkish). To keep Turkish, set `lang: tr` in the
+  workflow or `lang = "tr"` in `.preflight.toml`. The command line still defaults to Turkish.
+
+## 0.4.41
+
+### Changed
+
+- The package is on PyPI: `pip install sql-preflight`.
+
+### Fixed
+
+- `preflight --help` no longer crashes when its output is redirected on a console with a non-UTF-8 code page (e.g.
+  Turkish Windows); the risk emoji are written as `?` there.
+
+## 0.4.40
+
+### Added
+
+- An issue form for reporting a predicted and a real duration (`.github/ISSUE_TEMPLATE/estimate.yml`).
+- `run_benchmark.py --load N` runs N pgbench clients on the production server's own CPUs, disk and shared
+  buffers while every statement is measured. On TPC-H SF 1, 8 clients (1,749 tps) made the statements a median
+  1.2× slower, 32 clients (4,965 tps) 1.6× and at most 2.9×. With speeds
+  calibrated from a quiet history, the upper figure still covered all 16 measurable statements under 32 clients;
+  the main figure covered 13 (15 with no load). No load factor was added to the model.
+- `preflight gate` counts the sessions running a statement in the database and adds a `SERVER_BUSY` warning at 8
+  or more: predicted durations do not include other load. The verdict does not change.
+
+### Changed
+
+- A B-tree key column costs by its type, not only its width: 32 extra bytes per row for `numeric`, 64 for text in
+  a collation other than C. On PostgreSQL 18, 8 million rows took 1.2-1.4 s for an integer or timestamp, 2.5-3.3 s
+  for a numeric, 5.5 s for two numerics and 6.4 s for 12-character text (1.7 s with `COLLATE "C"`). B-tree figures
+  on such columns go up, others stay. The snapshot records whether the database's collation is byte-ordered; an
+  older snapshot is assumed not to be. On the NYC taxi trips an index on two numerics is now covered by the
+  calibrated figure (18.0 s real, 42.2 s predicted; before 29.3 s and 22.3 s).
+
 ## 0.4.39
 
 ### Changed
