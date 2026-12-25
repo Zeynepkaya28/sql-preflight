@@ -10,7 +10,7 @@
 # variables; that is why a separate job takes the snapshot.
 
 variables:
-  PREFLIGHT_REF: "v0.4.46"          # pinned version (tag or commit SHA)
+  PREFLIGHT_REF: "v0.4.47"          # pinned version (tag or commit SHA)
   PREFLIGHT_DEFAULT_LANG: "en"      # report language unless .preflight.toml sets 'lang'; "tr" for Turkish
   PIP_DISABLE_PIP_VERSION_CHECK: "1"
 

@@ -79,7 +79,7 @@ body:
     attributes:
       label: Versions / Sürümler
       description: preflight --version, and SHOW server_version / preflight --version ve SHOW server_version
-      placeholder: sql-preflight 0.4.46, PostgreSQL 18.1
+      placeholder: sql-preflight 0.4.47, PostgreSQL 18.1
     validations:
       required: true
   - type: textarea

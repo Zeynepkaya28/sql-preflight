@@ -1,6 +1,11 @@
 # Changelog
 
-## Unreleased
+## 0.4.47
+
+### Changed
+
+- Risk levels of partition operations change with the fixes below. `DETACH PARTITION ... CONCURRENTLY` turns from green
+  to yellow. `ATTACH PARTITION` may go either way: up for a large partition, down for a small one under a large parent.
 
 ### Fixed
 
