@@ -23,6 +23,10 @@ updates:
     directory: /vscode-extension
     schedule:
       interval: weekly
+    # The API types stay at the oldest VS Code the extension supports (engines.vscode): vsce refuses to
+    # package newer ones, and they would let code use an API that version does not have.
+    ignore:
+      - dependency-name: "@types/vscode"
     groups:
       npm:
         patterns: ["*"]
