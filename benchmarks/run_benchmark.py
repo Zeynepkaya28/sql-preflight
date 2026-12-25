@@ -304,6 +304,7 @@ def ddl_predictions(server: ShadowServer, snapshot) -> dict[str, dict[str, Any]]
             "findings": [f.code for f in s.migration.findings],
             # (speed key, MB) of an index build: B-tree entries / GIN values (locks._index_duration)
             "work_mb": [list(x) for x in s.locks.duration.work_mb],
+            "verifies_foreign_key": s.locks.duration.verifies_foreign_key,
         }
         log(f"{d.id} predicted: {s.migration.work} ({s.migration.work_source}), rules={rules.migration.work}")
     return out
@@ -365,6 +366,8 @@ def calibrate(snapshot, ddl_pred, ddl_act, dml_pred, dml_act) -> dict[str, Any]:
             size = t.total_size_bytes if act["work"] == "rewrite" and t.total_size_bytes else t.size_bytes
             work, mb = act["work"], size / 1024 / 1024
             work_mb = ddl_pred[d.id].get("work_mb") or []
+            if ddl_pred[d.id].get("verifies_foreign_key"):
+                continue        # the join with the other table is in the time (as calibrate.py)
             if work == "index_build" and work_mb and work_mb[0][0] == "scan_mb_per_s":
                 continue        # BRIN: as calibrate.py, no sample
             if work == "index_build" and len(work_mb) == 1:

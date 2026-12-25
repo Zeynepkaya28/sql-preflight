@@ -317,7 +317,9 @@ def alter_subcommand_work(raw_type: str, details: dict[str, Any],
                     "bilinmiyor; VOLATILE ise tablo yeniden yazılır.", f"The volatility of the functions in DEFAULT ({', '.join(sorted(unknown))}) is unknown; "
 "if VOLATILE, the table is rewritten.")
                 )
-        if "CHECK" in constraints or "FOREIGN" in constraints:
+        # A foreign key on a new column of NULLs is not verified (no scan on PostgreSQL 18,
+        # tests/test_fk_duration.py).
+        if "CHECK" in constraints or ("FOREIGN" in constraints and default):
             return Work.SCAN, None
         if details.get("not_null") and not default:
             return Work.SCAN, msg("DEFAULT olmadan NOT NULL kolon, tablo boş değilse hata verir.", "A NOT NULL column without DEFAULT fails if the table is not empty.")

@@ -440,7 +440,8 @@ belirlenir:
   varsa tabloyu tarar. Bunlar indeks oluşturma ya da tarama olarak raporlanır. Kendi `COLLATE`'i olan bir indeks,
   PostgreSQL onu korusa da yeniden kurulacak sayılır; hangilerinin kurulduğunu `--shadow` ölçer.
   Tabloyu yeniden yazan bir değişiklik kolonun FK'lerini de iki yönde yeniden doğrular; süre, iki tablonun okunup
-  eşleştirilmesini içerir (`FK_VERIFIED_AGAIN`). Geri kalan her şey yeniden yazım sayılır: `USING` ifadesi,
+  eşleştirilmesini içerir (`FK_VERIFIED_AGAIN`). `ADD FOREIGN KEY` ve `VALIDATE CONSTRAINT` süresi de aynı şekilde
+  hesaplanır; FK'yi ekleyen tablo küçükse süre indeks aramalarına göredir. Geri kalan her şey yeniden yazım sayılır: `USING` ifadesi,
   domain ya da dizi tipi, `timestamp → timestamptz` (yalnızca `TimeZone` UTC ise yeniden yazmaz) ve
   script'in daha önceki bir ifadesinin kolonlarını değiştirdiği (tip, ekleme, silme, yeniden adlandırma) bir
   tablodaki kolon.

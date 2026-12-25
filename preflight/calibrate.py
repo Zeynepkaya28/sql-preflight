@@ -153,6 +153,8 @@ def calibrate(conn: psycopg.Connection, snapshot: Snapshot, safety_factor: float
             continue
         if sa.locks is None or sa.locks.duration is None or stmt.ddl is None or stmt.ddl.target_table is None:
             continue
+        if sa.locks.duration.verifies_foreign_key:
+            continue    # the join with the other table is in the time (5 million rows: 15x a scan's)
         work = Work(sa.locks.duration.work)
         key = _FIELDS.get(work)
         table = resolver.table(stmt.ddl.target_table)

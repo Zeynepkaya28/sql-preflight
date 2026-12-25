@@ -420,7 +420,8 @@ determined:
   constraint on the column. These are reported as an index build or a scan. An index with a `COLLATE` of its own
   is counted as rebuilt although PostgreSQL keeps it; `--shadow` measures which ones are.
   A change that rewrites the table also verifies the column's foreign keys again, on either side; the duration
-  includes reading and matching both tables (`FK_VERIFIED_AGAIN`). Everything else counts as a rewrite: a `USING` expression, a
+  includes reading and matching both tables (`FK_VERIFIED_AGAIN`). `ADD FOREIGN KEY` and `VALIDATE CONSTRAINT` are timed
+  the same way; a small referencing table is timed as index lookups. Everything else counts as a rewrite: a `USING` expression, a
   domain or array type, `timestamp → timestamptz` (no rewrite only when `TimeZone` is UTC), and any column
   whose table an earlier statement of the script changes (type, add, drop, rename).
 - The lock duration estimate uses the measured work.
