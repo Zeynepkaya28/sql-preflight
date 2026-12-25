@@ -106,6 +106,7 @@ def analyze_script(
     throughput: Throughput | None = None,
     data_verifier: Any = None,
     reshaped_tables: set[str] | None = None,
+    filled_tables: set[str] | None = None,
 ) -> ScriptAnalysis:
     """Analyze a script.
 
@@ -145,6 +146,8 @@ def analyze_script(
         resolver.created_in_script = created_tables
     if reshaped_tables is not None:
         resolver.reshaped_in_script = reshaped_tables
+    if filled_tables is not None:
+        resolver.filled_in_script = filled_tables
     impact_analyzer = ImpactAnalyzer(resolver, source)
     lock_analyzer = LockAnalyzer(resolver, throughput)
     migration_analyzer = MigrationAnalyzer(resolver)
@@ -250,7 +253,8 @@ def analyze_script(
                     ))
 
         work = measured_work(stmt, effects)
-        sa.locks = lock_analyzer.analyze(stmt, sa.impact, ctx, work, set(effects.rebuilt_indexes) if work else None)
+        sa.locks = lock_analyzer.analyze(stmt, sa.impact, ctx, work, set(effects.rebuilt_indexes) if work else None,
+                                         effects if work else None)
         _duration_range(sa)
         sa.migration = migration_analyzer.analyze(stmt, sa.locks, effects, lock_timeout_set=ctx.lock_timeout_set)
         resolver.note_reshape(stmt)

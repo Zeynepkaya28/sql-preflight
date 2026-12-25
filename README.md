@@ -444,6 +444,7 @@ really lighter:
 | `TABLE_REWRITE` | `VACUUM FULL`, `CLUSTER`, `SET LOGGED/TABLESPACE` | pg_repack / pg_squeeze or a maintenance window |
 | `REFRESH_BLOCKS_READS`, `DETACH_BLOCKS`, `ATTACH_SCAN` | Materialized view / partition operations | `CONCURRENTLY` variants, a matching CHECK constraint |
 | `DEFAULT_PARTITION_SCAN` | `ATTACH PARTITION` / `CREATE TABLE ... PARTITION OF` locks the default partition ACCESS EXCLUSIVE and scans it | A CHECK constraint on the default partition that excludes the new range |
+| `ATTACH_BUILDS_INDEX`, `ATTACH_VERIFIES_FK` | `ATTACH PARTITION` builds the parent's indexes the partition lacks and verifies the parent's foreign keys, with the partition locked ACCESS EXCLUSIVE | Build the indexes `CONCURRENTLY` and validate the same foreign key on the partition first |
 | `CONCURRENT_INDEX_PARTITIONED`, `DETACH_CONCURRENTLY_DEFAULT` 🔴 | `CREATE INDEX CONCURRENTLY` on a partitioned table; `DETACH ... CONCURRENTLY` with a default partition (both error in PostgreSQL) | The `ON ONLY` steps above; a plain `DETACH` with a short `lock_timeout` |
 | `LOCK_TIMEOUT_MISSING` | ACCESS EXCLUSIVE without `lock_timeout` | `SET lock_timeout = '5s'` + retry |
 | `BREAKING_CHANGE`, `DATA_LOSS` | Rename, `DROP COLUMN/TABLE` | Expand/contract deployment order |

@@ -465,6 +465,7 @@ gerçekten daha hafif oldukları doğrulanır:
 | `TABLE_REWRITE` | `VACUUM FULL`, `CLUSTER`, `SET LOGGED/TABLESPACE` | pg_repack / pg_squeeze veya bakım penceresi |
 | `REFRESH_BLOCKS_READS`, `DETACH_BLOCKS`, `ATTACH_SCAN` | Materialized view / partition işlemleri | `CONCURRENTLY` varyantları, eşleşen CHECK kısıtı |
 | `DEFAULT_PARTITION_SCAN` | `ATTACH PARTITION` / `CREATE TABLE ... PARTITION OF` varsayılan partition'ı ACCESS EXCLUSIVE kilitler ve tarar | Varsayılan partition'a yeni aralığı dışlayan bir CHECK kısıtı |
+| `ATTACH_BUILDS_INDEX`, `ATTACH_VERIFIES_FK` | `ATTACH PARTITION`, ebeveynin partition'da olmayan indekslerini kurar ve FK'lerini doğrular; bu sırada partition ACCESS EXCLUSIVE kilitlidir | Önce indeksleri `CONCURRENTLY` kurun ve aynı FK'yi partition'da doğrulayın |
 | `CONCURRENT_INDEX_PARTITIONED`, `DETACH_CONCURRENTLY_DEFAULT` 🔴 | Partition'lı tabloda `CREATE INDEX CONCURRENTLY`; varsayılan partition varken `DETACH ... CONCURRENTLY` (ikisi de PostgreSQL'de hata verir) | Yukarıdaki `ON ONLY` adımları; kısa `lock_timeout` ile düz `DETACH` |
 | `LOCK_TIMEOUT_MISSING` | `lock_timeout` olmadan ACCESS EXCLUSIVE | `SET lock_timeout = '5s'` + yeniden deneme |
 | `BREAKING_CHANGE`, `DATA_LOSS` | Yeniden adlandırma, `DROP COLUMN/TABLE` | Expand/contract dağıtım sırası |

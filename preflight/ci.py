@@ -307,6 +307,7 @@ def run_ci(
 
     created: set[str] = set()
     reshaped: set[str] = set()
+    filled: set[str] = set()
     for rel in files:
         path = root / rel
         generator = None
@@ -324,7 +325,7 @@ def run_ci(
             continue
         analysis = analyze_script(sql, snapshot, source, config.search_path, None, config.thresholds,
                                   accepted=config.ignore, created_tables=created, throughput=config.throughput,
-                                  reshaped_tables=reshaped)
+                                  reshaped_tables=reshaped, filled_tables=filled)
         if generator is not None:
             if any(g.name == generator and g.section for g in config.generate):
                 text = msg(f"Yalnızca migration'ın ileri (up) bölümü analiz edildi ([[generate]] {generator}); geri alma (down) "

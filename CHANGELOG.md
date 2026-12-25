@@ -1,5 +1,31 @@
 # Changelog
 
+## Unreleased
+
+### Fixed
+
+- `preflight gate` said "go" while another session held the partition of an `ATTACH PARTITION` or `DETACH PARTITION`
+  whose name was written without its schema: the lock was listed as `child` and looked up as `public.child`.
+- Locks that were missing from the report and from `preflight gate`, each compared with `pg_locks` on PostgreSQL 18:
+  - `ATTACH PARTITION`, `DETACH PARTITION` and `CREATE TABLE ... PARTITION OF`: the tables on the other side of the
+    parent's foreign keys, and the partitions below a partition or below the `DEFAULT` partition.
+  - `DETACH PARTITION` and `DROP TABLE` of a partition: the `DEFAULT` partition. `DROP TABLE` of a partition: its parent.
+  - `DETACH PARTITION ... CONCURRENTLY`: ACCESS EXCLUSIVE on the partition, which its second transaction takes.
+  - `ALTER CONSTRAINT ... [NOT] ENFORCED`: the referenced table. `DROP CONSTRAINT` of a foreign key: the partitions of
+    a partitioned referenced table. `INHERIT`: the parent.
+- `ATTACH PARTITION` was timed on the size of the parent. It is now timed on what it reads: the partition, the
+  `DEFAULT` partition, the indexes it builds and the foreign keys it verifies. `CREATE TABLE ... PARTITION OF` counts the
+  scan of the `DEFAULT` partition, and `DETACH PARTITION` the check of the foreign keys that point at the table.
+- `ALTER CONSTRAINT ... ENFORCED` was called instant. It verifies the existing rows, like `ADD FOREIGN KEY`.
+- A foreign key dropped and added again under its old name (`NOT VALID`, then `VALIDATE CONSTRAINT`) was taken for the
+  old one, already valid: the duration was too short and the lock on the referenced table missing.
+- A foreign key to a table that the script itself creates and fills now says that the duration is incomplete.
+
+### Added
+
+- `ATTACH_BUILDS_INDEX` and `ATTACH_VERIFIES_FK` name the indexes and foreign keys that `ATTACH PARTITION` builds and
+  verifies under the lock, and how to do it beforehand.
+
 ## 0.4.46
 
 ### Fixed

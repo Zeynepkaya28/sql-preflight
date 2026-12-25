@@ -538,6 +538,8 @@ def _constraint_details(c: ast.Constraint) -> dict[str, Any]:
         "not_valid": bool(c.skip_validation),
         "nulls_not_distinct": bool(getattr(c, "nulls_not_distinct", False)),
     }
+    if details["constraint_type"] in {"FOREIGN", "CHECK"}:
+        details["enforced"] = bool(c.is_enforced)
     if c.keys:
         details["columns"] = [k.sval for k in c.keys]
     if c.fk_attrs:
@@ -596,6 +598,16 @@ def _alter_subcommand(cmd: ast.AlterTableCmd) -> DdlSubcommand:
     elif isinstance(d, ast.PartitionCmd):
         target = _range_var(d.name).qualified if d.name is not None else target
         details["concurrent"] = bool(d.concurrent)
+        if d.bound is not None:
+            details["default"] = bool(d.bound.is_default)
+    elif raw in {"AT_AddInherit", "AT_DropInherit"} and isinstance(d, ast.RangeVar):
+        details["definition"] = _deparse(d)
+        details["parent"] = _range_var(d).qualified
+    elif isinstance(d, ast.ATAlterConstraint):
+        details["definition"] = _deparse(d)
+        details["constraint"] = d.conname
+        if d.alterEnforceability:       # PostgreSQL 18: ALTER CONSTRAINT ... [NOT] ENFORCED
+            details["enforced"] = bool(d.is_enforced)
     elif isinstance(d, (list, tuple)):  # SET (storage_parameter = ...)
         details["options"] = [
             f"{o.defnamespace}.{o.defname}" if o.defnamespace else o.defname
