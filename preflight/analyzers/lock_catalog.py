@@ -148,6 +148,17 @@ STATEMENT_LOCKS: dict[str, LockRule] = {
     "ATTACH PARTITION (partition)": LockRule(M.ACCESS_EXCLUSIVE, "pg_locks"),
     "DETACH PARTITION": LockRule(M.ACCESS_EXCLUSIVE, "pg_locks"),        # parent and partition
     "DETACH PARTITION CONCURRENTLY": LockRule(M.SHARE_UPDATE_EXCLUSIVE, "docs"),
+    # its second transaction takes ACCESS EXCLUSIVE on the partition (sql-altertable.html; measured: it waits for a
+    # session that only reads the partition)
+    "DETACH PARTITION CONCURRENTLY (partition)": LockRule(M.ACCESS_EXCLUSIVE, "pg_locks"),
+    # DROP TABLE and DETACH PARTITION: the parent's DEFAULT partition, whose bound changes
+    "DEFAULT PARTITION BOUND": LockRule(M.ACCESS_EXCLUSIVE, "pg_locks"),
+    "DROP PARTITION (parent)": LockRule(M.ACCESS_EXCLUSIVE, "pg_locks"),
+    # a partition that joins or leaves takes the parent's foreign keys along: the tables on their other side
+    "PARTITION FOREIGN KEY": LockRule(M.SHARE_ROW_EXCLUSIVE, "pg_locks"),
+    "PARTITION FOREIGN KEY EXISTS": LockRule(M.ACCESS_EXCLUSIVE, "pg_locks"),   # ATTACH uses the partition's own
+    "DETACH REFERENCED PARTITION": LockRule(M.ACCESS_EXCLUSIVE, "pg_locks"),
+    "INHERIT (parent)": LockRule(M.SHARE_UPDATE_EXCLUSIVE, "pg_locks"),
     # the DEFAULT partition is scanned for rows that belong to the new partition
     # (sql-createtable.html, ddl-partitioning.html 5.12.2.2; pg_locks on PostgreSQL 18.7)
     "DEFAULT PARTITION SCAN": LockRule(M.ACCESS_EXCLUSIVE, "pg_locks"),

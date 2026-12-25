@@ -82,6 +82,8 @@ class Resolver:
         # tables whose columns an earlier statement changed (type, add, drop, rename) or that it
         # dropped: the snapshot's column types no longer describe them
         self.reshaped_in_script: set[str] = set()
+        # tables the script writes rows into; for one it also created, the size is not known
+        self.filled_in_script: set[str] = set()
 
     def table(self, ref: TableRef | str) -> Table | None:
         if isinstance(ref, str):
@@ -184,7 +186,9 @@ class Resolver:
         return collation_changes and (ix.key_columns is None or column in ix.key_columns)
 
     def note_reshape(self, stmt: Any) -> None:
-        """Called after every statement is analyzed: remember tables whose columns it changes."""
+        """Called after every statement is analyzed: remember tables whose columns it changes or that it fills."""
+        if stmt.statement_type in {"INSERT", "COPY FROM", "MERGE", "SELECT INTO", "CREATE TABLE AS"}:
+            self.filled_in_script |= {self.qualified(ref) for ref in stmt.tables_written}
         ddl = getattr(stmt, "ddl", None)
         if ddl is None:
             return

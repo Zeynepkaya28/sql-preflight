@@ -15,8 +15,10 @@ from typing import Any
 
 from preflight.analyzers.estimates import EstimateError, EstimateSource, check_explainable
 from preflight.analyzers.plan_diff import DiffContext, PlanDiff, broken_diff, diff_plans, same_shape
+from preflight.analyzers import partitions
 from preflight.analyzers.resolver import Resolver
 from preflight.common import InputError, Note, Severity
+from preflight.metadata.models import Table
 from preflight.parser import ParsedStatement, StatementCategory, parse
 from preflight.parser.models import TableRef
 
@@ -53,6 +55,14 @@ def touched_tables(stmt: ParsedStatement, resolver: Resolver) -> list[str]:
             found = resolver.index(name)
             if found:
                 out.append(found[0].qualified)
+    # the tables with rows that ATTACH PARTITION and CREATE TABLE ... PARTITION OF read or index
+    read: list[Table] = []
+    for sub in stmt.ddl.subcommands if stmt.ddl and stmt.ddl.operation == "ALTER TABLE" else []:
+        if sub.raw_type == "AT_AttachPartition" and sub.target:
+            read += [t for t in (resolver.table(sub.target), resolver.default_partition(resolver.table(stmt.ddl.target_table))) if t]
+    for name in (stmt.ddl.options.get("partition_of") or []) if stmt.ddl else []:
+        read += [t for t in [resolver.default_partition(resolver.table(name))] if t]
+    out += [leaf.qualified for t in read for leaf in partitions.leaves(resolver, t)]
     return list(dict.fromkeys(out))
 
 

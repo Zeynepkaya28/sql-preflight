@@ -36,10 +36,11 @@ from preflight.analyzers.lock_catalog import (
     blocked_operations,
     conflicts,
 )
+from preflight.analyzers import partitions
 from preflight.analyzers.resolver import Resolver, TypeChange
 from preflight.analyzers.resources import ResourceEstimate, estimate_resources, fmt_bytes
 from preflight.common import Note, Severity
-from preflight.metadata.models import Column, Index, Table
+from preflight.metadata.models import Column, ForeignKey, Index, Table
 from preflight.parser.models import ParsedStatement, StatementCategory, TableRef
 
 LONG_LOCK_SECONDS = 1.0
@@ -107,7 +108,8 @@ class DurationEstimate:
     # with a cold cache: the duration plus one random disk read per page the plan's index searches read
     # (random_read_ms). None when the plan has no index searches worth it.
     cold_seconds: float | None = None
-    # a foreign key is verified: the time is no measure of the scan or rewrite speed (calibration skips it)
+    # a foreign key is verified, or a partition attached or detached: the time is no measure of the speed at
+    # which the statement's own table is read (calibration skips it)
     verifies_foreign_key: bool = False
     # DML: the part of ``seconds`` that grows with the row count (the full scans that find the rows do not)
     rows_seconds: float | None = None
@@ -172,6 +174,24 @@ class _FkCheck(NamedTuple):
     parent: str
     parent_columns: tuple[str, ...]
     again: bool = False      # already valid, verified again by a rewrite
+    validated: bool = False
+    enforced: bool = True
+
+
+@dataclass
+class _Cost:
+    """The time of several pieces of work, added up."""
+
+    seconds: float = 0.0
+    expected: float | None = 0.0
+    parts: list[str] = field(default_factory=list)
+    default_speed: bool = False
+    unknown: set[str] = field(default_factory=set)      # tables whose size is not known
+
+    def add(self, seconds: float, expected: float | None, default_speed: bool) -> None:
+        self.seconds += seconds
+        self.expected = self.expected + expected if self.expected is not None and expected is not None else None
+        self.default_speed = self.default_speed or default_speed
 
 
 class _FkSide(NamedTuple):
@@ -220,16 +240,16 @@ class LockAnalyzer:
     def __init__(self, resolver: Resolver, throughput: Throughput | None = None) -> None:
         self.resolver = resolver
         self.throughput = throughput or DEFAULT_THROUGHPUT
-        # constraints the script added: (table, name) -> the foreign key still to be verified, None otherwise
+        # constraints the script added: (table, name) -> the foreign key, None for another kind of constraint
         self._script_constraints: dict[tuple[str, str | None], _FkCheck | None] = {}
 
     def analyze(
         self, stmt: ParsedStatement, impact: ImpactReport | None, ctx: ScriptContext,
-        measured: Work | None = None, rebuilt: set[str] | None = None,
+        measured: Work | None = None, rebuilt: set[str] | None = None, effects: Any = None,
     ) -> LockReport | None:
         """``measured``: the work the statement really did in the shadow database (if known);
         it replaces the rule-based estimate used for the lock duration. ``rebuilt``: the existing
-        indexes it rebuilt there."""
+        indexes it rebuilt there. ``effects``: everything that was measured there."""
         if stmt.category is StatementCategory.TRANSACTION or stmt.statement_type in {"SET", "RESET", "SHOW"}:
             return None
         report = LockReport(held_until="transaction" if ctx.in_transaction else "statement")
@@ -260,6 +280,9 @@ class LockAnalyzer:
             names = {fk.name for fk in self.resolver.foreign_keys_from(work_table)}
             report.duration.verifies_foreign_key = bool(self._foreign_keys_verified(stmt.ddl, work_table)[0]) or any(
                 s.raw_type == "AT_ValidateConstraint" and s.target in names for s in stmt.ddl.subcommands)
+        partition_work = self._partition_duration(stmt, effects, report)
+        if partition_work is not None:
+            report.duration = partition_work
         report.workload = self._blocked_workload(report)
         report.resources = self._resources(stmt, work, work_table, impact, report)
         self._advice(report, ctx)
@@ -410,10 +433,9 @@ class LockAnalyzer:
             for ref in stmt.tables_read + [r for r in stmt.tables_written if r.qualified in partition_parents]:
                 if ref.qualified in partition_parents:
                     locks.add(q(ref), STATEMENT_LOCKS["CREATE TABLE PARTITION OF"], "CREATE TABLE ... PARTITION OF")
-                    default = self.resolver.default_partition(self.resolver.table(ref))
-                    if default is not None:
-                        locks.add(default.qualified, STATEMENT_LOCKS["DEFAULT PARTITION SCAN"],
-                                  msg("DEFAULT bölüm taranır", "DEFAULT partition is scanned"))
+                    parent = self.resolver.table(ref)
+                    self._default_scan_locks(parent, msg("DEFAULT bölüm taranır", "DEFAULT partition is scanned"), locks, report)
+                    self._partition_foreign_key_locks(parent, None, "CREATE TABLE ... PARTITION OF", locks, report)
                 else:
                     locks.add(q(ref), STATEMENT_LOCKS["CREATE TABLE REFERENCES"], "REFERENCES (FK)")
             self.resolver.created_in_script.add(q(ddl.target_table))
@@ -558,6 +580,20 @@ class LockAnalyzer:
                 if parent not in dropped:
                     locks.add(parent, STATEMENT_LOCKS["FK_DROP_REFERENCED"],
                               msg(f"{fk.name} FK'si kaldırılırken referans verilen tablo", f"referenced table while dropping FK {fk.name}"))
+            if table.is_partition and table.parent and table.parent not in dropped:
+                parent_table = self.resolver.table(table.parent)
+                # "requires taking an ACCESS EXCLUSIVE lock on the parent table"
+                # https://www.postgresql.org/docs/18/ddl-partitioning.html#DDL-PARTITIONING-DECLARATIVE-MAINTENANCE
+                locks.add(table.parent, STATEMENT_LOCKS["DROP PARTITION (parent)"],
+                          msg(f"DROP TABLE: {table.qualified} bölümünün üst tablosu", f"DROP TABLE: parent of the partition {table.qualified}"))
+                self._default_bound_lock(parent_table, table, "DROP TABLE", locks)
+                if cascade and parent_table is not None:
+                    # a foreign key that points at the parent is dropped as a whole, for all its partitions
+                    for fk in partitions.referencing_foreign_keys(self.resolver, parent_table):
+                        reason = msg(f"CASCADE: {fk.name} düşürülür", f"CASCADE: {fk.name} is dropped")
+                        for ref_ in (TableRef(fk.table, fk.schema), TableRef(fk.ref_table, fk.ref_schema)):
+                            locks.add(ref_.qualified, STATEMENT_LOCKS["DROP TABLE"], reason)
+                            self._to_partitions(ref_, STATEMENT_LOCKS["DROP TABLE"], reason, locks, report)
             if cascade:
                 for fk in self.resolver.foreign_keys_referencing(table):
                     child = f"{fk.schema}.{fk.table}"
@@ -569,6 +605,8 @@ class LockAnalyzer:
         ddl = stmt.ddl
         target = self.resolver.qualified(ddl.target_table)
         table = self.resolver.table(ddl.target_table)
+        if ddl.operation == "ALTER INDEX" and (found := self.resolver.index(ddl.target_table)) is not None:
+            target = f"{found[0].schema}.{found[1].name}"
         if table is None and not self.resolver.is_created_in_script(ddl.target_table):
             report.warn("TABLE_NOT_IN_SNAPSHOT", msg(f"{target} snapshot'ta yok; süre tahmini yapılamaz.", f"{target} is not in the snapshot; no duration estimate is possible."), incomplete=True)
         work = Work.NONE
@@ -592,7 +630,8 @@ class LockAnalyzer:
             if sub.raw_type == "AT_AddConstraint" and sub.target:
                 self._script_constraints[(target, sub.target)] = _FkCheck(
                     sub.target, target, tuple(sub.details.get("columns") or ()), self.resolver.qualified(TableRef.parse(references)),
-                    tuple(sub.details.get("referenced_columns") or ())) if references and sub.details.get("not_valid") else None
+                    tuple(sub.details.get("referenced_columns") or ()), validated=not sub.details.get("not_valid"),
+                    enforced=sub.details.get("enforced", True)) if references else None
             if sub.raw_type == "AT_ValidateConstraint" and table is not None:
                 fk = self._foreign_key(table, sub.target)
                 if fk is not None:
@@ -607,10 +646,15 @@ class LockAnalyzer:
                                     "references (ROW SHARE) and the time to read that table are missing from this report."),
                                 incomplete=True)
             if sub.raw_type == "AT_DropConstraint" and table is not None:
-                for fk in self.resolver.foreign_keys_from(table):
-                    if fk.name == sub.target:
-                        locks.add(f"{fk.ref_schema}.{fk.ref_table}", STATEMENT_LOCKS["FK_DROP_REFERENCED"],
-                                  msg(f"{fk.name} FK'si kaldırılırken referans verilen tablo", f"referenced table while dropping FK {fk.name}"))
+                fk = self._known_foreign_key(table, sub.target)
+                if fk is not None:
+                    reason = msg(f"{fk.name} FK'si kaldırılırken referans verilen tablo", f"referenced table while dropping FK {fk.name}")
+                    locks.add(fk.parent, STATEMENT_LOCKS["FK_DROP_REFERENCED"], reason)
+                    self._to_partitions(TableRef.parse(fk.parent), STATEMENT_LOCKS["FK_DROP_REFERENCED"], reason, locks, report)
+            enforcing = sub.raw_type == "AT_AlterConstraint" and self._alter_enforced(sub, target, table, locks, report)
+            if sub.raw_type == "AT_AddInherit" and sub.details.get("parent"):
+                locks.add(self.resolver.qualified(TableRef.parse(sub.details["parent"])), STATEMENT_LOCKS["INHERIT (parent)"],
+                          msg("INHERIT: üst tablo", "INHERIT: parent table"))
             if sub.raw_type == "AT_AlterColumnType" and table is not None:
                 others = [(fk.name, fk.ref_schema, fk.ref_table) for fk in self.resolver.foreign_keys_from(table)
                           if sub.target in fk.columns]
@@ -623,14 +667,10 @@ class LockAnalyzer:
                     locks.add(f"{schema}.{other}", STATEMENT_LOCKS["FK_COLUMN_TYPE"], reason)
                     self._to_partitions(TableRef(name=other, schema=schema), STATEMENT_LOCKS["FK_COLUMN_TYPE"], reason, locks, report)
             if sub.raw_type == "AT_AttachPartition" and sub.target:
-                locks.add(sub.target, STATEMENT_LOCKS["ATTACH PARTITION (partition)"], msg("ATTACH PARTITION (eklenen bölüm)", "ATTACH PARTITION (attached partition)"))
-                default = self.resolver.default_partition(table) if ddl.operation == "ALTER TABLE" else None
-                if default is not None:
-                    locks.add(default.qualified, STATEMENT_LOCKS["DEFAULT PARTITION SCAN"],
-                              msg("ATTACH PARTITION: DEFAULT bölüm taranır", "ATTACH PARTITION: DEFAULT partition is scanned"))
-            if sub.raw_type == "AT_DetachPartition" and sub.target:
+                self._attach_locks(ddl, sub, table, locks, report)
+            if sub.raw_type in {"AT_DetachPartition", "AT_DetachPartitionFinalize"} and sub.target:
+                self._detach_locks(sub, table, locks, report)
                 if sub.details.get("concurrent"):
-                    locks.add(sub.target, STATEMENT_LOCKS["DETACH PARTITION CONCURRENTLY"], "DETACH PARTITION CONCURRENTLY")
                     # checked on PostgreSQL 18.7: "ALTER TABLE ... DETACH CONCURRENTLY cannot run inside a
                     # transaction block", "cannot detach partitions concurrently when a default partition exists"
                     self._not_in_tx(ctx, report, "DETACH PARTITION CONCURRENTLY")
@@ -640,12 +680,12 @@ class LockAnalyzer:
                                          "hata verir (\"cannot detach partitions concurrently when a default partition exists\").",
                                          f"{target} has a DEFAULT partition; DETACH PARTITION CONCURRENTLY then fails "
                                          "(\"cannot detach partitions concurrently when a default partition exists\")."))
-                else:
-                    locks.add(sub.target, STATEMENT_LOCKS["DETACH PARTITION"], msg("DETACH PARTITION (ayrılan bölüm)", "DETACH PARTITION (detached partition)"))
             old_type = self.resolver.column_type(ddl.target_table, sub.target) \
                 if sub.raw_type == "AT_AlterColumnType" else None
             change = self.resolver.type_change(ddl.target_table, sub) if old_type else None
             w, caveat = alter_subcommand_work(sub.raw_type, sub.details, old_type, change.work if change else None)
+            if enforcing:
+                w = Work.SCAN
             if caveat:
                 notes.append(f"{sub.action}" + (f" {sub.target}" if sub.target else "") + f": {caveat}")
             if w is Work.UNKNOWN:
@@ -689,6 +729,201 @@ class LockAnalyzer:
             relpages=int(max(indexed.relpages, 0) * frac),
             reltuples=indexed.reltuples * frac if indexed.reltuples > 0 else indexed.reltuples,
         )
+
+    # ----------------------------------------------------------------- partitions
+
+    def _default_scan_locks(self, parent: Table | None, reason: str, locks: _LockSet, report: LockReport) -> None:
+        default = self.resolver.default_partition(parent)
+        if default is not None:
+            locks.add(default.qualified, STATEMENT_LOCKS["DEFAULT PARTITION SCAN"], reason)
+            self._to_partitions(TableRef(default.name, default.schema), STATEMENT_LOCKS["DEFAULT PARTITION SCAN"], reason, locks, report)
+
+    def _default_bound_lock(self, parent: Table | None, partition: Table | None, what: str, locks: _LockSet) -> None:
+        """Without the partition, the parent's DEFAULT partition accepts its range again."""
+        default = self.resolver.default_partition(parent)
+        if default is not None and default is not partition:
+            locks.add(default.qualified, STATEMENT_LOCKS["DEFAULT PARTITION BOUND"],
+                      msg(f"{what}: DEFAULT bölümün sınırı değişir", f"{what}: the bound of the DEFAULT partition changes"))
+
+    def _partition_foreign_key_locks(self, parent: Table | None, partition: Table | None, what: str,
+                                     locks: _LockSet, report: LockReport, detach: bool = False) -> None:
+        """The tables on the other side of the partitioned table's foreign keys. The partitions of a referencing
+        table are not locked, those of a referenced one are (measured on PostgreSQL 18)."""
+        if parent is None:
+            return
+        for fk in partitions.own_foreign_keys(self.resolver, parent):
+            exists = partition is not None and not detach \
+                and partitions.equivalent_foreign_key(self.resolver, fk, partition) is not None
+            rule = STATEMENT_LOCKS["PARTITION FOREIGN KEY EXISTS" if exists else "PARTITION FOREIGN KEY"]
+            reason = msg(f"{what}: {fk.name} FK'sinin başvurduğu tablo", f"{what}: table referenced by FK {fk.name}")
+            other = TableRef(fk.ref_table, fk.ref_schema)
+            locks.add(other.qualified, rule, reason)
+            self._to_partitions(other, rule, reason, locks, report)
+        rule = STATEMENT_LOCKS["DETACH REFERENCED PARTITION" if detach else "PARTITION FOREIGN KEY"]
+        for fk in partitions.referencing_foreign_keys(self.resolver, parent):
+            locks.add(f"{fk.schema}.{fk.table}", rule,
+                      msg(f"{what}: {fk.name} FK'si ile başvuran tablo", f"{what}: table that references it with FK {fk.name}"))
+
+    def _attach_locks(self, ddl: Any, sub: Any, table: Table | None, locks: _LockSet, report: LockReport) -> None:
+        rule, ref = STATEMENT_LOCKS["ATTACH PARTITION (partition)"], TableRef.parse(sub.target)
+        reason = msg("ATTACH PARTITION (eklenen bölüm)", "ATTACH PARTITION (attached partition)")
+        if ddl.operation != "ALTER TABLE":      # ALTER INDEX ... ATTACH PARTITION
+            found = self.resolver.index(ref)
+            locks.add(f"{found[0].schema}.{found[1].name}" if found else self.resolver.qualified(ref), rule, reason)
+            return
+        locks.add(self.resolver.qualified(ref), rule, reason)
+        self._to_partitions(ref, rule, reason, locks, report)
+        self._default_scan_locks(table, msg("ATTACH PARTITION: DEFAULT bölüm taranır", "ATTACH PARTITION: DEFAULT partition is scanned"), locks, report)
+        self._partition_foreign_key_locks(table, self.resolver.table(ref), "ATTACH PARTITION", locks, report)
+
+    def _detach_locks(self, sub: Any, table: Table | None, locks: _LockSet, report: LockReport) -> None:
+        concurrent = sub.details.get("concurrent")
+        what = "DETACH PARTITION CONCURRENTLY" if concurrent else "DETACH PARTITION"
+        rule, ref = STATEMENT_LOCKS[f"{what} (partition)" if concurrent else what], TableRef.parse(sub.target)
+        reason = msg(f"{what} (ayrılan bölüm)", f"{what} (detached partition)")
+        locks.add(self.resolver.qualified(ref), rule, reason)
+        self._to_partitions(ref, rule, reason, locks, report)
+        self._default_bound_lock(table, self.resolver.table(ref), what, locks)
+        self._partition_foreign_key_locks(table, self.resolver.table(ref), what, locks, report, detach=True)
+
+    def _alter_enforced(self, sub: Any, target: str, table: Table | None, locks: _LockSet, report: LockReport) -> bool:
+        """ALTER CONSTRAINT ... [NOT] ENFORCED (PostgreSQL 18, foreign keys only). ENFORCED adds the triggers on the
+        referenced table and verifies the existing rows, which the documentation does not say; NOT ENFORCED drops
+        the triggers. Nothing happens when the foreign key already is what is asked for. Locks and scans measured
+        (tests/test_partition_operations.py). Returns whether the rows are verified."""
+        name, enforced = sub.details.get("constraint"), sub.details.get("enforced")
+        if enforced is None or table is None:
+            return False
+        fk = self._known_foreign_key(table, name)
+        if fk is None:
+            report.warn("CONSTRAINT_NOT_IN_SNAPSHOT",
+                        msg(f"{name} kısıtı snapshot'ta yok. Başvurduğu tablonun kilidi ve FK doğrulamasının süresi bu raporda eksiktir.",
+                            f"Constraint {name} is not in the snapshot. The lock on the table it references and the time to "
+                            "verify the foreign key are missing from this report."), incomplete=True)
+            return False
+        if fk.enforced == enforced:
+            return False
+        rule = STATEMENT_LOCKS["ADD FOREIGN KEY" if enforced else "FK_DROP_REFERENCED"]
+        reason = msg(f"ALTER CONSTRAINT {name}: referans verilen tablo", f"ALTER CONSTRAINT {name}: referenced table")
+        locks.add(fk.parent, rule, reason)
+        self._to_partitions(TableRef.parse(fk.parent), rule, reason, locks, report)
+        return enforced
+
+    def _partition_duration(self, stmt: ParsedStatement, effects: Any, report: LockReport) -> DurationEstimate | None:
+        """ATTACH PARTITION, DETACH PARTITION and CREATE TABLE ... PARTITION OF work on other tables than the one they
+        name first: the partition, the DEFAULT partition, the tables of the foreign keys. None for other statements.
+
+        Scans counted on PostgreSQL 18 (tests/test_partition_operations.py). ATTACH reads the partition once for its
+        bound, once per index it builds and once per foreign key it verifies. A CHECK constraint that proves the bound
+        saves the first scan; only the shadow database (``effects``) can tell, without it the scan is counted."""
+        ddl = stmt.ddl
+        if ddl is None:
+            return None
+        cost = _Cost()
+        built: list[tuple[Table, Index]] = []
+        measured = set(effects.scanned) if effects is not None else None
+        sub = next((s for s in ddl.subcommands if s.raw_type in {
+            "AT_AttachPartition", "AT_DetachPartition", "AT_DetachPartitionFinalize"}), None)
+        if ddl.operation == "CREATE TABLE" and ddl.options.get("partition_of"):
+            for name in ddl.options["partition_of"]:
+                self._scan_default(self.resolver.table(name), measured, cost)
+        elif ddl.operation != "ALTER TABLE" or sub is None or not sub.target:
+            return None
+        else:
+            parent, ref = self.resolver.table(ddl.target_table), TableRef.parse(sub.target)
+            name, partition = self.resolver.qualified(ref), self.resolver.table(ref)
+            if sub.raw_type != "AT_AttachPartition":
+                if parent is not None:
+                    checks = [self._check_of(fk, parent=name) for fk in partitions.referencing_foreign_keys(self.resolver, parent)]
+                    self._add_cost(cost, checks)
+            else:
+                if parent is None and partition is not None:
+                    report.warn("PARTITION_PARENT_NOT_IN_SNAPSHOT",
+                                msg(f"{self.resolver.qualified(ddl.target_table)} snapshot'ta yok. ATTACH PARTITION, onun bölümde bulunmayan "
+                                    "indekslerini kurar ve FK'lerini doğrular; bunların süresi ve FK'lerin kilitleri bu raporda eksiktir.",
+                                    f"{self.resolver.qualified(ddl.target_table)} is not in the snapshot. ATTACH PARTITION builds those of its "
+                                    "indexes that the partition lacks and verifies its foreign keys; their time and the locks of "
+                                    "the foreign keys are missing from this report."), incomplete=True)
+                if partition is None:
+                    if name in self.resolver.created_in_script and name not in self.resolver.filled_in_script:
+                        self._scan_default(parent, measured, cost)
+                    else:
+                        cost.unknown.add(name)
+                else:
+                    built = self._attach_cost(sub, parent, partition, measured, effects, cost)
+        if cost.unknown:
+            names = ", ".join(sorted(cost.unknown))
+            report.warn("PARTITION_WORK_NOT_ESTIMATED",
+                        msg(f"Boyutu bilinmeyen tablolar var ({names}); süre tahmini yapılamadı.",
+                            f"The size of some tables is unknown ({names}); no duration estimate is possible."), incomplete=True)
+        work = Work.INDEX_BUILD if built else Work.SCAN if cost.parts or cost.unknown else Work.METADATA
+        if work is Work.METADATA:
+            d = self._duration(work, None, None)
+        elif cost.unknown:
+            d = DurationEstimate(None, work.value, msg("Tablo boyutu bilinmiyor.", "Table size unknown."), "unknown")
+        else:
+            d = DurationEstimate(cost.seconds, work.value, " + ".join(cost.parts), "low", default_speed=cost.default_speed,
+                                 expected_seconds=cost.expected or None)
+        d.verifies_foreign_key = True
+        return d
+
+    def _attach_cost(self, sub: Any, parent: Table | None, partition: Table, measured: set[str] | None, effects: Any,
+                     cost: _Cost) -> list[tuple[Table, Index]]:
+        leaves = partitions.leaves(self.resolver, partition)
+        read = measured is None or any(t.qualified in measured for t in leaves)
+        # the first partition of a table, attached as DEFAULT, accepts every row: no scan (measured)
+        first_default = sub.details.get("default") and parent is not None and not self.resolver.partitions(parent)
+        if read and not first_default:
+            self._scan_cost(leaves, msg(f"{partition.qualified} taraması", f"scan of {partition.qualified}"), cost)
+        self._scan_default(parent, measured, cost)
+        if parent is None:
+            return []
+        built = partitions.missing_indexes(self.resolver, parent, partition) \
+            if effects is None or effects.new_indexes else []
+        if built:
+            builds = _Cost()
+            for leaf, index in built:
+                d = self._duration(Work.INDEX_BUILD, leaf, None, [self._existing_index_spec(index)])
+                if d.seconds is None:
+                    cost.unknown.add(leaf.qualified)
+                else:
+                    builds.add(d.seconds, d.expected_seconds if d.seconds else 0.0, d.default_speed)
+            names = ", ".join(sorted({i.name for _, i in built}))
+            cost.add(builds.seconds, builds.expected, builds.default_speed)
+            cost.parts.append(msg(f"bölümde olmayan indekslerin kurulması ({names}) ~{fmt_seconds(builds.seconds)}",
+                                  f"building the indexes the partition lacks ({names}) ~{fmt_seconds(builds.seconds)}"))
+        if read:
+            checks = []
+            for fk in partitions.own_foreign_keys(self.resolver, parent):
+                own = partitions.equivalent_foreign_key(self.resolver, fk, partition)
+                if fk.enforced and (own is None or not own.validated):
+                    checks.append(self._check_of(fk, child=partition.qualified))
+            self._add_cost(cost, checks)
+        return built
+
+    def _add_cost(self, cost: _Cost, checks: list[_FkCheck]) -> None:
+        checks = [c for c in checks if c.enforced]
+        if checks:
+            fks = self._foreign_key_cost(checks)
+            cost.add(fks.seconds, fks.expected, fks.default_speed)
+            cost.parts += fks.parts
+            cost.unknown |= fks.unknown
+
+    def _scan_default(self, parent: Table | None, measured: set[str] | None, cost: _Cost) -> None:
+        default = self.resolver.default_partition(parent)
+        if default is None:
+            return
+        leaves = [t for t in partitions.leaves(self.resolver, default) if measured is None or t.qualified in measured]
+        if leaves:
+            self._scan_cost(leaves, msg(f"DEFAULT bölüm {default.qualified} taraması", f"scan of the DEFAULT partition {default.qualified}"), cost)
+
+    def _scan_cost(self, tables: list[Table], what: str, cost: _Cost) -> None:
+        cost.unknown |= {t.qualified for t in tables if t.size_bytes is None}
+        mb, t = sum(x.size_bytes or 0 for x in tables) / 1024 / 1024, self.throughput
+        typical = t.typical_for("scan_mb_per_s")
+        cost.add(mb / t.scan_mb_per_s, mb / typical if typical else None, t.is_default("scan_mb_per_s"))
+        cost.parts.append(what + msg(f": {mb:,.1f} MB / {t.scan_mb_per_s:,.0f} MB/sn", f": {mb:,.1f} MB / {t.scan_mb_per_s:,.0f} MB/s")
+                          + f" ({t.label_for('scan_mb_per_s')})")
 
     def _to_partitions(self, ref: TableRef, rule: LockRule, reason: str, locks: _LockSet, report: LockReport) -> None:
         """Without ONLY, ALTER TABLE / TRUNCATE / DROP on a partitioned table act on every partition
@@ -796,7 +1031,7 @@ class LockAnalyzer:
 
         - ADD FOREIGN KEY, unless NOT VALID or NOT ENFORCED; ADD COLUMN ... REFERENCES with a DEFAULT (a column of
           NULLs has nothing to verify)
-        - VALIDATE CONSTRAINT of one not validated yet
+        - VALIDATE CONSTRAINT of one not validated yet; ALTER CONSTRAINT ... ENFORCED of one that is NOT ENFORCED
         - a rewrite, for a column whose type changes, on either side; not without a rewrite
         Scans counted on PostgreSQL 18 (tests/test_fk_duration.py, tests/test_type_change_rebuilds.py)."""
         checks: dict[tuple, _FkCheck] = {}
@@ -814,6 +1049,9 @@ class LockAnalyzer:
                 alone = alone and work is Work.SCAN and "CHECK" not in (sub.details.get("constraints") or [])
             elif sub.raw_type == "AT_ValidateConstraint" and (fk := self._foreign_key(table, sub.target)) is not None:
                 checks[(table.qualified, fk.name)] = fk
+            elif sub.details.get("enforced") and sub.raw_type == "AT_AlterConstraint" \
+                    and (fk := self._known_foreign_key(table, sub.details["constraint"])) is not None and not fk.enforced:
+                checks[(table.qualified, fk.name)] = fk
             elif work not in (Work.METADATA, Work.NONE):
                 alone = False
         for fk in [*self.resolver.foreign_keys_from(table), *self.resolver.foreign_keys_referencing(table)]:
@@ -824,13 +1062,22 @@ class LockAnalyzer:
         return list(checks.values()), alone
 
     def _foreign_key(self, table: Table, name: str | None) -> _FkCheck | None:
-        """The foreign key ``name`` that still has to be verified: in the snapshot, or added NOT VALID earlier in
-        the script."""
-        for fk in self.resolver.foreign_keys_from(table):
-            if fk.name == name:
-                return None if fk.validated else _FkCheck(
-                    fk.name, table.qualified, tuple(fk.columns), f"{fk.ref_schema}.{fk.ref_table}", tuple(fk.ref_columns))
-        return self._script_constraints.get((table.qualified, name))
+        """The foreign key ``name`` that VALIDATE CONSTRAINT still has to verify."""
+        fk = self._known_foreign_key(table, name)
+        return None if fk is None or fk.validated else fk
+
+    def _known_foreign_key(self, table: Table, name: str | None) -> _FkCheck | None:
+        """The foreign key ``name`` as the script left it. A constraint the script added comes before the snapshot's:
+        DROP CONSTRAINT, then ADD CONSTRAINT with the same name, is the usual way to change ON DELETE."""
+        if (table.qualified, name) in self._script_constraints:
+            return self._script_constraints[(table.qualified, name)]
+        return next((self._check_of(fk) for fk in self.resolver.foreign_keys_from(table) if fk.name == name), None)
+
+    @staticmethod
+    def _check_of(fk: ForeignKey, child: str | None = None, parent: str | None = None) -> _FkCheck:
+        return _FkCheck(fk.name, child or f"{fk.schema}.{fk.table}", tuple(fk.columns),
+                        parent or f"{fk.ref_schema}.{fk.ref_table}", tuple(fk.ref_columns),
+                        validated=fk.validated, enforced=fk.enforced)
 
     def _add_foreign_keys(self, ddl: Any, table: Table, work: Work, report: LockReport) -> None:
         """Verifying a foreign key joins the two tables, which takes longer than reading them (5 million rows on
@@ -860,11 +1107,31 @@ class LockAnalyzer:
                             "Both tables are read and their rows matched under the lock."))
         if d.seconds is None:
             return
+        cost = self._foreign_key_cost(checks)
+        unknown = cost.unknown
+        if unknown:
+            report.warn("FK_VERIFICATION_NOT_ESTIMATED",
+                        msg(f"FK doğrulamasının süresi eksik: {', '.join(sorted(unknown))} tablosunun boyutu bilinmiyor.",
+                            f"The foreign key verification is missing from the duration: the size of {', '.join(sorted(unknown))} is unknown."),
+                        incomplete=True)
+        if any(self.resolver.table(n) is None for c in checks for n in (c.child, c.parent)) or unknown:
+            alone = False       # the scan of the referencing table stays: the least that is known
+        basis = cost.parts[0]
+        if alone and work is Work.SCAN:
+            d.seconds, d.expected_seconds, d.basis, d.default_speed = cost.seconds, cost.expected, basis, cost.default_speed
+        elif cost.seconds:
+            d.seconds += cost.seconds
+            d.expected_seconds = d.expected_seconds + cost.expected if d.expected_seconds is not None and cost.expected is not None else None
+            d.basis += " + " + basis
+            d.default_speed = d.default_speed or cost.default_speed
+
+    def _foreign_key_cost(self, checks: list[_FkCheck]) -> _Cost:
+        """The time to verify the foreign keys; see _add_foreign_keys."""
         t = self.throughput
         scan_typical, key_typical = t.typical_for("scan_mb_per_s"), t.typical_for("index_key_mb_per_s")
         scan_mb = entry_mb = lookups = seconds = 0.0
         expected: float | None = 0.0
-        unknown = set()
+        unknown: set[str] = set()
         for check in checks:
             parent = self._fk_side(check.parent, check.parent_columns, unknown)
             child = self.resolver.table(check.child)
@@ -886,13 +1153,6 @@ class LockAnalyzer:
                     expected += min(read / scan_typical + entries / key_typical, side.mb / scan_typical + reads)
                 else:
                     expected = None
-        if unknown:
-            report.warn("FK_VERIFICATION_NOT_ESTIMATED",
-                        msg(f"FK doğrulamasının süresi eksik: {', '.join(sorted(unknown))} tablosunun boyutu bilinmiyor.",
-                            f"The foreign key verification is missing from the duration: the size of {', '.join(sorted(unknown))} is unknown."),
-                        incomplete=True)
-        if any(self.resolver.table(n) is None for c in checks for n in (c.child, c.parent)) or unknown:
-            alone = False       # the scan of the referencing table stays: the least that is known
         parts = [msg(f"tarama {scan_mb:,.1f} MB / {t.scan_mb_per_s:,.0f} MB/sn", f"scan {scan_mb:,.1f} MB / {t.scan_mb_per_s:,.0f} MB/s")
                  + f" ({t.label_for('scan_mb_per_s')})"]
         if entry_mb:
@@ -902,19 +1162,13 @@ class LockAnalyzer:
             parts.append(msg(f"{lookups:,.0f} indeks araması x 2 okuma x {t.random_read_ms:g} ms", f"{lookups:,.0f} index lookups x 2 reads x {t.random_read_ms:g} ms"))
         basis = msg("FK doğrulaması: ", "foreign key verification: ") + " + ".join(parts)
         default = t.is_default("scan_mb_per_s") or bool(entry_mb and t.is_default("index_key_mb_per_s"))
-        if alone and work is Work.SCAN:
-            d.seconds, d.expected_seconds, d.basis, d.default_speed = seconds, expected, basis, default
-        elif seconds:
-            d.seconds += seconds
-            d.expected_seconds = d.expected_seconds + expected if d.expected_seconds is not None and expected is not None else None
-            d.basis += " + " + basis
-            d.default_speed = d.default_speed or default
+        return _Cost(seconds, expected, [basis], default, unknown)
 
     def _fk_side(self, name: str, columns: tuple[str, ...], unknown: set[str]) -> _FkSide | None:
         """The size of one table of a foreign key; its name goes to ``unknown`` when that is not known."""
         table = self.resolver.table(name)
-        if table is None and name in self.resolver.created_in_script:
-            return None
+        if table is None and name in self.resolver.created_in_script and name not in self.resolver.filled_in_script:
+            return None         # created by the script and still empty
         rows = table.reltuples if table is not None else None
         if table is not None and table.size_bytes == 0:
             rows = 0            # never analyzed (reltuples -1), but empty

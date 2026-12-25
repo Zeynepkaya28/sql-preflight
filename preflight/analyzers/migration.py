@@ -29,10 +29,11 @@ from pglast.stream import RawStream
 
 from preflight.analyzers.lock_catalog import LockMode, Work
 from preflight.analyzers.locks import LockReport
+from preflight.analyzers import partitions
 from preflight.analyzers.resolver import Resolver, TypeChange
 from preflight.common import Severity
 from preflight.metadata.models import Index, Table
-from preflight.parser.models import DdlSubcommand, ParsedStatement, StatementCategory
+from preflight.parser.models import DdlSubcommand, ParsedStatement, StatementCategory, TableRef
 
 _SIMPLE_IDENT = re.compile(r"^[a-z_][a-z0-9_$]*$")
 
@@ -241,8 +242,9 @@ class MigrationAnalyzer:
 
     def _default_partition_scan(self, report: MigrationReport, parent: Table | None, what: str) -> None:
         default = self.resolver.default_partition(parent)
-        if default is None:
-            return
+        if default is None or (report.work_source == "shadow" and not any(
+                t.qualified in report.scanned for t in partitions.leaves(self.resolver, default))):
+            return      # no DEFAULT partition, or a CHECK constraint saved the scan in the shadow
         size = f" (~{default.size_bytes / 1024 / 1024:,.0f} MB)" if default.size_bytes else ""
         report.add("DEFAULT_PARTITION_SCAN", Severity.WARNING,
                    msg(f"{what}: DEFAULT bölüm {default.qualified}{size}, yeni bölüme ait satır içermediğini doğrulamak "
@@ -255,6 +257,59 @@ class MigrationAnalyzer:
                            "edin; PostgreSQL kısıtı görünce taramayı atlar.",
                            "Add a CHECK constraint that excludes the new partition's range to the DEFAULT partition as "
                            "NOT VALID and VALIDATE it; PostgreSQL skips the scan when it sees the constraint.")))
+
+    def _attach(self, report: MigrationReport, sub: Any, parent: Table | None) -> None:
+        """What ATTACH PARTITION does to the partition, all of it under ACCESS EXCLUSIVE, and how to do it before."""
+        ref = TableRef.parse(sub.target)
+        name, partition = self.resolver.qualified(ref), self.resolver.table(ref)
+        measured = report.work_source == "shadow"
+        read = {t.qualified for t in partitions.leaves(self.resolver, partition)} if partition is not None else {name}
+        if measured and not read & set(report.scanned):
+            return
+        report.add("ATTACH_SCAN", Severity.WARNING,
+                   msg(f"ATTACH PARTITION {sub.target}: eklenen bölüm, bölüm sınırını sağlıyor mu diye taranır "
+                       "(bölümde ACCESS EXCLUSIVE).", f"ATTACH PARTITION {sub.target}: the attached partition is scanned to check that it satisfies the "
+                       "partition bound (ACCESS EXCLUSIVE on the partition)."),
+                   SafeAlternative(msg("Önce eşleşen CHECK kısıtı", "A matching CHECK constraint first"), [],
+                                   msg("Bölüme, bölüm sınırıyla aynı koşulda bir CHECK kısıtını NOT VALID ekleyip "
+                                       "VALIDATE edin; ATTACH bu kısıtı görünce taramayı atlar, sonra kısıt silinebilir.", "Add a CHECK constraint with the same condition as the partition bound to the partition as NOT VALID "
+                                       "and VALIDATE it; ATTACH skips the scan when it sees this constraint, which can be dropped afterwards.")))
+        if partition is None or parent is None:
+            return
+        missing = partitions.missing_indexes(self.resolver, parent, partition) if not measured or report.new_indexes else []
+        indexes = list({i.name: i for _, i in missing}.values())
+        if indexes:
+            names = ", ".join(i.name for i in indexes)
+            steps = [] if partition.kind == "p" else [
+                f"CREATE {'UNIQUE ' if i.is_unique else ''}INDEX CONCURRENTLY ON {ident(partition.schema)}.{ident(partition.name)} USING {body};"
+                for i in indexes if (body := (i.definition or "").partition(" USING ")[2])]
+            report.add("ATTACH_BUILDS_INDEX", Severity.WARNING,
+                       msg(f"ATTACH PARTITION {sub.target}: üst tablonun şu indekslerinin bölümde geçerli bir dengi yok, "
+                           f"ACCESS EXCLUSIVE kilit altında kurulur: {names}.",
+                           f"ATTACH PARTITION {sub.target}: the partition has no valid equivalent of these indexes of the parent, so "
+                           f"they are built under the ACCESS EXCLUSIVE lock: {names}."),
+                       SafeAlternative(msg("Önce indeksleri bölümde kurun", "Build the indexes on the partition first"), steps,
+                                       msg("ATTACH, bölümdeki eşdeğer indeksleri kullanır ve yenisini kurmaz. PRIMARY KEY ya da UNIQUE "
+                                           "kısıtının indeksi için kurduktan sonra ALTER TABLE ... ADD PRIMARY KEY / UNIQUE USING INDEX de gerekir.",
+                                           "ATTACH uses equivalent indexes the partition already has and builds none. For the index of a "
+                                           "PRIMARY KEY or UNIQUE constraint, ALTER TABLE ... ADD PRIMARY KEY / UNIQUE USING INDEX is needed after that.")))
+        verified = []
+        for fk in partitions.own_foreign_keys(self.resolver, parent):
+            own = partitions.equivalent_foreign_key(self.resolver, fk, partition)
+            if fk.enforced and (own is None or not own.validated):
+                verified.append(fk.name)
+        if verified:
+            names = ", ".join(verified)
+            report.add("ATTACH_VERIFIES_FK", Severity.WARNING,
+                       msg(f"ATTACH PARTITION {sub.target}: üst tablonun FK'leri bölümün satırlarında doğrulanır ({names}); bölüm ACCESS "
+                           "EXCLUSIVE, başvurulan tablo SHARE ROW EXCLUSIVE kilitliyken.",
+                           f"ATTACH PARTITION {sub.target}: the parent's foreign keys are verified for the partition's rows ({names}), with "
+                           "ACCESS EXCLUSIVE on the partition and SHARE ROW EXCLUSIVE on the referenced table."),
+                       SafeAlternative(msg("Önce aynı FK'yi bölümde doğrulayın", "Verify the same foreign key on the partition first"), [],
+                                       msg("Aynı FK'yi (aynı kolonlar ve ON DELETE / ON UPDATE) bölüme NOT VALID ekleyip VALIDATE edin; ATTACH onu "
+                                           "yeniden doğrulamaz. Bu durumda ATTACH, başvurulan tabloda kısa süre ACCESS EXCLUSIVE alır.",
+                                           "Add the same foreign key (same columns and ON DELETE / ON UPDATE) to the partition as NOT VALID and VALIDATE "
+                                           "it; ATTACH does not verify it again. ATTACH then takes ACCESS EXCLUSIVE on the referenced table, briefly.")))
 
     def _drop_index(self, report: MigrationReport, node: Any, options: dict[str, Any]) -> None:
         steps = []
@@ -311,15 +366,8 @@ class MigrationAnalyzer:
                 report.add("TABLE_REWRITE", Severity.WARNING,
                            msg(f"{sub.action} tabloyu ACCESS EXCLUSIVE kilit altında baştan yazar.", f"{sub.action} rewrites the table under an ACCESS EXCLUSIVE lock."),
                            _online_rewrite_alternative())
-            elif raw == "AT_AttachPartition" and (not measured or report.scanned):
-                report.add("ATTACH_SCAN", Severity.WARNING,
-                           msg(f"ATTACH PARTITION {sub.target}: eklenen bölüm, bölüm sınırını sağlıyor mu diye taranır "
-                           "(bölümde ACCESS EXCLUSIVE).", f"ATTACH PARTITION {sub.target}: the attached partition is scanned to check that it satisfies the "
-"partition bound (ACCESS EXCLUSIVE on the partition)."),
-                           SafeAlternative(msg("Önce eşleşen CHECK kısıtı", "A matching CHECK constraint first"), [],
-                                           msg("Bölüme, bölüm sınırıyla aynı koşulda bir CHECK kısıtını NOT VALID ekleyip "
-                                           "VALIDATE edin; ATTACH bu kısıtı görünce taramayı atlar, sonra kısıt silinebilir.", "Add a CHECK constraint with the same condition as the partition bound to the partition as NOT VALID "
-"and VALIDATE it; ATTACH skips the scan when it sees this constraint, which can be dropped afterwards.")))
+            elif raw == "AT_AttachPartition" and ddl.operation == "ALTER TABLE":
+                self._attach(report, sub, table)
             elif raw == "AT_DetachPartition" and not sub.details.get("concurrent") \
                     and self.resolver.default_partition(table) is not None:
                 report.add("DETACH_BLOCKS", Severity.WARNING,
