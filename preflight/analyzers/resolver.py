@@ -131,7 +131,8 @@ class Resolver:
           a key, because PostgreSQL does not compare those (CheckIndexCompatible, src/backend/commands/indexcmds.c).
         - an index of a partitioned table that has the column anywhere, INCLUDE too: always, the parent's index has
           no storage to reuse and the partitions' are built again with it.
-        - a CHECK constraint on the column is added again, which scans the table.
+        - the column's CHECK constraints are added again: one more scan of the table for all of them.
+        - a foreign key on the column, on either side, is not verified again.
         """
         if self.column_type(ref, sub.target) is None:
             return None
@@ -149,6 +150,26 @@ class Resolver:
                         and (con.definition is None or _mentions(con.definition, column.name)):
                     change.rechecked.append(con)
         return change
+
+    def type_changes(self, ddl: Any, rebuilt: set[str] | None = None) -> list[TypeChange | None]:
+        """type_change for each subcommand of ``ddl``. ``rebuilt``: the indexes ("schema.name") the statement really
+        rebuilt in the shadow; they replace the rules' list. Not on a partitioned table: there the shadow names the
+        partitions' indexes, and the rules name the parent's, which PostgreSQL always rebuilds."""
+        changes = [self.type_change(ddl.target_table, s) if s.raw_type == "AT_AlterColumnType" else None
+                   for s in ddl.subcommands]
+        table = self.table(ddl.target_table) if ddl.target_table is not None else None
+        if rebuilt is None or table is None or table.kind == "p":
+            return changes
+        predicted = {ix.name for c in changes if c is not None for ix in c.rebuilt}
+        for c in changes:
+            if c is not None:
+                c.rebuilt = [ix for ix in table.indexes if f"{table.schema}.{ix.name}" in rebuilt
+                             and (ix in c.rebuilt or (ix.name not in predicted and self._reads(ix, c.column.name)))]
+        return changes
+
+    @staticmethod
+    def _reads(ix: Index, column: str) -> bool:
+        return column in ix.columns or ix.definition is None or _mentions(ix.definition.partition(" USING ")[2], column)
 
     @staticmethod
     def _rebuilt(ix: Index, column: str, collation_changes: bool, partitioned: bool) -> bool:

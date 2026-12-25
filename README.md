@@ -418,7 +418,7 @@ determined:
   collation changes (leaving out `COLLATE` resets it to the type's default), always rebuilds expression and
   partial indexes that use the column and the indexes of a partitioned table, and scans the table for a CHECK
   constraint on the column. These are reported as an index build or a scan. An index with a `COLLATE` of its own
-  is counted as rebuilt although PostgreSQL keeps it. Everything else counts as a rewrite: a `USING` expression, a
+  is counted as rebuilt although PostgreSQL keeps it; `--shadow` measures which ones are. Everything else counts as a rewrite: a `USING` expression, a
   domain or array type, `timestamp → timestamptz` (no rewrite only when `TimeZone` is UTC), and any column
   whose table an earlier statement of the script changes (type, add, drop, rename).
 - The lock duration estimate uses the measured work.
@@ -435,7 +435,7 @@ really lighter:
 | `NOT_NULL_SCAN` | `SET NOT NULL` full scan | PostgreSQL 18: `ADD CONSTRAINT ... NOT NULL col NOT VALID` + `VALIDATE CONSTRAINT` |
 | `UNIQUE_INDEX_BUILD` | `ADD UNIQUE/PRIMARY KEY` builds the index under a lock | `CREATE UNIQUE INDEX CONCURRENTLY` + `... USING INDEX` |
 | `TYPE_CHANGE_REWRITE` | A type change rewrites the table | Expand/contract: new column, backfill in batches, short rename |
-| `TYPE_CHANGE_INDEX_REBUILD` | A type change keeps the rows but rebuilds indexes (new collation, expression / partial index, partitioned table) | Write the column's `COLLATE`; or build the indexes `CONCURRENTLY` outside the change |
+| `TYPE_CHANGE_INDEX_REBUILD` | A type change keeps the rows but rebuilds indexes (new collation, expression / partial index, partitioned table) | Write the column's `COLLATE`; or build the indexes `CONCURRENTLY` outside the change; expand/contract where the index cannot be dropped (constraint, foreign key, replica identity, partitioned table) |
 | `TYPE_CHANGE_CHECK_SCAN` | A type change verifies the column's CHECK constraints again: full scan | Drop and add the constraint `NOT VALID` in the same statement + `VALIDATE CONSTRAINT` |
 | `ADD_COLUMN_REWRITE` | Volatile default / STORED generated column | Add without default + `SET DEFAULT` + backfill in batches; or a PG18 `VIRTUAL` generated column |
 | `TABLE_REWRITE` | `VACUUM FULL`, `CLUSTER`, `SET LOGGED/TABLESPACE` | pg_repack / pg_squeeze or a maintenance window |
@@ -785,7 +785,8 @@ Example: [examples/.preflight.toml](examples/.preflight.toml). Settings: `fail_o
 `exclude`, `queries`, `search_path`, `shadow`, `shadow_image`, `max_snapshot_age_days`, `[ignore]`,
 `[thresholds]`, `[throughput]`, `[[generate]]`. `ci` reads the file from the repository root, `check` and `gate` from the
 working directory (or `--config`); the `--fail-on` value of `check` is independent of the configuration.
-Unknown settings are an error, so typos are never silently ignored.
+Unknown settings are an error, so typos are never silently ignored. `[thresholds]` and `[throughput]` values must
+be positive numbers; `inf` switches a threshold off.
 
 ### Migration tools (`[[generate]]`)
 

@@ -136,6 +136,9 @@ STATEMENT_LOCKS: dict[str, LockRule] = {
     # Dropping a FK (DROP CONSTRAINT, DROP TABLE of the child) removes the RI triggers
     # on the referenced table, which takes ACCESS EXCLUSIVE on that table too.
     "FK_DROP_REFERENCED": LockRule(M.ACCESS_EXCLUSIVE, "pg_locks"),
+    # ALTER COLUMN TYPE drops the column's foreign keys and adds them again, whichever side the column is on
+    # and even when nothing is rewritten: ACCESS EXCLUSIVE on the other table too.
+    "FK_COLUMN_TYPE": LockRule(M.ACCESS_EXCLUSIVE, "pg_locks"),
     "CREATE TABLE REFERENCES": LockRule(M.SHARE_ROW_EXCLUSIVE, "pg_locks"),
     "CREATE TABLE PARTITION OF": LockRule(M.ACCESS_EXCLUSIVE, "pg_locks"),
     "RENAME": LockRule(M.ACCESS_EXCLUSIVE, "pg_locks"),

@@ -12,6 +12,7 @@ from typing import Annotated, Iterator, Optional
 
 import typer
 from rich.console import Console
+from rich.markup import escape
 
 from preflight import __version__
 from preflight.output import (
@@ -156,16 +157,16 @@ def _errors(console: Console) -> Iterator[None]:
     try:
         yield
     except _Fail as exc:
-        console.print(f"[red]✖ {exc}[/red]")
+        console.print(f"[red]✖ {escape(str(exc))}[/red]")
         raise typer.Exit(exc.code)
     except ReadOnlyViolation as exc:
-        console.print(f"[red]✖ {exc}[/red]")
+        console.print(f"[red]✖ {escape(str(exc))}[/red]")
         raise typer.Exit(EXIT_CONNECTION_ERROR)
     except psycopg.Error as exc:
-        console.print(msg(f"[red]✖ Veritabanı hatası: {exc}[/red]", f"[red]✖ Database error: {exc}[/red]"))
+        console.print(msg(f"[red]✖ Veritabanı hatası: {escape(str(exc))}[/red]", f"[red]✖ Database error: {escape(str(exc))}[/red]"))
         raise typer.Exit(EXIT_CONNECTION_ERROR)
     except InputError as exc:
-        console.print(f"[red]✖ {exc}[/red]")
+        console.print(f"[red]✖ {escape(str(exc))}[/red]")
         raise typer.Exit(EXIT_INPUT_ERROR)
 
 
@@ -427,7 +428,7 @@ def setup_role(
     try:
         script = setup_role_sql(role, schema, workload, activity)
     except RoleSqlError as exc:
-        console.print(f"[red]✖ {exc}[/red]")
+        console.print(f"[red]✖ {escape(str(exc))}[/red]")
         raise typer.Exit(EXIT_INPUT_ERROR) from exc
     if output is None:
         _write_stdout(script.rstrip("\n"))
@@ -577,7 +578,7 @@ f"({who}{age})"))
                           f"{s.state or '?'}); CONCURRENTLY bunu bekler", f"  • pid {s.pid}: transaction open for {s.xact_age:,.0f} s ({s.usename or '?'} / "
 f"{s.state or '?'}); CONCURRENTLY waits for it"))
         for note in report.notes:
-            console.print(f"[yellow]⚠ {note.message}[/yellow]")
+            console.print(f"[yellow]⚠ {escape(note.message)}[/yellow]")
         for line in report.advice:
             console.print(f"[dim]→ {line}[/dim]")
     if report.verdict != "go":
@@ -623,7 +624,7 @@ def calibrate(
 f"(default {default:,.0f})"))
     for note in report.notes:
         style = "yellow" if note.severity.value == "warning" else "dim"
-        console.print(f"[{style}]• {note.message}[/{style}]")
+        console.print(f"[{style}]• {escape(note.message)}[/{style}]")
     if report.suggested:
         console.print(msg("\n.preflight.toml için:\n", "\nFor .preflight.toml:\n"))
         _write_stdout(report.toml())
@@ -697,9 +698,9 @@ f"writes the backup to the {out} directory. Continue?"), default=False):
         console.print(msg(f"{mark} #{plan.statement_index} {plan.statement_type} (satır {plan.line}): ", f"{mark} #{plan.statement_index} {plan.statement_type} (line {plan.line}): ")
                       + (msg(f"{plan.row_count} satır yedeklendi", f"{plan.row_count} rows backed up") if plan.supported else msg("geri alınamaz", "cannot be rolled back")))
         for note in plan.notes:
-            console.print(f"   [yellow]⚠ {note.message}[/yellow]")
+            console.print(f"   [yellow]⚠ {escape(note.message)}[/yellow]")
     for note in package.notes:
-        console.print(f"[yellow]⚠ {note.message}[/yellow]")
+        console.print(f"[yellow]⚠ {escape(note.message)}[/yellow]")
     console.print(msg(f"Geri alma betiği: [bold]{script_path}[/bold]  ·  yedek: {backup_path}", f"Rollback script: [bold]{script_path}[/bold]  ·  backup: {backup_path}"))
     console.print(msg("[dim]Yedek canlı veri içerir; dizine .gitignore eklendi. Betik otomatik çalıştırılmaz.[/dim]", "[dim]The backup contains production data; a .gitignore was added to the directory. The script is not run automatically.[/dim]"))
 
@@ -836,7 +837,7 @@ f" (threshold: {report.fail_on})"))
                     console.print(msg(f"PR yorumu {'güncellendi' if action == 'updated' else 'eklendi'}: {url}", f"PR comment {'updated' if action == 'updated' else 'added'}: {url}"))
             except GitHubError as exc:
                 # Commenting is best effort: the job summary and the exit code still carry the result.
-                console.print(msg(f"[yellow]⚠ PR yorumu yazılamadı: {exc}[/yellow]", f"[yellow]⚠ Could not write the PR comment: {exc}[/yellow]"))
+                console.print(msg(f"[yellow]⚠ PR yorumu yazılamadı: {escape(str(exc))}[/yellow]", f"[yellow]⚠ Could not write the PR comment: {escape(str(exc))}[/yellow]"))
         elif comment:
             console.print(msg("[dim]PR yorumu atlandı (token, depo veya PR numarası yok).[/dim]", "[dim]PR comment skipped (no token, repository or PR number).[/dim]"))
     if report.failed:

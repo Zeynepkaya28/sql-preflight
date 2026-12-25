@@ -249,7 +249,8 @@ def analyze_script(
                         Severity.WARNING,
                     ))
 
-        sa.locks = lock_analyzer.analyze(stmt, sa.impact, ctx, measured_work(stmt, effects))
+        work = measured_work(stmt, effects)
+        sa.locks = lock_analyzer.analyze(stmt, sa.impact, ctx, work, set(effects.rebuilt_indexes) if work else None)
         _duration_range(sa)
         sa.migration = migration_analyzer.analyze(stmt, sa.locks, effects, lock_timeout_set=ctx.lock_timeout_set)
         resolver.note_reshape(stmt)

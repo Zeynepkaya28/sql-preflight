@@ -209,9 +209,11 @@ def test_the_busy_threshold_comes_from_the_configuration(admin_dsn, snapshot, tm
             pass
 
 
-def test_a_wrong_setting_is_an_input_error(tmp_path, monkeypatch):
+@pytest.mark.parametrize("setting", ["busy_session = 1", 'busy_sessions_yellow = "abc"', "busy_sessions_yellow = -5"])
+def test_a_wrong_setting_is_an_input_error(tmp_path, monkeypatch, setting):
+    """Not exit code 1: that means "wait", and would look like a blocked deploy."""
     (tmp_path / "m.sql").write_text(ALTER, encoding="utf-8")
-    (tmp_path / ".preflight.toml").write_text("[thresholds]\nbusy_session = 1\n", encoding="utf-8")
+    (tmp_path / ".preflight.toml").write_text(f"[thresholds]\n{setting}\n", encoding="utf-8")
     monkeypatch.chdir(tmp_path)
     result = runner.invoke(app, ["gate", "m.sql", "--dsn", "postgresql://127.0.0.1:1/x"])
     assert result.exit_code == EXIT_INPUT_ERROR and "busy_session" in result.output

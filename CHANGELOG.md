@@ -1,5 +1,23 @@
 # Changelog
 
+## Unreleased
+
+### Fixed
+
+- A `[thresholds]` value that is not a number ended in a traceback with exit code 1, which means "high risk"; a
+  negative number, `true` and `nan` were silently accepted. As in `[throughput]`, a value must now be a positive
+  number, and anything else is a configuration error (exit code 2). This includes `0`, which was accepted before;
+  `inf` switches a threshold off. `thresholds = 5` and `throughput = 5` are configuration errors too.
+- Changing the type of a foreign key column, on either side, also takes ACCESS EXCLUSIVE on the other table, even when
+  nothing is rewritten. The report and `preflight gate` left that table out.
+- Command line errors and warnings lost text in square brackets such as `[thresholds]`.
+- `TYPE_CHANGE_INDEX_REBUILD` no longer suggests dropping and rebuilding the index `CONCURRENTLY` where PostgreSQL
+  refuses it (partitioned tables, indexes of a PRIMARY KEY, UNIQUE or EXCLUDE constraint or used by a foreign key) or
+  where it breaks replication (the replica identity). It gives the expand / contract steps instead.
+- When a type change rebuilds an index and also verifies CHECK constraints, the duration includes that extra scan.
+- With `--shadow`, the rebuilt indexes in the message and in the duration are the measured ones, not the rules' (on a
+  partitioned table, the parent's indexes are still named).
+
 ## 0.4.44
 
 ### Added
