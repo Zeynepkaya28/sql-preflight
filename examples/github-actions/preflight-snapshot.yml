@@ -21,9 +21,9 @@ jobs:
         with:
           python-version: "3.12"
       # This job sees the production DSN: pin the tool to an immutable commit (tags can be moved).
-      # 1fce64e... = v0.4.47. Use the SAME commit as the action in the pull request workflow
+      # 83077d1... = v0.4.48. Use the SAME commit as the action in the pull request workflow
       # (sql-preflight.yml): the version that takes the snapshot must be the one that analyzes it. Update both together.
-      - run: python -m pip install "git+https://github.com/Zeynepkaya28/sql-preflight@1fce64eb826788f53ece2e0afc2a65c0e554d177"
+      - run: python -m pip install "git+https://github.com/Zeynepkaya28/sql-preflight@83077d1f7846196a5393091ccf424b004682ea82"
       - name: Take the snapshot
         env:
           PREFLIGHT_DSN: ${{ secrets.PREFLIGHT_DSN }}
