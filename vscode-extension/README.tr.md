@@ -1,9 +1,12 @@
 # SQL PreFlight — VS Code eklentisi
 
-[English](README.md) · **Türkçe**
+[English](https://github.com/Zeynepkaya28/sql-preflight/blob/main/vscode-extension/README.md) · **Türkçe**
 
 PostgreSQL 18 sorgularının ve migration'larının canlıdaki etkisini, **çalıştırmadan önce**
 editörde gösterir. Tüm analizi `preflight` CLI'si yapar; eklenti onu çalıştırır ve sonucu gösterir.
+
+Komutlar ve mesajlar VS Code Türkçeyken Türkçe, diğer dillerde İngilizcedir. Rapor mesajları `sql-preflight`
+0.4.42'den itibaren editörün dilini izler; `PREFLIGHT_LANG` ya da `.preflight.toml` içindeki `lang` bunu değiştirir.
 
 ## Ne gösterir?
 
@@ -22,7 +25,7 @@ editörde gösterir. Tüm analizi `preflight` CLI'si yapar; eklenti onu çalış
 
 ## Kurulum
 
-1. CLI'yi kurun: `pip install "git+https://github.com/Zeynepkaya28/sql-preflight"` (veya depoyu klonlayıp `pip install -e .`).
+1. CLI'yi kurun: `pip install sql-preflight` (veya depoyu klonlayıp `pip install -e .`).
 2. Eklentiyi derleyin: `npm install && npm run compile`. VS Code'da *Run Extension* ile çalıştırın veya
    `npx @vscode/vsce package` ile `.vsix` üretip kurun.
 

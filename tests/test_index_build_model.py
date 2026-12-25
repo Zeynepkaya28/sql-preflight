@@ -6,10 +6,15 @@ table-size formula gave all of them the same figure."""
 
 from __future__ import annotations
 
+import dataclasses
+import time
+
 import psycopg
 import pytest
 
-from preflight.analyzers.lock_catalog import HASH_DUPLICATE_SECONDS, INDEX_TUPLE_OVERHEAD, Throughput
+from preflight.analyzers.lock_catalog import (
+    HASH_DUPLICATE_SECONDS, INDEX_TUPLE_OVERHEAD, NUMERIC_KEY_EXTRA, TEXT_KEY_EXTRA, Throughput,
+)
 from preflight.analyzers.pipeline import analyze_script
 from preflight.metadata import take_snapshot
 
@@ -47,7 +52,7 @@ def test_a_narrow_key_is_cheaper_than_a_wide_one(ib):
     assert wide.seconds > 3 * narrow.seconds        # the table-size formula gave both the same
     t = ib.table("posts", "ib")
     rows, table_mb = t.reltuples, t.size_bytes / 1024 / 1024
-    entries = rows * (_width(ib, "body") + INDEX_TUPLE_OVERHEAD) / 1024 / 1024
+    entries = rows * (_width(ib, "body") + INDEX_TUPLE_OVERHEAD + TEXT_KEY_EXTRA) / 1024 / 1024
     assert wide.seconds == pytest.approx(table_mb / 1000 + entries / 50)
     assert wide.work_mb == (("index_key_mb_per_s", pytest.approx(entries)),)
     assert "btree" in wide.basis and "(test)" in wide.basis
@@ -110,7 +115,8 @@ def test_a_hash_index_on_one_common_value_is_far_slower(admin_dsn, hz):
     unique = _d(hz, "CREATE INDEX x ON hz.t USING hash (u);")
     # ~294k rows of one value: ~17 s of duplicate cost, where the table-size figure alone is a fraction of a second
     assert common.seconds > 50 * unique.seconds
-    assert common.seconds > real_common
+    # the constant is a lower bound measured on an idle machine; a throttled or shared CPU took 1.03-3.9x the figure
+    assert common.seconds > real_common / 5
 
 
 def test_constraints_and_reindex_build_btree_entries(ib):
@@ -135,3 +141,73 @@ def test_brin_is_a_table_scan(ib):
     assert d.seconds == pytest.approx(table_mb / 1000)
     assert d.work_mb == (("scan_mb_per_s", pytest.approx(table_mb)),)
     assert "brin" in d.basis and "B-tree" not in d.basis
+
+
+@pytest.fixture(scope="module")
+def kt(admin_dsn):
+    with psycopg.connect(admin_dsn, autocommit=True) as conn:
+        conn.execute("DROP SCHEMA IF EXISTS kt CASCADE")
+        conn.execute("CREATE SCHEMA kt")
+        conn.execute("CREATE TABLE kt.t AS SELECT (random() * 2e9)::bigint AS b, (random() * 2e7)::numeric(12,2) AS n, "
+                     "substr(md5(random()::text), 1, 12) AS s, substr(md5(random()::text), 1, 12) COLLATE \"C\" AS c, "
+                     "g % 300 AS i1, g % 299 AS i2, (g % 300)::numeric(12,2) AS n1, (g % 299)::numeric(12,2) AS n2 "
+                     "FROM generate_series(1, 400000) g ORDER BY random()")
+        conn.execute("CREATE INDEX t_s ON kt.t (s)")
+        conn.execute("CREATE INDEX t_sc ON kt.t (s COLLATE \"C\")")
+        conn.execute("CREATE INDEX t_inc ON kt.t (b) INCLUDE (s)")
+        conn.execute("VACUUM ANALYZE kt.t")
+    yield take_snapshot(admin_dsn, schemas=["kt"], measure_throughput=False)
+    with psycopg.connect(admin_dsn, autocommit=True) as conn:
+        conn.execute("DROP SCHEMA kt CASCADE")
+
+
+def _bytes(snap, sql):
+    """Key bytes per row the model counts beyond the tuple overhead."""
+    (key, mb), = _d(snap, sql).work_mb
+    assert key == "index_key_mb_per_s"
+    return mb * 1024 * 1024 / snap.table("t", "kt").reltuples - INDEX_TUPLE_OVERHEAD
+
+
+def test_keys_that_are_slow_to_compare_cost_more(kt):
+    # the NYC taxi trips' M3 (benchmarks/RESULTS.md), two numeric columns: 29.3 s real, 22.3 s calibrated
+    width = {s.attname: s.avg_width for s in kt.table("t", "kt").stats}
+    ix = "CREATE INDEX x ON kt.t ({});"
+    assert kt.byte_order_collation is False
+    assert _bytes(kt, ix.format("b")) == pytest.approx(8)
+    assert _bytes(kt, ix.format("n")) == pytest.approx(width["n"] + NUMERIC_KEY_EXTRA)
+    assert _bytes(kt, ix.format("s")) == pytest.approx(width["s"] + TEXT_KEY_EXTRA)
+    assert _bytes(kt, ix.format("lower(s)")) == pytest.approx(width["s"] + TEXT_KEY_EXTRA)
+    assert _bytes(kt, ix.format("n, s")) == pytest.approx(width["n"] + width["s"] + NUMERIC_KEY_EXTRA + TEXT_KEY_EXTRA)
+
+
+def test_text_compared_byte_by_byte_costs_its_width(kt):
+    width = {s.attname: s.avg_width for s in kt.table("t", "kt").stats}
+    for sql in ("CREATE INDEX x ON kt.t (c);", 'CREATE INDEX x ON kt.t (s COLLATE "C");',
+                "CREATE INDEX x ON kt.t (s text_pattern_ops);", "REINDEX INDEX kt.t_sc;"):
+        assert _bytes(kt, sql) == pytest.approx(width["s"]), sql
+    assert _bytes(kt, "REINDEX INDEX kt.t_s;") == pytest.approx(width["s"] + TEXT_KEY_EXTRA)
+    assert _bytes(kt, "REINDEX INDEX kt.t_inc;") == pytest.approx(width["b"] + width["s"])   # INCLUDE: not sorted
+    c_database = dataclasses.replace(kt, byte_order_collation=True)
+    assert _bytes(c_database, "CREATE INDEX x ON kt.t (s);") == pytest.approx(width["s"])
+    older = dataclasses.replace(kt, byte_order_collation=None)       # not captured: the slow one
+    assert _bytes(older, "CREATE INDEX x ON kt.t (s);") == pytest.approx(width["s"] + TEXT_KEY_EXTRA)
+
+
+def test_postgresql_sorts_collated_text_and_numeric_slower(admin_dsn, kt):
+    """The measurement behind the constants, at a small scale: the order, not the exact ratio.
+
+    Numeric is measured on two repeating columns, as in the taxi trips' M3. Distinct values are mostly told
+    apart by their abbreviated keys; at this size one such column took 1.04-1.8x a bigint's time in single
+    rounds, two repeating ones 2.2-3.1x two integers'."""
+    # interleaved, best of several: a busy moment then slows every kind of key, not one of them
+    best: dict[str, float] = {}
+    for _ in range(5):
+        for cols in ("i1, i2", "n1, n2", "s", 's COLLATE "C"'):
+            with psycopg.connect(admin_dsn) as conn:
+                conn.execute("SET max_parallel_maintenance_workers = 0")
+                start = time.perf_counter()
+                conn.execute(f"CREATE INDEX ON kt.t ({cols})")
+                best[cols] = min(best.get(cols, 1e9), time.perf_counter() - start)
+                conn.rollback()
+    assert best["n1, n2"] > 1.3 * best["i1, i2"], best
+    assert best["s"] > 1.3 * best['s COLLATE "C"'], best

@@ -524,8 +524,8 @@ def _column_def_details(col: ast.ColumnDef) -> dict[str, Any]:
             details["references"] = _range_var(c.pktable).qualified
     if col.raw_default is not None:  # ALTER COLUMN TYPE ... USING expr
         details["using"] = _deparse(col.raw_default)
-    if col.collClause is not None:   # ALTER COLUMN TYPE ... COLLATE: indexes on the column are rebuilt
-        details["collate"] = True
+    if col.collClause is not None:
+        details["collate"] = ".".join('"' + n.sval.replace('"', '""') + '"' for n in col.collClause.collname)
     details["constraints"] = constraints
     details.setdefault("not_null", bool(col.is_not_null))
     details.setdefault("default", None)
@@ -567,6 +567,14 @@ def plain_index_columns(stmt: ast.IndexStmt) -> bool:
         e.name and e.expr is None and not e.collation and not e.opclass and not e.opclassopts
         and int(e.ordering or 0) == 0 and int(e.nulls_ordering or 0) == 0
         for e in stmt.indexParams or ())
+
+
+def _byte_order(e: ast.IndexElem) -> bool:
+    """Whether the index compares this column's text byte by byte: COLLATE "C" / "POSIX", or a *_pattern_ops
+    operator class (https://www.postgresql.org/docs/18/indexes-opclass.html)."""
+    collation = e.collation[-1].sval if e.collation else None
+    opclass = e.opclass[-1].sval if e.opclass else ""
+    return collation in {"C", "POSIX"} or opclass.endswith("_pattern_ops")
 
 
 def _alter_subcommand(cmd: ast.AlterTableCmd) -> DdlSubcommand:
@@ -644,6 +652,7 @@ def _describe(stmt: ast.Node) -> tuple[str, StatementCategory, DdlInfo | None, l
                 "custom_equality": any(e.collation or e.opclass for e in stmt.indexParams or ()),
                 "method": stmt.accessMethod,
                 "columns": cols,
+                "byte_order": [_byte_order(e) for e in stmt.indexParams or ()],
                 "partial_predicate": _deparse(stmt.whereClause) if stmt.whereClause else None,
                 "if_not_exists": bool(stmt.if_not_exists),
                 "plain_columns": plain_index_columns(stmt),

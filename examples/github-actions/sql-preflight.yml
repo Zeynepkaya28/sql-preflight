@@ -1,9 +1,9 @@
-# Pull request kontrolü: değişen SQL dosyalarını analiz eder, PR'a rapor yorumu yazar,
-# 🔴 riskte kontrolü başarısız sayar. Canlıya bağlanmaz; zamanlanmış iş akışının
-# (preflight-snapshot.yml) ürettiği snapshot'ı kullanır.
+# Pull request check: analyzes the changed SQL files, comments the report on the pull request and
+# fails on 🔴 risk. It does not connect to production; it uses the snapshot taken by the scheduled
+# workflow (preflight-snapshot.yml).
 #
-# 'pull_request' kullanın, ASLA 'pull_request_target' değil: action PR'daki DDL'i gölge
-# veritabanında çalıştırır; pull_request_target bu kodu sırlara erişen bir ortamda çalıştırır.
+# Use 'pull_request', NEVER 'pull_request_target': the action runs the pull request's DDL in a shadow
+# database, and pull_request_target would run that code where it can reach your secrets.
 name: SQL PreFlight
 
 on:
@@ -15,21 +15,21 @@ on:
 
 permissions:
   contents: read
-  pull-requests: write   # rapor yorumu
-  actions: read          # son snapshot artifact'ını indirmek için
-  security-events: write # bulguları "Code scanning" sekmesine ve PR diff'ine yüklemek için
+  pull-requests: write   # the report comment
+  actions: read          # to download the latest snapshot artifact
+  security-events: write # to show findings in the "Code scanning" tab and the pull request diff
 
 jobs:
   preflight:
-    runs-on: ubuntu-latest   # Docker hazır gelir (gölge veritabanı için gerekli)
+    runs-on: ubuntu-latest   # comes with Docker (needed for the shadow database)
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
         with:
-          fetch-depth: 0     # base...HEAD karşılaştırması için
+          fetch-depth: 0     # to compare base...HEAD
 
-      # Snapshot yoksa (zamanlanmış iş henüz çalışmadı, artifact süresi doldu) kontrol
-      # düşmez: action snapshot'sız çalışır ve raporda açıkça "snapshot yok" der.
-      - name: Son snapshot'ı indir
+      # Without a snapshot (the scheduled job has not run yet, or the artifact expired) the check does
+      # not fail: the action runs without one and the report says so.
+      - name: Download the latest snapshot
         id: snapshot
         env:
           GH_TOKEN: ${{ github.token }}
@@ -40,19 +40,19 @@ jobs:
           if [ -n "$run_id" ] && gh run download "$run_id" --name preflight-snapshot --dir .preflight; then
             echo "path=.preflight/snapshot.json" >> "$GITHUB_OUTPUT"
           else
-            echo "::warning::Snapshot bulunamadı; analiz snapshot olmadan, sınırlı yapılacak."
+            echo "::warning::No snapshot found; the analysis will be limited."
           fi
 
-      # preflight-snapshot.yml ile AYNI commit: snapshot'ı alan ve analiz eden sürüm aynı olmalı
-      - uses: Zeynepkaya28/sql-preflight@d351c0e92754dd80b7b4426b7675ae78b09dcc86
+      # the SAME commit as in preflight-snapshot.yml: one version takes the snapshot and analyzes it
+      - uses: Zeynepkaya28/sql-preflight@c1df33ac09857a9e37bbd156ac36fc4c04048b8a
         id: preflight
         with:
           snapshot: ${{ steps.snapshot.outputs.path }}
           queries: db/critical_queries.sql
           fail-on: red
 
-      # Bulgular PR diff'inde ilgili satırda görünür. Fork'tan gelen PR'larda token salt-okunur
-      # olduğu için yükleme atlanır (rapor yorumu ve job özeti yine çalışır).
+      # Findings appear on their line in the pull request diff. The token of a pull request from a fork is
+      # read-only, so the upload is skipped there (the job summary still has the report).
       - uses: github/codeql-action/upload-sarif@915412ff23e8b7659517e607487dbeae018f2934  # v4.39.5
         if: ${{ !cancelled() && steps.preflight.outputs.sarif != '' && github.event.pull_request.head.repo.full_name == github.repository }}
         with:

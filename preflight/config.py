@@ -31,6 +31,7 @@ from __future__ import annotations
 from preflight.i18n import msg
 
 import dataclasses
+import math
 import re
 import tomllib
 from dataclasses import dataclass, field
@@ -164,6 +165,23 @@ def _generator(path: Path, item: object) -> Generator:
     return gen
 
 
+def _positive_numbers(path: Path, section: str, value: object, known: set[str], infinite: bool = False) -> dict[str, float]:
+    """The settings of a table of positive numbers. TOML also has booleans, ``nan`` (every comparison with it is
+    false, which would switch a threshold off silently) and ``inf`` (``infinite``: a threshold never reached)."""
+    if not isinstance(value, dict):
+        raise ConfigError(msg(f"{path}: [{section}] bir tablo olmalı.", f"{path}: [{section}] must be a table."))
+    unknown = set(value) - known
+    if unknown:
+        names, valid = ", ".join(sorted(unknown)), ", ".join(sorted(known))
+        raise ConfigError(msg(f"{path}: bilinmeyen [{section}] ayar(lar)ı: {names} (geçerli: {valid})",
+                              f"{path}: unknown [{section}] setting(s): {names} (valid: {valid})"))
+    for k, v in value.items():
+        if isinstance(v, bool) or not isinstance(v, (int, float)) or not v > 0 or (math.isinf(v) and not infinite):
+            raise ConfigError(msg(f"{path}: [{section}] {k} pozitif bir sayı olmalı: {v!r}",
+                                  f"{path}: [{section}] {k} must be a positive number: {v!r}"))
+    return {k: float(v) for k, v in value.items()}
+
+
 def load_config(path: str | Path | None = None, root: str | Path = ".") -> Config:
     """Read ``path`` (or ``<root>/.preflight.toml`` when it exists); defaults otherwise."""
     if path is None:
@@ -196,21 +214,10 @@ def load_config(path: str | Path | None = None, root: str | Path = ".") -> Confi
             config.ignore = {code.upper(): reason.strip() for code, reason in value.items()}
         elif key == "thresholds":
             known = {f.name for f in dataclasses.fields(RiskThresholds)}
-            unknown = set(value) - known
-            if unknown:
-                raise ConfigError(msg(f"{path}: bilinmeyen eşik(ler): {', '.join(sorted(unknown))}", f"{path}: unknown threshold(s): {', '.join(sorted(unknown))}"))
-            config.thresholds = RiskThresholds(**{k: float(v) for k, v in value.items()})
+            config.thresholds = RiskThresholds(**_positive_numbers(path, key, value, known, infinite=True))
         elif key == "throughput":
             known = {f.name for f in dataclasses.fields(Throughput)} - {"source", "measured", "typical", "cache"}
-            unknown = set(value) - known
-            if unknown:
-                raise ConfigError(msg(f"{path}: bilinmeyen [throughput] ayar(lar)ı: {', '.join(sorted(unknown))} "
-                                  f"(geçerli: {', '.join(sorted(known))})", f"{path}: unknown [throughput] setting(s): {', '.join(sorted(unknown))} "
-f"(valid: {', '.join(sorted(known))})"))
-            for k, v in value.items():
-                if isinstance(v, bool) or not isinstance(v, (int, float)) or v <= 0:
-                    raise ConfigError(msg(f"{path}: [throughput] {k} pozitif bir sayı olmalı: {v!r}", f"{path}: [throughput] {k} must be a positive number: {v!r}"))
-            config.throughput = Throughput(**{k: float(v) for k, v in value.items()}, source=f"{path.name} [throughput]")
+            config.throughput = Throughput(**_positive_numbers(path, key, value, known), source=f"{path.name} [throughput]")
         elif key == "generate":
             config.generate = [_generator(path, item) for item in (value if isinstance(value, list) else [value])]
         else:

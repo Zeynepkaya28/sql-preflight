@@ -9,6 +9,41 @@ etkisini canlı veriye dokunmadan simüle eden araç.
 - **CI modu:** Pull request'teki yeni sorgular ve migration'lar analiz edilir, riskli
   değişiklikler engellenir.
 
+## Hızlı başlangıç: GitHub Action
+
+Her pull request'teki SQL dosyalarını kontrol eder, raporu PR'a yorum olarak yazar ve 🔴 riskte kontrolü
+düşürür. Başlamak için veritabanı erişimi ya da gizli değişken gerekmez. `.github/workflows/sql-preflight.yml` olarak kaydedin:
+
+```yaml
+name: SQL PreFlight
+on:
+  pull_request:
+    paths: ["**.sql"]
+permissions:
+  contents: read
+  pull-requests: write   # rapor yorumu
+jobs:
+  preflight:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          fetch-depth: 0   # PR'ın değiştirdiği dosyaları bulmak için
+      - uses: Zeynepkaya28/sql-preflight@v0
+        with:
+          lang: tr         # Action'ın varsayılanı İngilizcedir
+```
+
+Bu en küçük kurulum SQL'i yalnızca ayrıştırır: sözdizimi hatalarını ve `WHERE` içermeyen `DELETE` gibi ifadeleri
+yakalar, neyi analiz edemediğini raporda söyler. **Kilitler, etkilenen satırlar, süreler ve güvenli alternatifler
+için** canlının şema ve istatistiklerinden alınmış bir
+[snapshot](#preflight-snapshot--canlıdan-şema--istatistik-al) gerekir (`snapshot: yol/snapshot.json`); tam iş
+akışları onun nasıl güncel tutulacağını gösterir. Tüm girdiler ve tam iş akışları: [GitHub Action](#github-action).
+
+Komut satırında: `pip install sql-preflight`, ardından `preflight check migration.sql`.
+
+## Canlıya erişim ve doğruluk
+
 > **Canlıdan ne okunur?** Bağlantı her zaman salt-okunurdur, araç yazma yapmaz. Varsayılan olarak yalnızca
 > katalog ve istatistikler okunur, tablo satırları okunmaz. Bunun ötesine geçen üç özellik var, hepsi de
 > ancak siz seçerseniz çalışır:
@@ -65,7 +100,8 @@ export PREFLIGHT_LANG=en                       # ortam değişkeni (--help metin
 ```
 
 ya da `.preflight.toml` içinde `lang = "en"`; GitHub Action'da `lang` girdisi. Öncelik: `--lang` >
-`PREFLIGHT_LANG` > `lang` > Türkçe. Not kodları (ör. `LONG_BLOCKING_LOCK`), JSON alan adları ve rapor yapısı
+`PREFLIGHT_LANG` > `lang` > varsayılan. Varsayılan komut satırında Türkçe, GitHub Action'da İngilizce, VS Code
+eklentisinde editörün dilidir. Not kodları (ör. `LONG_BLOCKING_LOCK`), JSON alan adları ve rapor yapısı
 iki dilde de aynıdır.
 
 ## Kurulum
@@ -73,13 +109,11 @@ iki dilde de aynıdır.
 Python 3.12+ gerekir.
 
 ```bash
-pip install "git+https://github.com/Zeynepkaya28/sql-preflight@v0"
+pip install sql-preflight
 ```
 
-> **Henüz PyPI'da değil.** Bu deponun sürüm iş akışı ilk PyPI sürümünü yayınlayana kadar PyPI'dan
-> `pip install sql-preflight` yapmayın: ad henüz bize ait değil ve başkasının bu adla kaydedeceği bir paket
-> makinenizde çalışır. Sürümden sonra `pip install sql-preflight` çalışır ve derleme kaydı doğrulanabilir
-> (aşağıda).
+Paket 0.4.40'tan itibaren [PyPI'da](https://pypi.org/project/sql-preflight/); derleme kaydı doğrulanabilir
+(aşağıda). Komutun adı `preflight`.
 
 ya da container imajı (linux/amd64, linux/arm64):
 
@@ -108,8 +142,8 @@ kullanılır.
 derleme kaydı taşır:
 
 ```bash
-gh attestation verify sql_preflight-0.4.39-py3-none-any.whl --repo Zeynepkaya28/sql-preflight
-gh attestation verify oci://ghcr.io/zeynepkaya28/sql-preflight:0.4.39 --repo Zeynepkaya28/sql-preflight
+gh attestation verify sql_preflight-0.4.45-py3-none-any.whl --repo Zeynepkaya28/sql-preflight
+gh attestation verify oci://ghcr.io/zeynepkaya28/sql-preflight:0.4.45 --repo Zeynepkaya28/sql-preflight
 ```
 
 Geliştirme için: `pip install -e ".[dev]"`.
@@ -250,7 +284,9 @@ içerir. Örnekler:
 - **Süre tahmini kabadır** (`confidence: low`). DDL için tablo boyutu bir throughput değerine bölünür,
   DML için satır sayısı bir satır/sn değerine bölünür; satırları bulmak için planın sıralı taradığı her
   tablonun tam okunması da eklenir. İndeks oluşturma, tablo taraması artı indekslenen değerler üzerindeki iştir:
-  B-tree için satır × (anahtar genişliği + 16 bayt) indeks girdisi; GIN için satır × indekslenen kolonların
+  B-tree için satır × (anahtar genişliği + 16 bayt) indeks girdisi, ayrıca karşılaştırması
+  daha yavaş olan her `numeric` anahtar kolonu için 32, her metin kolonu için 64 bayt (C sıralamasındaki metin
+  hariç: `COLLATE "C"`, `text_pattern_ops`); GIN için satır × indekslenen kolonların
   genişliğinin iki katı (`pg_stats.avg_width` sıkıştırılmış boyuttur; oluşturma metni ayrıştırır). Bir ifade
   okuduğu kolonlarla sayılır. BRIN bir tablo taramasıdır. Tekrarlanan değerlerdeki hash indeksine bunların karesi
   de eklenir: her ekleme kovanın taşma zincirini yürür, n satırlı bir değer ~n² sayfa ziyareti tutar (NYC taksi
@@ -395,11 +431,17 @@ belirlenir:
   açmayabilir. Uygun bir `CHECK (x IS NOT NULL)` varsa `SET NOT NULL` taramayı atlar.
 - **`--shadow` yoksa kurallarla tahmin edilir** ve rapor bunu `kurallarla tahmin` olarak belirtir.
   `ALTER COLUMN TYPE` için kurallar, kolonun snapshot'taki tipini yeni tiple karşılaştırır ve PostgreSQL 18'in
-  tabloya ve indekslerine dokunmadan yaptığı değişiklikleri bilir (ölçüldü): `varchar(n)`'den daha uzun bir
+  tabloyu yeniden yazmadan yaptığı değişiklikleri bilir (ölçüldü): `varchar(n)`'den daha uzun bir
   `varchar`'a, `varchar`'a ya da `text`'e; `text`'ten `varchar`'a; `numeric(p,s)`'den `q ≥ p` olan
   `numeric(q,s)`'ye ya da `numeric`'e; `timestamp`, `timestamptz`, `time`, `timetz`, `interval`, `bit varying`
-  için küçülmeyen bir hassasiyete ya da uzunluğa. Geri kalan her şey yeniden yazım sayılır: `USING` ifadesi,
-  `COLLATE`, domain ya da dizi tipi, `timestamp → timestamptz` (yalnızca `TimeZone` UTC ise yeniden yazmaz) ve
+  için küçülmeyen bir hassasiyete ya da uzunluğa. Böyle bir değişiklik yine de uzun sürebilir: PostgreSQL, collation
+  değişince kolonun indekslerini yeniden kurar (`COLLATE` yazılmazsa tipin varsayılanına döner); kolonu kullanan ifade
+  indekslerini, kısmi indeksleri ve bölümlenmiş tabloların indekslerini her zaman yeniden kurar; kolonda CHECK kısıtı
+  varsa tabloyu tarar. Bunlar indeks oluşturma ya da tarama olarak raporlanır. Kendi `COLLATE`'i olan bir indeks,
+  PostgreSQL onu korusa da yeniden kurulacak sayılır; hangilerinin kurulduğunu `--shadow` ölçer.
+  Tabloyu yeniden yazan bir değişiklik kolonun FK'lerini de iki yönde yeniden doğrular; süre, iki tablonun okunup
+  eşleştirilmesini içerir (`FK_VERIFIED_AGAIN`). Geri kalan her şey yeniden yazım sayılır: `USING` ifadesi,
+  domain ya da dizi tipi, `timestamp → timestamptz` (yalnızca `TimeZone` UTC ise yeniden yazmaz) ve
   script'in daha önceki bir ifadesinin kolonlarını değiştirdiği (tip, ekleme, silme, yeniden adlandırma) bir
   tablodaki kolon.
 - Kilit süresi tahmini ölçülen işe göre hesaplanır.
@@ -416,6 +458,8 @@ gerçekten daha hafif oldukları doğrulanır:
 | `NOT_NULL_SCAN` | `SET NOT NULL` tam tarama | PostgreSQL 18: `ADD CONSTRAINT ... NOT NULL col NOT VALID` + `VALIDATE CONSTRAINT` |
 | `UNIQUE_INDEX_BUILD` | `ADD UNIQUE/PRIMARY KEY` indeksi kilit altında kurar | `CREATE UNIQUE INDEX CONCURRENTLY` + `... USING INDEX` |
 | `TYPE_CHANGE_REWRITE` | Tip değişikliği tabloyu yeniden yazar | Expand/contract: yeni kolon, parça parça doldurma, kısa yeniden adlandırma |
+| `TYPE_CHANGE_INDEX_REBUILD` | Tip değişikliği satırları korur ama indeksleri yeniden kurar (yeni collation, ifade / kısmi indeks, bölümlenmiş tablo) | Kolonun `COLLATE`'ini yazın ya da indeksleri değişikliğin dışında `CONCURRENTLY` kurun; indeks silinemiyorsa (kısıt, FK, replica identity, bölümlenmiş tablo) expand/contract |
+| `TYPE_CHANGE_CHECK_SCAN` | Tip değişikliği kolonun CHECK kısıtlarını yeniden doğrular: tam tarama | Kısıtı aynı ifadede silip `NOT VALID` ekleyin + `VALIDATE CONSTRAINT` |
 | `ADD_COLUMN_REWRITE` | Volatile default / STORED generated kolon | Varsayılansız ekle + `SET DEFAULT` + parça parça doldur; veya PG18 `VIRTUAL` generated kolon |
 | `TABLE_REWRITE` | `VACUUM FULL`, `CLUSTER`, `SET LOGGED/TABLESPACE` | pg_repack / pg_squeeze veya bakım penceresi |
 | `REFRESH_BLOCKS_READS`, `DETACH_BLOCKS`, `ATTACH_SCAN` | Materialized view / partition işlemleri | `CONCURRENTLY` varyantları, eşleşen CHECK kısıtı |
@@ -624,6 +668,11 @@ preflight gate migrations/V42__add_column.sql --dsn-env PREFLIGHT_DSN && psql -f
 - Transaction yaşı, durum ve uygulama adı `setup-role --activity` fonksiyonundan alınır. Bu fonksiyon sorgu
   metni döndürmez. Yetkili bir rolde `pg_stat_activity` kullanılır. İkisi de yoksa `ACTIVITY_HIDDEN`
   notu eklenir.
+- Bu veritabanında 8 ya da daha fazla oturum ifade çalıştırıyorsa (örneklerin medyanı) `SERVER_BUSY` uyarısı,
+  migration'ın tahminden uzun sürebileceğini söyler: süreler diğer yükü içermez. 8,
+  [benchmark'ın](benchmarks/RESULTS.tr.md) ölçtüğü en küçük yüktür; sunucunuza göre
+  `.preflight.toml` (ya da `--config` ile verilen dosya) içinde `[thresholds]` altındaki `busy_sessions_yellow` ile
+  değiştirin. Uyarı kararı ve çıkış kodunu değiştirmez; araç sunucuda kaç CPU bulunduğunu bilmez.
 - Çıkış kodu: `0` şimdi çalıştırılabilir, `1` bekleyin. Salt-okunurdur; hiçbir oturuma dokunmaz.
 
 ### `preflight rollback` — geri alma betiği
@@ -742,7 +791,7 @@ preflight ci --base-ref origin/main --snapshot snapshot.json --json-out r.json -
 # .pre-commit-config.yaml
 repos:
   - repo: https://github.com/Zeynepkaya28/sql-preflight
-    rev: v0.4.39
+    rev: v0.4.45
     hooks:
       - id: sql-preflight
         args: [--snapshot, snapshot.json]   # isteğe bağlı; snapshot olmadan yalnızca ayrıştırma yapılır
@@ -757,9 +806,10 @@ bağlanmaz; gölge veritabanını atlamak için (Docker gerekmez) `--no-shadow` 
 
 Örnek: [examples/.preflight.toml](examples/.preflight.toml). Ayarlar: `fail_on`, `lang`, `include`, `exclude`,
 `queries`, `search_path`, `shadow`, `shadow_image`, `max_snapshot_age_days`, `[ignore]`, `[thresholds]`,
-`[throughput]`, `[[generate]]`. `ci` dosyayı depo kökünden, `check` çalışılan dizinden okur (veya `--config` ile verilir);
+`[throughput]`, `[[generate]]`. `ci` dosyayı depo kökünden, `check` ve `gate` çalışılan dizinden okur (veya `--config` ile verilir);
 `check` komutunun `--fail-on` değeri yapılandırmadan bağımsızdır.
-Bilinmeyen ayarlar hata verir; böylece yazım hataları sessizce yok sayılmaz.
+Bilinmeyen ayarlar hata verir; böylece yazım hataları sessizce yok sayılmaz. `[thresholds]` ve `[throughput]`
+değerleri pozitif sayı olmalıdır; `inf` bir eşiği kapatır.
 
 ### Migration araçları (`[[generate]]`)
 
@@ -831,6 +881,7 @@ reddedilir ve uyarı olarak raporlanır. Yorum, ifadenin hemen üstündeki satı
     snapshot: .preflight/snapshot.json
     queries: db/critical_queries.sql
     fail-on: red
+    lang: tr            # varsayılan: en
 ```
 
 Tam örnekler:
@@ -861,7 +912,7 @@ kontrolü. Bulgular MR'daki **Code Quality** bölümünde görünür (`ci --code
 artifact olarak eklenir. Gölge veritabanı `docker:dind` servisinde çalışır: `DOCKER_HOST=tcp://docker:2375`
 verildiğinde araç container'a `docker` adresinden bağlanır.
 
-**Sürümler:** `@v0` en son 0.x sürümünü izler; belirli bir sürüm için `@v0.4.39`, en sıkı güvenlik için
+**Sürümler:** `@v0` en son 0.x sürümünü izler; belirli bir sürüm için `@v0.4.45`, en sıkı güvenlik için
 bir commit SHA'sı kullanın.
 
 **Güvenlik tasarımı**
@@ -1178,6 +1229,12 @@ examples/      Örnek iş akışları ve yapılandırma
 vscode-extension/  VS Code eklentisi (TypeScript; CLI'yi çağırır)
 benchmarks/    TPC-H biçimli benchmark (run_benchmark.py) ve sonuç raporu (RESULTS.tr.md)
 ```
+
+## Geri bildirim: tahmin doğru muydu?
+
+Süre modeli tek makinede, birkaç veri setiyle ölçüldü. Kontrol ettiğiniz bir ifadeyi sonra çalıştırdıysanız tahmin
+edilen ve gerçek süreyi [bu formla](https://github.com/Zeynepkaya28/sql-preflight/issues/new?template=estimate.yml) bildirin.
+Tutan tahminler de işe yarar. Kayıtlar herkese açıktır: tablo ve kolon adlarını değiştirin, snapshot eklemeyin.
 
 ## Testler
 

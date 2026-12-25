@@ -21,12 +21,15 @@ https://www.postgresql.org/docs/18/monitoring-stats.html#MONITORING-PG-STAT-ACTI
   them back; their ``pg_locks`` rows have no ``pid`` (NULL). They are matched through
   ``pg_prepared_xacts`` and always count as blockers: they never end on their own.
   https://www.postgresql.org/docs/18/view-pg-prepared-xacts.html
+* Sessions running a statement right now are counted: the duration estimates do not include other load.
+  This does not change the verdict; what is usual on this server is not known.
 """
 
 from __future__ import annotations
 
 from preflight.i18n import msg
 
+import statistics
 import time
 from dataclasses import dataclass, field
 
@@ -36,6 +39,7 @@ from preflight.analyzers.lock_catalog import LockMode, conflicts
 from preflight.analyzers.pipeline import ScriptAnalysis
 from preflight.common import Note, Severity
 from preflight.metadata.role import ACTIVITY_FUNCTION, STATS_SCHEMA
+from preflight.scoring import RiskThresholds
 
 _PG_LOCK_MODES = {
     "AccessShareLock": LockMode.ACCESS_SHARE, "RowShareLock": LockMode.ROW_SHARE,
@@ -79,6 +83,7 @@ class Session:
     application_name: str | None = None
     state: str | None = None
     xact_age: float | None = None
+    backend_type: str | None = None
 
 
 @dataclass
@@ -109,6 +114,7 @@ class GateReport:
     prepared: list[PreparedXact] = field(default_factory=list)      # prepared transactions in this database
     sampled_seconds: float = 0.0
     activity_source: str | None = None
+    active_sessions: int | None = None      # running a statement in this database (median of the samples)
     notes: list[Note] = field(default_factory=list)
     advice: list[str] = field(default_factory=list)
 
@@ -156,16 +162,18 @@ def _activity(conn: psycopg.Connection) -> tuple[dict[int, Session], str | None]
             "FROM pg_roles WHERE rolname = current_user").fetchone()[0]
         sql, source = _ACTIVITY_SQL, ("pg_stat_activity" if privileged else None)
     rows = conn.execute(sql).fetchall()
-    return {r[0]: Session(r[0], r[1], r[2], r[3], r[5]) for r in rows}, source
+    return {r[0]: Session(r[0], r[1], r[2], r[3], r[5], r[4]) for r in rows}, source
 
 
 def check_gate(conn: psycopg.Connection, analysis: ScriptAnalysis, *, samples: int = 3,
-               interval: float = 1.0, lock_timeout_s: float = 2.0, old_xact_s: float = 60.0) -> GateReport:
+               interval: float = 1.0, lock_timeout_s: float = 2.0, old_xact_s: float = 60.0,
+               busy_sessions: float = RiskThresholds.busy_sessions_yellow) -> GateReport:
     needed = needed_locks(analysis)
     report = GateReport(verdict="go", needed={t: m.label for t, m in needed.items()})
     concurrent = waits_for_older_transactions(analysis)
     tables = sorted(needed)
     seen: dict[tuple[int | None, str, str, bool, str | None], int] = {}
+    active: list[int] = []
     started = time.monotonic()
     for i in range(max(1, samples)):
         if i:
@@ -176,8 +184,11 @@ def check_gate(conn: psycopg.Connection, analysis: ScriptAnalysis, *, samples: i
                 continue
             key = (pid, rel, mode, granted, gid)
             seen[key] = seen.get(key, 0) + 1
+        sessions, report.activity_source = _activity(conn)
+        active.append(sum(s.state == "active" and s.backend_type == "client backend" for s in sessions.values()))
     report.sampled_seconds = time.monotonic() - started
-    sessions, report.activity_source = _activity(conn)
+    if report.activity_source:
+        report.active_sessions = int(statistics.median(active))
     report.prepared = [PreparedXact(*row) for row in conn.execute(_PREPARED_SQL).fetchall()]
 
     for (pid, rel, mode, granted, gid), count in sorted(seen.items(), key=lambda kv: (kv[0][0] or 0, kv[0][1:3])):
@@ -211,12 +222,23 @@ def check_gate(conn: psycopg.Connection, analysis: ScriptAnalysis, *, samples: i
                 f"There are pending prepared transactions in the database: {names}. They hold their locks until "
                 "COMMIT PREPARED / ROLLBACK PREPARED, and CONCURRENTLY operations wait for them too."),
             Severity.WARNING))
+    if report.active_sessions is not None and report.active_sessions >= busy_sessions:
+        n = report.active_sessions
+        report.notes.append(Note(
+            "SERVER_BUSY",
+            msg(f"Şu anda bu veritabanında {n} oturum ifade çalıştırıyor. Süre tahminleri diğer yükü hesaba katmaz: "
+                "benchmark'ta 16 CPU'da 8 istemci ifadeleri medyan 1,2 kat, 32 istemci 1,6 kat (en çok 2,9 kat) "
+                "yavaşlattı. Kilit de o kadar uzun tutulur; daha sakin bir an seçebilirsiniz.",
+                f"{n} sessions are running a statement in this database now. Duration estimates do not include other "
+                "load: in the benchmark, on 16 CPUs, 8 clients made statements a median 1.2x slower and 32 clients "
+                "1.6x (at most 2.9x). The lock is held that much longer too; consider a quieter moment."),
+            Severity.WARNING))
     if report.activity_source is None:
         report.notes.append(Note(
             "ACTIVITY_HIDDEN",
             msg(f"Oturumların transaction yaşı görünmüyor; {report.sampled_seconds:.0f} sn boyunca her örnekte "
-            "çakışan kilidi tutan oturumlar engel sayıldı. Yaşları görmek için 'setup-role --activity'.", f"Transaction ages of sessions are not visible; sessions holding a conflicting lock in every sample "
-f"over {report.sampled_seconds:.0f} s were counted as blockers. Use 'setup-role --activity' to see the ages."),
+            "çakışan kilidi tutan oturumlar engel sayıldı. Sunucunun ne kadar meşgul olduğu da bilinmiyor. İkisini de görmek için 'setup-role --activity'.", f"Transaction ages of sessions are not visible; sessions holding a conflicting lock in every sample "
+f"over {report.sampled_seconds:.0f} s were counted as blockers. How busy the server is is not known either. Use 'setup-role --activity' to see both."),
             Severity.INFO))
 
     if report.blockers or report.old_transactions or (concurrent and report.prepared):

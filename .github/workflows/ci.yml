@@ -156,4 +156,7 @@ jobs:
           assert report["estimate_source"], "shadow was not used"
           assert [f["path"] for f in report["files"]] == ["migrations/V1__risky.sql"], report["files"]
           assert not report["files"][0]["error"], report["files"][0]["error"]
+          # no 'lang' input and no .preflight.toml: the action reports in English
+          messages = " ".join(r["message"] for r in report["risk"]["reasons"])
+          assert messages and not set(messages) & set("çğıöşüÇĞİÖŞÜ"), messages
           EOF

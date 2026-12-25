@@ -2,9 +2,12 @@
 
 from __future__ import annotations
 
+import re
+from dataclasses import dataclass, field
 from typing import Any
 
-from preflight.metadata.models import ForeignKey, Index, Snapshot, Table
+from preflight.analyzers.lock_catalog import Work
+from preflight.metadata.models import Column, Constraint, ForeignKey, Index, Snapshot, Table
 from preflight.parser.models import TableRef
 
 
@@ -19,6 +22,43 @@ def parse_search_path(value: str | None, current_user: str | None) -> list[str]:
         if name and name not in schemas:
             schemas.append(name)
     return schemas
+
+
+def _mentions(text: str, column: str) -> bool:
+    """Whether SQL text written by PostgreSQL (pg_get_indexdef, pg_get_constraintdef) names the column. A word
+    in a string constant matches too: the cautious side."""
+    quoted = '"' + column.replace('"', '""') + '"'
+    return quoted in text or re.search(rf'(?<![\w"]){re.escape(column)}(?![\w"])', text) is not None
+
+
+def _collation_parts(name: str | None) -> list[str]:
+    if not name:
+        return ["pg_catalog", "default"]
+    return [q.replace('""', '"') if q else bare for q, bare in re.findall(r'"((?:[^"]|"")*)"|([^".]+)', name)]
+
+
+def _same_collation(old: str | None, new: str | None) -> bool:
+    """``old``: Column.collation; ``new``: the statement's COLLATE. Without COLLATE the column gets the new type's
+    default collation, whatever it had ("if omitted, the collation is the default for the new column type",
+    https://www.postgresql.org/docs/18/sql-altertable.html). An unqualified name is only taken for one in
+    pg_catalog, which search_path looks at first."""
+    a, b = _collation_parts(old), _collation_parts(new)
+    return a == (b if len(b) > 1 else ["pg_catalog", *b])
+
+
+@dataclass
+class TypeChange:
+    """What ALTER COLUMN TYPE does besides the table's rows, when it keeps those."""
+
+    column: Column
+    new_collation: str | None
+    collation_changes: bool
+    rebuilt: list[Index] = field(default_factory=list)
+    rechecked: list[Constraint] = field(default_factory=list)
+
+    @property
+    def work(self) -> Work:
+        return Work.INDEX_BUILD if self.rebuilt else Work.SCAN if self.rechecked else Work.METADATA
 
 
 class Resolver:
@@ -75,6 +115,73 @@ class Resolver:
         table = self.table(ref)
         col = next((c for c in table.columns if c.name == column), None) if table is not None else None
         return col.type if col is not None else None
+
+    def type_change(self, ref: TableRef | None, sub: Any) -> TypeChange | None:
+        """The indexes a row-keeping ALTER COLUMN TYPE rebuilds and the CHECK constraints it verifies again, all
+        under its ACCESS EXCLUSIVE lock; None when the column is unknown (see column_type).
+
+        "indexes will still be rebuilt unless the system can verify that the new index would be logically
+        equivalent to the existing one. For example, if the collation for a column has been changed, an index
+        rebuild is required" (https://www.postgresql.org/docs/18/sql-altertable.html, Notes). Measured on
+        PostgreSQL 18 (tests/test_type_change_rules.py):
+
+        - collation changed: every index with the column in its key, of any method, but not one that only
+          INCLUDEs it. An index with a COLLATE of its own is not rebuilt; it is counted here, the cautious side.
+        - collation kept: still every index with an expression or a predicate that uses the column, even only as
+          a key, because PostgreSQL does not compare those (CheckIndexCompatible, src/backend/commands/indexcmds.c).
+        - an index of a partitioned table that has the column anywhere, INCLUDE too: always, the parent's index has
+          no storage to reuse and the partitions' are built again with it.
+        - the column's CHECK constraints are added again: one more scan of the table for all of them.
+        - a foreign key on the column, on either side, is not verified again.
+        """
+        if self.column_type(ref, sub.target) is None:
+            return None
+        table = self.table(ref)
+        column = next(c for c in table.columns if c.name == sub.target)
+        new = sub.details.get("collate")
+        change = TypeChange(column, new, not _same_collation(column.collation, new))
+        for t in [table, *(self.descendants(table) if table.kind == "p" else [])]:
+            own = t is table
+            for ix in t.indexes:
+                if (own or not ix.is_inherited) and self._rebuilt(ix, column.name, change.collation_changes, t.kind == "p"):
+                    change.rebuilt.append(ix)
+            for con in t.constraints:
+                if con.type == "c" and (own or con.is_local) and con.validated and con.enforced \
+                        and (con.definition is None or _mentions(con.definition, column.name)):
+                    change.rechecked.append(con)
+        return change
+
+    def type_changes(self, ddl: Any, rebuilt: set[str] | None = None) -> list[TypeChange | None]:
+        """type_change for each subcommand of ``ddl``. ``rebuilt``: the indexes ("schema.name") the statement really
+        rebuilt in the shadow; they replace the rules' list. Not on a partitioned table: there the shadow names the
+        partitions' indexes, and the rules name the parent's, which PostgreSQL always rebuilds."""
+        changes = [self.type_change(ddl.target_table, s) if s.raw_type == "AT_AlterColumnType" else None
+                   for s in ddl.subcommands]
+        table = self.table(ddl.target_table) if ddl.target_table is not None else None
+        if rebuilt is None or table is None or table.kind == "p":
+            return changes
+        predicted = {ix.name for c in changes if c is not None for ix in c.rebuilt}
+        for c in changes:
+            if c is not None:
+                c.rebuilt = [ix for ix in table.indexes if f"{table.schema}.{ix.name}" in rebuilt
+                             and (ix in c.rebuilt or (ix.name not in predicted and self._reads(ix, c.column.name)))]
+        return changes
+
+    @staticmethod
+    def _reads(ix: Index, column: str) -> bool:
+        return column in ix.columns or ix.definition is None or _mentions(ix.definition.partition(" USING ")[2], column)
+
+    @staticmethod
+    def _rebuilt(ix: Index, column: str, collation_changes: bool, partitioned: bool) -> bool:
+        compared = None not in ix.columns and not ix.is_partial and ix.is_valid
+        if not compared and ix.definition is None:
+            return True         # what the expression or predicate reads is not known
+        body = (ix.definition or "").partition(" USING ")[2]
+        if column not in ix.columns and (compared or not _mentions(body, column)):
+            return False
+        if not compared or partitioned:
+            return True
+        return collation_changes and (ix.key_columns is None or column in ix.key_columns)
 
     def note_reshape(self, stmt: Any) -> None:
         """Called after every statement is analyzed: remember tables whose columns it changes."""

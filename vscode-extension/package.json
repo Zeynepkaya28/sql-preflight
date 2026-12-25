@@ -1,14 +1,23 @@
 {
   "name": "sql-preflight",
   "displayName": "SQL PreFlight",
-  "description": "PostgreSQL 18 sorgularının ve migration'larının canlıdaki etkisini çalıştırmadan önce gösterir: risk, satır tahmini, kilitler, güvenli alternatifler ve geri alma betiği.",
-  "version": "0.1.0",
+  "description": "%description%",
+  "version": "0.2.0",
   "publisher": "sql-preflight",
   "license": "MIT",
+  "icon": "icon.png",
+  "galleryBanner": {
+    "color": "#0f2a43",
+    "theme": "dark"
+  },
   "repository": {
     "type": "git",
     "url": "https://github.com/Zeynepkaya28/sql-preflight",
     "directory": "vscode-extension"
+  },
+  "homepage": "https://github.com/Zeynepkaya28/sql-preflight#readme",
+  "bugs": {
+    "url": "https://github.com/Zeynepkaya28/sql-preflight/issues"
   },
   "engines": {
     "vscode": "^1.90.0"
@@ -17,11 +26,18 @@
     "Linters",
     "Other"
   ],
+  "keywords": [
+    "postgresql",
+    "postgres",
+    "sql",
+    "migration",
+    "locks"
+  ],
   "main": "./out/src/extension.js",
   "capabilities": {
     "untrustedWorkspaces": {
       "supported": false,
-      "description": "SQL PreFlight çalıştırılabilir bir CLI'yi çağırır; güvenilmeyen çalışma alanlarında devre dışıdır. / Runs an executable CLI; disabled in untrusted workspaces."
+      "description": "%untrusted%"
     },
     "virtualWorkspaces": false
   },
@@ -32,24 +48,24 @@
     "commands": [
       {
         "command": "sqlPreflight.analyze",
-        "title": "SQL PreFlight: Dosyayı analiz et",
+        "title": "%command.analyze%",
         "icon": "$(shield)"
       },
       {
         "command": "sqlPreflight.analyzeSelection",
-        "title": "SQL PreFlight: Seçimi analiz et"
+        "title": "%command.analyzeSelection%"
       },
       {
         "command": "sqlPreflight.rollback",
-        "title": "SQL PreFlight: Geri alma betiği oluştur (canlıdan okur)"
+        "title": "%command.rollback%"
       },
       {
         "command": "sqlPreflight.setConnection",
-        "title": "SQL PreFlight: Canlı bağlantıyı ayarla"
+        "title": "%command.setConnection%"
       },
       {
         "command": "sqlPreflight.clearConnection",
-        "title": "SQL PreFlight: Canlı bağlantıyı sil"
+        "title": "%command.clearConnection%"
       }
     ],
     "menus": {
@@ -80,12 +96,12 @@
           "type": "string",
           "default": "preflight",
           "scope": "machine",
-          "description": "preflight komutunun yolu (pip install ile kurulan CLI). Güvenlik için yalnızca kullanıcı ayarlarından değiştirilebilir; bir deponun .vscode/settings.json dosyası bunu değiştiremez."
+          "description": "%setting.cliPath%"
         },
         "sqlPreflight.snapshot": {
           "type": "string",
           "default": "",
-          "description": "'preflight snapshot' ile alınmış snapshot dosyası (çalışma alanına göre yol). Boşsa ve canlı bağlantı varsa snapshot canlıdan alınır."
+          "description": "%setting.snapshot%"
         },
         "sqlPreflight.estimateSource": {
           "type": "string",
@@ -95,27 +111,27 @@
             "live"
           ],
           "enumDescriptions": [
-            "Satır tahmini yok: yalnızca snapshot ile analiz (en hızlı).",
-            "Gölge veritabanı (Docker gerekir): canlıya bağlanmadan tahmin ve DDL ölçümü.",
-            "Canlıda düz EXPLAIN (salt-okunur bağlantı; kısa kilitler alır, bkz. README)."
+            "%setting.estimateSource.none%",
+            "%setting.estimateSource.shadow%",
+            "%setting.estimateSource.live%"
           ],
           "default": "none",
-          "description": "Satır tahminlerinin kaynağı."
+          "description": "%setting.estimateSource%"
         },
         "sqlPreflight.searchPath": {
           "type": "string",
           "default": "",
-          "description": "Nitelenmemiş tablo adları için şema sırası, ör. 'app,public'."
+          "description": "%setting.searchPath%"
         },
         "sqlPreflight.analyzeOnSave": {
           "type": "boolean",
           "default": true,
-          "description": "SQL dosyası kaydedildiğinde otomatik analiz et."
+          "description": "%setting.analyzeOnSave%"
         },
         "sqlPreflight.maxRollbackRows": {
           "type": "number",
           "default": 10000,
-          "description": "Geri alma için ifade başına en fazla yedeklenecek satır."
+          "description": "%setting.maxRollbackRows%"
         }
       }
     }

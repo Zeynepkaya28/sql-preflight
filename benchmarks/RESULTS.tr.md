@@ -413,8 +413,19 @@ için 10,3 sn), üst değerleri üstündeydi (56,9 sn).
 
 Kalanlar:
 
-- M3, iki `numeric` kolon üzerinde B-tree: gerçek 29,3 sn, kalibre 22,3 sn (varsayılan 60 sn kapsıyor). numeric
-  karşılaştırmak, hızın öğrenildiği zaman damgalarından daha çok CPU harcıyor; model yalnızca genişliği görüyor.
+- M3, iki `numeric` kolon üzerinde B-tree, kalibre değerini aşmıştı (gerçek 29,3 sn, kalibre 22,3 sn): numeric
+  karşılaştırmak, hızın öğrenildiği zaman damgalarından daha çok CPU harcıyor. **Sonradan düzeltildi:** model her
+  `numeric` ve metin anahtar kolonu için bayt ekliyor. Yeniden çalıştırmada M3 18,0 sn sürdü, kalibre değer
+  42,2 sn (tipik 17,7 sn). O çalıştırmada M4 sırasında bilgisayar uykuya geçti; sonraki süreler kullanılmadı,
+  buradaki tablolar ilk çalıştırmadandır.
+
+  | B-tree anahtarı, 8 milyon satır, PostgreSQL 18 | Saniye (iki ölçüm) |
+  |---|---:|
+  | integer / bigint / timestamp | 1,2-1,4 |
+  | numeric (rastgele / az farklı değer) | 2,5-2,7 / 3,2-3,3 |
+  | iki numeric, az farklı değer | 5,5-5,6 |
+  | 12 karakterlik metin, en_US.utf8 | 6,4-6,6 |
+  | aynısı, `COLLATE "C"` | 1,7-1,8 |
 - Güvenli yöndeki fazla tahminler: `dropoff < pickup` (D8) planlayıcının sabit 1/3'ünü alıyor, 67 satır için
   7,4 milyon; `payment_type IN (SELECT ... 'Dispute')` (D12) bir ödeme türünün ortalama payını, 27.792 için
   3,7 milyon. 23 Ocak kar fırtınasında (D5) histogramın beklediği 160.953 yerine 78.133 yolculuk vardı.
@@ -458,6 +469,38 @@ Kalanlar:
 - Fazla tahminler: `md5(text)` ifade indeksi 32 baytlık özet yerine metnin genişliğiyle sayılıyor (10,5 sn için
   267 sn), jsonb GIN indeksi jsonb'nin genişliğiyle (0,24 sn için 23 sn). Bu tablonun heap'i sıcak önbellekte
   yaklaşık 5 GB/sn okunuyor; varsayılan tarama hızı (150 MB/sn) burada 30 kat yavaş, kalibrasyon bunu 4 kata indiriyor.
+
+## Eşzamanlı yük altında: TPC-H SF 1
+
+`run_benchmark.py --load N`, her ifade ölçülürken canlı sunucunun ayrı bir veritabanında N pgbench istemcisi
+çalıştırır (yerleşik TPC-B benzeri betik: okuma, güncelleme, ekleme;
+[pgbench](https://www.postgresql.org/docs/18/pgbench.html)); veri ölçek 50'de 750 MB. İstemciler sunucunun 16
+CPU'sunu, diskini, WAL'ını ve 1 GB shared buffers'ını paylaşır, tablolarını değil. Snapshot ve tahminler yük
+başlamadan alınır. Aynı gün, aynı makine: [sf1-load0.md](results/sf1-load0.md) (yüksüz), [sf1-load8.md](results/sf1-load8.md),
+[sf1-load32.md](results/sf1-load32.md).
+
+| Arka plan | İşlem hızı | Yüksüze göre yavaşlama: medyan | p90 | En kötü | Varsayılan değer ≥ gerçek | Sessiz geçmişten kalibre değer ≥ gerçek | Sessiz geçmişten kalibre üst değer ≥ gerçek |
+|---|---:|---:|---:|---:|---:|---:|---:|
+| 8 istemci | 1.749 tps | 1,2 kat | 1,6 kat | 1,8 kat (D11) | 15/16 | 15/16 | 16/16 |
+| 32 istemci | 4.965 tps | 1,6 kat | 2,0 kat | 2,9 kat (D10) | 15/16 | 13/16 | 16/16 |
+
+50 ms ve daha uzun ifadeler; yalnızca metadata değiştiren DDL'ler dışarıda.
+
+- **Üst değer tuttu, ana değer her zaman tutmadı.** Sessiz bir sunucunun geçmişinden, snapshot'ın uyguladığı payla
+  kalibre edilen ana değer 32 istemcide üç ifadede gerçek sürenin altında kaldı: D3 (6,5 sn için 5,8 sn), D7
+  (101,4 sn için 28,9 sn) ve D10 (4,1 sn için 2,8 sn). D3 ve D10 yüksüzken kapsanıyordu; paylarını yük tüketti.
+  Üçünü de kapsayan üst değer (26,2 sn, 241,7 sn, 7,2 sn), o da yük için değil, belirsiz satır tahminleri için
+  var. Üst değeri olmayan bir ifadenin yalnızca hız payı var: bir tarama olan M8'de 1,2 kat kaldı. Modele yük
+  çarpanı eklenmedi.
+- **En çok DML ve taramalar yavaşladı.** 32 istemcide, pgbench ile WAL ve buffer için yarışan UPDATE ve DELETE'ler
+  yüksüz sürelerinin 0,9–2,9 katı (medyan 1,8), tablo taramaları 1,6–1,7 katı, indeks oluşturma ve yeniden
+  yazmalar 1,1–1,3 katı sürdü.
+- **D7'nin ıskası yükten değil.** Yüksüzken de hem varsayılan hem kalibre ana değerin üstünde (sessizde 65,8 sn;
+  tahminler 38,6 sn ve 28,9 sn).
+- **Her yük düzeyi bir kez ölçüldü.** 8 istemcide 16 ifadenin 5'i yüksüz halinden hızlıydı (D8 0,6 kat); küçük
+  farklar gürültüdür.
+- Ölçülmeyenler: makinenin CPU sayısını aşan yük (en ağırı 16 CPU'da 32 istemci), başka makinelerle paylaşılan
+  disk ve uzun işlemlerin arkasında kilit beklemeleri (yukarıdaki kilit benchmark'ına bakın).
 
 ## Soğuk önbellek: Instacart (kısmi)
 
@@ -516,9 +559,9 @@ deploy soğuk bir sunucuda.
   düzeltmiyor; yalnızca onun tahminini canlıya dokunmadan alıyor. Çarpık ve ilişkili veri ayrıca ölçüldü
   (yukarıda) ve altı gerçek veri setinde: Olist (190 MB), Instacart (2,4 GB), StackSample (3,2 GB), 2015 ABD uçuş
   gecikmeleri (1,2 GB), Yelp (6,2 GB) ve NYC taksi yolculukları (4,2 GB).
-- **Tek makine ve sıcak önbellek.** TPC-H süre ölçümleri eşzamanlı yük ve soğuk önbellek içermiyor.
-  Yukarıdaki yük benchmark'ı 8 hafif iş parçacığı kullandı, gerçek bir canlı iş yükü değil; yoğun G/Ç
-  rekabeti DDL'in kendisini yavaşlatır, bu ölçülmedi.
+- **Tek makine.** Süreler tek makinede ölçüldü. Eşzamanlı yük altında (pgbench, 16 CPU'da en çok 32 istemci)
+  ifadeler en çok 2,9 kat yavaşladı; kalibre üst değerler tuttu, ana değerler her zaman tutmadı; soğuk önbellek Instacart'ın bir bölümünde
+  ölçüldü. İkisi de gerçek bir canlı iş yükü değil.
 - **Küçük örneklem.** 12 DML, 13 DDL ve 9 sorgu, yönü göstermek için yeterli ama istatistiksel güven aralığı
   vermek için değil.
 - **Geri alınan transaction'lar.** DML ve DDL ölçümleri geri alınan transaction'larda yapıldı. Yapılan iş

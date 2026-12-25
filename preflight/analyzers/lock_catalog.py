@@ -136,6 +136,9 @@ STATEMENT_LOCKS: dict[str, LockRule] = {
     # Dropping a FK (DROP CONSTRAINT, DROP TABLE of the child) removes the RI triggers
     # on the referenced table, which takes ACCESS EXCLUSIVE on that table too.
     "FK_DROP_REFERENCED": LockRule(M.ACCESS_EXCLUSIVE, "pg_locks"),
+    # ALTER COLUMN TYPE drops the column's foreign keys and adds them again, whichever side the column is on
+    # and even when nothing is rewritten: ACCESS EXCLUSIVE on the other table too.
+    "FK_COLUMN_TYPE": LockRule(M.ACCESS_EXCLUSIVE, "pg_locks"),
     "CREATE TABLE REFERENCES": LockRule(M.SHARE_ROW_EXCLUSIVE, "pg_locks"),
     "CREATE TABLE PARTITION OF": LockRule(M.ACCESS_EXCLUSIVE, "pg_locks"),
     "RENAME": LockRule(M.ACCESS_EXCLUSIVE, "pg_locks"),
@@ -226,6 +229,7 @@ _SERIAL_TYPES = {"serial", "bigserial", "smallserial", "serial4", "serial8", "se
 # for a smaller length or precision, another numeric scale, a limit on an unlimited type
 # (text -> varchar(n), numeric -> numeric(p,s)), char(n), int -> bigint, a USING expression that
 # changes the value, and timestamp -> timestamptz unless TimeZone is UTC.
+# Keeping the rows does not keep everything built on them: see Resolver.type_change.
 _TYPE_ALIASES = {
     "varchar": "character varying", "character varying": "character varying", "text": "text",
     "numeric": "numeric", "decimal": "numeric",
@@ -259,8 +263,8 @@ def _type_parts(text: str | None) -> tuple[str, tuple[int, ...] | None] | None:
 
 def type_change_keeps_rows(old_type: str | None, new_type: str | None) -> bool:
     """True when ALTER COLUMN TYPE from ``old_type`` (pg format_type) to ``new_type`` rewrites
-    neither the table nor the column's indexes on PostgreSQL 18 (measured, see above). False
-    whenever unsure: a rewrite predicted too often is a cautious answer, a missing one is not."""
+    neither the table nor a plain index on the column on PostgreSQL 18, as long as the collation stays
+    (measured, see above). False whenever unsure: a rewrite predicted too often is a cautious answer, a missing one is not."""
     old, new = _type_parts(old_type), _type_parts(new_type)
     if old is None or new is None:
         return False
@@ -284,13 +288,14 @@ def type_change_keeps_rows(old_type: str | None, new_type: str | None) -> bool:
 
 
 def alter_subcommand_work(raw_type: str, details: dict[str, Any],
-                          old_type: str | None = None) -> tuple[Work, str | None]:
+                          old_type: str | None = None, kept_work: Work | None = None) -> tuple[Work, str | None]:
     """Physical work done by an ALTER TABLE subcommand, with an optional caveat.
 
     This is a first approximation used for lock-duration estimates; phase 4's
     migration analyzer refines it (binary-coercible type changes, existing CHECK
     constraints that make SET NOT NULL skip the scan, ...). ``old_type`` is the column's
     type in the snapshot, for ALTER COLUMN TYPE; None when unknown or changed earlier in the script.
+    ``kept_work``: what such a type change still does when it keeps the rows (Resolver.type_change).
     """
     if raw_type == "AT_AddColumn":
         ctype = (details.get("type") or "").lower()
@@ -318,9 +323,9 @@ def alter_subcommand_work(raw_type: str, details: dict[str, Any],
             return Work.SCAN, msg("DEFAULT olmadan NOT NULL kolon, tablo boş değilse hata verir.", "A NOT NULL column without DEFAULT fails if the table is not empty.")
         return Work.METADATA, None
     if raw_type == "AT_AlterColumnType":
-        if not details.get("using") and not details.get("collate") \
+        if kept_work is not None and not details.get("using") \
                 and type_change_keeps_rows(old_type, details.get("type")):
-            return Work.METADATA, None
+            return kept_work, None
         return Work.REWRITE, (
             msg("Tip değişikliği genellikle tabloyu ve indeksleri yeniden yazar; bazı değişiklikler "
             "(ör. varchar(n) büyütme, varchar → text) yazmaz. Kesin sonuç için --shadow ile ölçün.", "A type change usually rewrites the table and its indexes; some changes do not "
@@ -357,6 +362,14 @@ INDEX_TUPLE_OVERHEAD = 16
 GIN_VALUE_FACTOR = 2.0
 # key width when pg_stats has none (statistics not readable, or the column never analyzed)
 DEFAULT_KEY_WIDTH = 32
+# Sorting is most of a B-tree build, and some types compare slower than their width says: numeric calls a
+# function, text in a linguistic collation the C library's strcoll. Counted as extra key bytes per column, so
+# one speed fits all types. Measured on PostgreSQL 18 (8M rows, 512 MB maintenance_work_mem, two runs):
+# integer, bigint and timestamp 1.2-1.4 s; numeric 2.5-3.3 s, two repeating numerics 5.5-5.6 s; 12-character
+# text 6.4-6.6 s in en_US.utf8 and 1.7 s with COLLATE "C"; 8-character repeating text 3.6-3.8 s and 2.0 s.
+# At the integers' speed that is 19-34 bytes per numeric and 39-83 per text column.
+NUMERIC_KEY_EXTRA = 32
+TEXT_KEY_EXTRA = 64
 
 
 # A hash index puts equal keys in one bucket; an insert walks that bucket's overflow chain from its primary page
@@ -379,6 +392,8 @@ class IndexSpec:
     method: str
     columns: tuple[str | None, ...]
     definition: str | None = None
+    byte_order: tuple[bool, ...] = ()     # per column: its text is compared byte by byte (COLLATE "C")
+    n_key_columns: int | None = None      # the columns after these are INCLUDE columns: stored, not sorted
 
 
 @dataclass(frozen=True)
@@ -433,9 +448,9 @@ class Throughput:
     # index methods other than B-tree and GIN (hash, GiST, SP-GiST, BRIN): table MB per second. Their build
     # time is not modelled further; the report says so.
     index_build_mb_per_s: float = 50.0
-    # B-tree build after the table scan: MB of index entries (rows x (key width + INDEX_TUPLE_OVERHEAD))
-    # sorted and written per second. StackSample on the benchmark machine: 60-70 MB/s for text keys,
-    # more for integers (benchmarks/RESULTS.md, index builds); the default is about 4x slower.
+    # B-tree build after the table scan: MB of index entries (rows x (key width + INDEX_TUPLE_OVERHEAD), plus
+    # NUMERIC_KEY_EXTRA / TEXT_KEY_EXTRA) sorted and written per second. About 110-170 MB/s on the benchmark
+    # machine; the default is about 8x slower, as for a table scan.
     index_key_mb_per_s: float = 15.0
     # GIN build after the table scan: MB of indexed values (rows x avg_width x GIN_VALUE_FACTOR) turned into
     # entries per second; to_tsvector's parsing is most of it. StackSample: 30-36 MB/s; the default is

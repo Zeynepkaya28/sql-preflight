@@ -8,6 +8,39 @@ PostgreSQL database, without touching production data.
 - **IDE mode:** developers get an impact report before running a query against production by hand.
 - **CI mode:** new queries and migrations in a pull request are analyzed and risky changes are blocked.
 
+## Quick start: GitHub Action
+
+Checks the SQL files of every pull request, comments the report on it and fails on 🔴. To start, it needs no
+database access and no secrets. Save this as `.github/workflows/sql-preflight.yml`:
+
+```yaml
+name: SQL PreFlight
+on:
+  pull_request:
+    paths: ["**.sql"]
+permissions:
+  contents: read
+  pull-requests: write   # the report comment
+jobs:
+  preflight:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          fetch-depth: 0   # to find the files the pull request changed
+      - uses: Zeynepkaya28/sql-preflight@v0
+```
+
+This minimal setup only parses the SQL: it catches syntax errors and statements such as a `DELETE` without
+`WHERE`, and the report says what it could not analyze. **Locks, affected rows, durations and safe alternatives
+need a [snapshot](#preflight-snapshot--take-schema--statistics-from-production)** of production's schema and
+statistics (`snapshot: path/to/snapshot.json`); the complete workflows show how to keep one fresh. Reports are in English; `lang: tr` switches to
+Turkish. All inputs and complete workflows: [GitHub Action](#github-action).
+
+On the command line: `pip install sql-preflight`, then `preflight --lang en check migration.sql`.
+
+## Access to production and accuracy
+
 > **What it reads from production.** The connection is always read-only and the tool never writes. By
 > default it reads only the catalog and statistics, never table rows. Three features go further, and you
 > opt in to each:
@@ -60,7 +93,8 @@ export PREFLIGHT_LANG=en                       # environment (also the language 
 ```
 
 or `lang = "en"` in `.preflight.toml`; the GitHub Action takes a `lang` input. Precedence: `--lang` >
-`PREFLIGHT_LANG` > `lang` > Turkish. Note codes (e.g. `LONG_BLOCKING_LOCK`), JSON field names and the report
+`PREFLIGHT_LANG` > `lang` > the default. The default is Turkish on the command line, English in the GitHub
+Action and the editor's language in the VS Code extension. Note codes (e.g. `LONG_BLOCKING_LOCK`), JSON field names and the report
 structure are the same in both languages.
 
 ## Installation
@@ -68,13 +102,11 @@ structure are the same in both languages.
 Python 3.12+ is required.
 
 ```bash
-pip install "git+https://github.com/Zeynepkaya28/sql-preflight@v0"
+pip install sql-preflight
 ```
 
-> **Not on PyPI yet.** Until the first PyPI release is published by this repository's release workflow,
-> do not `pip install sql-preflight` from PyPI: the name is not ours yet, and a package someone else
-> registers under it would run on your machine. After the release, `pip install sql-preflight` works and
-> its build provenance can be verified (below).
+The package is on [PyPI](https://pypi.org/project/sql-preflight/) from 0.4.40 on; its build provenance can be
+verified (below). The command is `preflight`.
 
 or the container image (linux/amd64, linux/arm64):
 
@@ -104,8 +136,8 @@ that address is used.
 Sigstore-signed build provenance attestation:
 
 ```bash
-gh attestation verify sql_preflight-0.4.39-py3-none-any.whl --repo Zeynepkaya28/sql-preflight
-gh attestation verify oci://ghcr.io/zeynepkaya28/sql-preflight:0.4.39 --repo Zeynepkaya28/sql-preflight
+gh attestation verify sql_preflight-0.4.45-py3-none-any.whl --repo Zeynepkaya28/sql-preflight
+gh attestation verify oci://ghcr.io/zeynepkaya28/sql-preflight:0.4.45 --repo Zeynepkaya28/sql-preflight
 ```
 
 For development: `pip install -e ".[dev]"`.
@@ -240,7 +272,8 @@ Every entry in `notes` has a machine-readable `code` and a `message` in the sele
 - **Duration estimates are rough** (`confidence: low`). For DDL the table size is divided by a throughput value,
   for DML the row count by a rows/s value, plus a full read of every table the plan scans sequentially to
   find the rows. An index build is a table scan plus the work on the indexed values: for a B-tree, rows ×
-  (key width + 16 bytes) of index entries; for GIN, rows × twice the indexed columns' width (`pg_stats.avg_width`
+  (key width + 16 bytes) of index entries, plus 32 bytes per `numeric` and 64 per text key column, which are
+  slower to compare (not text in the C collation: `COLLATE "C"`, `text_pattern_ops`); for GIN, rows × twice the indexed columns' width (`pg_stats.avg_width`
   is the compressed size; the build parses the text). An expression counts the columns it reads. Other methods
   (hash, GiST, SP-GiST) keep the table-size figure and the report says they are not modelled; BRIN is a table scan.
   A hash index on repeated values also gets their square: each insert walks the bucket's overflow chain, so a
@@ -378,10 +411,16 @@ determined:
   NULL)`, `SET NOT NULL` skips the scan.
 - **Without `--shadow` it is estimated by rules**, and the report says `estimated by rules`. For
   `ALTER COLUMN TYPE` the rules compare the column's type in the snapshot with the new one and know the
-  changes PostgreSQL 18 makes without touching the table or its indexes (measured): `varchar(n)` to a longer
+  changes PostgreSQL 18 makes without rewriting the table (measured): `varchar(n)` to a longer
   `varchar`, `varchar` or `text`; `text` to `varchar`; `numeric(p,s)` to `numeric(q,s)` with `q ≥ p` or to
   `numeric`; and `timestamp`, `timestamptz`, `time`, `timetz`, `interval`, `bit varying` to a precision or
-  length that is not smaller. Everything else counts as a rewrite: a `USING` expression, `COLLATE`, a
+  length that is not smaller. Such a change can still take long: PostgreSQL rebuilds the column's indexes when its
+  collation changes (leaving out `COLLATE` resets it to the type's default), always rebuilds expression and
+  partial indexes that use the column and the indexes of a partitioned table, and scans the table for a CHECK
+  constraint on the column. These are reported as an index build or a scan. An index with a `COLLATE` of its own
+  is counted as rebuilt although PostgreSQL keeps it; `--shadow` measures which ones are.
+  A change that rewrites the table also verifies the column's foreign keys again, on either side; the duration
+  includes reading and matching both tables (`FK_VERIFIED_AGAIN`). Everything else counts as a rewrite: a `USING` expression, a
   domain or array type, `timestamp → timestamptz` (no rewrite only when `TimeZone` is UTC), and any column
   whose table an earlier statement of the script changes (type, add, drop, rename).
 - The lock duration estimate uses the measured work.
@@ -398,6 +437,8 @@ really lighter:
 | `NOT_NULL_SCAN` | `SET NOT NULL` full scan | PostgreSQL 18: `ADD CONSTRAINT ... NOT NULL col NOT VALID` + `VALIDATE CONSTRAINT` |
 | `UNIQUE_INDEX_BUILD` | `ADD UNIQUE/PRIMARY KEY` builds the index under a lock | `CREATE UNIQUE INDEX CONCURRENTLY` + `... USING INDEX` |
 | `TYPE_CHANGE_REWRITE` | A type change rewrites the table | Expand/contract: new column, backfill in batches, short rename |
+| `TYPE_CHANGE_INDEX_REBUILD` | A type change keeps the rows but rebuilds indexes (new collation, expression / partial index, partitioned table) | Write the column's `COLLATE`; or build the indexes `CONCURRENTLY` outside the change; expand/contract where the index cannot be dropped (constraint, foreign key, replica identity, partitioned table) |
+| `TYPE_CHANGE_CHECK_SCAN` | A type change verifies the column's CHECK constraints again: full scan | Drop and add the constraint `NOT VALID` in the same statement + `VALIDATE CONSTRAINT` |
 | `ADD_COLUMN_REWRITE` | Volatile default / STORED generated column | Add without default + `SET DEFAULT` + backfill in batches; or a PG18 `VIRTUAL` generated column |
 | `TABLE_REWRITE` | `VACUUM FULL`, `CLUSTER`, `SET LOGGED/TABLESPACE` | pg_repack / pg_squeeze or a maintenance window |
 | `REFRESH_BLOCKS_READS`, `DETACH_BLOCKS`, `ATTACH_SCAN` | Materialized view / partition operations | `CONCURRENTLY` variants, a matching CHECK constraint |
@@ -604,6 +645,11 @@ preflight gate migrations/V42__add_column.sql --dsn-env PREFLIGHT_DSN && psql -f
   `CREATE INDEX ON ONLY` (catalog only, instant) were measured in `pg_locks` on PostgreSQL 18.
 - Transaction age, state and application name come from the `setup-role --activity` function, which returns no
   query texts. A privileged role uses `pg_stat_activity`. Without either, the `ACTIVITY_HIDDEN` note is added.
+- With 8 or more sessions running a statement in this database (the median of the samples), a `SERVER_BUSY`
+  warning says the migration may take longer than predicted: the durations do not include other load. 8 is the
+  smallest load the [benchmark](benchmarks/RESULTS.md) measured; set what is unusual on your server with
+  `busy_sessions_yellow` under `[thresholds]` in `.preflight.toml` (or the file given with `--config`). It does not change the verdict or the exit code,
+  and the tool does not know how many CPUs the server has.
 - Exit code: `0` safe to run now, `1` wait. Read-only; it never touches any session.
 
 ### `preflight rollback` — rollback script
@@ -724,7 +770,7 @@ With [pre-commit](https://pre-commit.com), staged migrations are checked before 
 # .pre-commit-config.yaml
 repos:
   - repo: https://github.com/Zeynepkaya28/sql-preflight
-    rev: v0.4.39
+    rev: v0.4.45
     hooks:
       - id: sql-preflight
         args: [--snapshot, snapshot.json]   # optional; without a snapshot only parsing is done
@@ -739,9 +785,10 @@ add `--no-shadow` to skip the shadow database (no Docker needed).
 
 Example: [examples/.preflight.toml](examples/.preflight.toml). Settings: `fail_on`, `lang`, `include`,
 `exclude`, `queries`, `search_path`, `shadow`, `shadow_image`, `max_snapshot_age_days`, `[ignore]`,
-`[thresholds]`, `[throughput]`, `[[generate]]`. `ci` reads the file from the repository root, `check` from the
+`[thresholds]`, `[throughput]`, `[[generate]]`. `ci` reads the file from the repository root, `check` and `gate` from the
 working directory (or `--config`); the `--fail-on` value of `check` is independent of the configuration.
-Unknown settings are an error, so typos are never silently ignored.
+Unknown settings are an error, so typos are never silently ignored. `[thresholds]` and `[throughput]` values must
+be positive numbers; `inf` switches a threshold off.
 
 ### Migration tools (`[[generate]]`)
 
@@ -812,7 +859,7 @@ reported as a warning. The comment must be on the lines right above the statemen
     snapshot: .preflight/snapshot.json
     queries: db/critical_queries.sql
     fail-on: red
-    lang: en
+    lang: en            # the default; tr for Turkish
 ```
 
 Complete examples:
@@ -842,7 +889,7 @@ check. Findings appear in the MR's **Code Quality** section (`ci --codequality-o
 attached as an artifact. The shadow database runs in the `docker:dind` service: with
 `DOCKER_HOST=tcp://docker:2375` the tool reaches the container at the `docker` address.
 
-**Versions:** `@v0` follows the latest 0.x release; use `@v0.4.39` for a specific release, or a commit SHA for the
+**Versions:** `@v0` follows the latest 0.x release; use `@v0.4.45` for a specific release, or a commit SHA for the
 strictest security.
 
 **Security design**
@@ -1150,6 +1197,12 @@ vscode-extension/  VS Code extension (TypeScript; calls the CLI)
 benchmarks/    TPC-H-shaped benchmark (run_benchmark.py) and results (RESULTS.md)
 prototypes/    statistics transfer prototype and its results
 ```
+
+## Feedback: was the estimate right?
+
+The duration model was measured on a few datasets on one machine. If you ran a statement after checking it, tell us
+the predicted and the real duration with [this form](https://github.com/Zeynepkaya28/sql-preflight/issues/new?template=estimate.yml).
+Good estimates help too. Issues are public: replace table and column names, and do not attach a snapshot.
 
 ## Tests
 

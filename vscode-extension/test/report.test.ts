@@ -5,12 +5,15 @@ import assert from "node:assert/strict";
 import * as fs from "node:fs";
 import * as os from "node:os";
 import * as path from "node:path";
-import { test } from "node:test";
+import { beforeEach, test } from "node:test";
 
 import { CliNotFoundError, DSN_ENV, checkArgs, describeExit, rollbackArgs, runCli } from "../src/cli";
 import {
   ReportFormatError, alternativeText, detailsHtml, escapeHtml, locateStatement, parseReport, toView,
 } from "../src/report";
+import { setLanguage } from "../src/i18n";
+
+beforeEach(() => setLanguage("tr"));   // the fixtures are Turkish reports
 
 const fixtures = path.join(__dirname, "..", "..", "test", "fixtures");
 const report = fs.readFileSync(path.join(fixtures, "report.json"), "utf8");
@@ -119,4 +122,41 @@ process.exit(Number(process.argv[2] === "fail") * 3);`);
   assert.match(describeExit(failed)!, /bağlantı hatası/);
   await assert.rejects(runCli(path.join(dir, "does-not-exist"), []), CliNotFoundError);
   fs.rmSync(dir, { recursive: true, force: true });
+});
+
+test("everything the extension itself says is English unless the editor is Turkish", () => {
+  // Only the extension's own words: the report's texts (Turkish in the fixture) are blanked.
+  const data = JSON.parse(report, (key, value) =>
+    ["message", "reason", "title", "explanation", "sql"].includes(key) && typeof value === "string" ? "x" : value);
+  for (const tag of ["en", "de", "pt-br", "trv"]) {
+    setLanguage(tag);
+    const view = toView(parseReport(JSON.stringify(data)));
+    const shown = [view.summary, ...view.statements.flatMap((s) => [s.lensTitle, s.message, ...s.details,
+      detailsHtml({ ...s, alternatives: s.alternatives.map((a) => ({ ...a, steps: [] })) })])].join("\n");
+    assert.match(shown, /🟡 Caution — 7 statements/);
+    assert.match(shown, /safe alternative/);
+    assert.match(shown, /<html lang="en">/);
+    assert.doesNotMatch(shown, /[çğışöüÇĞİŞÖÜ]|satır|ifade|Notlar|Kilit/);
+  }
+  assert.throws(() => parseReport("not json"), /The CLI output is not JSON/);
+  assert.match(describeExit({ code: 3, stdout: "", stderr: "x" })!, /^Database connection error: x$/);
+  setLanguage("tr-TR");
+  assert.match(toView(parseReport(report)).summary, /🟡 Dikkat — 7 ifade/);
+});
+
+test("the CLI gets the editor's language as a default, not as an override", async () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "pf-ext-"));
+  const fake = path.join(dir, "fake.js");
+  fs.writeFileSync(fake, "process.stdout.write(JSON.stringify([process.env.PREFLIGHT_DEFAULT_LANG, process.env.PREFLIGHT_LANG ?? null]));");
+  const saved = process.env.PREFLIGHT_LANG;
+  delete process.env.PREFLIGHT_LANG;
+  try {
+    setLanguage("en");
+    assert.deepEqual(JSON.parse((await runCli(process.execPath, [fake])).stdout), ["en", null]);
+    setLanguage("tr");
+    assert.deepEqual(JSON.parse((await runCli(process.execPath, [fake])).stdout), ["tr", null]);
+  } finally {
+    if (saved !== undefined) process.env.PREFLIGHT_LANG = saved;
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
 });

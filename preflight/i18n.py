@@ -1,7 +1,9 @@
 """Language of user-facing messages: Turkish (default) or English.
 
 Precedence: ``--lang`` on the command line > ``PREFLIGHT_LANG`` > ``lang`` in
-``.preflight.toml`` > Turkish. The value lives in a context variable, so library calls
+``.preflight.toml`` > ``PREFLIGHT_DEFAULT_LANG`` > Turkish. The last variable is for wrappers
+(the GitHub Action, the VS Code extension) that want another default without overriding the
+project's own configuration. The value lives in a context variable, so library calls
 (``analyze_script``, ``run_ci``) follow it too.
 
 Messages are written next to the code that produces them, in both languages:
@@ -17,6 +19,7 @@ import os
 SUPPORTED = ("tr", "en")
 DEFAULT = "tr"
 ENV_VAR = "PREFLIGHT_LANG"
+DEFAULT_ENV_VAR = "PREFLIGHT_DEFAULT_LANG"
 
 _explicit: contextvars.ContextVar[str | None] = contextvars.ContextVar("preflight_lang", default=None)
 _configured: contextvars.ContextVar[str | None] = contextvars.ContextVar("preflight_lang_config", default=None)
@@ -47,10 +50,12 @@ def current() -> str:
     explicit = _explicit.get()
     if explicit:
         return explicit
-    env = os.environ.get(ENV_VAR, "").strip().lower()
-    if env in SUPPORTED:
-        return env
-    return _configured.get() or DEFAULT
+    return _from_env(ENV_VAR) or _configured.get() or _from_env(DEFAULT_ENV_VAR) or DEFAULT
+
+
+def _from_env(name: str) -> str | None:
+    value = os.environ.get(name, "").strip().lower()
+    return value if value in SUPPORTED else None
 
 
 def msg(tr: str, en: str) -> str:
