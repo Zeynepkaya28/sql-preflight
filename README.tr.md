@@ -668,8 +668,9 @@ preflight gate migrations/V42__add_column.sql --dsn-env PREFLIGHT_DSN && psql -f
   notu eklenir.
 - Bu veritabanında 8 ya da daha fazla oturum ifade çalıştırıyorsa (örneklerin medyanı) `SERVER_BUSY` uyarısı,
   migration'ın tahminden uzun sürebileceğini söyler: süreler diğer yükü içermez. 8,
-  [benchmark'ın](benchmarks/RESULTS.tr.md) ölçtüğü en küçük yüktür. Kararı ve çıkış kodunu değiştirmez;
-  sunucunuzda neyin olağan olduğunu ve kaç CPU bulunduğunu bilmez.
+  [benchmark'ın](benchmarks/RESULTS.tr.md) ölçtüğü en küçük yüktür; sunucunuza göre
+  `.preflight.toml` (ya da `--config` ile verilen dosya) içinde `[thresholds]` altındaki `busy_sessions_yellow` ile
+  değiştirin. Uyarı kararı ve çıkış kodunu değiştirmez; araç sunucuda kaç CPU bulunduğunu bilmez.
 - Çıkış kodu: `0` şimdi çalıştırılabilir, `1` bekleyin. Salt-okunurdur; hiçbir oturuma dokunmaz.
 
 ### `preflight rollback` — geri alma betiği
@@ -803,7 +804,7 @@ bağlanmaz; gölge veritabanını atlamak için (Docker gerekmez) `--no-shadow` 
 
 Örnek: [examples/.preflight.toml](examples/.preflight.toml). Ayarlar: `fail_on`, `lang`, `include`, `exclude`,
 `queries`, `search_path`, `shadow`, `shadow_image`, `max_snapshot_age_days`, `[ignore]`, `[thresholds]`,
-`[throughput]`, `[[generate]]`. `ci` dosyayı depo kökünden, `check` çalışılan dizinden okur (veya `--config` ile verilir);
+`[throughput]`, `[[generate]]`. `ci` dosyayı depo kökünden, `check` ve `gate` çalışılan dizinden okur (veya `--config` ile verilir);
 `check` komutunun `--fail-on` değeri yapılandırmadan bağımsızdır.
 Bilinmeyen ayarlar hata verir; böylece yazım hataları sessizce yok sayılmaz.
 

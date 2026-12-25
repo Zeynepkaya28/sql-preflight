@@ -522,6 +522,10 @@ def gate(
     ] = 2.0,
     samples: Annotated[int, typer.Option("--samples", help=msg("pg_locks kaç kez örneklensin.", "How many times pg_locks is sampled."))] = 3,
     interval: Annotated[float, typer.Option("--interval", help=msg("Örnekler arası süre (sn).", "Time between samples (s)."))] = 1.0,
+    config_path: Annotated[
+        Optional[Path],
+        typer.Option("--config", help=msg("Yapılandırma ([thresholds] busy_sessions_yellow, search_path, lang); varsayılan: ./.preflight.toml", "Configuration ([thresholds] busy_sessions_yellow, search_path, lang); default: ./.preflight.toml")),
+    ] = None,
     json_output: JsonOpt = False,
 ) -> None:
     """Dağıtım anı kontrolü: migration'ın kilitlerini şu an tutan uzun transaction'lar var mı?
@@ -529,19 +533,25 @@ def gate(
     Çıkış kodu 0: şimdi çalıştırılabilir; 1: bekleyin (engelleyen oturumlar var)."""
     from preflight.analyzers.pipeline import analyze_script
     from preflight.common import to_jsonable
+    from preflight.config import ConfigError, load_config
     from preflight.gate import check_gate
     from preflight.metadata import connect_readonly
 
     console = _console()
     with _errors(console):
+        try:
+            config = load_config(config_path, Path("."))
+        except ConfigError as exc:
+            raise _Fail(str(exc), EXIT_INPUT_ERROR) from exc
         dsn = _resolve_dsn(dsn, dsn_env) or os.environ.get("PREFLIGHT_DSN")
         if not dsn:
             raise _Fail(msg("Canlıya bağlantı gerekir: --dsn, --dsn-env veya PREFLIGHT_DSN.", "A production connection is needed: --dsn, --dsn-env or PREFLIGHT_DSN."), EXIT_INPUT_ERROR)
         sql, _ = _read_sql(file)
         snap = _snapshot(snapshot_path, dsn)
-        analysis = analyze_script(sql, snap, search_path=_search_path(search_path))
+        analysis = analyze_script(sql, snap, search_path=_search_path(search_path) or config.search_path)
         with connect_readonly(dsn) as conn:
-            report = check_gate(conn, analysis, samples=samples, interval=interval, lock_timeout_s=lock_timeout)
+            report = check_gate(conn, analysis, samples=samples, interval=interval, lock_timeout_s=lock_timeout,
+                                busy_sessions=config.thresholds.busy_sessions_yellow)
     if json_output:
         _write_stdout(dumps(to_jsonable(report)))
     else:

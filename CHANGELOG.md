@@ -1,5 +1,18 @@
 # Changelog
 
+## Unreleased
+
+### Added
+
+- `preflight gate` reads `.preflight.toml` (or `--config`): `busy_sessions_yellow` under `[thresholds]` sets from how
+  many running sessions `SERVER_BUSY` warns (default 8, as before); `search_path` and `lang` apply too. A mistake in
+  the file is now an error (exit code of other input errors) there as well.
+
+### Changed
+
+- The comments and step names in `examples/` are in English. The GitLab example reports in English unless
+  `.preflight.toml` sets `lang`.
+
 ## 0.4.43
 
 ### Fixed

@@ -39,6 +39,7 @@ from preflight.analyzers.lock_catalog import LockMode, conflicts
 from preflight.analyzers.pipeline import ScriptAnalysis
 from preflight.common import Note, Severity
 from preflight.metadata.role import ACTIVITY_FUNCTION, STATS_SCHEMA
+from preflight.scoring import RiskThresholds
 
 _PG_LOCK_MODES = {
     "AccessShareLock": LockMode.ACCESS_SHARE, "RowShareLock": LockMode.ROW_SHARE,
@@ -73,11 +74,6 @@ SELECT pid, usename, application_name, state, backend_type,
 FROM pg_stat_activity
 WHERE datname = current_database() AND pid <> pg_backend_pid()
 """
-
-
-# the smallest load measured in the load benchmark (benchmarks/RESULTS.md): 8 clients on 16 CPUs made the
-# statements a median 1.2x slower, 32 clients 1.6x and at most 2.9x
-BUSY_SESSIONS = 8
 
 
 @dataclass
@@ -170,7 +166,8 @@ def _activity(conn: psycopg.Connection) -> tuple[dict[int, Session], str | None]
 
 
 def check_gate(conn: psycopg.Connection, analysis: ScriptAnalysis, *, samples: int = 3,
-               interval: float = 1.0, lock_timeout_s: float = 2.0, old_xact_s: float = 60.0) -> GateReport:
+               interval: float = 1.0, lock_timeout_s: float = 2.0, old_xact_s: float = 60.0,
+               busy_sessions: float = RiskThresholds.busy_sessions_yellow) -> GateReport:
     needed = needed_locks(analysis)
     report = GateReport(verdict="go", needed={t: m.label for t, m in needed.items()})
     concurrent = waits_for_older_transactions(analysis)
@@ -225,7 +222,7 @@ def check_gate(conn: psycopg.Connection, analysis: ScriptAnalysis, *, samples: i
                 f"There are pending prepared transactions in the database: {names}. They hold their locks until "
                 "COMMIT PREPARED / ROLLBACK PREPARED, and CONCURRENTLY operations wait for them too."),
             Severity.WARNING))
-    if report.active_sessions is not None and report.active_sessions >= BUSY_SESSIONS:
+    if report.active_sessions is not None and report.active_sessions >= busy_sessions:
         n = report.active_sessions
         report.notes.append(Note(
             "SERVER_BUSY",

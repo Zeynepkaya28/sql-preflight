@@ -645,8 +645,9 @@ preflight gate migrations/V42__add_column.sql --dsn-env PREFLIGHT_DSN && psql -f
   query texts. A privileged role uses `pg_stat_activity`. Without either, the `ACTIVITY_HIDDEN` note is added.
 - With 8 or more sessions running a statement in this database (the median of the samples), a `SERVER_BUSY`
   warning says the migration may take longer than predicted: the durations do not include other load. 8 is the
-  smallest load the [benchmark](benchmarks/RESULTS.md) measured. It does not change the verdict or the exit code,
-  and it does not know what is usual on your server or how many CPUs it has.
+  smallest load the [benchmark](benchmarks/RESULTS.md) measured; set what is unusual on your server with
+  `busy_sessions_yellow` under `[thresholds]` in `.preflight.toml` (or the file given with `--config`). It does not change the verdict or the exit code,
+  and the tool does not know how many CPUs the server has.
 - Exit code: `0` safe to run now, `1` wait. Read-only; it never touches any session.
 
 ### `preflight rollback` — rollback script
@@ -782,7 +783,7 @@ add `--no-shadow` to skip the shadow database (no Docker needed).
 
 Example: [examples/.preflight.toml](examples/.preflight.toml). Settings: `fail_on`, `lang`, `include`,
 `exclude`, `queries`, `search_path`, `shadow`, `shadow_image`, `max_snapshot_age_days`, `[ignore]`,
-`[thresholds]`, `[throughput]`, `[[generate]]`. `ci` reads the file from the repository root, `check` from the
+`[thresholds]`, `[throughput]`, `[[generate]]`. `ci` reads the file from the repository root, `check` and `gate` from the
 working directory (or `--config`); the `--fail-on` value of `check` is independent of the configuration.
 Unknown settings are an error, so typos are never silently ignored.
 

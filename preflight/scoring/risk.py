@@ -51,6 +51,10 @@ class RiskThresholds:
     disk_gb_yellow: float = 10.0               # extra disk a statement needs until COMMIT
     sequence_usage_yellow: float = 0.75        # share of a key sequence's limit already used
     sequence_usage_red: float = 0.90
+    # sessions running a statement at once from which `preflight gate` warns (SERVER_BUSY). 8 is the smallest load
+    # measured in the load benchmark (benchmarks/RESULTS.md): 8 clients on 16 CPUs made the statements a median
+    # 1.2x slower, 32 clients 1.6x and at most 2.9x
+    busy_sessions_yellow: float = 8
 
 
 @dataclass
