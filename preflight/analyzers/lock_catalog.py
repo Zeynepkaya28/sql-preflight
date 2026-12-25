@@ -158,7 +158,9 @@ STATEMENT_LOCKS: dict[str, LockRule] = {
     "PARTITION FOREIGN KEY": LockRule(M.SHARE_ROW_EXCLUSIVE, "pg_locks"),
     "PARTITION FOREIGN KEY EXISTS": LockRule(M.ACCESS_EXCLUSIVE, "pg_locks"),   # ATTACH uses the partition's own
     "DETACH REFERENCED PARTITION": LockRule(M.ACCESS_EXCLUSIVE, "pg_locks"),
-    "INHERIT (parent)": LockRule(M.SHARE_UPDATE_EXCLUSIVE, "pg_locks"),
+    "INHERIT (parent)": LockRule(M.SHARE_UPDATE_EXCLUSIVE, "pg_locks"),      # CREATE TABLE ... INHERITS too
+    "NO INHERIT (parent)": LockRule(M.ACCESS_SHARE, "pg_locks"),
+    "ANALYZE ONLY (children)": LockRule(M.ACCESS_SHARE, "pg_locks"),
     # the DEFAULT partition is scanned for rows that belong to the new partition
     # (sql-createtable.html, ddl-partitioning.html 5.12.2.2; pg_locks on PostgreSQL 18.7)
     "DEFAULT PARTITION SCAN": LockRule(M.ACCESS_EXCLUSIVE, "pg_locks"),

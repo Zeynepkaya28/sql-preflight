@@ -540,6 +540,8 @@ def _constraint_details(c: ast.Constraint) -> dict[str, Any]:
     }
     if details["constraint_type"] in {"FOREIGN", "CHECK"}:
         details["enforced"] = bool(c.is_enforced)
+    if c.is_no_inherit:
+        details["no_inherit"] = True
     if c.keys:
         details["columns"] = [k.sval for k in c.keys]
     if c.fk_attrs:
@@ -705,6 +707,11 @@ def _describe(stmt: ast.Node) -> tuple[str, StatementCategory, DdlInfo | None, l
         opts: dict[str, Any] = {"if_not_exists": bool(stmt.if_not_exists)}
         if stmt.partbound is not None:
             opts["partition_of"] = [_range_var(p).qualified for p in stmt.inhRelations or ()]
+        elif stmt.inhRelations:
+            opts["inherits"] = [_range_var(p).qualified for p in stmt.inhRelations]
+            constraints = [c for e in stmt.tableElts or () for c in (
+                [e] if isinstance(e, ast.Constraint) else getattr(e, "constraints", None) or ())]
+            opts["references"] = [_range_var(c.pktable).qualified for c in constraints if c.pktable is not None]
         ddl = DdlInfo(
             operation="CREATE TABLE",
             object_type="TABLE",

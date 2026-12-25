@@ -36,7 +36,7 @@ from preflight.analyzers.lock_catalog import (
     blocked_operations,
     conflicts,
 )
-from preflight.analyzers import partitions
+from preflight.analyzers import inheritance, partitions
 from preflight.analyzers.resolver import Resolver, TypeChange
 from preflight.analyzers.resources import ResourceEstimate, estimate_resources, fmt_bytes
 from preflight.common import Note, Severity
@@ -232,6 +232,21 @@ _NOT_RECURSING = {
 }   # ENABLE/DISABLE TRIGGER does reach the partitions when the parent has triggers
 
 
+def _together(table: Table, children: list[Table]) -> Table:
+    """``table`` with the size of its inheritance children added; an unknown size makes the total unknown."""
+    if not children:
+        return table
+    every = [table, *children]
+
+    def total(name: str) -> int | None:
+        sizes = [getattr(t, name) for t in every]
+        return None if None in sizes else sum(sizes)
+
+    return replace(table, size_bytes=total("size_bytes"), total_size_bytes=total("total_size_bytes"),
+                   relpages=sum(max(t.relpages, 0) for t in every),
+                   reltuples=-1 if any(t.reltuples < 0 for t in every) else sum(t.reltuples for t in every))
+
+
 def _rule(mode: LockMode, provenance: str) -> LockRule:
     return LockRule(mode, provenance)
 
@@ -242,6 +257,8 @@ class LockAnalyzer:
         self.throughput = throughput or DEFAULT_THROUGHPUT
         # constraints the script added: (table, name) -> the foreign key, None for another kind of constraint
         self._script_constraints: dict[tuple[str, str | None], _FkCheck | None] = {}
+        # INHERIT (True) and NO INHERIT (False) of the script: (parent, child)
+        self._inherit_changes: dict[tuple[str, str], bool] = {}
 
     def analyze(
         self, stmt: ParsedStatement, impact: ImpactReport | None, ctx: ScriptContext,
@@ -272,7 +289,13 @@ class LockAnalyzer:
         specs = self._index_specs(stmt, work_table, changes) if work is Work.INDEX_BUILD else None
         if specs:
             work_table = self._with_new_collations(changes, work_table)
+        others = self._children_work(stmt, work, work_table, measured is not None)
+        if work in (Work.SCAN, Work.REWRITE):       # the same work on the children: one table of their total size
+            work_table = _together(work_table, [t for t, w in others if w is work])
+            others = [(t, w) for t, w in others if w is not work]
         report.duration = self._duration(work, work_table, impact, specs)
+        for child, child_work in others:
+            self._add_child(stmt, child, child_work, report.duration)
         if any(c is not None and c.rechecked for c in changes):
             self._add_check_scan(report.duration, work_table)
         if stmt.ddl is not None and stmt.ddl.operation == "ALTER TABLE" and work_table is not None:
@@ -302,6 +325,14 @@ class LockAnalyzer:
             for m in stmt.modifications:
                 locks.add(q(m.table), STATEMENT_LOCKS["TRUNCATE"], "TRUNCATE")
                 self._to_partitions(m.table, STATEMENT_LOCKS["TRUNCATE"], "TRUNCATE", locks, report)
+                children = self._to_children(m.table, STATEMENT_LOCKS["TRUNCATE"], "TRUNCATE", locks, report)
+                while m.cascade and children:       # CASCADE also empties the tables that reference a child
+                    child = self.resolver.table(children.pop())
+                    for fk in self.resolver.foreign_keys_referencing(child) if child is not None else []:
+                        name = f"{fk.schema}.{fk.table}"
+                        if name not in locks.locks:
+                            children.append(name)
+                        locks.add(name, STATEMENT_LOCKS["TRUNCATE"], "TRUNCATE CASCADE")
             if impact:
                 self._cascade_locks(impact.cascade, locks)
             report.info("TRUNCATE_FAST", msg("TRUNCATE dosyaları değiştirir; süre tablo boyutundan bağımsızdır ama kilit ACCESS EXCLUSIVE'dir.", "TRUNCATE swaps the files; its duration does not depend on the table size, but the lock is ACCESS EXCLUSIVE."))
@@ -378,6 +409,11 @@ class LockAnalyzer:
             refs = stmt.tables_written or stmt.tables_read
             for ref in refs:
                 locks.add(q(ref), STATEMENT_LOCKS[key], key)
+                # partitions and inheritance children are processed too, unless ONLY (sql-vacuum.html, sql-analyze.html)
+                self._to_partitions(ref, STATEMENT_LOCKS[key], key, locks, report)
+                self._to_children(ref, STATEMENT_LOCKS[key], key, locks, report)
+                if op == "ANALYZE" and ref.only:    # it still samples the children, for the statistics of the whole tree
+                    self._to_children(TableRef(ref.name, ref.schema), STATEMENT_LOCKS["ANALYZE ONLY (children)"], "ANALYZE ONLY", locks, report)
             if not refs:
                 report.warn("ALL_TABLES", msg(f"{key} tablo belirtilmeden tüm tablolara uygulanır.", f"{key} without a table applies to every table."), incomplete=True)
             if op == "VACUUM":
@@ -421,6 +457,8 @@ class LockAnalyzer:
             mode = LockMode[ddl.options["mode"].replace(" ", "_")]
             for ref in stmt.tables_read:
                 locks.add(q(ref), _rule(mode, "pg_locks"), "LOCK TABLE")
+                self._to_partitions(ref, _rule(mode, "pg_locks"), "LOCK TABLE", locks, report)
+                self._to_children(ref, _rule(mode, "pg_locks"), "LOCK TABLE", locks, report)
             if not ctx.in_transaction:
                 report.error("LOCK_OUTSIDE_TRANSACTION", msg("LOCK TABLE yalnızca bir transaction bloğu içinde kullanılabilir; aksi halde hata verir.", "LOCK TABLE can only be used inside a transaction block; otherwise it fails."))
             return Work.NONE, None, []
@@ -430,12 +468,15 @@ class LockAnalyzer:
 
         if op == "CREATE TABLE":
             partition_parents = set(ddl.options.get("partition_of") or [])
+            inherited = set(ddl.options.get("inherits") or []) - set(ddl.options.get("references") or [])
             for ref in stmt.tables_read + [r for r in stmt.tables_written if r.qualified in partition_parents]:
                 if ref.qualified in partition_parents:
                     locks.add(q(ref), STATEMENT_LOCKS["CREATE TABLE PARTITION OF"], "CREATE TABLE ... PARTITION OF")
                     parent = self.resolver.table(ref)
                     self._default_scan_locks(parent, msg("DEFAULT bölüm taranır", "DEFAULT partition is scanned"), locks, report)
                     self._partition_foreign_key_locks(parent, None, "CREATE TABLE ... PARTITION OF", locks, report)
+                elif ref.qualified in inherited:
+                    locks.add(q(ref), STATEMENT_LOCKS["INHERIT (parent)"], msg("INHERITS: üst tablo", "INHERITS: parent table"))
                 else:
                     locks.add(q(ref), STATEMENT_LOCKS["CREATE TABLE REFERENCES"], "REFERENCES (FK)")
             self.resolver.created_in_script.add(q(ddl.target_table))
@@ -445,6 +486,8 @@ class LockAnalyzer:
                 stmt.statement_type == "SELECT INTO":
             for ref in stmt.tables_read:
                 locks.add(q(ref), STATEMENT_LOCKS["SELECT"], op)
+                if op not in {"CREATE VIEW", "CREATE OR REPLACE VIEW"}:     # a view's query is not run
+                    self._to_children(ref, STATEMENT_LOCKS["SELECT"], op, locks, report)
             for ref in stmt.tables_written:
                 self.resolver.created_in_script.add(q(ref))
             return (Work.NONE if "VIEW" in op and "MATERIALIZED" not in op else Work.SCAN), None, []
@@ -456,8 +499,12 @@ class LockAnalyzer:
             key = "RENAME" if ddl.operation.endswith("RENAME") else "SET SCHEMA"
             if ddl.target_table is not None:
                 locks.add(q(ddl.target_table), STATEMENT_LOCKS[key], ddl.operation)
-                if key == "RENAME" and ddl.object_type == "COLUMN":   # renamed in every partition too
+                table = self.resolver.table(ddl.target_table)
+                if key == "RENAME" and (ddl.object_type == "COLUMN" or (    # renamed in every partition and child too
+                        ddl.object_type == "TABCONSTRAINT"
+                        and inheritance.constraint_is_inherited(self.resolver, table, ddl.options.get("subname")))):
                     self._to_partitions(ddl.target_table, STATEMENT_LOCKS[key], ddl.operation, locks, report)
+                    self._to_children(ddl.target_table, STATEMENT_LOCKS[key], ddl.operation, locks, report)
             else:
                 report.warn("LOCKS_APPROXIMATE", msg(f"{ddl.operation}: kilitlenecek tablo belirlenemedi.", f"{ddl.operation}: could not determine the table to be locked."), incomplete=True)
             return Work.METADATA, None, []
@@ -484,14 +531,25 @@ class LockAnalyzer:
         for ref in stmt.tables_read:
             name = q(ref)
             if name not in targets:
-                locks.add(name, read_rule, ", ".join(stmt.row_locking) if stmt.row_locking else "okuma")
+                reason = ", ".join(stmt.row_locking) if stmt.row_locking else "okuma"
+                locks.add(name, read_rule, reason)
+                self._to_children(ref, read_rule, reason, locks, report)
         for m in stmt.modifications:
             locks.add(q(m.table), STATEMENT_LOCKS["DML_TARGET"], m.operation)
             table = self.resolver.table(m.table)
+            # INSERT writes to the named table alone; its children are not even locked
+            children = [] if m.operation == "INSERT" else self._to_children(m.table, STATEMENT_LOCKS["DML_TARGET"], m.operation, locks, report)
             if table is None:
                 continue
+            for fk in [fk for t in map(self.resolver.table, children) if t is not None for fk in self.resolver.foreign_keys_referencing(t)]:
+                deleted = "DELETE" in m.events
+                if fk.enforced and (deleted or m.columns is None or set(fk.ref_columns) & set(m.columns)):
+                    acts = {fk.on_delete if deleted else "", fk.on_update if "UPDATE" in m.events else ""} - {"", "NO ACTION", "RESTRICT"}
+                    locks.add(f"{fk.schema}.{fk.table}", STATEMENT_LOCKS["FK_CHILD_ACTION" if acts else "FK_CHILD_CHECK"],
+                              msg(f"FK kontrolü ({fk.name})", f"FK check ({fk.name})"), conditional=True)
             if "INSERT" in m.events or "UPDATE" in m.events:
-                for fk in self.resolver.foreign_keys_from(table):
+                changed = [table, *(t for t in map(self.resolver.table, children) if t is not None and "UPDATE" in m.events)]
+                for fk in [fk for t in changed for fk in self.resolver.foreign_keys_from(t)]:
                     if not fk.enforced:
                         continue
                     touched = "INSERT" in m.events or m.columns is None or set(fk.columns) & set(m.columns)
@@ -568,8 +626,13 @@ class LockAnalyzer:
 
     def _drop_table(self, stmt: ParsedStatement, locks: _LockSet, report: LockReport):
         cascade = bool(stmt.ddl.options.get("cascade"))
-        dropped = {self.resolver.qualified(r) for r in stmt.tables_written}
-        for ref in stmt.tables_written:
+        refs = list(stmt.tables_written)
+        if cascade:     # drops the inheritance children too; without CASCADE the statement fails while there are any
+            for ref in stmt.tables_written:
+                refs += [TableRef.parse(n) for n in self._to_children(
+                    TableRef(ref.name, ref.schema), STATEMENT_LOCKS["DROP TABLE"], "DROP TABLE", locks, report)]
+        dropped = {self.resolver.qualified(r) for r in refs}
+        for ref in refs:
             locks.add(self.resolver.qualified(ref), STATEMENT_LOCKS["DROP TABLE"], "DROP TABLE")
             self._to_partitions(TableRef(ref.name, ref.schema), STATEMENT_LOCKS["DROP TABLE"], "DROP TABLE", locks, report)
             table = self.resolver.table(ref)
@@ -611,11 +674,19 @@ class LockAnalyzer:
             report.warn("TABLE_NOT_IN_SNAPSHOT", msg(f"{target} snapshot'ta yok; süre tahmini yapılamaz.", f"{target} is not in the snapshot; no duration estimate is possible."), incomplete=True)
         work = Work.NONE
         notes: list[str] = []
+        # one lock level for the whole statement, the strongest any subcommand needs, on every table it reaches
+        strongest = max((alter_subcommand_lock(s.raw_type, s.details) for s in ddl.subcommands), key=lambda r: int(r.mode))
+        only = ddl.target_table.only
         for sub in ddl.subcommands:
             rule = alter_subcommand_lock(sub.raw_type, sub.details)
             locks.add(target, rule, sub.action + (f" {sub.target}" if sub.target else ""))
             if sub.raw_type not in _NOT_RECURSING and ddl.operation == "ALTER TABLE":
-                self._to_partitions(ddl.target_table, rule, sub.action, locks, report)
+                self._to_partitions(ddl.target_table, strongest, sub.action, locks, report)
+            family = [table] if table is not None else []
+            if ddl.operation == "ALTER TABLE" and inheritance.reaches_children(self.resolver, table, sub, only):
+                children = self._to_children(ddl.target_table, strongest, sub.action, locks, report, direct=only)
+                if not only:
+                    family += [t for t in map(self.resolver.table, children) if t is not None]
             if rule.provenance == "default":
                 report.info("LOCK_FROM_DEFAULT",
                             msg(f"{sub.action}: kilit seviyesi ölçülmedi; ALTER TABLE'ın belgelenmiş varsayılanı "
@@ -655,11 +726,19 @@ class LockAnalyzer:
             if sub.raw_type == "AT_AddInherit" and sub.details.get("parent"):
                 locks.add(self.resolver.qualified(TableRef.parse(sub.details["parent"])), STATEMENT_LOCKS["INHERIT (parent)"],
                           msg("INHERIT: üst tablo", "INHERIT: parent table"))
-            if sub.raw_type == "AT_AlterColumnType" and table is not None:
-                others = [(fk.name, fk.ref_schema, fk.ref_table) for fk in self.resolver.foreign_keys_from(table)
+            if sub.raw_type == "AT_DropInherit" and sub.details.get("parent"):
+                locks.add(self.resolver.qualified(TableRef.parse(sub.details["parent"])), STATEMENT_LOCKS["NO INHERIT (parent)"],
+                          msg("NO INHERIT: üst tablo", "NO INHERIT: parent table"))
+            if sub.raw_type in {"AT_AddInherit", "AT_DropInherit"} and sub.details.get("parent"):
+                pair = (self.resolver.qualified(TableRef.parse(sub.details["parent"])), target)
+                self._inherit_changes[pair] = sub.raw_type == "AT_AddInherit"
+            # DROP COLUMN drops the column's foreign keys, those that point at it only with CASCADE
+            if sub.raw_type in {"AT_AlterColumnType", "AT_DropColumn"}:
+                others = [(fk.name, fk.ref_schema, fk.ref_table) for t in family for fk in self.resolver.foreign_keys_from(t)
                           if sub.target in fk.columns]
-                others += [(fk.name, fk.schema, fk.table) for fk in self.resolver.foreign_keys_referencing(table)
-                           if sub.target in fk.ref_columns]
+                if sub.raw_type == "AT_AlterColumnType" or sub.details.get("cascade"):
+                    others += [(fk.name, fk.schema, fk.table) for t in family for fk in self.resolver.foreign_keys_referencing(t)
+                               if sub.target in fk.ref_columns]
                 for name, schema, other in others:
                     if f"{schema}.{other}" == target:
                         continue
@@ -945,7 +1024,78 @@ class LockAnalyzer:
                             "taken on the partitions are not listed (take the snapshot with the partitions' schemas)."),
                         incomplete=True)
 
+    def _to_children(self, ref: TableRef, rule: LockRule, reason: str, locks: _LockSet, report: LockReport,
+                     direct: bool = False) -> list[str]:
+        """The inheritance children (CREATE TABLE ... INHERITS) the statement also acts on, unless it says ONLY; added
+        to ``locks`` and returned. ``direct``: only those right below the table, whatever ``ref`` says.
+        https://www.postgresql.org/docs/18/ddl-inherit.html"""
+        table = self.resolver.table(ref)
+        if table is None or table.kind == "p" or (ref.only and not direct):
+            return []
+        find = self.resolver.inheritance_children if direct else self.resolver.all_inheritance_children
+        children = find(table, self._inherit_changes)
+        for name in children:
+            locks.add(name, rule, msg(f"{reason}: {table.qualified} tablosunun kalıtım alt tablosu", f"{reason}: inheritance child of {table.qualified}"))
+        unknown = [n for n in children if self.resolver.table(n) is None]
+        if unknown and not any(n.code == "INHERITANCE_CHILDREN_NOT_IN_SNAPSHOT" for n in report.notes):
+            names = ", ".join(unknown[:5]) + (" ..." if len(unknown) > 5 else "")
+            report.warn("INHERITANCE_CHILDREN_NOT_IN_SNAPSHOT",
+                        msg(f"{table.qualified} tablosundan kalıtım alan {names} snapshot'ta yok. Kilidi listelendi, ama kendi alt "
+                            "tablolarının ve FK'lerinin kilitleri ile onda geçecek süre bu raporda eksiktir.",
+                            f"{names} inherits from {table.qualified} and is not in the snapshot. Its lock is listed, but the locks of "
+                            "its own children and foreign keys and the time spent on it are missing from this report."),
+                        incomplete=True)
+        return children
+
     # ----------------------------------------------------------------- duration & advice
+
+    def _children_work(self, stmt: ParsedStatement, work: Work, table: Table | None, measured: bool) -> list[tuple[Table, Work]]:
+        """The inheritance children whose rows the statement reads or writes as well. ``measured``: ``work`` is what the
+        shadow database did to the parent; the children, which have the same columns, are not expected to need more."""
+        ddl = stmt.ddl
+        if ddl is None or table is None or table.kind == "p" or work in (Work.NONE, Work.METADATA, Work.ROWS, Work.UNKNOWN):
+            return []
+        subs = []
+        if ddl.operation == "ALTER TABLE":
+            subs = [s for s in ddl.subcommands if inheritance.reaches_children(self.resolver, table, s, ddl.target_table.only)]
+            if not subs or ddl.target_table.only:
+                return []
+        elif ddl.operation != "VACUUM" or any(r.only for r in stmt.tables_written):
+            return []
+        out = []
+        for child in map(self.resolver.table, self.resolver.all_inheritance_children(table, self._inherit_changes)):
+            if child is None or child.kind != "r":      # a foreign table's rows are elsewhere
+                continue
+            works = [inheritance.child_work(self.resolver, child, s) for s in subs] or [work]
+            most = max((w for w in works if w is not Work.UNKNOWN), key=_WORK_ORDER.index, default=Work.METADATA)
+            if measured:
+                most = min(most, work, key=_WORK_ORDER.index)
+            if most not in (Work.NONE, Work.METADATA):
+                out.append((child, most))
+        return out
+
+    def _add_child(self, stmt: ParsedStatement, child: Table, work: Work, d: DurationEstimate) -> None:
+        """Adds a child that needs other work than its parent (a scan where the parent builds an index, its own
+        indexes to rebuild)."""
+        specs, changes = None, []
+        if work is Work.INDEX_BUILD:
+            ref = TableRef(child.name, child.schema)
+            changes = [self.resolver.type_change(ref, s) if s.raw_type == "AT_AlterColumnType" else None for s in stmt.ddl.subcommands]
+            rebuilt: list[Index] = []
+            for change in changes:
+                rebuilt += [i for i in (change.rebuilt if change else []) if i not in rebuilt]
+            specs = [self._existing_index_spec(i) for i in rebuilt] or None
+            child = self._with_new_collations(changes, child)
+        own = self._duration(work, child, None, specs)
+        if any(c is not None and c.rechecked for c in changes):
+            self._add_check_scan(own, child)
+        d.seconds = d.seconds + own.seconds if d.seconds is not None and own.seconds is not None else None
+        d.expected_seconds = d.expected_seconds + own.expected_seconds \
+            if d.expected_seconds is not None and own.expected_seconds is not None else None
+        d.default_speed = d.default_speed or own.default_speed
+        d.basis += f" + {child.qualified}: {own.basis}"
+        if d.seconds is None:
+            d.confidence = "unknown"
 
     def _duration(self, work: Work, table: Table | None, impact: ImpactReport | None,
                   specs: list[IndexSpec] | None = None) -> DurationEstimate:
@@ -1054,10 +1204,14 @@ class LockAnalyzer:
                 checks[(table.qualified, fk.name)] = fk
             elif work not in (Work.METADATA, Work.NONE):
                 alone = False
-        for fk in [*self.resolver.foreign_keys_from(table), *self.resolver.foreign_keys_referencing(table)]:
+        family = {table.qualified: table}
+        if altered and table.kind != "p":
+            family |= {n: self.resolver.table(n) for n in self.resolver.all_inheritance_children(table, self._inherit_changes)}
+        for fk in [fk for t in family.values() if t is not None
+                   for fk in (*self.resolver.foreign_keys_from(t), *self.resolver.foreign_keys_referencing(t))]:
             child, parent = f"{fk.schema}.{fk.table}", f"{fk.ref_schema}.{fk.ref_table}"
-            if fk.validated and fk.enforced and ((child == table.qualified and altered & set(fk.columns))
-                                                 or (parent == table.qualified and altered & set(fk.ref_columns))):
+            if fk.validated and fk.enforced and ((child in family and altered & set(fk.columns))
+                                                 or (parent in family and altered & set(fk.ref_columns))):
                 checks[(child, fk.name)] = _FkCheck(fk.name, child, tuple(fk.columns), parent, tuple(fk.ref_columns), again=True)
         return list(checks.values()), alone
 

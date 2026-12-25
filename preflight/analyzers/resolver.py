@@ -229,6 +229,28 @@ class Resolver:
                 out.extend(self.descendants(child))
         return out
 
+    def inheritance_children(self, table: Table, changes: dict[tuple[str, str], bool] | None = None) -> list[str]:
+        """The tables that inherit from ``table`` directly, by name: one may be missing from the snapshot.
+        ``changes``: (parent, child) -> True after INHERIT, False after NO INHERIT earlier in the script."""
+        names = table.inheritance_children
+        if names is None:
+            names = [t.qualified for t in self.partitions(table) if not t.is_partition]
+        own = {child: there for (parent, child), there in (changes or {}).items() if parent == table.qualified}
+        return [n for n in dict.fromkeys([*names, *own]) if own.get(n, True)]
+
+    def all_inheritance_children(self, table: Table, changes: dict[tuple[str, str], bool] | None = None) -> list[str]:
+        """The same at every level. A table can be reached by several ways; it is listed once."""
+        out: list[str] = []
+        todo = self.inheritance_children(table, changes)
+        while todo:
+            name = todo.pop(0)
+            if name in out or name == table.qualified:
+                continue
+            out.append(name)
+            if (child := self.table(name)) is not None:
+                todo += self.inheritance_children(child, changes)
+        return out
+
     def default_partition(self, table: Table | None) -> Table | None:
         if table is None:
             return None
