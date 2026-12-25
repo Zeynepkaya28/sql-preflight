@@ -418,7 +418,9 @@ determined:
   collation changes (leaving out `COLLATE` resets it to the type's default), always rebuilds expression and
   partial indexes that use the column and the indexes of a partitioned table, and scans the table for a CHECK
   constraint on the column. These are reported as an index build or a scan. An index with a `COLLATE` of its own
-  is counted as rebuilt although PostgreSQL keeps it; `--shadow` measures which ones are. Everything else counts as a rewrite: a `USING` expression, a
+  is counted as rebuilt although PostgreSQL keeps it; `--shadow` measures which ones are.
+  A change that rewrites the table also verifies the column's foreign keys again, on either side; the duration
+  includes reading and matching both tables (`FK_VERIFIED_AGAIN`). Everything else counts as a rewrite: a `USING` expression, a
   domain or array type, `timestamp → timestamptz` (no rewrite only when `TimeZone` is UTC), and any column
   whose table an earlier statement of the script changes (type, add, drop, rename).
 - The lock duration estimate uses the measured work.

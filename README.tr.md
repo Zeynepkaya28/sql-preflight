@@ -438,7 +438,9 @@ belirlenir:
   değişince kolonun indekslerini yeniden kurar (`COLLATE` yazılmazsa tipin varsayılanına döner); kolonu kullanan ifade
   indekslerini, kısmi indeksleri ve bölümlenmiş tabloların indekslerini her zaman yeniden kurar; kolonda CHECK kısıtı
   varsa tabloyu tarar. Bunlar indeks oluşturma ya da tarama olarak raporlanır. Kendi `COLLATE`'i olan bir indeks,
-  PostgreSQL onu korusa da yeniden kurulacak sayılır; hangilerinin kurulduğunu `--shadow` ölçer. Geri kalan her şey yeniden yazım sayılır: `USING` ifadesi,
+  PostgreSQL onu korusa da yeniden kurulacak sayılır; hangilerinin kurulduğunu `--shadow` ölçer.
+  Tabloyu yeniden yazan bir değişiklik kolonun FK'lerini de iki yönde yeniden doğrular; süre, iki tablonun okunup
+  eşleştirilmesini içerir (`FK_VERIFIED_AGAIN`). Geri kalan her şey yeniden yazım sayılır: `USING` ifadesi,
   domain ya da dizi tipi, `timestamp → timestamptz` (yalnızca `TimeZone` UTC ise yeniden yazmaz) ve
   script'in daha önceki bir ifadesinin kolonlarını değiştirdiği (tip, ekleme, silme, yeniden adlandırma) bir
   tablodaki kolon.
