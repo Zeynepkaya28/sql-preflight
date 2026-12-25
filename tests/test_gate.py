@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import contextlib
+import json
 import time
 
 import psycopg
@@ -10,13 +11,15 @@ import pytest
 from typer.testing import CliRunner
 
 from preflight.analyzers.pipeline import analyze_script
-from preflight.cli import EXIT_RISK, app
-from preflight.gate import BUSY_SESSIONS, check_gate
+from preflight.cli import EXIT_INPUT_ERROR, EXIT_RISK, app
+from preflight.gate import check_gate
 from preflight.metadata import connect_readonly
 from preflight.metadata.role import setup_role_sql
+from preflight.scoring import RiskThresholds
 
 pytestmark = pytest.mark.postgres
 runner = CliRunner()
+BUSY_SESSIONS = int(RiskThresholds().busy_sessions_yellow)
 ALTER = "ALTER TABLE shop.users ADD COLUMN gate_x int DEFAULT 1;"
 CONCURRENT = "CREATE INDEX CONCURRENTLY users_gate ON shop.users (status);"
 
@@ -179,3 +182,36 @@ def test_an_idle_connection_is_not_load(admin_dsn, snapshot):
         for _ in range(BUSY_SESSIONS):
             stack.enter_context(psycopg.connect(admin_dsn, autocommit=True))
         assert "SERVER_BUSY" not in {n.code for n in _gate(admin_dsn, snapshot, ALTER).notes}
+
+
+def test_the_busy_threshold_comes_from_the_configuration(admin_dsn, snapshot, tmp_path, monkeypatch):
+    """What is usual differs per server: 8 sessions are nothing on a large one, a lot on a small one."""
+    (tmp_path / "m.sql").write_text(ALTER, encoding="utf-8")
+    snapshot.save(tmp_path / "s.json")
+    monkeypatch.chdir(tmp_path)
+
+    def codes(*extra):
+        args = ["gate", "m.sql", "--dsn", admin_dsn, "--snapshot", "s.json", "--samples", "1", "--json", *extra]
+        result = runner.invoke(app, args)
+        assert result.exit_code == 0, result.output
+        return {n["code"] for n in json.loads(result.output)["notes"]}
+
+    with psycopg.connect(admin_dsn, autocommit=True) as conn:
+        conn.pgconn.send_query(b"SELECT pg_sleep(20)")
+        time.sleep(0.3)
+        assert "SERVER_BUSY" not in codes()
+        (tmp_path / "low.toml").write_text("[thresholds]\nbusy_sessions_yellow = 1\n", encoding="utf-8")
+        assert "SERVER_BUSY" in codes("--config", "low.toml")
+        (tmp_path / ".preflight.toml").write_text("[thresholds]\nbusy_sessions_yellow = 1\n", encoding="utf-8")
+        assert "SERVER_BUSY" in codes()
+        conn.pgconn.get_cancel().cancel()
+        while conn.pgconn.get_result() is not None:
+            pass
+
+
+def test_a_wrong_setting_is_an_input_error(tmp_path, monkeypatch):
+    (tmp_path / "m.sql").write_text(ALTER, encoding="utf-8")
+    (tmp_path / ".preflight.toml").write_text("[thresholds]\nbusy_session = 1\n", encoding="utf-8")
+    monkeypatch.chdir(tmp_path)
+    result = runner.invoke(app, ["gate", "m.sql", "--dsn", "postgresql://127.0.0.1:1/x"])
+    assert result.exit_code == EXIT_INPUT_ERROR and "busy_session" in result.output
