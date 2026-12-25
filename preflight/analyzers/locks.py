@@ -8,6 +8,7 @@ off indirectly - FK checks, FK cascades, trigger writes - are included and marke
 from __future__ import annotations
 
 import re
+from typing import Any, NamedTuple
 
 from preflight.i18n import msg
 
@@ -106,6 +107,8 @@ class DurationEstimate:
     # with a cold cache: the duration plus one random disk read per page the plan's index searches read
     # (random_read_ms). None when the plan has no index searches worth it.
     cold_seconds: float | None = None
+    # a foreign key is verified: the time is no measure of the scan or rewrite speed (calibration skips it)
+    verifies_foreign_key: bool = False
     # DML: the part of ``seconds`` that grows with the row count (the full scans that find the rows do not)
     rows_seconds: float | None = None
     # (speed key, MB) the figure divided, for index builds: calibration turns past runs into speeds with it
@@ -160,6 +163,23 @@ class LockReport:
             self.notes.append(Note(code, message, Severity.INFO))
 
 
+class _FkCheck(NamedTuple):
+    """A foreign key whose existing rows a statement verifies."""
+
+    name: str
+    child: str
+    columns: tuple[str, ...]
+    parent: str
+    parent_columns: tuple[str, ...]
+    again: bool = False      # already valid, verified again by a rewrite
+
+
+class _FkSide(NamedTuple):
+    mb: float
+    rows: float
+    entry_mb: float          # the keys of its rows as B-tree entries
+
+
 @dataclass
 class ScriptContext:
     in_transaction: bool = False
@@ -200,6 +220,8 @@ class LockAnalyzer:
     def __init__(self, resolver: Resolver, throughput: Throughput | None = None) -> None:
         self.resolver = resolver
         self.throughput = throughput or DEFAULT_THROUGHPUT
+        # constraints the script added: (table, name) -> the foreign key still to be verified, None otherwise
+        self._script_constraints: dict[tuple[str, str | None], _FkCheck | None] = {}
 
     def analyze(
         self, stmt: ParsedStatement, impact: ImpactReport | None, ctx: ScriptContext,
@@ -233,8 +255,11 @@ class LockAnalyzer:
         report.duration = self._duration(work, work_table, impact, specs)
         if any(c is not None and c.rechecked for c in changes):
             self._add_check_scan(report.duration, work_table)
-        if work is Work.REWRITE and stmt.ddl is not None and work_table is not None:
-            self._add_foreign_keys(stmt.ddl, work_table, report)
+        if stmt.ddl is not None and stmt.ddl.operation == "ALTER TABLE" and work_table is not None:
+            self._add_foreign_keys(stmt.ddl, work_table, work, report)
+            names = {fk.name for fk in self.resolver.foreign_keys_from(work_table)}
+            report.duration.verifies_foreign_key = bool(self._foreign_keys_verified(stmt.ddl, work_table)[0]) or any(
+                s.raw_type == "AT_ValidateConstraint" and s.target in names for s in stmt.ddl.subcommands)
         report.workload = self._blocked_workload(report)
         report.resources = self._resources(stmt, work, work_table, impact, report)
         self._advice(report, ctx)
@@ -562,6 +587,25 @@ class LockAnalyzer:
             if references:
                 locks.add(self.resolver.qualified(TableRef.parse(references)),
                           STATEMENT_LOCKS["ADD FOREIGN KEY"], msg(f"{sub.action}: referans verilen tablo", f"{sub.action}: referenced table"))
+                self._to_partitions(TableRef.parse(references), STATEMENT_LOCKS["ADD FOREIGN KEY"],
+                                    msg(f"{sub.action}: referans verilen tablo", f"{sub.action}: referenced table"), locks, report)
+            if sub.raw_type == "AT_AddConstraint" and sub.target:
+                self._script_constraints[(target, sub.target)] = _FkCheck(
+                    sub.target, target, tuple(sub.details.get("columns") or ()), self.resolver.qualified(TableRef.parse(references)),
+                    tuple(sub.details.get("referenced_columns") or ())) if references and sub.details.get("not_valid") else None
+            if sub.raw_type == "AT_ValidateConstraint" and table is not None:
+                fk = self._foreign_key(table, sub.target)
+                if fk is not None:
+                    locks.add(fk.parent, STATEMENT_LOCKS["FK_PARENT_CHECK"],
+                              msg(f"{sub.action} {sub.target}: referans verilen tablo", f"{sub.action} {sub.target}: referenced table"))
+                elif (target, sub.target) not in self._script_constraints and sub.target not in {
+                        *(c.name for c in table.constraints), *(f.name for f in self.resolver.foreign_keys_from(table))}:
+                    report.warn("CONSTRAINT_NOT_IN_SNAPSHOT",
+                                msg(f"{sub.target} kısıtı snapshot'ta yok. Bir FK ise başvurduğu tablonun kilidi (ROW SHARE) ve onu "
+                                    "okuma süresi bu raporda eksiktir.",
+                                    f"Constraint {sub.target} is not in the snapshot. If it is a foreign key, the lock on the table it "
+                                    "references (ROW SHARE) and the time to read that table are missing from this report."),
+                                incomplete=True)
             if sub.raw_type == "AT_DropConstraint" and table is not None:
                 for fk in self.resolver.foreign_keys_from(table):
                     if fk.name == sub.target:
@@ -747,58 +791,140 @@ class LockAnalyzer:
         d.basis += msg(f" + CHECK doğrulaması {mb:,.1f} MB / {rate:,.0f} MB/sn ({label})",
                        f" + CHECK verification {mb:,.1f} MB / {rate:,.0f} MB/s ({label})")
 
-    def _add_foreign_keys(self, ddl: Any, table: Table, report: LockReport) -> None:
-        """A rewrite verifies the foreign keys on a column whose type changes again, whichever side it is on, by
-        joining the two tables. Not NOT VALID or NOT ENFORCED ones, and not without a rewrite (counted on
-        PostgreSQL 18, tests/test_type_change_rebuilds.py).
+    def _foreign_keys_verified(self, ddl: Any, table: Table) -> tuple[list[_FkCheck], bool]:
+        """The foreign keys the statement verifies, and whether they are its only work besides the catalog.
 
-        The join costs more than the two scans. Timed on PostgreSQL 18 for seven pairs of tables (int, text and
-        uuid keys, 3-5 million rows against 1 thousand to 3 million): per row of either table, as much as 17-30
-        bytes of B-tree entries of the same key. So the rows are charged as index entries (key width +
-        INDEX_TUPLE_OVERHEAD); a small referenced table (3 bytes per row) comes out too slow, the safe side."""
-        d = report.duration
+        - ADD FOREIGN KEY, unless NOT VALID or NOT ENFORCED; ADD COLUMN ... REFERENCES with a DEFAULT (a column of
+          NULLs has nothing to verify)
+        - VALIDATE CONSTRAINT of one not validated yet
+        - a rewrite, for a column whose type changes, on either side; not without a rewrite
+        Scans counted on PostgreSQL 18 (tests/test_fk_duration.py, tests/test_type_change_rebuilds.py)."""
+        checks: dict[tuple, _FkCheck] = {}
+        alone = True
         altered = {s.target for s in ddl.subcommands if s.raw_type == "AT_AlterColumnType"}
-        fks = {(fk.schema, fk.table, fk.name): fk
-               for fk in [*self.resolver.foreign_keys_from(table), *self.resolver.foreign_keys_referencing(table)]
-               if fk.validated and fk.enforced
-               and ((f"{fk.schema}.{fk.table}" == table.qualified and altered & set(fk.columns))
-                    or (f"{fk.ref_schema}.{fk.ref_table}" == table.qualified and altered & set(fk.ref_columns)))}
-        if not fks or d is None:
+        for sub in ddl.subcommands:
+            references = sub.details.get("references")
+            work = alter_subcommand_work(sub.raw_type, sub.details)[0]
+            if references and work not in (Work.METADATA, Work.NONE):
+                columns = sub.details.get("columns") or [sub.target]
+                name = sub.target if sub.raw_type == "AT_AddConstraint" and sub.target else f"({', '.join(columns)})"
+                check = _FkCheck(name, table.qualified, tuple(columns), self.resolver.qualified(TableRef.parse(references)),
+                                 tuple(sub.details.get("referenced_columns") or ()))
+                checks[(table.qualified, name, len(checks))] = check
+                alone = alone and work is Work.SCAN and "CHECK" not in (sub.details.get("constraints") or [])
+            elif sub.raw_type == "AT_ValidateConstraint" and (fk := self._foreign_key(table, sub.target)) is not None:
+                checks[(table.qualified, fk.name)] = fk
+            elif work not in (Work.METADATA, Work.NONE):
+                alone = False
+        for fk in [*self.resolver.foreign_keys_from(table), *self.resolver.foreign_keys_referencing(table)]:
+            child, parent = f"{fk.schema}.{fk.table}", f"{fk.ref_schema}.{fk.ref_table}"
+            if fk.validated and fk.enforced and ((child == table.qualified and altered & set(fk.columns))
+                                                 or (parent == table.qualified and altered & set(fk.ref_columns))):
+                checks[(child, fk.name)] = _FkCheck(fk.name, child, tuple(fk.columns), parent, tuple(fk.ref_columns), again=True)
+        return list(checks.values()), alone
+
+    def _foreign_key(self, table: Table, name: str | None) -> _FkCheck | None:
+        """The foreign key ``name`` that still has to be verified: in the snapshot, or added NOT VALID earlier in
+        the script."""
+        for fk in self.resolver.foreign_keys_from(table):
+            if fk.name == name:
+                return None if fk.validated else _FkCheck(
+                    fk.name, table.qualified, tuple(fk.columns), f"{fk.ref_schema}.{fk.ref_table}", tuple(fk.ref_columns))
+        return self._script_constraints.get((table.qualified, name))
+
+    def _add_foreign_keys(self, ddl: Any, table: Table, work: Work, report: LockReport) -> None:
+        """Verifying a foreign key joins the two tables, which takes longer than reading them (5 million rows on
+        each side: 2.1 s, against 0.14 s for a scan of one). Timed on PostgreSQL 18 for seven pairs of tables
+        (int, text and uuid keys, 3-5 million rows against 1 thousand to 3 million): per row of either table, as
+        much as 17-30 bytes of B-tree entries of the same key. So the rows are charged as index entries (key
+        width + INDEX_TUPLE_OVERHEAD); a small referenced table (3 bytes per row) comes out too slow, the safe side.
+
+        A small referencing table is looked up in the referenced table's index instead (against 5 million rows:
+        up to 100 thousand rows, 1-5 us each from the cache). A lookup is charged as two random reads, the index
+        page and the table page; whichever of the two is faster counts, as the planner would choose. With these
+        charges lookups win only far below the size where PostgreSQL 18 switched to a hash join.
+
+        A partitioned referencing table is verified partition by partition, each against the whole referenced
+        table."""
+        d = report.duration
+        checks, alone = self._foreign_keys_verified(ddl, table)
+        if d is None or not checks or work in (Work.METADATA, Work.NONE):
+            return
+        again = sorted({c.name for c in checks if c.again})
+        if again:
+            names = ", ".join(again)
+            report.info("FK_VERIFIED_AGAIN",
+                        msg(f"Tablo yeniden yazıldığı için tipi değişen kolondaki FK'ler yeniden doğrulanır: {names}. İki tablo da "
+                            "kilit altında okunur ve satırları eşleştirilir.",
+                            f"Because the table is rewritten, the foreign keys on the changed column are verified again: {names}. "
+                            "Both tables are read and their rows matched under the lock."))
+        if d.seconds is None:
             return
         t = self.throughput
-        names = ", ".join(sorted(fk.name for fk in fks.values()))
-        scan_mb = entry_mb = 0.0
-        unknown = []
-        for fk in fks.values():
-            for name, columns in ((f"{fk.schema}.{fk.table}", fk.columns), (f"{fk.ref_schema}.{fk.ref_table}", fk.ref_columns)):
-                side = self.resolver.table(name)
-                if side is None or side.size_bytes is None or side.reltuples is None or side.reltuples < 0:
-                    unknown.append(name)
+        scan_typical, key_typical = t.typical_for("scan_mb_per_s"), t.typical_for("index_key_mb_per_s")
+        scan_mb = entry_mb = lookups = seconds = 0.0
+        expected: float | None = 0.0
+        unknown = set()
+        for check in checks:
+            parent = self._fk_side(check.parent, check.parent_columns, unknown)
+            child = self.resolver.table(check.child)
+            leaves = [p for p in self.resolver.descendants(child) if p.kind != "p"] if child is not None and child.kind == "p" else []
+            for name in [leaf.qualified for leaf in leaves] or [check.child]:
+                side = self._fk_side(name, check.columns, unknown)
+                if side is None or parent is None:
                     continue
-                scan_mb += side.size_bytes / 1024 / 1024
-                width = sum(self._key_width(side, c, None) for c in columns) + INDEX_TUPLE_OVERHEAD
-                entry_mb += side.reltuples * width / 1024 / 1024
-        report.info("FK_VERIFIED_AGAIN",
-                    msg(f"Tablo yeniden yazıldığı için tipi değişen kolondaki FK'ler yeniden doğrulanır: {names}. İki tablo da "
-                        "kilit altında okunur ve satırları eşleştirilir.",
-                        f"Because the table is rewritten, the foreign keys on the changed column are verified again: {names}. "
-                        "Both tables are read and their rows matched under the lock."))
+                read, entries = side.mb + parent.mb, side.entry_mb + parent.entry_mb
+                joined = read / t.scan_mb_per_s + entries / t.index_key_mb_per_s
+                reads = 2 * side.rows * t.random_read_ms / 1000
+                looked_up = side.mb / t.scan_mb_per_s + reads
+                if looked_up < joined:
+                    scan_mb, lookups = scan_mb + side.mb, lookups + side.rows
+                else:
+                    scan_mb, entry_mb = scan_mb + read, entry_mb + entries
+                seconds += min(joined, looked_up)
+                if expected is not None and scan_typical and key_typical:
+                    expected += min(read / scan_typical + entries / key_typical, side.mb / scan_typical + reads)
+                else:
+                    expected = None
         if unknown:
             report.warn("FK_VERIFICATION_NOT_ESTIMATED",
-                        msg(f"FK doğrulamasının süresi eksik: {', '.join(sorted(set(unknown)))} tablosunun boyutu bilinmiyor.",
-                            f"The foreign key verification is missing from the duration: the size of {', '.join(sorted(set(unknown)))} is unknown."),
+                        msg(f"FK doğrulamasının süresi eksik: {', '.join(sorted(unknown))} tablosunun boyutu bilinmiyor.",
+                            f"The foreign key verification is missing from the duration: the size of {', '.join(sorted(unknown))} is unknown."),
                         incomplete=True)
-        if d.seconds is None or not scan_mb:
-            return
-        d.seconds += scan_mb / t.scan_mb_per_s + entry_mb / t.index_key_mb_per_s
-        scan, key = t.typical_for("scan_mb_per_s"), t.typical_for("index_key_mb_per_s")
-        d.expected_seconds = d.expected_seconds + scan_mb / scan + entry_mb / key \
-            if d.expected_seconds is not None and scan and key else None
-        d.default_speed = d.default_speed or t.is_default("scan_mb_per_s") or t.is_default("index_key_mb_per_s")
-        d.basis += msg(f" + FK doğrulaması: tarama {scan_mb:,.1f} MB / {t.scan_mb_per_s:,.0f} MB/sn + eşleştirme {entry_mb:,.1f} MB / "
-                       f"{t.index_key_mb_per_s:,.0f} MB/sn ({t.label_for('index_key_mb_per_s')})",
-                       f" + foreign key verification: scan {scan_mb:,.1f} MB / {t.scan_mb_per_s:,.0f} MB/s + matching {entry_mb:,.1f} MB / "
-                       f"{t.index_key_mb_per_s:,.0f} MB/s ({t.label_for('index_key_mb_per_s')})")
+        if any(self.resolver.table(n) is None for c in checks for n in (c.child, c.parent)) or unknown:
+            alone = False       # the scan of the referencing table stays: the least that is known
+        parts = [msg(f"tarama {scan_mb:,.1f} MB / {t.scan_mb_per_s:,.0f} MB/sn", f"scan {scan_mb:,.1f} MB / {t.scan_mb_per_s:,.0f} MB/s")
+                 + f" ({t.label_for('scan_mb_per_s')})"]
+        if entry_mb:
+            parts.append(msg(f"eşleştirme {entry_mb:,.1f} MB / {t.index_key_mb_per_s:,.0f} MB/sn",
+                             f"matching {entry_mb:,.1f} MB / {t.index_key_mb_per_s:,.0f} MB/s") + f" ({t.label_for('index_key_mb_per_s')})")
+        if lookups:
+            parts.append(msg(f"{lookups:,.0f} indeks araması x 2 okuma x {t.random_read_ms:g} ms", f"{lookups:,.0f} index lookups x 2 reads x {t.random_read_ms:g} ms"))
+        basis = msg("FK doğrulaması: ", "foreign key verification: ") + " + ".join(parts)
+        default = t.is_default("scan_mb_per_s") or bool(entry_mb and t.is_default("index_key_mb_per_s"))
+        if alone and work is Work.SCAN:
+            d.seconds, d.expected_seconds, d.basis, d.default_speed = seconds, expected, basis, default
+        elif seconds:
+            d.seconds += seconds
+            d.expected_seconds = d.expected_seconds + expected if d.expected_seconds is not None and expected is not None else None
+            d.basis += " + " + basis
+            d.default_speed = d.default_speed or default
+
+    def _fk_side(self, name: str, columns: tuple[str, ...], unknown: set[str]) -> _FkSide | None:
+        """The size of one table of a foreign key; its name goes to ``unknown`` when that is not known."""
+        table = self.resolver.table(name)
+        if table is None and name in self.resolver.created_in_script:
+            return None
+        rows = table.reltuples if table is not None else None
+        if table is not None and table.size_bytes == 0:
+            rows = 0            # never analyzed (reltuples -1), but empty
+        if table is None or table.size_bytes is None or rows is None or rows < 0:
+            unknown.add(name)
+            return None
+        if not columns:         # REFERENCES without a column list: the primary key
+            columns = next((tuple(c for c in i.columns if c) for i in table.indexes if i.is_primary), ()) or ("",)
+        width = sum(self._key_width(table, c, None) for c in columns) + INDEX_TUPLE_OVERHEAD
+        return _FkSide(table.size_bytes / 1024 / 1024, rows, rows * width / 1024 / 1024)
 
     def _index_specs(self, stmt: ParsedStatement, table: Table | None,
                      changes: list[TypeChange | None]) -> list[IndexSpec] | None:

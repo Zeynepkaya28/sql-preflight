@@ -7,6 +7,16 @@
 - A type change that rewrites the table (`int` → `bigint`, ...) verifies the foreign keys on the column again, on
   either side: PostgreSQL joins the two tables under the lock. The duration now includes it, and `FK_VERIFIED_AGAIN`
   names the foreign keys. A small table referenced by a large one was estimated far too short.
+- `ADD FOREIGN KEY` and `VALIDATE CONSTRAINT` of a foreign key were timed as one scan of the referencing table. They
+  join both tables, which took 15 times as long for 5 million rows on each side. The duration now uses the same
+  calculation as a type change, so large tables may turn from yellow to red. A small table that references a large one
+  stays fast: PostgreSQL looks its rows up in the index. Partitions of the referencing table are counted one by one.
+- `VALIDATE CONSTRAINT` of a foreign key also lists the ROW SHARE lock on the referenced table, and `ADD FOREIGN KEY`
+  the locks on the partitions of a partitioned referenced table. `CONSTRAINT_NOT_IN_SNAPSHOT` says when the
+  constraint is not known.
+- `ADD COLUMN ... REFERENCES` without a default is a catalog change: there is nothing to verify, and no scan.
+- `preflight calibrate` and the speeds measured with a snapshot no longer take the time of a foreign key verification
+  for a scan speed.
 
 ## 0.4.45
 
