@@ -48,6 +48,26 @@ def test_config_file(tmp_path):
     assert config.thresholds.rows_red == 500 and config.thresholds.rows_yellow == 10_000
 
 
+@pytest.mark.parametrize("section", ["thresholds", "throughput"])
+@pytest.mark.parametrize("value", ['"abc"', "[1]", "true", "-5", "0", "nan", "-inf"])
+def test_a_setting_that_is_not_a_positive_number_is_an_input_error(tmp_path, section, value):
+    """It ended in a traceback with exit code 1, which means "high risk", or was silently accepted."""
+    key = {"thresholds": "rows_red", "throughput": "scan_mb_per_s"}[section]
+    (tmp_path / "m.sql").write_text("SELECT 1;", encoding="utf-8")
+    for content in (f"[{section}]\n{key} = {value}\n", f"{section} = 5\n"):
+        (tmp_path / "c.toml").write_text(content, encoding="utf-8")
+        result = runner.invoke(app, ["check", str(tmp_path / "m.sql"), "--config", str(tmp_path / "c.toml")])
+        assert result.exit_code == EXIT_INPUT_ERROR and section in result.output, result.output
+
+
+def test_an_infinite_threshold_switches_it_off(tmp_path):
+    (tmp_path / ".preflight.toml").write_text("[thresholds]\nrows_red = inf\n", encoding="utf-8")
+    assert load_config(root=tmp_path).thresholds.rows_red == float("inf")
+    (tmp_path / ".preflight.toml").write_text("[throughput]\nscan_mb_per_s = inf\n", encoding="utf-8")
+    with pytest.raises(ConfigError):
+        load_config(root=tmp_path)
+
+
 def test_example_config_is_valid():
     config = load_config(ROOT / "examples" / ".preflight.toml")
     assert config.queries == "db/critical_queries.sql"

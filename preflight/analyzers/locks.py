@@ -35,7 +35,7 @@ from preflight.analyzers.lock_catalog import (
     blocked_operations,
     conflicts,
 )
-from preflight.analyzers.resolver import Resolver
+from preflight.analyzers.resolver import Resolver, TypeChange
 from preflight.analyzers.resources import ResourceEstimate, estimate_resources, fmt_bytes
 from preflight.common import Note, Severity
 from preflight.metadata.models import Column, Index, Table
@@ -203,10 +203,11 @@ class LockAnalyzer:
 
     def analyze(
         self, stmt: ParsedStatement, impact: ImpactReport | None, ctx: ScriptContext,
-        measured: Work | None = None,
+        measured: Work | None = None, rebuilt: set[str] | None = None,
     ) -> LockReport | None:
         """``measured``: the work the statement really did in the shadow database (if known);
-        it replaces the rule-based estimate used for the lock duration."""
+        it replaces the rule-based estimate used for the lock duration. ``rebuilt``: the existing
+        indexes it rebuilt there."""
         if stmt.category is StatementCategory.TRANSACTION or stmt.statement_type in {"SET", "RESET", "SHOW"}:
             return None
         report = LockReport(held_until="transaction" if ctx.in_transaction else "statement")
@@ -225,10 +226,13 @@ class LockAnalyzer:
             report.info("WORK_MEASURED", msg(f"Yapılacak iş gölge veritabanında ölçüldü: {_WORK_TR()[measured]}.", f"The work was measured in the shadow database: {_WORK_TR()[measured]}."))
         for note in work_notes:
             report.info("WORK_CAVEAT", note)
-        specs = self._index_specs(stmt, work_table) if work is Work.INDEX_BUILD else None
+        changes = self.resolver.type_changes(stmt.ddl, rebuilt) if work is Work.INDEX_BUILD and stmt.ddl else []
+        specs = self._index_specs(stmt, work_table, changes) if work is Work.INDEX_BUILD else None
         if specs:
-            work_table = self._with_new_collations(stmt, work_table)
+            work_table = self._with_new_collations(changes, work_table)
         report.duration = self._duration(work, work_table, impact, specs)
+        if any(c is not None and c.rechecked for c in changes):
+            self._add_check_scan(report.duration, work_table)
         report.workload = self._blocked_workload(report)
         report.resources = self._resources(stmt, work, work_table, impact, report)
         self._advice(report, ctx)
@@ -561,6 +565,17 @@ class LockAnalyzer:
                     if fk.name == sub.target:
                         locks.add(f"{fk.ref_schema}.{fk.ref_table}", STATEMENT_LOCKS["FK_DROP_REFERENCED"],
                                   msg(f"{fk.name} FK'si kaldırılırken referans verilen tablo", f"referenced table while dropping FK {fk.name}"))
+            if sub.raw_type == "AT_AlterColumnType" and table is not None:
+                others = [(fk.name, fk.ref_schema, fk.ref_table) for fk in self.resolver.foreign_keys_from(table)
+                          if sub.target in fk.columns]
+                others += [(fk.name, fk.schema, fk.table) for fk in self.resolver.foreign_keys_referencing(table)
+                           if sub.target in fk.ref_columns]
+                for name, schema, other in others:
+                    if f"{schema}.{other}" == target:
+                        continue
+                    reason = msg(f"{sub.action} {sub.target}: {name} FK'sinin diğer tablosu", f"{sub.action} {sub.target}: other table of FK {name}")
+                    locks.add(f"{schema}.{other}", STATEMENT_LOCKS["FK_COLUMN_TYPE"], reason)
+                    self._to_partitions(TableRef(name=other, schema=schema), STATEMENT_LOCKS["FK_COLUMN_TYPE"], reason, locks, report)
             if sub.raw_type == "AT_AttachPartition" and sub.target:
                 locks.add(sub.target, STATEMENT_LOCKS["ATTACH PARTITION (partition)"], msg("ATTACH PARTITION (eklenen bölüm)", "ATTACH PARTITION (attached partition)"))
                 default = self.resolver.default_partition(table) if ddl.operation == "ALTER TABLE" else None
@@ -717,7 +732,21 @@ class LockAnalyzer:
             expected_seconds=size / 1024 / 1024 / typical if typical else None,
         )
 
-    def _index_specs(self, stmt: ParsedStatement, table: Table | None) -> list[IndexSpec] | None:
+    def _add_check_scan(self, d: DurationEstimate, table: Table | None) -> None:
+        """Each index build reads the table by itself; verifying the CHECK constraints reads it once more, all of
+        them in one scan (scans counted on PostgreSQL 18, tests/test_type_change_rebuilds.py)."""
+        if d.seconds is None or table is None or not table.size_bytes:
+            return
+        mb, rate = table.size_bytes / 1024 / 1024, self.throughput.scan_mb_per_s
+        label, typical = self.throughput.label_for("scan_mb_per_s"), self.throughput.typical_for("scan_mb_per_s")
+        d.seconds += mb / rate
+        d.expected_seconds = d.expected_seconds + mb / typical if d.expected_seconds is not None and typical else None
+        d.default_speed = d.default_speed or self.throughput.is_default("scan_mb_per_s")
+        d.basis += msg(f" + CHECK doğrulaması {mb:,.1f} MB / {rate:,.0f} MB/sn ({label})",
+                       f" + CHECK verification {mb:,.1f} MB / {rate:,.0f} MB/s ({label})")
+
+    def _index_specs(self, stmt: ParsedStatement, table: Table | None,
+                     changes: list[TypeChange | None]) -> list[IndexSpec] | None:
         """The indexes the statement builds; None when not known (the table-size formula is used)."""
         ddl = stmt.ddl
         if ddl is None:
@@ -735,7 +764,7 @@ class LockAnalyzer:
             return [self._existing_index_spec(i) for i in indexes] or None
         specs = []
         rebuilt: list[Index] = []
-        for sc in ddl.subcommands:
+        for sc, change in zip(ddl.subcommands, changes):
             d = sc.details
             if sc.raw_type == "AT_AddConstraint" and not d.get("using_index"):
                 if d.get("constraint_type") in {"PRIMARY", "UNIQUE"}:
@@ -745,7 +774,6 @@ class LockAnalyzer:
             elif sc.raw_type == "AT_AddColumn" and {"PRIMARY", "UNIQUE"} & set(d.get("constraints") or []):
                 specs.append(IndexSpec("btree", (sc.target,)))
             elif sc.raw_type == "AT_AlterColumnType":
-                change = self.resolver.type_change(ddl.target_table, sc)
                 # an index on two changed columns is rebuilt once
                 rebuilt += [i for i in (change.rebuilt if change else []) if i not in rebuilt]
         return specs + [self._existing_index_spec(i) for i in rebuilt] or None
@@ -756,15 +784,12 @@ class LockAnalyzer:
         return IndexSpec(i.method.lower(), tuple(i.columns), i.definition, (byte_order,) * len(i.columns),
                          i.n_key_columns)
 
-    def _with_new_collations(self, stmt: ParsedStatement, table: Table | None) -> Table | None:
+    @staticmethod
+    def _with_new_collations(changes: list[TypeChange | None], table: Table | None) -> Table | None:
         """The table with the collations ALTER COLUMN TYPE gives its columns: an index leaving "C" is sorted in
         the new, slower order."""
-        if table is None or stmt.ddl is None:
-            return table
-        changes = [self.resolver.type_change(stmt.ddl.target_table, s) for s in stmt.ddl.subcommands
-                   if s.raw_type == "AT_AlterColumnType"]
         new = {c.column.name: c.new_collation for c in changes if c is not None and c.collation_changes}
-        if not new:
+        if not new or table is None:
             return table
         return replace(table, columns=[replace(c, collation=new[c.name]) if c.name in new else c
                                        for c in table.columns])

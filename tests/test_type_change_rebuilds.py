@@ -20,10 +20,15 @@ SETUP = """
 DROP SCHEMA IF EXISTS tr CASCADE;
 CREATE SCHEMA tr;
 CREATE TABLE tr.p (k varchar(10) COLLATE "C" PRIMARY KEY);
+CREATE TABLE tr.d (v varchar(10) PRIMARY KEY);
 CREATE TABLE tr.t (id int, c varchar(10) COLLATE "C", d varchar(10), ck varchar(10), nv varchar(10), bare varchar(10) COLLATE "C",
-                   num numeric(10,2), "Mix" varchar(10) COLLATE "C", fk varchar(10) COLLATE "C" REFERENCES tr.p (k));
+                   num numeric(10,2), "Mix" varchar(10) COLLATE "C", fk varchar(10) COLLATE "C" REFERENCES tr.p (k),
+                   ic varchar(10) COLLATE "C", uq varchar(10) COLLATE "C" UNIQUE);
+CREATE TABLE tr.fd (v varchar(10) REFERENCES tr.d (v));
 INSERT INTO tr.p SELECT g::text FROM generate_series(1, 200) g;
-INSERT INTO tr.t SELECT g, g::text, g::text, 'a', 'a', 'x', 1, 'm', g::text FROM generate_series(1, 200) g;
+INSERT INTO tr.d SELECT g::text FROM generate_series(1, 200) g;
+INSERT INTO tr.fd SELECT g::text FROM generate_series(1, 200) g;
+INSERT INTO tr.t SELECT g, g::text, g::text, 'a', 'a', 'x', 1, 'm', g::text, 'i', g::text FROM generate_series(1, 200) g;
 CREATE INDEX c_plain ON tr.t (c);
 CREATE INDEX c_second ON tr.t (id, c);
 CREATE INDEX c_hash ON tr.t USING hash (c);
@@ -40,6 +45,9 @@ CREATE INDEX d_lower ON tr.t (lower(d));
 CREATE INDEX num_plain ON tr.t (num);
 CREATE INDEX mix_plain ON tr.t ("Mix");
 ALTER TABLE tr.t ADD CONSTRAINT ck_check CHECK (ck <> 'zz');
+CREATE INDEX ic_plain ON tr.t (ic);
+ALTER TABLE tr.t ADD CONSTRAINT ic_check CHECK (ic <> 'zz');
+ALTER TABLE tr.t ADD CONSTRAINT ic_check2 CHECK (ic <> 'yy');
 ALTER TABLE tr.t ADD CONSTRAINT nv_check CHECK (nv <> 'zz') NOT VALID;
 CREATE TABLE tr.part (id int, v varchar(10) COLLATE "C", n int, w varchar(10), u varchar(10)) PARTITION BY RANGE (id);
 CREATE TABLE tr.part_1 PARTITION OF tr.part FOR VALUES FROM (0) TO (1000);
@@ -48,6 +56,10 @@ CREATE INDEX part_v ON tr.part (v);
 CREATE INDEX part_w ON tr.part (id) INCLUDE (w);
 CREATE INDEX part_1_u ON tr.part_1 (u);
 CREATE INDEX part_1_local ON tr.part_1 (lower(v));
+CREATE TABLE tr.pp (k int, v varchar(10), PRIMARY KEY (k, v)) PARTITION BY RANGE (k);
+CREATE TABLE tr.pp_1 PARTITION OF tr.pp FOR VALUES FROM (0) TO (1000);
+CREATE TABLE tr.fp (k int, v varchar(10), w varchar(10) REFERENCES tr.d (v), FOREIGN KEY (k, v) REFERENCES tr.pp (k, v)) PARTITION BY RANGE (k);
+CREATE TABLE tr.fp_1 PARTITION OF tr.fp FOR VALUES FROM (0) TO (1000);
 ANALYZE tr.p; ANALYZE tr.t; ANALYZE tr.part;
 """
 STATEMENTS = [
@@ -67,6 +79,14 @@ STATEMENTS = [
     'ALTER TABLE tr.t ALTER COLUMN "Mix" TYPE text',
     "ALTER TABLE tr.p ALTER COLUMN k TYPE text",
     "ALTER TABLE tr.t ALTER COLUMN c TYPE text, ALTER COLUMN d TYPE text",
+    # an index and CHECK constraints on one column
+    "ALTER TABLE tr.t ALTER COLUMN ic TYPE text",
+    'ALTER TABLE tr.t ALTER COLUMN ic TYPE text COLLATE "C"',
+    "ALTER TABLE tr.t ALTER COLUMN ic TYPE text, ALTER COLUMN ck TYPE text",
+    "ALTER TABLE tr.t ALTER COLUMN uq TYPE text",
+    # both sides of a foreign key: not verified again, whether or not the key's index is rebuilt
+    "ALTER TABLE tr.d ALTER COLUMN v TYPE text",
+    "ALTER TABLE tr.fd ALTER COLUMN v TYPE text",
     "ALTER TABLE tr.t ALTER COLUMN c TYPE text, ALTER COLUMN id TYPE bigint",
     "ALTER TABLE tr.part ALTER COLUMN v TYPE text",
     'ALTER TABLE tr.part ALTER COLUMN v TYPE text COLLATE "C"',
@@ -87,8 +107,9 @@ def tr(admin_dsn):
         conn.execute("DROP SCHEMA tr CASCADE")
 
 
-def _on_pg18(dsn: str, sql: str) -> tuple[str, set[str]]:
-    """The work PostgreSQL does and the indexes it rebuilds, in a transaction that is rolled back."""
+def _on_pg18(dsn: str, sql: str) -> tuple[str, set[str], int]:
+    """The work PostgreSQL does, the indexes it rebuilds and the table scans beyond the one each index build
+    makes (constraints verified again, on any table), in a transaction that is rolled back."""
     def state(conn):
         files = {n: (f, k) for n, f, k in conn.execute(
             "SELECT relname, relfilenode, relkind::text FROM pg_class WHERE relnamespace = 'tr'::regnamespace "
@@ -103,14 +124,16 @@ def _on_pg18(dsn: str, sql: str) -> tuple[str, set[str]]:
         conn.rollback()
     new = {n for n in files2 if files[n] != files2[n]}
     if any(files2[n][1] == "r" for n in new):
-        return "rewrite", set()
-    return ("index_build" if new else "scan" if scans2 != scans else "metadata"), new
+        return "rewrite", set(), 0
+    extra = sum(scans2.values()) - sum(scans.values()) - len(new)
+    return ("index_build" if new else "scan" if extra else "metadata"), new, extra
 
 
 def _names(sa) -> set[str]:
     found = [f.message for f in sa.migration.findings if f.code == "TYPE_CHANGE_INDEX_REBUILD"]
     known = ["c_plain", "c_second", "c_hash", "c_brin", "c_pattern", "c_lower", "c_where", "c_partial_key", "c_include",
-             "only_id", "id_where", "d_plain", "d_lower", "num_plain", "mix_plain", "p_pkey", "part_v", "part_w", "part_1_u", "part_1_local"]
+             "only_id", "id_where", "d_plain", "d_lower", "num_plain", "mix_plain", "p_pkey", "d_pkey", "ic_plain",
+             "t_uq_key", "bare_own", "part_v", "part_w", "part_1_u", "part_1_local"]
     listed = {w.strip(",") for m in found for w in m.split()}
     return {n for n in known if n in listed}
 
@@ -118,12 +141,14 @@ def _names(sa) -> set[str]:
 @pytest.mark.postgres
 @pytest.mark.parametrize("sql", STATEMENTS)
 def test_rules_match_postgres18(admin_dsn, tr, sql):
-    work, rebuilt = _on_pg18(admin_dsn, sql)
+    work, rebuilt, extra = _on_pg18(admin_dsn, sql)
     sa = analyze_script(sql + ";", tr).statements[0]
     assert (sa.migration.work_source, sa.migration.work, sa.locks.duration.work) == ("rules", work, work)
     if work != "rewrite":
         assert _names(sa) == {PARENT.get(n, n) for n in rebuilt}
-        assert ("TYPE_CHANGE_CHECK_SCAN" in {f.code for f in sa.migration.findings}) == (work == "scan")
+        assert ("TYPE_CHANGE_CHECK_SCAN" in {f.code for f in sa.migration.findings}) == (extra == 1)
+        assert extra in (0, 1)      # one scan verifies all CHECK constraints; a foreign key would add its own
+        assert ("CHECK" in sa.locks.duration.basis) == (work == "index_build" and extra == 1)
 
 
 @pytest.fixture(scope="module")
@@ -138,9 +163,11 @@ def tr_shadow(shadow_server, tr):
     'ALTER TABLE tr.t ALTER COLUMN bare TYPE text', "ALTER TABLE tr.t ALTER COLUMN ck TYPE text",
     "ALTER TABLE tr.p ALTER COLUMN k TYPE text", "ALTER TABLE tr.t ALTER COLUMN d TYPE text",
     "ALTER TABLE tr.t ALTER COLUMN c TYPE text", "ALTER TABLE tr.part ALTER COLUMN v TYPE text",
-    "ALTER TABLE tr.part ALTER COLUMN n TYPE bigint"])
+    "ALTER TABLE tr.part ALTER COLUMN n TYPE bigint", "ALTER TABLE tr.t ALTER COLUMN ic TYPE text",
+    # the statements run one after the other in one shadow: each on columns of its own
+    "ALTER TABLE tr.t ALTER COLUMN \"Mix\" TYPE text, ALTER COLUMN uq TYPE text"])
 def test_the_shadow_measures_rebuilt_indexes(admin_dsn, tr, tr_shadow, sql):
-    work, rebuilt = _on_pg18(admin_dsn, sql)
+    work, rebuilt, _ = _on_pg18(admin_dsn, sql)
     sa = analyze_script(sql + ";", tr, ShadowExplainSource(tr_shadow)).statements[0]
     assert (sa.migration.work_source, sa.migration.work, sa.locks.duration.work) == ("shadow", work, work), sa.notes
     assert _names(sa) == {PARENT.get(n, n) for n in rebuilt}
@@ -168,10 +195,10 @@ def test_the_alternatives_are_lighter(admin_dsn, tr):
         return next(f.alternative for f in sa.migration.findings if f.code == code)
 
     keep = alternative("ALTER TABLE tr.p ALTER COLUMN k TYPE text", "TYPE_CHANGE_INDEX_REBUILD")
-    assert _on_pg18(admin_dsn, keep.steps[0]) == ("metadata", set())
+    assert _on_pg18(admin_dsn, keep.steps[0]) == ("metadata", set(), 0)
     check = alternative("ALTER TABLE tr.t ALTER COLUMN ck TYPE text", "TYPE_CHANGE_CHECK_SCAN")
     assert len(check.steps) == 2
-    assert _on_pg18(admin_dsn, check.steps[0]) == ("metadata", set())
+    assert _on_pg18(admin_dsn, check.steps[0]) == ("metadata", set(), 0)
     with psycopg.connect(admin_dsn) as conn:
         for step in check.steps:
             conn.execute(step)
@@ -180,17 +207,104 @@ def test_the_alternatives_are_lighter(admin_dsn, tr):
 
 
 @pytest.mark.postgres
-def test_an_index_with_its_own_collation_is_counted_although_postgresql_keeps_it(admin_dsn, tr):
-    """The cautious side: the rules do not tell which collation an index key was given."""
+def test_an_index_with_its_own_collation_is_counted_only_without_the_shadow(admin_dsn, shadow_server, tr):
+    """The cautious side: the rules do not tell which collation an index key was given. The shadow does."""
     with psycopg.connect(admin_dsn, autocommit=True) as conn:
         conn.execute('CREATE INDEX bare_own ON tr.t (bare COLLATE "en_US.utf8")')
         try:
             sql = "ALTER TABLE tr.t ALTER COLUMN bare TYPE text"
-            assert _on_pg18(admin_dsn, sql) == ("metadata", set())
+            assert _on_pg18(admin_dsn, sql) == ("metadata", set(), 0)
             snap = take_snapshot(admin_dsn, schemas=["tr"], measure_throughput=False)
             assert analyze_script(sql + ";", snap).statements[0].migration.work == "index_build"
+            # next to an index that is rebuilt: only that one is named and timed
+            conn.execute("CREATE INDEX bare_plain ON tr.t (bare)")
+            snap = take_snapshot(admin_dsn, schemas=["tr"], measure_throughput=False)
+            rules = analyze_script(sql + ";", snap).statements[0]
+            db = ShadowDatabase(shadow_server, snap).build()
+            try:
+                shadow = analyze_script(sql + ";", snap, ShadowExplainSource(db)).statements[0]
+            finally:
+                db.drop()
+            assert _on_pg18(admin_dsn, sql)[1] == {"bare_plain"}
+            assert "bare_own" in _names(rules) and "bare_own" not in _names(shadow)
+            message = next(f.message for f in shadow.migration.findings if f.code == "TYPE_CHANGE_INDEX_REBUILD")
+            assert "bare_plain" in message
+            assert (len(rules.locks.duration.work_mb), len(shadow.locks.duration.work_mb)) == (2, 1)
         finally:
+            conn.execute("DROP INDEX IF EXISTS tr.bare_plain")
             conn.execute("DROP INDEX tr.bare_own")
+
+
+@pytest.mark.postgres
+@pytest.mark.parametrize("sql", [
+    "ALTER TABLE tr.p ALTER COLUMN k TYPE text", "ALTER TABLE tr.t ALTER COLUMN fk TYPE text",
+    "ALTER TABLE tr.d ALTER COLUMN v TYPE text", "ALTER TABLE tr.fd ALTER COLUMN v TYPE text",
+    "ALTER TABLE tr.fp ALTER COLUMN w TYPE text", "ALTER TABLE tr.fp ALTER COLUMN v TYPE text",
+    "ALTER TABLE tr.pp ALTER COLUMN v TYPE text", "ALTER TABLE tr.t ALTER COLUMN c TYPE text"])
+def test_the_other_table_of_a_foreign_key_is_locked_too(admin_dsn, tr, sql):
+    with psycopg.connect(admin_dsn) as conn:
+        conn.execute(sql)
+        real = {n for n, in conn.execute(
+            "SELECT DISTINCT 'tr.' || c.relname FROM pg_locks l JOIN pg_class c ON c.oid = l.relation "
+            "WHERE l.pid = pg_backend_pid() AND l.mode = 'AccessExclusiveLock' AND c.relkind IN ('r', 'p') "
+            "AND c.relnamespace = 'tr'::regnamespace")}
+        conn.rollback()
+    sa = analyze_script(sql + ";", tr).statements[0]
+    assert {t.table for t in sa.locks.tables if t.mode == "ACCESS EXCLUSIVE"} == real
+
+
+@pytest.mark.postgres
+def test_the_check_scan_is_added_to_the_index_builds(tr):
+    def seconds(sql, constraints=True):
+        tables = [dataclasses.replace(t, reltuples=1e8, relpages=1_000_000, size_bytes=8 * 2**30,
+                                      constraints=t.constraints if constraints else [])
+                  if t.name == "t" else t for t in tr.tables]
+        return analyze_script(sql, dataclasses.replace(tr, tables=tables)).statements[0].locks.duration.seconds
+
+    index = "ALTER TABLE tr.t ALTER COLUMN ic TYPE text;"
+    scan = seconds("ALTER TABLE tr.t ALTER COLUMN ck TYPE text;")
+    assert scan > 10
+    assert seconds(index) == pytest.approx(seconds(index, constraints=False) + scan)
+    # several columns with CHECK constraints: still one scan
+    both = "ALTER TABLE tr.t ALTER COLUMN ic TYPE text, ALTER COLUMN ck TYPE text;"
+    assert seconds(both) == pytest.approx(seconds(index))
+
+
+@pytest.mark.postgres
+@pytest.mark.parametrize(("sql", "index", "droppable"), [
+    ('ALTER TABLE tr.t ALTER COLUMN d TYPE varchar(20) COLLATE "C"', "d_plain", True),
+    ('ALTER TABLE tr.t ALTER COLUMN uq TYPE text COLLATE "POSIX"', "t_uq_key", False),
+    ('ALTER TABLE tr.p ALTER COLUMN k TYPE text COLLATE "POSIX"', "p_pkey", False),
+    ('ALTER TABLE tr.part ALTER COLUMN v TYPE text COLLATE "C"', "part_v", False),
+])
+def test_dropping_the_index_is_only_suggested_where_postgresql_allows_it(admin_dsn, tr, sql, index, droppable):
+    sa = analyze_script(sql + ";", tr).statements[0]
+    alt = next(f.alternative for f in sa.migration.findings if f.code == "TYPE_CHANGE_INDEX_REBUILD")
+    assert ("DROP INDEX CONCURRENTLY" in alt.explanation) == droppable
+    assert any("ADD COLUMN" in s for s in alt.steps) != droppable       # expand / contract instead
+    with psycopg.connect(admin_dsn, autocommit=True) as conn:
+        if droppable:
+            definition = conn.execute("SELECT pg_get_indexdef(%s::regclass)", (f"tr.{index}",)).fetchone()[0]
+            conn.execute(f"DROP INDEX CONCURRENTLY tr.{index}")
+            conn.execute(definition)
+        else:
+            with pytest.raises(psycopg.Error):
+                conn.execute(f"DROP INDEX CONCURRENTLY tr.{index}")
+
+
+@pytest.mark.postgres
+def test_an_index_the_replica_identity_or_a_foreign_key_needs_is_not_dropped(tr):
+    def explanation(table, **index):
+        tables = [dataclasses.replace(t, indexes=[dataclasses.replace(i, **index) for i in t.indexes])
+                  if t.name == table else t for t in tr.tables]
+        sql = f"ALTER TABLE tr.{table} ALTER COLUMN {'k' if table == 'p' else 'd'} TYPE text COLLATE \"POSIX\";"
+        sa = analyze_script(sql, dataclasses.replace(tr, tables=tables)).statements[0]
+        return next(f.alternative.explanation for f in sa.migration.findings if f.code == "TYPE_CHANGE_INDEX_REBUILD")
+
+    assert "DROP INDEX CONCURRENTLY" in explanation("t")
+    assert "DROP INDEX CONCURRENTLY" not in explanation("t", is_replica_identity=True)
+    # a foreign key can point at a unique index that belongs to no constraint
+    assert "DROP INDEX CONCURRENTLY" not in explanation("p", constraint=None, is_primary=False)
 
 
 @pytest.mark.parametrize(("old", "new", "same"), [

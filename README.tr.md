@@ -438,7 +438,7 @@ belirlenir:
   değişince kolonun indekslerini yeniden kurar (`COLLATE` yazılmazsa tipin varsayılanına döner); kolonu kullanan ifade
   indekslerini, kısmi indeksleri ve bölümlenmiş tabloların indekslerini her zaman yeniden kurar; kolonda CHECK kısıtı
   varsa tabloyu tarar. Bunlar indeks oluşturma ya da tarama olarak raporlanır. Kendi `COLLATE`'i olan bir indeks,
-  PostgreSQL onu korusa da yeniden kurulacak sayılır. Geri kalan her şey yeniden yazım sayılır: `USING` ifadesi,
+  PostgreSQL onu korusa da yeniden kurulacak sayılır; hangilerinin kurulduğunu `--shadow` ölçer. Geri kalan her şey yeniden yazım sayılır: `USING` ifadesi,
   domain ya da dizi tipi, `timestamp → timestamptz` (yalnızca `TimeZone` UTC ise yeniden yazmaz) ve
   script'in daha önceki bir ifadesinin kolonlarını değiştirdiği (tip, ekleme, silme, yeniden adlandırma) bir
   tablodaki kolon.
@@ -456,7 +456,7 @@ gerçekten daha hafif oldukları doğrulanır:
 | `NOT_NULL_SCAN` | `SET NOT NULL` tam tarama | PostgreSQL 18: `ADD CONSTRAINT ... NOT NULL col NOT VALID` + `VALIDATE CONSTRAINT` |
 | `UNIQUE_INDEX_BUILD` | `ADD UNIQUE/PRIMARY KEY` indeksi kilit altında kurar | `CREATE UNIQUE INDEX CONCURRENTLY` + `... USING INDEX` |
 | `TYPE_CHANGE_REWRITE` | Tip değişikliği tabloyu yeniden yazar | Expand/contract: yeni kolon, parça parça doldurma, kısa yeniden adlandırma |
-| `TYPE_CHANGE_INDEX_REBUILD` | Tip değişikliği satırları korur ama indeksleri yeniden kurar (yeni collation, ifade / kısmi indeks, bölümlenmiş tablo) | Kolonun `COLLATE`'ini yazın ya da indeksleri değişikliğin dışında `CONCURRENTLY` kurun |
+| `TYPE_CHANGE_INDEX_REBUILD` | Tip değişikliği satırları korur ama indeksleri yeniden kurar (yeni collation, ifade / kısmi indeks, bölümlenmiş tablo) | Kolonun `COLLATE`'ini yazın ya da indeksleri değişikliğin dışında `CONCURRENTLY` kurun; indeks silinemiyorsa (kısıt, FK, replica identity, bölümlenmiş tablo) expand/contract |
 | `TYPE_CHANGE_CHECK_SCAN` | Tip değişikliği kolonun CHECK kısıtlarını yeniden doğrular: tam tarama | Kısıtı aynı ifadede silip `NOT VALID` ekleyin + `VALIDATE CONSTRAINT` |
 | `ADD_COLUMN_REWRITE` | Volatile default / STORED generated kolon | Varsayılansız ekle + `SET DEFAULT` + parça parça doldur; veya PG18 `VIRTUAL` generated kolon |
 | `TABLE_REWRITE` | `VACUUM FULL`, `CLUSTER`, `SET LOGGED/TABLESPACE` | pg_repack / pg_squeeze veya bakım penceresi |
@@ -806,7 +806,8 @@ bağlanmaz; gölge veritabanını atlamak için (Docker gerekmez) `--no-shadow` 
 `queries`, `search_path`, `shadow`, `shadow_image`, `max_snapshot_age_days`, `[ignore]`, `[thresholds]`,
 `[throughput]`, `[[generate]]`. `ci` dosyayı depo kökünden, `check` ve `gate` çalışılan dizinden okur (veya `--config` ile verilir);
 `check` komutunun `--fail-on` değeri yapılandırmadan bağımsızdır.
-Bilinmeyen ayarlar hata verir; böylece yazım hataları sessizce yok sayılmaz.
+Bilinmeyen ayarlar hata verir; böylece yazım hataları sessizce yok sayılmaz. `[thresholds]` ve `[throughput]`
+değerleri pozitif sayı olmalıdır; `inf` bir eşiği kapatır.
 
 ### Migration araçları (`[[generate]]`)
 

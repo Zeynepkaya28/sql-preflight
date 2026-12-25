@@ -29,9 +29,9 @@ from pglast.stream import RawStream
 
 from preflight.analyzers.lock_catalog import LockMode, Work
 from preflight.analyzers.locks import LockReport
-from preflight.analyzers.resolver import Resolver
+from preflight.analyzers.resolver import Resolver, TypeChange
 from preflight.common import Severity
-from preflight.metadata.models import Table
+from preflight.metadata.models import Index, Table
 from preflight.parser.models import DdlSubcommand, ParsedStatement, StatementCategory
 
 _SIMPLE_IDENT = re.compile(r"^[a-z_][a-z0-9_$]*$")
@@ -100,6 +100,7 @@ class MigrationAnalyzer:
     def __init__(self, resolver: Resolver) -> None:
         self.resolver = resolver
         self._shadow_error = False
+        self._rebuilt: set[str] = set()   # existing indexes the statement rebuilt in the shadow
 
     def analyze(
         self,
@@ -112,6 +113,7 @@ class MigrationAnalyzer:
         if stmt.category is not StatementCategory.DDL and stmt.statement_type not in {"VACUUM"}:
             return None
         self._shadow_error = effects is not None and bool(effects.error)
+        self._rebuilt = set(effects.rebuilt_indexes) if effects is not None else set()
         work = measured_work(stmt, effects)
         report = MigrationReport(
             work=(work.value if work else (locks.duration.work if locks and locks.duration else "unknown")),
@@ -284,6 +286,7 @@ class MigrationAnalyzer:
         cmds = list(node.cmds) if isinstance(node, ast.AlterTableStmt) else []
         measured = report.work_source == "shadow"
         rewrite = report.work == Work.REWRITE.value
+        changes = self.resolver.type_changes(ddl, self._rebuilt if measured else None)
         for i, sub in enumerate(ddl.subcommands):
             cmd = cmds[i] if i < len(cmds) else None
             self._data_checks(report, sub, table, tname)
@@ -301,7 +304,7 @@ class MigrationAnalyzer:
             elif raw == "AT_AlterColumnType" and (rewrite if measured else self._static_type_rewrite(sub, ddl)):
                 self._type_change(report, sub, table, tname, measured)
             elif raw == "AT_AlterColumnType":
-                self._kept_type_change(report, sub, ddl, table, tname, measured)
+                self._kept_type_change(report, sub, changes[i], table, tname, measured)
             elif raw == "AT_AddColumn" and (rewrite or (not measured and self._static_add_column_rewrite(sub))):
                 self._add_column_rewrite(report, sub, table, tname)
             elif raw in {"AT_SetLogged", "AT_SetUnLogged", "AT_SetTableSpace", "AT_SetAccessMethod"}:
@@ -404,8 +407,9 @@ class MigrationAnalyzer:
                        "SHARE UPDATE EXCLUSIVE ile doğrular. (PostgreSQL 18'de ölçüldü: VALIDATE sonrası kolon NOT NULL olur.)", "The first step needs no scan and blocks NULLs in new rows at once; VALIDATE checks the existing rows "
 "with SHARE UPDATE EXCLUSIVE. (Measured on PostgreSQL 18: after VALIDATE the column is NOT NULL.)")))
 
-    def _type_change(self, report: MigrationReport, sub: DdlSubcommand, table: Table | None, tname: str,
-                     measured: bool) -> None:
+    @staticmethod
+    def _expand_contract(sub: DdlSubcommand, table: Table | None, tname: str) -> SafeAlternative:
+        """A new column of the new type, filled in batches, then swapped in by renaming."""
         col = sub.target or "col"
         new_type = sub.details.get("type") or "yeni_tip"
         if sub.details.get("collate"):
@@ -423,6 +427,17 @@ class MigrationAnalyzer:
             f"ALTER TABLE {qt} RENAME COLUMN {ident(tmp)} TO {ident(col)}; COMMIT;",
             msg(f"ALTER TABLE {qt} DROP COLUMN {ident(col + '_old')};  -- uygulama eski kolonu kullanmayı bıraktıktan sonra", f"ALTER TABLE {qt} DROP COLUMN {ident(col + '_old')};  -- once the application no longer uses the old column"),
         ]
+        return SafeAlternative(msg("Expand / contract (yeni kolon + parça parça doldurma)", "Expand / contract (new column + backfill in batches)"), steps,
+                               msg("Uzun ACCESS EXCLUSIVE kilit yerine yalnızca kısa yeniden adlandırma kilitleri alınır. "
+                               "Kolonu kullanan indeks, kısıt ve view'ları yeni kolon için yeniden oluşturmayı unutmayın.", "Only short rename locks are taken instead of a long ACCESS EXCLUSIVE lock. "
+"Remember to recreate indexes, constraints and views that use the column for the new column."))
+
+    def _type_change(self, report: MigrationReport, sub: DdlSubcommand, table: Table | None, tname: str,
+                     measured: bool) -> None:
+        col = sub.target or "col"
+        new_type = sub.details.get("type") or "yeni_tip"
+        if sub.details.get("collate"):
+            new_type += f" COLLATE {sub.details['collate']}"
         if measured:
             note_text = msg(f"{col} kolonunun tipini {new_type} yapmak tabloyu ve indekslerini yeniden yazıyor (gölgede ölçüldü).", f"Changing the type of column {col} to {new_type} rewrites the table and its indexes (measured in the shadow).")
         else:
@@ -431,25 +446,29 @@ class MigrationAnalyzer:
             note_text = (msg(f"{col} kolonunun tipini {new_type} yapmak büyük olasılıkla tabloyu ve indekslerini yeniden yazar "
                    f"(bazı genişletmeler, ör. varchar(n) büyütme, yazmaz; {why}).", f"Changing the type of column {col} to {new_type} very likely rewrites the table and its indexes "
 f"(some widenings, e.g. growing varchar(n), do not; {why})."))
-        report.add("TYPE_CHANGE_REWRITE", Severity.WARNING, note_text,
-                   SafeAlternative(msg("Expand / contract (yeni kolon + parça parça doldurma)", "Expand / contract (new column + backfill in batches)"), steps,
-                                   msg("Uzun ACCESS EXCLUSIVE kilit yerine yalnızca kısa yeniden adlandırma kilitleri alınır. "
-                                   "Kolonu kullanan indeks, kısıt ve view'ları yeni kolon için yeniden oluşturmayı unutmayın.", "Only short rename locks are taken instead of a long ACCESS EXCLUSIVE lock. "
-"Remember to recreate indexes, constraints and views that use the column for the new column.")))
+        report.add("TYPE_CHANGE_REWRITE", Severity.WARNING, note_text, self._expand_contract(sub, table, tname))
 
-    def _kept_type_change(self, report: MigrationReport, sub: DdlSubcommand, ddl: Any, table: Table | None,
+    def _not_droppable(self, table: Table, indexes: list[Index]) -> list[str]:
+        """The indexes that DROP / CREATE INDEX CONCURRENTLY cannot replace: DROP INDEX refuses the index of a
+        constraint ("cannot drop index ... because constraint ... requires it") and a unique index a foreign key
+        points at, and without the replica identity a published table refuses UPDATE and DELETE."""
+        fk_targets = [set(fk.ref_columns) for fk in self.resolver.foreign_keys_referencing(table)]
+        return [ix.name for ix in indexes if ix.constraint or ix.is_primary or ix.is_replica_identity
+                or (ix.is_unique and not ix.is_partial and set(ix.key_columns or ix.columns) in fk_targets)]
+
+    def _kept_type_change(self, report: MigrationReport, sub: DdlSubcommand, change: TypeChange | None, table: Table | None,
                           tname: str, measured: bool) -> None:
         """The table is not rewritten, but indexes may be rebuilt and CHECK constraints verified again."""
-        change = self.resolver.type_change(ddl.target_table, sub)
-        if change is None:
+        if change is None or table is None:
             return
         schema, _, tbl = tname.rpartition(".")
         qt, col, new_type = f"{ident(schema)}.{ident(tbl)}", ident(sub.target or ""), sub.details.get("type")
         source = msg("gölgede ölçüldü", "measured in the shadow") if measured else msg("kurallarla tahmin", "estimated by rules")
-        if change.rebuilt and (not measured or report.work == Work.INDEX_BUILD.value):
+        if change.rebuilt:
             names = ", ".join(i.name for i in change.rebuilt)
             old = change.column.collation
-            partitioned = table is not None and table.kind == "p"
+            partitioned = table.kind == "p"
+            fixed = self._not_droppable(table, change.rebuilt)
             if change.collation_changes and old and not sub.details.get("collate") and not partitioned:
                 why = msg(f"COLLATE yazılmadığı için kolonun collation'ı {old} yerine varsayılana dönüyor ve indekslerin "
                           "sıralaması değişiyor", f"without COLLATE the column's collation goes from {old} back to the "
@@ -467,18 +486,27 @@ f"(some widenings, e.g. growing varchar(n), do not; {why})."))
                     if change.collation_changes else \
                     msg("PostgreSQL, kolonu kullanan ifade indekslerini ve kısmi indeksleri tip değişince yeniden kurar",
                         "PostgreSQL rebuilds expression and partial indexes that use a column whose type changes")
-                alternative = SafeAlternative(
+                alternative = self._expand_contract(sub, table, tname) if partitioned or fixed else SafeAlternative(
                     msg("İndeksleri kilit dışında kur", "Build the indexes outside the lock"), [],
                     msg("İndeks o sırada gerekli değilse: DROP INDEX CONCURRENTLY, tip değişikliği, ardından CREATE INDEX "
                         "CONCURRENTLY. Gerekliyse yeni kolon ekleyip parça parça doldurun (expand / contract).",
                         "If the index can be missing for a while: DROP INDEX CONCURRENTLY, the type change, then CREATE INDEX "
                         "CONCURRENTLY. If not, add a new column and backfill it in batches (expand / contract)."))
+                if partitioned:
+                    alternative.explanation += msg(" Bölümlenmiş tablonun indeksleri CONCURRENTLY ile silinip kurulamaz.",
+                                                   " The indexes of a partitioned table cannot be dropped and built CONCURRENTLY.")
+                elif fixed:
+                    alternative.explanation += msg(
+                        f" Şu indeksler tip değişikliğinden önce silinemez; bir kısıt, FK ya da replica identity onları kullanıyor: {', '.join(fixed)}.",
+                        f" These indexes cannot be dropped before the type change; a constraint, foreign key or the replica identity uses them: {', '.join(fixed)}.")
             report.add("TYPE_CHANGE_INDEX_REBUILD", Severity.WARNING,
                        msg(f"{sub.target} kolonunun tipini {new_type} yapmak tabloyu yeniden yazmaz, ama şu indeksleri ACCESS "
                            f"EXCLUSIVE kilit altında yeniden kurar: {names} ({why}; {source}).",
                            f"Changing the type of column {sub.target} to {new_type} does not rewrite the table but rebuilds "
                            f"these indexes under an ACCESS EXCLUSIVE lock: {names} ({why}; {source})."), alternative)
         if change.rechecked and (not measured or report.scanned):
+            if change.rebuilt:      # the index builds scan the table too: the shadow does not tell the scans apart
+                source = msg("kurallarla tahmin", "estimated by rules")
             names = ", ".join(c.name for c in change.rechecked)
             steps = []
             if all(c.definition for c in change.rechecked):
