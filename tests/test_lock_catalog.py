@@ -104,12 +104,13 @@ def _mode_from_pg(name: str) -> LockMode:
 
 
 def observed_locks(dsn: str, sql: str) -> dict[str, LockMode]:
+    kinds = ["r", "p", "m"] + (["i"] if sql.startswith("REINDEX") else [])      # REINDEX: the locks on the indexes matter too
     with psycopg.connect(dsn) as conn:
         names = dict(
             conn.execute(
                 "SELECT c.oid::int, n.nspname || '.' || c.relname FROM pg_class c "
                 "JOIN pg_namespace n ON n.oid = c.relnamespace "
-                "WHERE n.nspname = 'shop' AND c.relkind IN ('r', 'p', 'm')"
+                "WHERE n.nspname = 'shop' AND c.relkind::text = ANY(%s)", (kinds,)
             ).fetchall()
         )
         try:

@@ -21,6 +21,9 @@ https://www.postgresql.org/docs/18/monitoring-stats.html#MONITORING-PG-STAT-ACTI
   them back; their ``pg_locks`` rows have no ``pid`` (NULL). They are matched through
   ``pg_prepared_xacts`` and always count as blockers: they never end on their own.
   https://www.postgresql.org/docs/18/view-pg-prepared-xacts.html
+* A statement whose locks are not all known (a DO block, a volatile function, a CASCADE, ...) makes the verdict
+  ``unknown``: "go" would claim something that was not checked. ``allow_unknown`` (``--allow-unknown``) is for
+  someone who has looked at those statements; they are still listed.
 * Sessions running a statement right now are counted: the duration estimates do not include other load.
   This does not change the verdict; what is usual on this server is not known.
 """
@@ -106,8 +109,17 @@ class Blocker:
 
 
 @dataclass
+class UncheckedStatement:
+    """A statement that may take locks the gate does not know."""
+
+    index: int
+    statement_type: str
+    reason: str
+
+
+@dataclass
 class GateReport:
-    verdict: str                  # go | wait
+    verdict: str                  # go | wait | unknown (no blocker found, but not every lock is known)
     needed: dict[str, str] = field(default_factory=dict)       # table -> strongest mode the migration takes
     blockers: list[Blocker] = field(default_factory=list)
     old_transactions: list[Session] = field(default_factory=list)  # for CONCURRENTLY statements
@@ -117,6 +129,7 @@ class GateReport:
     active_sessions: int | None = None      # running a statement in this database (median of the samples)
     notes: list[Note] = field(default_factory=list)
     advice: list[str] = field(default_factory=list)
+    unchecked: list[UncheckedStatement] = field(default_factory=list)
 
 
 def waits_for_older_transactions(analysis: ScriptAnalysis) -> bool:
@@ -147,6 +160,11 @@ def needed_locks(analysis: ScriptAnalysis) -> dict[str, LockMode]:
     return out
 
 
+def unchecked_statements(analysis: ScriptAnalysis) -> list[UncheckedStatement]:
+    return [UncheckedStatement(sa.statement.index, sa.statement.statement_type, reason)
+            for sa in analysis.statements if sa.locks is not None for reason in sa.locks.locks_unknown]
+
+
 def _activity(conn: psycopg.Connection) -> tuple[dict[int, Session], str | None]:
     """Sessions with transaction age; the source is None when ages are hidden from this role."""
     function = conn.execute(
@@ -167,9 +185,9 @@ def _activity(conn: psycopg.Connection) -> tuple[dict[int, Session], str | None]
 
 def check_gate(conn: psycopg.Connection, analysis: ScriptAnalysis, *, samples: int = 3,
                interval: float = 1.0, lock_timeout_s: float = 2.0, old_xact_s: float = 60.0,
-               busy_sessions: float = RiskThresholds.busy_sessions_yellow) -> GateReport:
+               busy_sessions: float = RiskThresholds.busy_sessions_yellow, allow_unknown: bool = False) -> GateReport:
     needed = needed_locks(analysis)
-    report = GateReport(verdict="go", needed={t: m.label for t, m in needed.items()})
+    report = GateReport(verdict="go", needed={t: m.label for t, m in needed.items()}, unchecked=unchecked_statements(analysis))
     concurrent = waits_for_older_transactions(analysis)
     tables = sorted(needed)
     seen: dict[tuple[int | None, str, str, bool, str | None], int] = {}
@@ -243,6 +261,8 @@ f"over {report.sampled_seconds:.0f} s were counted as blockers. How busy the ser
 
     if report.blockers or report.old_transactions or (concurrent and report.prepared):
         report.verdict = "wait"
+    elif report.unchecked and not allow_unknown:
+        report.verdict = "unknown"
     report.advice.append(
         msg(f"Migration'ı 'SET lock_timeout = '{lock_timeout_s:g}s';' ile ve hata durumunda birkaç kez yeniden "
         "deneyerek çalıştırın: kilit alınamazsa sorgular kuyrukta beklemez, migration hata verip geri çekilir.", f"Run the migration with 'SET lock_timeout = '{lock_timeout_s:g}s';' and retry a few times on failure: "
@@ -252,4 +272,10 @@ f"over {report.sampled_seconds:.0f} s were counted as blockers. How busy the ser
             msg("Engelleyen transaction'lar bitene kadar bekleyin ya da sahipleriyle görüşün; uzun süredir "
             "'idle in transaction' olan oturumlar genellikle unutulmuş bağlantılardır.", "Wait until the blocking transactions finish, or talk to their owners; sessions that have been "
 "'idle in transaction' for a long time are usually forgotten connections."))
+    if report.verdict == "unknown":
+        report.advice.append(
+            msg("Bu ifadelerin hangi tabloları kilitlediğine kendiniz bakın. Uygunsa '--allow-unknown' ile yeniden çalıştırın: "
+                "bilinen kilitler yine denetlenir, bu ifadeler yine listelenir.",
+                "Check yourself which tables these statements lock. If that is fine, run again with '--allow-unknown': the known "
+                "locks are still checked and these statements are still listed."))
     return report

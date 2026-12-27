@@ -129,8 +129,27 @@ STATEMENT_LOCKS: dict[str, LockRule] = {
     "CLUSTER": LockRule(M.ACCESS_EXCLUSIVE, "pg_locks"),
     "REFRESH MATERIALIZED VIEW": LockRule(M.ACCESS_EXCLUSIVE, "docs"),
     "REFRESH MATERIALIZED VIEW CONCURRENTLY": LockRule(M.EXCLUSIVE, "docs"),
+    # the index itself. A query locks every index of the tables it reads, used or not, so even a session that only
+    # read the table is waited for (sql-reindex.html, Notes; measured, tests/test_unknown_locks.py)
+    "REINDEX (index)": LockRule(M.ACCESS_EXCLUSIVE, "pg_locks"),
+    "RENAME INDEX": LockRule(M.SHARE_UPDATE_EXCLUSIVE, "pg_locks"),
     "CREATE TRIGGER": LockRule(M.SHARE_ROW_EXCLUSIVE, "pg_locks"),
+    # DROP TRIGGER; CREATE, ALTER and DROP of rules and policies. Measured in pg_locks on PostgreSQL 18, as all the
+    # rules up to "CREATE SEQUENCE" are (tests/test_unknown_locks.py)
+    "TRIGGER RULE POLICY": LockRule(M.ACCESS_EXCLUSIVE, "pg_locks"),
+    "DEPENDS ON EXTENSION": LockRule(M.ACCESS_SHARE, "pg_locks"),
+    "DEPENDS ON EXTENSION (index)": LockRule(M.ACCESS_EXCLUSIVE, "pg_locks"),
+    "STATISTICS": LockRule(M.SHARE_UPDATE_EXCLUSIVE, "pg_locks"),
+    "PUBLICATION": LockRule(M.SHARE_UPDATE_EXCLUSIVE, "pg_locks"),
+    "DROP RELATION": LockRule(M.ACCESS_EXCLUSIVE, "pg_locks"),               # view, materialized view, sequence
+    "REPLACE VIEW": LockRule(M.ACCESS_EXCLUSIVE, "pg_locks"),
+    "ATTACH INDEX (parent)": LockRule(M.SHARE_UPDATE_EXCLUSIVE, "pg_locks"),
+    "ATTACH INDEX (partition)": LockRule(M.ACCESS_EXCLUSIVE, "pg_locks"),
+    "CREATE TABLE LIKE": LockRule(M.ACCESS_SHARE, "pg_locks"),
+    "ALTER SEQUENCE": LockRule(M.SHARE_ROW_EXCLUSIVE, "pg_locks"),           # nextval() waits for it
+    "CREATE SEQUENCE": LockRule(M.ACCESS_SHARE, "pg_locks"),                 # the table of OWNED BY
     "COMMENT": LockRule(M.SHARE_UPDATE_EXCLUSIVE, "pg_locks"),
+    "COMMENT ON (table)": LockRule(M.ACCESS_SHARE, "pg_locks"),              # the table of a trigger, rule or policy
     "GRANT": LockRule(M.ACCESS_SHARE, "pg_locks"),
     "DROP TABLE": LockRule(M.ACCESS_EXCLUSIVE, "pg_locks"),
     # Dropping a FK (DROP CONSTRAINT, DROP TABLE of the child) removes the RI triggers
@@ -179,10 +198,11 @@ _ALTER_SRE = {
 # Storage parameters that only need SHARE UPDATE EXCLUSIVE (ALTER TABLE docs, SET (...)):
 # fillfactor, toast and autovacuum parameters, and the planner parameter parallel_workers.
 # The vacuum parameters vacuum_truncate, vacuum_index_cleanup and log_autovacuum_min_duration take
-# it too (measured in pg_locks on PostgreSQL 18.7; user_catalog_table: ACCESS EXCLUSIVE).
+# it too (measured in pg_locks on PostgreSQL 18.7; user_catalog_table: ACCESS EXCLUSIVE), and of the index
+# parameters fillfactor and deduplicate_items (fastupdate: ACCESS EXCLUSIVE).
 _SUE_RELOPTIONS = re.compile(
     r"^(fillfactor|parallel_workers|autovacuum_\w+|toast\.\w+|toast_tuple_target"
-    r"|vacuum_truncate|vacuum_index_cleanup|log_autovacuum_min_duration)$")
+    r"|vacuum_truncate|vacuum_index_cleanup|log_autovacuum_min_duration|deduplicate_items)$")
 
 _ALTER_VERIFIED = {
     # measured with pg_locks (tests/test_lock_catalog.py)
@@ -229,6 +249,12 @@ _KNOWN_NONVOLATILE_FUNCS = {
     "to_timestamp", "to_date", "jsonb_build_object", "json_build_object",
 }
 _SERIAL_TYPES = {"serial", "bigserial", "smallserial", "serial4", "serial8", "serial2"}
+
+
+def volatile_calls(expression: str) -> tuple[set[str], set[str]]:
+    """The functions an expression calls: those known to be volatile, and those whose volatility is not known."""
+    calls = {c.lower().split(".")[-1] for c in re.findall(r"([A-Za-z_][\w.]*)\s*\(", expression)}
+    return calls & _VOLATILE_DEFAULT_FUNCS, calls - _VOLATILE_DEFAULT_FUNCS - _KNOWN_NONVOLATILE_FUNCS
 
 
 # ALTER COLUMN TYPE without a rewrite. PostgreSQL 18 docs: "if the USING clause does not change the
@@ -309,21 +335,32 @@ def alter_subcommand_work(raw_type: str, details: dict[str, Any],
     constraints that make SET NOT NULL skip the scan, ...). ``old_type`` is the column's
     type in the snapshot, for ALTER COLUMN TYPE; None when unknown or changed earlier in the script.
     ``kept_work``: what such a type change still does when it keeps the rows (Resolver.type_change).
+    ``details`` come from Resolver.work_details, which adds what only the snapshot knows: whether the type of a new
+    column is a domain that forces a rewrite, and whether a generated column is STORED.
     """
     if raw_type == "AT_AddColumn":
         ctype = (details.get("type") or "").lower()
         if details.get("generated_kind") == "STORED" or details.get("identity") or ctype in _SERIAL_TYPES:
             return Work.REWRITE, msg("Stored generated / identity / serial kolon tüm satırları yazar.", "A stored generated / identity / serial column writes every row.")
+        # "Adding a column with a volatile DEFAULT [...], a stored generated column, an identity column, or a column
+        # of a domain data type that has constraints will cause the entire table and its indexes to be rewritten"
+        # (https://www.postgresql.org/docs/18/sql-altertable.html, Notes)
+        if details.get("domain_rewrites"):
+            return Work.REWRITE, msg("Kısıtı (CHECK / NOT NULL) ya da volatile DEFAULT'u olan bir domain tipinde kolon, tabloyu ve "
+                                     "indekslerini baştan yazdırır.", "A column of a domain that has a constraint (CHECK / NOT NULL) "
+                                     "or a volatile DEFAULT rewrites the table and its indexes.")
+        if details.get("domain_rewrites", False) is None:
+            return Work.UNKNOWN, msg(f"{details.get('type')} tipi snapshot'ta yok; kısıtlı bir domain ise tablo yeniden yazılır.",
+                                     f"The type {details.get('type')} is not in the snapshot; if it is a domain with a constraint, "
+                                     "the table is rewritten.")
         constraints = details.get("constraints") or []
         if {"PRIMARY", "UNIQUE"} & set(constraints):
             return Work.INDEX_BUILD, None
         default = details.get("default")
         if default:
-            calls = {c.lower() for c in re.findall(r"([A-Za-z_][\w.]*)\s*\(", default)}
-            calls = {c.split(".")[-1] for c in calls}
-            if calls & _VOLATILE_DEFAULT_FUNCS:
+            volatile, unknown = volatile_calls(default)
+            if volatile:
                 return Work.REWRITE, msg("Volatile DEFAULT ifadesi her satıra ayrı değer yazar (tablo yeniden yazılır).", "A volatile DEFAULT expression writes a separate value to each row (the table is rewritten).")
-            unknown = calls - _KNOWN_NONVOLATILE_FUNCS
             if unknown:
                 return Work.UNKNOWN, (
                     msg(f"DEFAULT içindeki fonksiyonların ({', '.join(sorted(unknown))}) volatility'si "
@@ -346,6 +383,13 @@ def alter_subcommand_work(raw_type: str, details: dict[str, Any],
             "(ör. varchar(n) büyütme, varchar → text) yazmaz. Kesin sonuç için --shadow ile ölçün.", "A type change usually rewrites the table and its indexes; some changes do not "
 "(e.g. growing varchar(n), varchar → text). Measure with --shadow for a definite answer.")
         )
+    if raw_type == "AT_SetExpression":
+        # "Existing data in stored generated columns is rewritten" (sql-altertable.html); a VIRTUAL column has none
+        kind = details.get("generated_kind")
+        if kind is None:
+            return Work.UNKNOWN, msg("Kolonun STORED mu VIRTUAL mı olduğu bilinmiyor; STORED ise tablo yeniden yazılır.",
+                                     "Whether the column is STORED or VIRTUAL is not known; if STORED, the table is rewritten.")
+        return (Work.REWRITE if kind == "STORED" else Work.METADATA), None
     if raw_type == "AT_SetNotNull":
         return Work.SCAN, msg("Geçerli bir CHECK (kolon IS NOT NULL) kısıtı varsa tarama atlanır.", "The scan is skipped if a valid CHECK (column IS NOT NULL) constraint exists.")
     if raw_type == "AT_AddConstraint":

@@ -527,11 +527,14 @@ def gate(
         Optional[Path],
         typer.Option("--config", help=msg("Yapılandırma ([thresholds] busy_sessions_yellow, search_path, lang); varsayılan: ./.preflight.toml", "Configuration ([thresholds] busy_sessions_yellow, search_path, lang); default: ./.preflight.toml")),
     ] = None,
+    allow_unknown: Annotated[
+        bool, typer.Option("--allow-unknown", help=msg("Kilitleri bilinmeyen ifadeler (ör. DO bloğu) çıkış kodunu 1 yapmasın; yine listelenirler.", "Do not exit with 1 for statements whose locks are unknown (e.g. a DO block); they are still listed."))
+    ] = False,
     json_output: JsonOpt = False,
 ) -> None:
     """Dağıtım anı kontrolü: migration'ın kilitlerini şu an tutan uzun transaction'lar var mı?
 
-    Çıkış kodu 0: şimdi çalıştırılabilir; 1: bekleyin (engelleyen oturumlar var)."""
+    Çıkış kodu 0: şimdi çalıştırılabilir; 1: bekleyin (engelleyen oturumlar var) ya da bazı ifadelerin kilitleri bilinmiyor."""
     from preflight.analyzers.pipeline import analyze_script
     from preflight.common import to_jsonable
     from preflight.config import ConfigError, load_config
@@ -550,15 +553,23 @@ def gate(
         sql, _ = _read_sql(file)
         snap = _snapshot(snapshot_path, dsn)
         analysis = analyze_script(sql, snap, search_path=_search_path(search_path) or config.search_path)
+        if not analysis.parse.ok:       # nothing was analyzed: "go" would be a guess
+            err = analysis.parse.errors[0]
+            raise _Fail(msg(f"{err.message} (satır {err.line})", f"{err.message} (line {err.line})"), EXIT_INPUT_ERROR)
         with connect_readonly(dsn) as conn:
             report = check_gate(conn, analysis, samples=samples, interval=interval, lock_timeout_s=lock_timeout,
-                                busy_sessions=config.thresholds.busy_sessions_yellow)
+                                busy_sessions=config.thresholds.busy_sessions_yellow, allow_unknown=allow_unknown)
     if json_output:
         _write_stdout(dumps(to_jsonable(report)))
     else:
-        ok = report.verdict == "go"
-        console.print((msg("[green]✔ ŞİMDİ ÇALIŞTIRILABİLİR[/green]", "[green]✔ SAFE TO RUN NOW[/green]") if ok else msg("[red]✖ BEKLEYİN[/red]", "[red]✖ WAIT[/red]"))
-                      + msg(f"  ({len(report.needed)} tablo, {report.sampled_seconds:.0f} sn örneklendi)", f"  ({len(report.needed)} tables, sampled for {report.sampled_seconds:.0f} s)"))
+        verdict = {
+            "go": msg("[green]✔ ŞİMDİ ÇALIŞTIRILABİLİR[/green]", "[green]✔ SAFE TO RUN NOW[/green]"),
+            "wait": msg("[red]✖ BEKLEYİN[/red]", "[red]✖ WAIT[/red]"),
+            "unknown": msg("[yellow]? TAM KONTROL EDİLEMEDİ[/yellow]", "[yellow]? NOT FULLY CHECKED[/yellow]"),
+        }[report.verdict]
+        if report.verdict == "go" and report.unchecked:
+            verdict = msg("[yellow]✔ BİLİNEN KİLİTLER İÇİN ENGEL YOK[/yellow]", "[yellow]✔ NOTHING BLOCKS THE KNOWN LOCKS[/yellow]")
+        console.print(verdict + msg(f"  ({len(report.needed)} tablo/indeks, {report.sampled_seconds:.0f} sn örneklendi)", f"  ({len(report.needed)} tables/indexes, sampled for {report.sampled_seconds:.0f} s)"))
         for b in report.blockers:
             s = b.session
             who = f"{s.usename or '?'} / {s.application_name or '-'} / {s.state or '?'}" if s else msg("oturum bilgisi gizli", "session details hidden")
@@ -577,6 +588,8 @@ f"({who}{age})"))
             console.print(msg(f"  • pid {s.pid}: {s.xact_age:,.0f} sn'dir açık transaction ({s.usename or '?'} / "
                           f"{s.state or '?'}); CONCURRENTLY bunu bekler", f"  • pid {s.pid}: transaction open for {s.xact_age:,.0f} s ({s.usename or '?'} / "
 f"{s.state or '?'}); CONCURRENTLY waits for it"))
+        for u in report.unchecked:
+            console.print(f"[yellow]  • #{u.index} {escape(u.statement_type)}: {escape(u.reason)}[/yellow]")
         for note in report.notes:
             console.print(f"[yellow]⚠ {escape(note.message)}[/yellow]")
         for line in report.advice:

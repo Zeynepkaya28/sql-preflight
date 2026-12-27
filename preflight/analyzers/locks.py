@@ -36,7 +36,7 @@ from preflight.analyzers.lock_catalog import (
     blocked_operations,
     conflicts,
 )
-from preflight.analyzers import inheritance, partitions
+from preflight.analyzers import catalog_statements, functions, inheritance, partitions
 from preflight.analyzers.resolver import Resolver, TypeChange
 from preflight.analyzers.resources import ResourceEstimate, estimate_resources, fmt_bytes
 from preflight.common import Note, Severity
@@ -150,12 +150,19 @@ class LockReport:
     resources: ResourceEstimate | None = None
     notes: list[Note] = field(default_factory=list)
     complete: bool = True
+    # why ``tables`` may not list every lock the statement takes; empty when it does. ``preflight gate`` does not say
+    # "go" on a statement that has any. ``complete`` is also False when only the duration is unknown.
+    locks_unknown: list[str] = field(default_factory=list)
 
-    def warn(self, code: str, message: str, *, incomplete: bool = False) -> None:
+    def warn(self, code: str, message: str, *, incomplete: bool = False, locks_known: bool = False) -> None:
+        """``incomplete``: something is missing from the analysis - a lock, unless ``locks_known`` says it is only the
+        duration."""
         if not any(n.code == code and n.message == message for n in self.notes):
             self.notes.append(Note(code, message, Severity.WARNING))
         if incomplete:
             self.complete = False
+            if not locks_known and message not in self.locks_unknown:
+                self.locks_unknown.append(message)
 
     def error(self, code: str, message: str) -> None:
         self.notes.append(Note(code, message, Severity.ERROR))
@@ -259,6 +266,10 @@ class LockAnalyzer:
         self._script_constraints: dict[tuple[str, str | None], _FkCheck | None] = {}
         # INHERIT (True) and NO INHERIT (False) of the script: (parent, child)
         self._inherit_changes: dict[tuple[str, str], bool] = {}
+        # functions the script creates or replaces: the snapshot does not describe them
+        self.redefined: set[str] = set()
+        # views the script creates or replaces: the tables under them are not followed
+        self.views_in_script: set[str] = set()
 
     def analyze(
         self, stmt: ParsedStatement, impact: ImpactReport | None, ctx: ScriptContext,
@@ -341,6 +352,8 @@ class LockAnalyzer:
         if op == "CREATE INDEX":
             key = "CREATE INDEX CONCURRENTLY" if ddl.options.get("concurrent") else "CREATE INDEX"
             locks.add(q(ddl.target_table), STATEMENT_LOCKS[key], key)
+            if ddl.object_name:
+                self.resolver.indexes_in_script.add(f"{q(ddl.target_table).rpartition('.')[0]}.{ddl.object_name}")
             indexed = self.resolver.table(ddl.target_table)
             if indexed is not None and indexed.kind == "p" and not ddl.options.get("concurrent"):
                 if ddl.target_table.only:
@@ -377,9 +390,13 @@ class LockAnalyzer:
             key = "DROP INDEX CONCURRENTLY" if ddl.options.get("concurrent") else "DROP INDEX"
             for name in ddl.options.get("objects", []):
                 found = self.resolver.index(name)
+                if found is None and self.resolver.relation(name)[0] in self.resolver.indexes_in_script:
+                    continue        # its table is locked by the CREATE INDEX earlier in the script
                 if found is None:
                     report.warn("INDEX_NOT_IN_SNAPSHOT", msg(f"{name} indeksi snapshot'ta yok; kilitlenecek tablo bilinmiyor.", f"Index {name} is not in the snapshot; the table to be locked is unknown."),
-                                incomplete=True)
+                                # IF EXISTS on an index that a covered schema does not have: nothing is dropped
+                                incomplete=True, locks_known=bool(ddl.options.get("if_exists"))
+                                and self.resolver.relation(name)[0].rpartition(".")[0] in self.resolver.snapshot.schemas)
                     continue
                 locks.add(found[0].qualified, STATEMENT_LOCKS[key], f"{key} {name}")
             if ddl.options.get("concurrent"):
@@ -392,11 +409,28 @@ class LockAnalyzer:
             if ddl.object_type == "TABLE" and ddl.target_table is not None:
                 table = self.resolver.table(ddl.target_table)
                 locks.add(q(ddl.target_table), STATEMENT_LOCKS[key], key)
+                self._to_partitions(ddl.target_table, STATEMENT_LOCKS[key], key, locks, report)
+                if table is not None and key == "REINDEX":
+                    # the partitions are rebuilt too, inheritance children are not
+                    catalog_statements.index_locks([table, *(self.resolver.descendants(table) if table.kind == "p" else [])], locks)
             elif ddl.object_type == "INDEX" and ddl.object_name:
                 found = self.resolver.index(ddl.object_name)
                 if found:
                     table = found[0]
                     locks.add(table.qualified, STATEMENT_LOCKS[key], f"{key} INDEX")
+                    if key == "REINDEX":
+                        locks.add(f"{table.schema}.{found[1].name}", STATEMENT_LOCKS["REINDEX (index)"], "REINDEX INDEX")
+            elif ddl.object_type in {"SCHEMA", "DATABASE"}:     # one table after the other, each in its own transaction
+                every = [t for t in self.resolver.snapshot.tables if t.kind in {"r", "m"}
+                         and (ddl.object_type == "DATABASE" or t.schema == ddl.object_name)]
+                for t in every:
+                    locks.add(t.qualified, STATEMENT_LOCKS[key], f"{key} {ddl.object_type}")
+                if key == "REINDEX":
+                    catalog_statements.index_locks(every, locks)
+                if ddl.object_type == "SCHEMA" and ddl.object_name in self.resolver.snapshot.schemas:
+                    if ddl.options.get("concurrent"):
+                        self._not_in_tx(ctx, report, "REINDEX CONCURRENTLY")
+                    return Work.INDEX_BUILD, None, []
             if table is None:
                 report.warn("LOCKS_UNKNOWN", msg(f"REINDEX {ddl.object_type}: etkilenen tablolar belirlenemedi.", f"REINDEX {ddl.object_type}: could not determine the affected tables."), incomplete=True)
             if ddl.options.get("concurrent"):
@@ -441,11 +475,17 @@ class LockAnalyzer:
 
         if op == "CREATE TRIGGER":
             locks.add(q(ddl.target_table), STATEMENT_LOCKS["CREATE TRIGGER"], "CREATE TRIGGER")
+            if ddl.options.get("row"):      # a row trigger is created on every partition too
+                self._to_partitions(ddl.target_table, STATEMENT_LOCKS["CREATE TRIGGER"], "CREATE TRIGGER", locks, report)
             return Work.METADATA, None, []
 
         if op == "COMMENT":
             if ddl.target_table is not None:
-                locks.add(q(ddl.target_table), STATEMENT_LOCKS["COMMENT"], f"COMMENT ON {ddl.object_type}")
+                locks.add(self.resolver.relation(ddl.target_table)[0], STATEMENT_LOCKS["COMMENT"], f"COMMENT ON {ddl.object_type}")
+            elif "relation" in ddl.options:
+                locks.add(self.resolver.relation(ddl.options["relation"])[0], STATEMENT_LOCKS["COMMENT"], f"COMMENT ON {ddl.object_type}")
+            for name in ddl.options.get("on_table", []):
+                locks.add(self.resolver.relation(name)[0], STATEMENT_LOCKS["COMMENT ON (table)"], f"COMMENT ON {ddl.object_type}")
             return Work.METADATA, None, []
 
         if stmt.statement_type in {"GRANT", "REVOKE"}:
@@ -469,6 +509,7 @@ class LockAnalyzer:
         if op == "CREATE TABLE":
             partition_parents = set(ddl.options.get("partition_of") or [])
             inherited = set(ddl.options.get("inherits") or []) - set(ddl.options.get("references") or [])
+            like = set(ddl.options.get("like") or []) - set(ddl.options.get("references") or [])
             for ref in stmt.tables_read + [r for r in stmt.tables_written if r.qualified in partition_parents]:
                 if ref.qualified in partition_parents:
                     locks.add(q(ref), STATEMENT_LOCKS["CREATE TABLE PARTITION OF"], "CREATE TABLE ... PARTITION OF")
@@ -477,6 +518,8 @@ class LockAnalyzer:
                     self._partition_foreign_key_locks(parent, None, "CREATE TABLE ... PARTITION OF", locks, report)
                 elif ref.qualified in inherited:
                     locks.add(q(ref), STATEMENT_LOCKS["INHERIT (parent)"], msg("INHERITS: üst tablo", "INHERITS: parent table"))
+                elif ref.qualified in like:
+                    locks.add(self.resolver.relation(ref)[0], STATEMENT_LOCKS["CREATE TABLE LIKE"], "LIKE")
                 else:
                     locks.add(q(ref), STATEMENT_LOCKS["CREATE TABLE REFERENCES"], "REFERENCES (FK)")
             self.resolver.created_in_script.add(q(ddl.target_table))
@@ -488,8 +531,15 @@ class LockAnalyzer:
                 locks.add(q(ref), STATEMENT_LOCKS["SELECT"], op)
                 if op not in {"CREATE VIEW", "CREATE OR REPLACE VIEW"}:     # a view's query is not run
                     self._to_children(ref, STATEMENT_LOCKS["SELECT"], op, locks, report)
+                    self.through_view(ref, STATEMENT_LOCKS["SELECT"], op, locks, report)
             for ref in stmt.tables_written:
-                self.resolver.created_in_script.add(q(ref))
+                name, exists = self.resolver.relation(ref)
+                if op in {"CREATE VIEW", "CREATE OR REPLACE VIEW"}:
+                    self.views_in_script.add(name)
+                if op == "CREATE OR REPLACE VIEW" and exists:
+                    locks.add(name, STATEMENT_LOCKS["REPLACE VIEW"], op)
+                    continue
+                self.resolver.created_in_script.add(name)
             return (Work.NONE if "VIEW" in op and "MATERIALIZED" not in op else Work.SCAN), None, []
 
         if ddl is not None and ddl.operation.startswith("ALTER") and ddl.subcommands and ddl.target_table:
@@ -498,14 +548,18 @@ class LockAnalyzer:
         if ddl is not None and (ddl.operation.endswith(" RENAME") or ddl.operation.endswith(" SET SCHEMA")):
             key = "RENAME" if ddl.operation.endswith("RENAME") else "SET SCHEMA"
             if ddl.target_table is not None:
-                locks.add(q(ddl.target_table), STATEMENT_LOCKS[key], ddl.operation)
                 table = self.resolver.table(ddl.target_table)
+                # ALTER INDEX also accepts a table's name, and then locks it as ALTER TABLE does
+                light = ddl.operation == "ALTER INDEX RENAME" and table is None
+                locks.add(self.resolver.relation(ddl.target_table)[0], STATEMENT_LOCKS["RENAME INDEX" if light else key], ddl.operation)
+                if key == "RENAME" and ddl.object_type == "TRIGGER":
+                    self._to_partitions(ddl.target_table, STATEMENT_LOCKS[key], ddl.operation, locks, report)
                 if key == "RENAME" and (ddl.object_type == "COLUMN" or (    # renamed in every partition and child too
                         ddl.object_type == "TABCONSTRAINT"
                         and inheritance.constraint_is_inherited(self.resolver, table, ddl.options.get("subname")))):
                     self._to_partitions(ddl.target_table, STATEMENT_LOCKS[key], ddl.operation, locks, report)
                     self._to_children(ddl.target_table, STATEMENT_LOCKS[key], ddl.operation, locks, report)
-            else:
+            elif not (key == "RENAME" and catalog_statements.rename_locks_nothing(ddl.object_type)):
                 report.warn("LOCKS_APPROXIMATE", msg(f"{ddl.operation}: kilitlenecek tablo belirlenemedi.", f"{ddl.operation}: could not determine the table to be locked."), incomplete=True)
             return Work.METADATA, None, []
 
@@ -514,6 +568,10 @@ class LockAnalyzer:
             for ref in stmt.tables_written + stmt.tables_read:
                 locks.add(q(ref), rule, stmt.statement_type)
             return Work.ROWS, None, []
+
+        known = catalog_statements.analyze(self, stmt, locks, report)
+        if known is not None:
+            return known, None, []
 
         report.warn(
             "LOCKS_UNKNOWN",
@@ -531,11 +589,17 @@ class LockAnalyzer:
         for ref in stmt.tables_read:
             name = q(ref)
             if name not in targets:
-                reason = ", ".join(stmt.row_locking) if stmt.row_locking else "okuma"
+                reason = ", ".join(stmt.row_locking) if stmt.row_locking else msg("okuma", "read")
                 locks.add(name, read_rule, reason)
                 self._to_children(ref, read_rule, reason, locks, report)
+                self.through_view(ref, read_rule, reason, locks, report)
         for m in stmt.modifications:
             locks.add(q(m.table), STATEMENT_LOCKS["DML_TARGET"], m.operation)
+            if self._is_view(m.table):
+                report.warn("LOCKS_UNKNOWN",
+                            msg(f"{q(m.table)} bir view: {m.operation} işleminin yazdığı tabloların kilitleri belirlenmiyor.",
+                                f"{q(m.table)} is a view: the locks on the tables the {m.operation} writes to are not determined."),
+                            incomplete=True)
             table = self.resolver.table(m.table)
             # INSERT writes to the named table alone; its children are not even locked
             children = [] if m.operation == "INSERT" else self._to_children(m.table, STATEMENT_LOCKS["DML_TARGET"], m.operation, locks, report)
@@ -571,8 +635,47 @@ class LockAnalyzer:
                 report.warn("TRIGGER_LOCKS_UNKNOWN",
                             msg("Statik analiz edilemeyen trigger'ların alacağı ek kilitler bilinmiyor.", "Additional locks taken by triggers that cannot be analyzed statically are unknown."),
                             incomplete=True)
+        opaque = [] if stmt.statement_type == "EXPLAIN" else functions.writing_calls(
+            stmt.functions_called, self.resolver.snapshot, functions.search_path(self.resolver), self.redefined)
+        if opaque:      # the impact report already says that their bodies are not analyzed
+            names = ", ".join(opaque)
+            report.locks_unknown.append(msg(f"Çağrılan fonksiyonların ({names}) alacağı kilitler bilinmiyor.",
+                                            f"The locks taken inside the called functions ({names}) are unknown."))
         work = Work.ROWS if stmt.modifications else Work.NONE
         return work, None, []
+
+    def _is_view(self, ref: TableRef) -> bool:
+        name = self.resolver.relation(ref)[0]
+        return name in self.views_in_script or any(f"{v.schema}.{v.name}" == name for v in self.resolver.snapshot.views)
+
+    def through_view(self, ref: TableRef, rule: LockRule, reason: str, locks: _LockSet, report: LockReport) -> None:
+        """A query on a view locks the tables under it in the same mode, views of views included. A materialized view
+        is stored data and is not followed. Measured in pg_locks on PostgreSQL 18 (tests/test_unknown_locks.py)."""
+        from preflight.parser import parse
+
+        views = {f"{v.schema}.{v.name}": v for v in self.resolver.snapshot.views}
+        # pg_get_viewdef leaves out a schema that the search_path of the snapshot's session finds
+        # https://www.postgresql.org/docs/18/functions-info.html
+        inner = Resolver(self.resolver.snapshot, None)
+        todo, seen = [self.resolver.relation(ref)[0]], set()
+        while todo:
+            name = todo.pop()
+            if name in seen or not (name in views or name in self.views_in_script):
+                continue
+            seen.add(name)
+            definition = None if name in self.views_in_script else views[name].definition
+            parsed = parse(definition) if definition else None
+            if parsed is None or not parsed.ok:
+                report.warn("LOCKS_UNKNOWN",
+                            msg(f"{name} view'ının altındaki tablolar bilinmiyor (tanımı snapshot'ta yok ya da betikte değişiyor); onlar da kilitlenir.",
+                                f"The tables under the view {name} are unknown (its definition is not in the snapshot, or the script "
+                                "changes it); they are locked too."), incomplete=True)
+                continue
+            for under in parsed.statements[0].tables_read:
+                table = inner.relation(under)[0]
+                locks.add(table, rule, f"{reason} ({name})")
+                self._to_children(TableRef.parse(table), rule, reason, locks, report)
+                todo.append(table)
 
     def _cascade_locks(self, nodes: list[CascadeNode], locks: _LockSet) -> None:
         for n in nodes:
@@ -668,9 +771,10 @@ class LockAnalyzer:
         ddl = stmt.ddl
         target = self.resolver.qualified(ddl.target_table)
         table = self.resolver.table(ddl.target_table)
-        if ddl.operation == "ALTER INDEX" and (found := self.resolver.index(ddl.target_table)) is not None:
-            target = f"{found[0].schema}.{found[1].name}"
-        if table is None and not self.resolver.is_created_in_script(ddl.target_table):
+        name, exists = self.resolver.relation(ddl.target_table)
+        if table is None and exists:            # a view, or an index or sequence altered with ALTER TABLE
+            target = name
+        elif table is None and not self.resolver.is_created_in_script(ddl.target_table):
             report.warn("TABLE_NOT_IN_SNAPSHOT", msg(f"{target} snapshot'ta yok; süre tahmini yapılamaz.", f"{target} is not in the snapshot; no duration estimate is possible."), incomplete=True)
         work = Work.NONE
         notes: list[str] = []
@@ -762,13 +866,14 @@ class LockAnalyzer:
             old_type = self.resolver.column_type(ddl.target_table, sub.target) \
                 if sub.raw_type == "AT_AlterColumnType" else None
             change = self.resolver.type_change(ddl.target_table, sub) if old_type else None
-            w, caveat = alter_subcommand_work(sub.raw_type, sub.details, old_type, change.work if change else None)
+            w, caveat = alter_subcommand_work(sub.raw_type, self.resolver.work_details(ddl.target_table, sub), old_type,
+                                              change.work if change else None)
             if enforcing:
                 w = Work.SCAN
             if caveat:
                 notes.append(f"{sub.action}" + (f" {sub.target}" if sub.target else "") + f": {caveat}")
             if w is Work.UNKNOWN:
-                report.warn("WORK_UNKNOWN", msg(f"{sub.action}: tabloyu yeniden yazıp yazmayacağı belirlenemedi.", f"{sub.action}: could not determine whether it rewrites the table."), incomplete=True)
+                report.warn("WORK_UNKNOWN", msg(f"{sub.action}: tabloyu yeniden yazıp yazmayacağı belirlenemedi.", f"{sub.action}: could not determine whether it rewrites the table."), incomplete=True, locks_known=True)
             elif _WORK_ORDER.index(w) > _WORK_ORDER.index(work):
                 work = w
         return work, table, notes
@@ -934,7 +1039,8 @@ class LockAnalyzer:
             names = ", ".join(sorted(cost.unknown))
             report.warn("PARTITION_WORK_NOT_ESTIMATED",
                         msg(f"Boyutu bilinmeyen tablolar var ({names}); süre tahmini yapılamadı.",
-                            f"The size of some tables is unknown ({names}); no duration estimate is possible."), incomplete=True)
+                            f"The size of some tables is unknown ({names}); no duration estimate is possible."), incomplete=True,
+                        locks_known=cost.unknown <= self.resolver.created_in_script)
         work = Work.INDEX_BUILD if built else Work.SCAN if cost.parts or cost.unknown else Work.METADATA
         if work is Work.METADATA:
             d = self._duration(work, None, None)
@@ -1189,7 +1295,7 @@ class LockAnalyzer:
         altered = {s.target for s in ddl.subcommands if s.raw_type == "AT_AlterColumnType"}
         for sub in ddl.subcommands:
             references = sub.details.get("references")
-            work = alter_subcommand_work(sub.raw_type, sub.details)[0]
+            work = alter_subcommand_work(sub.raw_type, self.resolver.work_details(ddl.target_table, sub))[0]
             if references and work not in (Work.METADATA, Work.NONE):
                 columns = sub.details.get("columns") or [sub.target]
                 name = sub.target if sub.raw_type == "AT_AddConstraint" and sub.target else f"({', '.join(columns)})"
@@ -1267,7 +1373,7 @@ class LockAnalyzer:
             report.warn("FK_VERIFICATION_NOT_ESTIMATED",
                         msg(f"FK doğrulamasının süresi eksik: {', '.join(sorted(unknown))} tablosunun boyutu bilinmiyor.",
                             f"The foreign key verification is missing from the duration: the size of {', '.join(sorted(unknown))} is unknown."),
-                        incomplete=True)
+                        incomplete=True, locks_known=True)
         if any(self.resolver.table(n) is None for c in checks for n in (c.child, c.parent)) or unknown:
             alone = False       # the scan of the referencing table stays: the least that is known
         basis = cost.parts[0]
@@ -1706,5 +1812,5 @@ def fmt_seconds(seconds: float) -> str:
     if seconds < 120:
         return msg(f"{seconds:.0f} sn", f"{seconds:.0f} s")
     if seconds < 7200:
-        return f"{seconds / 60:.0f} dk"
+        return msg(f"{seconds / 60:.0f} dk", f"{seconds / 60:.0f} min")
     return msg(f"{seconds / 3600:.1f} saat", f"{seconds / 3600:.1f} h")

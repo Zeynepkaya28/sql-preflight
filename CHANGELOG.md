@@ -1,5 +1,36 @@
 # Changelog
 
+## Unreleased
+
+### Changed
+
+- **`preflight gate` has a third verdict, "not fully checked" (`"unknown"` in the JSON), with exit code 1.** It is given when
+  nothing blocks the known locks but a statement may take locks the tool does not know: `DO`, `CALL`, a volatile
+  function, most `... CASCADE` drops, `ALTER DOMAIN ... ADD CHECK`, ... It used to say "go". The statements are listed (`unchecked`).
+  `--allow-unknown` exits with 0 if you have checked them yourself. A pipeline whose migrations have a `DO` block needs it.
+- A statement whose locks are not all known is at least yellow; with no table listed it stayed green.
+- `DROP SCHEMA ... CASCADE` is red when the schema has tables (`DATA_LOSS`), and `DROP TYPE` / `DROP DOMAIN ... CASCADE` report
+  the columns they delete.
+- `ALTER INDEX`, `ALTER TRIGGER`, `ALTER POLICY` and `ALTER RULE ... RENAME` no longer report `BREAKING_CHANGE`: queries do not use
+  these names.
+
+### Fixed
+
+- The locks of these statements were unknown or wrong; each is now compared with `pg_locks` on PostgreSQL 18:
+  `DROP TRIGGER`, `CREATE` / `ALTER` / `DROP` of rules and policies, `CREATE` / `DROP STATISTICS`, publications, `ALTER SEQUENCE`,
+  `ALTER INDEX`, `DROP` of views, materialized views, sequences and schemas, `CREATE OR REPLACE VIEW`, `DECLARE CURSOR`, `COMMENT`, and
+  the row triggers of a partitioned table (its partitions). Statements that lock no table, such as `CREATE TYPE`, are known as such.
+- `REINDEX` takes ACCESS EXCLUSIVE on the indexes it rebuilds, so it also waits for sessions that only read the table;
+  the gate said "go". `REINDEX SCHEMA` lists the tables of the schema.
+- A query on a view did not list the tables under it.
+- `ALTER COLUMN ... SET EXPRESSION` on a STORED generated column was shown as instant; it rewrites the table.
+- `ADD COLUMN` with a domain that has a constraint or a volatile default was shown as instant; it rewrites the table.
+  The advice: add the column with the base type and the rule as a `CHECK ... NOT VALID`.
+- `CREATE TABLE (LIKE t)` was reported as blocking writes to `t` (it takes ACCESS SHARE), and `ALTER INDEX ... RENAME` as blocking
+  reads (SHARE UPDATE EXCLUSIVE).
+- `preflight gate` said "go" for a file it could not parse; it now exits with an input error.
+- Two Turkish words in the English report ("okuma", "dk").
+
 ## 0.4.48
 
 ### Changed

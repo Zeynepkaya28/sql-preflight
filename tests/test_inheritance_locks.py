@@ -63,11 +63,12 @@ def snap(db):
 
 def _real(dsn, sql):
     """(strongest lock per table, tables scanned) of the statement on PostgreSQL 18."""
+    kinds = ["r", "p"] + (["i"] if sql.startswith("REINDEX") else [])       # REINDEX: the locks on the indexes matter too
     counts = "SELECT schemaname || '.' || relname, seq_scan FROM pg_stat_xact_user_tables"
     with psycopg.connect(dsn) as conn:
         conn.execute("SET search_path = ih")
         names = dict(conn.execute("SELECT c.oid, n.nspname || '.' || c.relname FROM pg_class c JOIN pg_namespace n "
-                                  "ON n.oid = c.relnamespace WHERE n.nspname LIKE 'ih%' AND c.relkind IN ('r', 'p')").fetchall())
+                                  "ON n.oid = c.relnamespace WHERE n.nspname LIKE 'ih%%' AND c.relkind::text = ANY(%s)", (kinds,)).fetchall())
         before = dict(conn.execute(counts).fetchall())
         conn.execute(sql)
         scans = {t for t, n in conn.execute(counts) if n > before.get(t, 0)}
