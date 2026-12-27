@@ -1,6 +1,6 @@
 # Changelog
 
-## Unreleased
+## 0.4.51
 
 **Take a new snapshot to get the first two points.** Older snapshots still work; what they lack is reported as unknown.
 
