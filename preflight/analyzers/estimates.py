@@ -72,12 +72,17 @@ class LiveExplainSource:
     """Plain EXPLAIN over a connection created by ``connect_readonly``."""
 
     name = "explain"
+    # set for each statement by search_path.point_source
+    search_path: str | None = None      # None: the connection's own
+    names_unsure: str | None = None     # why no estimate is possible
 
     def __init__(self, conn: psycopg.Connection) -> None:
         self.conn = conn
 
     def explain(self, sql: str, *, generic: bool) -> dict[str, Any]:
         check_explainable(sql)
+        if self.names_unsure is not None:
+            raise EstimateError(self.names_unsure)
         options = "FORMAT JSON, VERBOSE" + (", GENERIC_PLAN" if generic else "")
         for attempt in range(EXPLAIN_LOCK_ATTEMPTS):
             if attempt:
@@ -85,6 +90,8 @@ class LiveExplainSource:
             try:
                 with self.conn.transaction():
                     self.conn.execute(f"SET LOCAL lock_timeout = '{EXPLAIN_LOCK_TIMEOUT}'")
+                    if self.search_path is not None:
+                        self.conn.execute(f"SET LOCAL search_path = {self.search_path}")
                     row = self.conn.execute(f"EXPLAIN ({options}) {sql}").fetchone()
                 return row[0][0]
             except psycopg.errors.LockNotAvailable:

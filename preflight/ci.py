@@ -308,6 +308,7 @@ def run_ci(
     created: set[str] = set()
     reshaped: set[str] = set()
     filled: set[str] = set()
+    dropped: set[tuple[str, str]] = set()
     for rel in files:
         path = root / rel
         generator = None
@@ -325,7 +326,7 @@ def run_ci(
             continue
         analysis = analyze_script(sql, snapshot, source, config.search_path, None, config.thresholds,
                                   accepted=config.ignore, created_tables=created, throughput=config.throughput,
-                                  reshaped_tables=reshaped, filled_tables=filled)
+                                  reshaped_tables=reshaped, filled_tables=filled, dropped_constraints=dropped)
         if generator is not None:
             if any(g.name == generator and g.section for g in config.generate):
                 text = msg(f"Yalnızca migration'ın ileri (up) bölümü analiz edildi ([[generate]] {generator}); geri alma (down) "
@@ -343,12 +344,15 @@ def run_ci(
         if queries:
             from preflight.analyzers.plan_compare import touched_tables
             from preflight.analyzers.resolver import Resolver
+            from preflight.analyzers.search_path import ScriptSearchPath
 
             resolver = Resolver(snapshot, config.search_path)
+            follow = ScriptSearchPath(resolver).follow
             for sa in analysis.statements:
                 if sa.statement.category is StatementCategory.DDL:
                     update_diff_context(context, sa.statement)
                     touched |= set(touched_tables(sa.statement, resolver))
+                follow(sa.statement)
         report.files.append(FileResult(rel, analysis, generated_by=generator))
 
     if queries:

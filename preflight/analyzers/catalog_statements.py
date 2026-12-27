@@ -113,6 +113,7 @@ def analyze(a: "LockAnalyzer", stmt: ParsedStatement, locks: Any, report: "LockR
 
     if node == "DeclareCursorStmt":
         rule = STATEMENT_LOCKS["SELECT FOR" if stmt.row_locking else "SELECT"]
+        a._opaque_calls(stmt, report)       # the FETCH that runs them is not analyzed
         for ref in stmt.tables_read:
             locks.add(resolver.relation(ref)[0], rule, "DECLARE CURSOR")
             a._to_children(ref, rule, "DECLARE CURSOR", locks, report)
@@ -155,8 +156,8 @@ def _drop(a: "LockAnalyzer", stmt: ParsedStatement, locks: Any, report: "LockRep
     if kind == "STATISTIC EXT":
         for name in objects:
             ref = TableRef.parse(name)
-            found = next((s for schema in ([ref.schema] if ref.schema else resolver.search_path)
-                          for s in resolver.snapshot.extended_statistics if (s.schema, s.name) == (schema, ref.name)), None)
+            known = {f"{s.schema}.{s.name}": s for s in resolver.snapshot.extended_statistics}
+            found = known.get(f"{ref.schema or resolver.schema_of(ref.name, known.__contains__)}.{ref.name}")
             if found is None:
                 report.warn("LOCKS_UNKNOWN", msg(f"{name} istatistiği snapshot'ta yok; kilitlenecek tablo bilinmiyor.",
                                                  f"Statistics object {name} is not in the snapshot; the table to be locked is unknown."),

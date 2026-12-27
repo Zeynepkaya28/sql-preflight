@@ -247,7 +247,7 @@ def test_a_blocker_counts_more_than_an_unknown_lock(db, snap):
 
 
 def test_an_unknown_duration_is_not_an_unknown_lock(db, snap):
-    analysis = analyze_script("ALTER TABLE t ADD COLUMN n int DEFAULT f1(1);", snap, search_path=["ul"])
+    analysis = analyze_script("ALTER TABLE t ADD COLUMN n elsewhere.dom;", snap, search_path=["ul"])
     assert not analysis.statements[0].locks.complete and not analysis.statements[0].locks.locks_unknown
     with psycopg.connect(db) as conn:
         assert check_gate(conn, analysis, samples=1).verdict == "go"

@@ -166,7 +166,7 @@ class DataVerifier:
         if stmt.statement_type == "SET" and ddl is not None and (ddl.object_name or "").lower() == "session_replication_role":
             opaque()
         # a VOLATILE user function can write anywhere, whatever statement calls it (SELECT fn())
-        if fn.writing_calls(stmt.functions_called, resolver.snapshot, fn.search_path(resolver), self._redefined):
+        if fn.may_write(stmt.functions_called, resolver, self._redefined):
             opaque()
         if stmt.statement_type in {"CREATE FUNCTION", "CREATE PROCEDURE"}:
             name = fn.created_function(stmt.sql)

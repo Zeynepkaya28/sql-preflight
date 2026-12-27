@@ -38,6 +38,7 @@ from preflight.analyzers.plan_compare import (
 from preflight.analyzers.plan_diff import DiffContext, PlanDiff
 from preflight.analyzers.resolver import Resolver
 from preflight.analyzers.replication import ReplicationAnalyzer
+from preflight.analyzers.search_path import ScriptSearchPath, point_source
 from preflight.analyzers.sequences import SequenceAnalyzer
 from preflight.analyzers.wraparound import WraparoundAnalyzer
 from preflight.common import Note, Severity
@@ -107,6 +108,7 @@ def analyze_script(
     data_verifier: Any = None,
     reshaped_tables: set[str] | None = None,
     filled_tables: set[str] | None = None,
+    dropped_constraints: set[tuple[str, str]] | None = None,
 ) -> ScriptAnalysis:
     """Analyze a script.
 
@@ -148,6 +150,10 @@ def analyze_script(
         resolver.reshaped_in_script = reshaped_tables
     if filled_tables is not None:
         resolver.filled_in_script = filled_tables
+    if dropped_constraints is not None:
+        resolver.dropped_constraints = dropped_constraints
+    path = ScriptSearchPath(resolver)
+    given = search_path is not None     # otherwise the connection's own path is the one the snapshot has
     impact_analyzer = ImpactAnalyzer(resolver, source)
     lock_analyzer = LockAnalyzer(resolver, throughput)
     migration_analyzer = MigrationAnalyzer(resolver)
@@ -193,6 +199,7 @@ def analyze_script(
         else:
             queries, query_notes = parse_queries(queries_sql)
             result.plan_notes.extend(query_notes)
+            point_source(source, resolver, None, given)
             before = baseline_plans(source, queries)
             result.analysis_scope.append("plan_diff")
 
@@ -214,6 +221,7 @@ def analyze_script(
                 if local_timeout:
                     ctx.lock_timeout_set, local_timeout = False, False
             _score(sa, thresholds, accepted)
+            path.follow(stmt)
             continue
         if stmt.statement_type == "SET" and stmt.ddl and stmt.ddl.object_name == "lock_timeout":
             value = (stmt.ddl.options.get("value") or "").strip("'")
@@ -222,6 +230,7 @@ def analyze_script(
         elif stmt.statement_type == "RESET" and stmt.ddl and stmt.ddl.object_name in {"lock_timeout", None}:
             ctx.lock_timeout_set = False
 
+        unsure = point_source(source, resolver, stmt, given)
         sa.impact = impact_analyzer.analyze(stmt)
         _correlation(sa, resolver, thresholds, result.estimate_source, source)
         if sa.impact is not None and schema_changed and any(n.code == "ESTIMATE_FAILED" for n in sa.impact.notes):
@@ -238,7 +247,7 @@ def analyze_script(
         effects = None
         if stmt.category is StatementCategory.DDL:
             schema_changed.append(stmt.index)
-            if apply_ddl is not None:
+            if apply_ddl is not None and unsure is None:
                 touched = touched_tables(stmt, resolver)
                 touched_all |= set(touched)
                 update_diff_context(context, stmt)
@@ -268,6 +277,9 @@ def analyze_script(
         if block is not None and sa.locks is not None:
             block.statements.append(stmt.index)
             _merge_block_locks(block, sa)
+        path.follow(stmt)
+    path.reset()
+    point_source(source, resolver, None, given)
 
     if block is not None:
         block.notes.append(Note(

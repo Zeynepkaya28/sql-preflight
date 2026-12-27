@@ -1,5 +1,33 @@
 # Changelog
 
+## Unreleased
+
+### Changed
+
+- **`preflight gate` says "not fully checked" in more cases.** A table that is in neither the snapshot nor the script now gives it for
+  every statement (`DROP TABLE`, `TRUNCATE`, `RENAME`, triggers, `VACUUM`, `CLUSTER`, `CREATE INDEX`, `SELECT`, `UPDATE`, ...), not
+  only for `ALTER TABLE` and `REINDEX`: its foreign keys and partitions are unknown. `DROP ... IF EXISTS` of a table that is missing
+  from a schema the snapshot covers stays a "go". A snapshot taken for some schemas only needs the others that the script uses.
+
+### Fixed
+
+- **A `search_path` set by the script was ignored, so an unqualified name could be analyzed as another table** (`SET search_path = other;
+  ALTER TABLE child ...` was looked up in `public`). `SET [LOCAL | SESSION]`, `SET SCHEMA`, `RESET`, `DISCARD ALL`, `set_config()`,
+  `SET ROLE`, transactions and savepoints are now followed statement by statement, compared with PostgreSQL 18. The row estimates, the shadow database,
+  `--verify-data`, `preflight rollback` and CI use the same path. Where it cannot be told which table is meant (a schema that is not in
+  the snapshot, a value that is not a constant or that a `DO` block sets, `SET LOCAL` outside a transaction), the result is unknown, and
+  `preflight rollback` refuses the statement (`ROLLBACK_SEARCH_PATH`).
+- `DROP CONSTRAINT` of a primary key or unique constraint that foreign keys reference: with `CASCADE` the report names the foreign
+  keys that are dropped and lists the locks on their tables (`CASCADE_DROPS_FOREIGN_KEYS`); without it, it says that the statement fails
+  (`CONSTRAINT_REFERENCED`).
+- `ADD COLUMN ... DEFAULT f()` was shown as instant when it was not known whether `f()` rewrites the table. The volatility now comes
+  from the snapshot; when it is not there, the duration is unknown.
+- Functions that may lock other tables were only reported for `SELECT f()`; now also in `CREATE TABLE AS`, `CREATE MATERIALIZED VIEW`,
+  `SELECT INTO`, `COPY (query) TO`, `REFRESH MATERIALIZED VIEW`, `DECLARE CURSOR`, inside views, and in `ALTER TABLE` expressions that are
+  evaluated for the rows.
+- `REFRESH MATERIALIZED VIEW` and `COPY (query) TO` list the tables they read, those under views included. `COPY` of a view or a
+  partitioned table `TO` is reported as an error, as in PostgreSQL (`COPY_NOT_A_TABLE`).
+
 ## 0.4.49
 
 ### Changed
