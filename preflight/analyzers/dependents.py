@@ -1,0 +1,593 @@
+"""What depends on the objects a script drops or changes, and what the script itself has changed about them so far.
+
+PostgreSQL refuses to drop an object that others depend on; with CASCADE it drops those too, each under ACCESS EXCLUSIVE
+on its table or view (https://www.postgresql.org/docs/18/ddl-depend.html). ``Snapshot.dependencies`` has them from
+pg_depend. ScriptObjects keeps the list as the script leaves it: "drop the view, change the column, create the view
+again" is the usual way around a refused ALTER COLUMN TYPE, and nothing is wrong with it.
+
+Not known here: the tables that a function body given as a string names. PostgreSQL does not record them either, such a
+function breaks only when it is called (same page, "Dependencies for functions").
+"""
+
+from __future__ import annotations
+
+import copy
+import re
+from dataclasses import replace
+from typing import TYPE_CHECKING, Any, Iterable, NamedTuple
+
+from pglast import ast, enums, parse_sql
+
+from preflight.analyzers import functions
+from preflight.i18n import msg
+from preflight.metadata.models import Dependency, Snapshot, Table
+from preflight.parser.models import TableRef
+
+if TYPE_CHECKING:
+    from preflight.analyzers.resolver import Resolver
+
+VIEWS = {"view", "materialized view"}
+# what makes ALTER COLUMN TYPE fail when it uses the column. Measured on PostgreSQL 18 (tests/test_against_postgres.py)
+USES_COLUMN_TYPE = VIEWS | {"rule", "policy", "trigger", "generated column", "publication", "function"}
+# statements after which the snapshot may no longer describe what is there: their code is not read
+_OPAQUE = {"DO", "CALL", "EXECUTE", "CREATE EXTENSION", "ALTER EXTENSION", "DROP EXTENSION", "IMPORT FOREIGN SCHEMA"}
+_ANY = "*"          # a dependency of a view the script creates: which columns it uses is only known by their names
+_EVERY = "**"       # the same for a view on one table only: a column with that name is certainly that table's
+
+
+class Root(NamedTuple):
+    """An object that is dropped."""
+
+    kind: str                   # relation | column | constraint | function | type
+    name: str
+    part: str | None = None
+
+
+class Reached(NamedTuple):
+    dependency: Dependency
+    sure: bool
+
+
+def describe(dep: Dependency) -> str:
+    kind = {
+        "view": msg("view", "view"), "materialized view": msg("materialized view", "materialized view"), "rule": msg("rule", "rule"),
+        "policy": msg("policy", "policy"), "trigger": msg("trigger", "trigger"), "default": msg("varsayılan değer", "default of"),
+        "generated column": msg("üretilen kolon", "generated column"), "constraint": msg("kısıt", "constraint"),
+        "column": msg("kolon", "column"), "table": msg("tablo", "table"), "index": msg("indeks", "index"),
+        "function": msg("fonksiyon", "function"), "type": msg("tip", "type"), "attribute": msg("alanı olan tip", "attribute of the type"),
+        "publication": msg("publication", "publication"),
+    }.get(dep.kind)
+    if kind is None:
+        return dep.name
+    if dep.kind in VIEWS | {"table", "index"}:
+        return f"{kind} {dep.relation}"
+    if dep.kind in {"default", "generated column", "column"}:
+        return f"{kind} {dep.relation}.{dep.name}"
+    return f"{kind} {dep.name}" + (f" ({dep.relation})" if dep.relation else "")
+
+
+def names(reached: Iterable[Reached], limit: int = 6) -> str:
+    texts = list(dict.fromkeys(describe(r.dependency) for r in reached))
+    return ", ".join(texts[:limit]) + (msg(f" ve {len(texts) - limit} nesne daha", f" and {len(texts) - limit} more") if len(texts) > limit else "")
+
+
+class ScriptObjects:
+    """The snapshot's dependencies, relations and columns, as the statements analyzed so far leave them."""
+
+    def __init__(self, snapshot: Snapshot) -> None:
+        captured = getattr(snapshot, "dependencies", None)
+        self.known = captured is not None
+        self.edges: list[Dependency] = list(captured or [])
+        self.columns: dict[str, list[str] | None] = {}      # tables whose columns the script changed; None: unknown
+        self.created: set[str] = set()                      # relations: tables, views, indexes, sequences
+        self.dropped: set[str] = set()                      # relations, also those that were renamed or moved
+        self.gone: set[str] = set()                         # those of them that were really dropped
+        self.left_partitions: set[str] = set()              # DETACH PARTITION, and not attached again
+        self.detached: set[str] = set()                     # tables that left their parent, or joined another
+        self.index_tables: dict[str, str] = {}              # the script's indexes -> their tables
+        self.foreign_keys: dict[tuple[str, str], tuple[str, ...]] = {}      # the script's: (table, name) -> columns
+        self.not_enforced: set[tuple[str, str]] = set()
+        self.constraints: dict[str, set[str]] = {}          # the named ones the script added
+        self.renamed_constraints: dict[tuple[str, str], str] = {}           # (table, name now) -> its name in the snapshot
+        self.unnamed_constraints: set[str] = set()          # tables that got constraints whose names are not given
+        self.keys_added: set[str] = set()                   # tables that got a primary key, unique constraint or index
+        self.persistence_changed: set[str] = set()          # SET LOGGED / UNLOGGED
+        self.altered: set[tuple[str, str]] = set()          # columns whose default, NOT NULL or identity changed
+        self.named: dict[tuple[str, str, str], bool] = {}   # triggers and rules: (kind, table, name) -> created / dropped
+        self.created_types: set[str] = set()
+        self.dropped_types: set[str] = set()
+        self.altered_enums: set[str] = set()
+        self.dropped_schemas: set[str] = set()              # also renamed ones
+        self.publications_changed: set[str] = set()
+        self.functions_created: set[str] = set()            # bare names
+        self.functions_changed = False                      # functions were dropped or altered: which ones is not followed
+        self.temporary: dict[str, bool] = {}                # temporary relations -> ON COMMIT DROP
+        self.opaque = False
+        self._mentions: dict[str, frozenset[str] | None] = {}
+
+    # ----------------------------------------------------------------- questions
+
+    def reach(self, roots: Iterable[Root], going: set[str] | frozenset[str] = frozenset()) -> list[Reached]:
+        """Everything a CASCADE from ``roots`` drops along with them. ``going``: relations that are dropped anyway, with
+        all that belongs to them."""
+        out: list[Reached] = []
+        seen: set[tuple] = set()
+        todo = [(root, True) for root in roots]
+        while todo:
+            root, sure = todo.pop(0)
+            for dep, certain in self.direct(root):
+                key = (dep.kind, dep.relation, dep.name)
+                if dep.relation in going or key in seen:
+                    continue
+                seen.add(key)
+                out.append(Reached(dep, sure and certain))
+                if (after := _dropped_with(dep)) is not None:
+                    todo.append((after, sure and certain))
+        return out
+
+    def direct(self, root: Root) -> list[Reached]:
+        found = []
+        for e in self.edges:
+            if e.on != root.name:
+                continue
+            if root.kind == "relation":
+                hit = e.on_kind in {"relation", "constraint", "row type"}
+            elif root.kind == "column":
+                hit = e.on_kind == "relation" and (e.on_part == root.part or (
+                    e.on_part in {_ANY, _EVERY} and (self._mentions.get(e.relation or "") is None or root.part in self._mentions[e.relation])))
+            else:
+                hit = e.on_kind == root.kind and e.on_part == root.part
+            if hit:
+                found.append(Reached(e, root.kind != "column" or e.on_part != _ANY))
+        return found
+
+    def holding_types(self, name: str) -> list[str]:
+        """The composite types with an attribute of the type, of a domain over it, or of such a composite type."""
+        out: list[str] = []
+        todo = [name]
+        while todo:
+            for r in self.reach([Root("type", todo.pop())]):
+                if r.dependency.kind == "attribute" and r.dependency.name not in out:
+                    out.append(r.dependency.name)
+                    todo.append(r.dependency.name)
+        return out
+
+    def type_users(self, name: str) -> list[str]:
+        """The tables and materialized views with a column of the type, or of a domain over it."""
+        out: dict[str, None] = {}
+        for r in self.reach([Root("type", t) for t in [name, *self.holding_types(name)]]):
+            if r.dependency.kind in {"column", "generated column", "materialized view"} and r.dependency.relation:
+                out[r.dependency.relation] = None
+        return list(out)
+
+    def columns_of(self, table: Table | None, name: str) -> list[str] | None:
+        """The table's columns at this point of the script; None when they are not known. After a statement with an
+        unknown effect (``opaque``) they are what is known, and a refusal based on them is only a possible one."""
+        if name in self.columns:
+            return self.columns[name]
+        if table is None or name in self.dropped or name in self.created:
+            return None
+        return [c.name for c in table.columns]
+
+    def has_named(self, kind: str, table: str, name: str, snapshot: set[str]) -> bool:
+        """Whether a table has the trigger or rule at this point of the script."""
+        return self.named.get((kind, table, name), name in snapshot)
+
+    # ----------------------------------------------------------------- following the script
+
+    def note(self, stmt: Any, resolver: "Resolver") -> None:
+        """Called after a statement was analyzed."""
+        ddl = stmt.ddl
+        self._note_names(parse_sql(stmt.sql)[0].stmt, resolver)
+        if stmt.statement_type in _OPAQUE or functions.may_write(stmt.functions_called, resolver, resolver.functions_in_script):
+            self.opaque = True
+        if ddl is None:
+            if stmt.statement_type == "SELECT INTO":
+                self._create(stmt, resolver)
+            elif stmt.statement_type == "ALTER TYPE":       # ADD VALUE, RENAME VALUE
+                self.altered_enums.add(resolver.type_name(".".join(p.sval for p in parse_sql(stmt.sql)[0].stmt.typeName)))
+            return
+        op = ddl.operation
+        if op.startswith("DROP "):
+            self._drop(stmt, resolver)
+        elif op.startswith("CREATE ") or op == "RULE":
+            self._create(stmt, resolver)
+        elif op.endswith(" RENAME") or op.endswith(" SET SCHEMA"):
+            self._rename(ddl, resolver)
+        elif op == "ALTER TABLE" and ddl.target_table is not None:
+            self._alter(ddl, resolver)
+
+    def _note_names(self, node: Any, resolver: "Resolver") -> None:
+        """Schemas, types, functions and publications that change their name or go away."""
+        kinds = enums.ObjectType
+        if isinstance(node, ast.DropStmt):
+            if node.removeType == kinds.OBJECT_PUBLICATION:
+                self.publications_changed |= {o.sval for o in node.objects}
+            if node.removeType == kinds.OBJECT_SCHEMA:
+                self.dropped_schemas |= {o.sval for o in node.objects}
+            if node.behavior == enums.DropBehavior.DROP_CASCADE or node.removeType in {
+                    kinds.OBJECT_FUNCTION, kinds.OBJECT_PROCEDURE, kinds.OBJECT_ROUTINE, kinds.OBJECT_AGGREGATE}:
+                self.functions_changed = True
+        elif isinstance(node, ast.CreateFunctionStmt):
+            self.functions_created.add(node.funcname[-1].sval)
+        elif isinstance(node, ast.CreateSchemaStmt):
+            self.dropped_schemas.discard(node.schemaname)
+        elif isinstance(node, (ast.RenameStmt, ast.AlterObjectSchemaStmt)):
+            renamed = isinstance(node, ast.RenameStmt)
+            kind = node.renameType if renamed else node.objectType
+            if kind in {kinds.OBJECT_TYPE, kinds.OBJECT_DOMAIN}:
+                old = resolver.type_name(".".join(p.sval for p in node.object))
+                schema, _, bare = old.rpartition(".")
+                new = f"{schema}.{node.newname}" if renamed else f"{node.newschema}.{bare}"
+                self.edges = [replace(e, on=new) if e.on_kind == "type" and e.on == old else e for e in self.edges]
+                self.dropped_types.add(old)
+                self.created_types.discard(old)
+                self.created_types.add(new)
+                self.dropped_types.discard(new)
+            elif kind == kinds.OBJECT_PUBLICATION:
+                self.publications_changed |= {node.object.sval, node.newname}
+            elif kind in {kinds.OBJECT_FUNCTION, kinds.OBJECT_PROCEDURE, kinds.OBJECT_ROUTINE, kinds.OBJECT_AGGREGATE}:
+                self.functions_changed = True
+            elif kind == kinds.OBJECT_SCHEMA:
+                self._rename_schema(node.subname, node.newname, resolver)
+
+    def _rename_schema(self, old: str, new: str, resolver: "Resolver") -> None:
+        self.dropped_schemas.add(old)
+        self.dropped_schemas.discard(new)
+        self.functions_changed = True
+        for name in sorted(n for n in {*resolver.relation_kinds, *self.created} if n.startswith(f"{old}.") and self.exists(n, resolver)):
+            self._move(name, f"{new}.{name.partition('.')[2]}", resolver)
+        for name in [f"{t.schema}.{t.name}" for t in resolver.snapshot.types if t.schema == old]:
+            if name not in self.dropped_types:
+                self.dropped_types.add(name)
+                self.created_types.add(f"{new}.{name.partition('.')[2]}")
+
+    def state(self) -> dict[str, Any]:
+        return {name: copy.copy(value) for name, value in vars(self).items()}
+
+    def restore(self, state: dict[str, Any]) -> None:
+        vars(self).update({name: copy.copy(value) for name, value in state.items()})
+
+    def committed(self) -> None:
+        self.temporary = {name: False for name, on_commit_drop in self.temporary.items() if not on_commit_drop}
+
+    def _forget(self, reached: Iterable[Reached], resolver: "Resolver") -> None:
+        gone = {(r.dependency.kind, r.dependency.relation, r.dependency.name) for r in reached}
+        relations = {rel for kind, rel, _ in gone if kind in VIEWS | {"table"}}
+        self._remove(relations, gone)
+        for r in reached:
+            if r.dependency.kind in {"column", "generated column"}:
+                name = r.dependency.relation
+                self.columns.setdefault(name, self.columns_of(resolver.table(name), name))
+                self._drop_column(name, r.dependency.name)
+
+    def _remove(self, relations: set[str], objects: set[tuple] = frozenset()) -> None:
+        self.dropped |= relations
+        self.gone |= relations
+        self.created -= relations
+        self.edges = [e for e in self.edges if e.relation not in relations and e.on not in relations
+                      and (e.kind, e.relation, e.name) not in objects]
+        for name in relations:
+            self.columns.pop(name, None)
+
+    def _drop_column(self, table: str, column: str) -> None:
+        for key in [k for k, columns in self.foreign_keys.items() if k[0] == table and column in columns]:
+            self._drop_foreign_key(*key)
+        if (left := self.columns.get(table)) is not None:
+            self.columns[table] = [c for c in left if c != column]
+        self.edges = [e for e in self.edges if not (e.relation == table and e.name == column and e.kind in {
+            "column", "generated column", "default"}) and not (e.on == table and e.on_part == column)]
+
+    def _add_foreign_key(self, resolver: "Resolver", child: str, name: str | None, columns: Iterable[str], parent: str, referenced: Iterable[str]) -> None:
+        on = resolver.relation(parent)[0]
+        if on == child:
+            return
+        columns = tuple(c for c in columns if c)
+        # the name PostgreSQL gives: https://www.postgresql.org/docs/18/sql-createtable.html
+        name = name or "_".join([child.rpartition(".")[2], *columns, "fkey"])
+        table = resolver.table(on)
+        key = next((ix for ix in table.indexes if ix.is_primary), None) if table is not None else None
+        referenced = list(referenced) or list((key.key_columns or key.columns) if key is not None else [])
+        self.foreign_keys[child, name] = columns
+        self.edges += [Dependency("constraint", name, child, "relation", on, c) for c in referenced or [None]]
+
+    def _drop_foreign_key(self, child: str, name: str) -> None:
+        self.foreign_keys.pop((child, name), None)
+        self.edges = [e for e in self.edges if (e.kind, e.relation, e.name) != ("constraint", child, name)]
+
+    def script_keys_on(self, table: str) -> list[Dependency]:
+        """The foreign keys the script added that reference a table, without NOT ENFORCED ones: they do not stop a TRUNCATE."""
+        return [e for e in self.edges if e.kind == "constraint" and e.on == table and (e.relation, e.name) in self.foreign_keys
+                and not {(e.relation, e.name), (e.relation, "")} & self.not_enforced]
+
+    def _drop(self, stmt: Any, resolver: "Resolver") -> None:
+        ddl = stmt.ddl
+        roots, going = drop_roots(stmt, resolver)
+        if roots:
+            if ddl.options.get("cascade"):
+                self._forget(self.reach(roots, going), resolver)
+            self._remove(going)
+            self.temporary = {name: v for name, v in self.temporary.items() if f"pg_temp.{name}" not in going}
+            gone = {(r.kind, r.name) for r in roots}
+            self.edges = [e for e in self.edges if (e.on_kind, e.on) not in gone]
+            types = {r.name for r in roots if r.kind == "type"}
+            self.dropped_types |= types
+            self.created_types -= types
+        elif ddl.object_type in {"TRIGGER", "RULE", "POLICY"}:
+            for table, full in zip(ddl.options["on_table"], ddl.options["objects"]):
+                key = (ddl.object_type.lower(), resolver.relation(table)[0], full.rpartition(".")[2])
+                self.named[ddl.object_type, key[1], key[2]] = False
+                self.edges = [e for e in self.edges if (e.kind, e.relation, e.name) != key]
+        elif ddl.object_type == "INDEX":
+            self.dropped |= {resolver.relation(name)[0] for name in ddl.options["objects"]}
+            self.created -= self.dropped
+
+    def _create(self, stmt: Any, resolver: "Resolver") -> None:
+        ddl = stmt.ddl
+        op = ddl.operation if ddl is not None else stmt.statement_type
+        options = ddl.options if ddl is not None else {}
+        temporary = is_temporary(stmt)
+        if op == "CREATE INDEX":
+            self.keys_added.add(resolver.relation(ddl.target_table)[0])
+            if ddl.object_name:
+                on = resolver.relation(ddl.target_table)[0]
+                self.index_tables[f"{on.rpartition('.')[0]}.{ddl.object_name}"] = on
+        if op in {"CREATE TRIGGER", "CREATE CONSTRAINT TRIGGER", "RULE"}:
+            node = parse_sql(stmt.sql)[0].stmt
+            name = getattr(node, "trigname", None) or getattr(node, "rulename", None)
+            on = resolver.relation(TableRef(node.relation.relname, node.relation.schemaname))[0]
+            self.named["RULE" if op == "RULE" else "TRIGGER", on, name] = True
+        if op in {"CREATE TYPE", "CREATE DOMAIN"} and ddl.object_name:
+            name = resolver.new_name(TableRef.parse(ddl.object_name))
+            self.created_types.add(name)
+            self.dropped_types.discard(name)
+        for ref in _created_relations(stmt):
+            name = f"pg_temp.{ref.name}" if temporary or ref.schema == "pg_temp" else resolver.new_name(ref)
+            if op == "CREATE INDEX":
+                name = f"{resolver.qualified(ddl.target_table).rpartition('.')[0]}.{ref.name}"
+            if options.get("if_not_exists") and self.exists(name, resolver):
+                continue
+            if name.startswith("pg_temp."):
+                self.temporary[ref.name] = options.get("temporary") == "ON COMMIT DROP"
+            if op == "CREATE OR REPLACE VIEW":
+                self.edges = [e for e in self.edges if e.relation != name]
+            self.created.add(name)
+            self.dropped.discard(name)
+            self.columns[name] = options.get("columns")
+            for key, columns, parent, referenced in options.get("foreign_keys") or []:
+                self._add_foreign_key(resolver, name, key, columns, parent, referenced)
+            if "VIEW" in op:
+                kind = "materialized view" if "MATERIALIZED" in op else "view"
+                self._mentions[name] = _mentioned(stmt.sql)
+                under = list(dict.fromkeys(resolver.relation(t)[0] for t in stmt.tables_read))
+                self.edges += [Dependency(kind, ref.name, name, "relation", t, _EVERY if len(under) == 1 else _ANY) for t in under]
+
+    def _rename(self, ddl: Any, resolver: "Resolver") -> None:
+        if ddl.target_table is None:
+            return
+        old = resolver.relation(ddl.target_table)[0]
+        schema, _, bare = old.rpartition(".")
+        if ddl.operation.endswith(" SET SCHEMA"):
+            new = f"{ddl.options['new_schema']}.{bare}"
+        elif ddl.object_type == "COLUMN":
+            column, to = ddl.options["subname"], ddl.options["new_name"]
+            for name in family(resolver, old):
+                current = self.columns_of(resolver.table(name), name)
+                if current is not None or name in self.columns:
+                    self.columns[name] = [to if c == column else c for c in current] if current is not None else None
+                self.edges = [_renamed(e, name, column, to) for e in self.edges]
+            return
+        elif ddl.object_type in {"TABLE", "VIEW", "MATERIALIZED VIEW", "INDEX", "SEQUENCE", "FOREIGN TABLE"}:
+            new = f"{schema}.{ddl.options['new_name']}"
+        else:
+            if ddl.object_type == "TABCONSTRAINT":
+                was, now = ddl.options["subname"], ddl.options["new_name"]
+                self.constraints[old] = self.constraints.get(old, set()) | {now}
+                self.renamed_constraints[old, now] = self.renamed_constraints.pop((old, was), was)
+                if (old, was) in self.foreign_keys:
+                    self.foreign_keys[old, now] = self.foreign_keys.pop((old, was))
+                self.edges = [replace(e, name=now) if (e.kind, e.relation, e.name) == ("constraint", old, was)
+                              else replace(e, on_part=now) if (e.on_kind, e.on, e.on_part) == ("constraint", old, was) else e for e in self.edges]
+            return
+        self._move(old, new, resolver)
+
+    def _move(self, old: str, new: str, resolver: "Resolver") -> None:
+        current = self.columns_of(resolver.table(old), old)
+        self.edges = [_moved(e, old, new) for e in self.edges]
+        self.dropped.add(old)
+        self.created.discard(old)
+        self.created.add(new)
+        self.dropped.discard(new)
+        self.columns.pop(old, None)
+        self.columns[new] = current
+
+    def _alter(self, ddl: Any, resolver: "Resolver") -> None:
+        target = resolver.relation(ddl.target_table)[0]
+        only = ddl.target_table.only
+        every = [target] if only else family(resolver, target)
+        for sub in ddl.subcommands:
+            if sub.raw_type == "AT_AddConstraint" and sub.details["constraint_type"] in {"PRIMARY", "UNIQUE"} or sub.details.get("constraints"):
+                self.keys_added.add(target)
+            if sub.raw_type == "AT_AddColumn" and sub.details.get("references"):
+                self._add_foreign_key(resolver, target, None, [sub.target], sub.details["references"], sub.details.get("referenced_columns") or [])
+            if sub.raw_type == "AT_AddConstraint" and sub.details["constraint_type"] == "FOREIGN":
+                self._add_foreign_key(resolver, target, sub.target, sub.details.get("columns") or [], sub.details["references"],
+                                      sub.details.get("referenced_columns") or [])
+                if sub.details.get("enforced") is False:
+                    self.not_enforced.add((target, sub.target or ""))
+            if sub.raw_type == "AT_DropConstraint":
+                self._drop_foreign_key(target, sub.target)
+            if sub.raw_type == "AT_SetNotNull" or sub.details.get("constraints"):
+                self.unnamed_constraints.add(target)
+            if sub.raw_type in {"AT_SetLogged", "AT_SetUnLogged"}:
+                self.persistence_changed.add(target)
+            self.altered.add((target, sub.target))
+            if sub.raw_type == "AT_ColumnDefault":
+                self.edges = [e for e in self.edges if (e.kind, e.relation, e.name) != ("default", target, sub.target)]
+            if sub.raw_type in {"AT_ColumnDefault", "AT_AddColumn"} and sub.details.get("default"):
+                self.edges += [Dependency("default", sub.target, target, "relation", resolver.relation(s)[0])
+                               for s in functions.named_sequences(f"SELECT {sub.details['default']}")]
+            if sub.raw_type in {"AT_AddColumn", "AT_DropColumn"}:
+                for name in every:
+                    current = self.columns_of(resolver.table(name), name)
+                    if current is None:
+                        self.columns[name] = None
+                    elif sub.raw_type == "AT_AddColumn":
+                        self.columns[name] = current if sub.target in current else [*current, sub.target]
+                    else:
+                        self.columns[name] = current
+                        if sub.details.get("cascade"):
+                            self._forget(self.reach(column_roots(resolver, name, sub.target)), resolver)
+                        self._drop_column(name, sub.target)
+            elif sub.raw_type == "AT_DropConstraint" and sub.details.get("cascade"):
+                self._forget(self.reach([Root("constraint", target, sub.target)]), resolver)
+            elif sub.raw_type == "AT_AddConstraint" and not sub.target:
+                self.unnamed_constraints.add(target)
+            elif sub.raw_type == "AT_AddConstraint":
+                self.constraints[target] = self.constraints.get(target, set()) | {sub.target}
+            elif sub.raw_type == "AT_DropExpression":
+                self.edges = [e for e in self.edges if (e.kind, e.relation, e.name) != ("generated column", target, sub.target)]
+            elif sub.raw_type in {"AT_DropInherit", "AT_AddInherit"}:
+                self.detached.add(target)
+                parent = resolver.relation(sub.details["parent"])[0]
+                self.edges = [e for e in self.edges if (e.kind, e.relation, e.on) != ("table", target, parent)]
+                if sub.raw_type == "AT_AddInherit":
+                    self.edges.append(Dependency("table", target.rpartition(".")[2], target, "relation", parent))
+            elif sub.raw_type in {"AT_DetachPartition", "AT_AttachPartition"} and sub.target:
+                child = resolver.relation(sub.target)[0]
+                self.detached.add(child)
+                if sub.raw_type == "AT_DetachPartition":
+                    self.left_partitions.add(child)
+                elif child not in self.gone:
+                    table = resolver.table(child)
+                    if table is not None and table.parent == target:
+                        self.left_partitions.discard(child)
+
+    def exists(self, name: str, resolver: "Resolver") -> bool:
+        """Whether a relation of that name is there at this point of the script."""
+        return name in self.created or (name in resolver.relation_kinds and name not in self.dropped)
+
+
+# ----------------------------------------------------------------- what a statement drops
+
+
+def drop_roots(stmt: Any, resolver: "Resolver") -> tuple[list[Root], set[str]]:
+    """(the objects a DROP names, the relations that go with them). Empty for what is not followed."""
+    ddl = stmt.ddl
+    kind, objects = ddl.object_type, ddl.options.get("objects") or []
+    if kind in {"TABLE", "FOREIGN TABLE", "VIEW", "MATERIALIZED VIEW", "SEQUENCE"}:
+        going = set()
+        for name in objects:
+            relation = resolver.relation(name)[0]
+            going |= {relation}
+            table = resolver.table(relation)
+            if table is not None:
+                going |= {t.qualified for t in resolver.descendants(table) if t.is_partition}
+        going |= {s for name in list(going) for s in resolver.owned_sequences(name)}
+        return [Root("relation", name) for name in sorted(going)], going
+    if kind in {"FUNCTION", "PROCEDURE", "ROUTINE", "AGGREGATE"}:
+        return [Root("function", f) for name in objects for f in _function_names(name, resolver)], set()
+    if kind in {"TYPE", "DOMAIN"}:
+        return [Root("type", resolver.type_name(name)) for name in objects], set()
+    if kind == "SCHEMA":
+        inside = tuple(f"{name}." for name in objects)
+        going = {name for name in (*resolver.relation_kinds, *resolver.objects.created) if name.startswith(inside)}
+        others = {(e.on_kind, e.on) for e in resolver.objects.edges if e.on.startswith(inside) and e.on_kind in {"function", "type"}}
+        return [*(Root("relation", name) for name in sorted(going)), *(Root(k, name) for k, name in sorted(others))], going
+    return [], set()
+
+
+def column_roots(resolver: "Resolver", table: str, column: str) -> list[Root]:
+    """A column, the keys it is part of and the sequence that belongs to it."""
+    found = resolver.table(table)
+    keys = [ix.constraint for ix in found.indexes if ix.constraint and column in ix.columns] if found is not None else []
+    return [Root("column", table, column), *(Root("constraint", table, k) for k in keys),
+            *(Root("relation", s) for s in resolver.owned_sequences(table, column))]
+
+
+def _function_names(name: str, resolver: "Resolver") -> list[str]:
+    """The functions of the dependency list that DROP FUNCTION name(args) means."""
+    qualified, _, args = name.partition("(")
+    known = {e.on for e in resolver.objects.edges if e.on_kind == "function"}
+    by_name = {k.partition("(")[0] for k in known}
+    ref = TableRef.parse(qualified.strip())
+    schema = ref.schema or resolver.schema_of(ref.name, by_name.__contains__)
+    found = sorted(k for k in known if k.partition("(")[0] == f"{schema}.{ref.name}")
+    if args:
+        try:        # integer and int, varchar and character varying: let the parser spell both the same way
+            wanted = _type_list(args.rstrip(")"))
+            found = [k for k in found if _type_list(k.partition("(")[2].rstrip(")")) == wanted]
+        except Exception:  # noqa: BLE001 - an unusual argument list: every overload counts
+            pass
+    return found
+
+
+def _type_list(text: str) -> list[str]:
+    if not text.strip():
+        return []
+    columns = parse_sql("SELECT " + ", ".join(f"NULL::{t}" for t in re.split(r",\s*(?![^()]*\))", text)))[0].stmt.targetList
+    return [c.val.typeName.names[-1].sval for c in columns]
+
+
+def is_temporary(stmt: Any) -> bool:
+    """Whether the statement creates a temporary relation, which only its own session has."""
+    if stmt.ddl is not None:
+        return bool(stmt.ddl.options.get("temporary"))
+    into = getattr(parse_sql(stmt.sql)[0].stmt, "intoClause", None) if stmt.statement_type == "SELECT INTO" else None
+    return into is not None and (into.rel.relpersistence == "t" or into.rel.schemaname == "pg_temp")
+
+
+def _dropped_with(dep: Dependency) -> Root | None:
+    if dep.kind in VIEWS | {"table"}:
+        return Root("relation", dep.relation)
+    if dep.kind in {"column", "generated column"}:
+        return Root("column", dep.relation, dep.name)
+    return Root(dep.kind, dep.name) if dep.kind in {"function", "type"} else None
+
+
+def _created_relations(stmt: Any) -> list[TableRef]:
+    ddl = stmt.ddl
+    if ddl is None:
+        return list(stmt.tables_written)
+    if ddl.operation == "CREATE INDEX":
+        return [TableRef(ddl.object_name)] if ddl.object_name else []
+    if ddl.operation in {"CREATE TABLE", "CREATE TABLE AS", "CREATE MATERIALIZED VIEW", "CREATE VIEW", "CREATE OR REPLACE VIEW", "CREATE SEQUENCE"}:
+        return [TableRef.parse(ddl.object_name)]
+    return []
+
+
+def family(resolver: "Resolver", name: str) -> list[str]:
+    table = resolver.table(name)
+    if table is None:
+        return [name]
+    below = [t.qualified for t in resolver.descendants(table)] if table.kind == "p" else resolver.all_inheritance_children(table)
+    return [name, *below]
+
+
+def _mentioned(sql: str) -> frozenset[str] | None:
+    """The column names a query uses; None when it has a * and may use any."""
+    node = parse_sql(sql)[0].stmt.query
+    return None if _has_star(node) else frozenset(functions.column_refs(node))
+
+
+def _has_star(node: Any) -> bool:
+    if isinstance(node, ast.A_Star):
+        return True
+    if isinstance(node, (list, tuple)):
+        return any(map(_has_star, node))
+    return isinstance(node, ast.Node) and any(_has_star(getattr(node, attr)) for attr in node)
+
+
+def _renamed(e: Dependency, table: str, column: str, to: str) -> Dependency:
+    if e.on == table and e.on_part == column and e.on_kind == "relation":
+        e = replace(e, on_part=to)
+    if e.relation == table and e.name == column and e.kind in {"column", "generated column", "default"}:
+        e = replace(e, name=to)
+    return e
+
+
+def _moved(e: Dependency, old: str, new: str) -> Dependency:
+    return replace(e, relation=new if e.relation == old else e.relation, on=new if e.on == old else e.on)
+
+
+__all__ = ["Reached", "Root", "ScriptObjects", "USES_COLUMN_TYPE", "VIEWS", "column_roots", "describe", "drop_roots", "family", "is_temporary", "names"]

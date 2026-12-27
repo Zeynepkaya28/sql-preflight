@@ -2,14 +2,16 @@
 sequences, views, functions, types and schemas.
 
 Every rule was measured in ``pg_locks`` on PostgreSQL 18 (tests/test_unknown_locks.py): the documentation gives a lock
-for few of them (https://www.postgresql.org/docs/18/explicit-locking.html). What depends on objects the snapshot does not
-describe - what a CASCADE reaches, the columns of a domain - is reported as unknown, with the locks that are known.
+for few of them (https://www.postgresql.org/docs/18/explicit-locking.html). What a CASCADE reaches comes from the
+snapshot's dependencies (dependents.py); what the snapshot does not describe is reported as unknown, with the locks that
+are known.
 """
 
 from __future__ import annotations
 
 from typing import TYPE_CHECKING, Any
 
+from preflight.analyzers import dependents
 from preflight.analyzers.lock_catalog import STATEMENT_LOCKS, Work, alter_subcommand_lock
 from preflight.i18n import msg
 from preflight.metadata.models import Table
@@ -29,6 +31,8 @@ _NO_LOCKS = {
 # objects that are not relations: renaming them, or dropping them without CASCADE (it fails when something depends on
 # them), locks no table
 _DROP_NO_LOCKS = {"FUNCTION", "PROCEDURE", "ROUTINE", "AGGREGATE", "TYPE", "DOMAIN", "SCHEMA", "COLLATION", "PUBLICATION"}
+# those whose dependents the snapshot has
+_FOLLOWED = {"VIEW", "MATERIALIZED VIEW", "SEQUENCE", "FUNCTION", "PROCEDURE", "ROUTINE", "AGGREGATE", "TYPE", "DOMAIN", "SCHEMA"}
 _RENAME_NO_LOCKS = {"FUNCTION", "PROCEDURE", "ROUTINE", "AGGREGATE", "TYPE", "DOMAIN", "DOMCONSTRAINT", "SCHEMA", "ROLE",
                     "COLLATION", "PUBLICATION"}
 _OWNER_NO_LOCKS = {"FUNCTION", "PROCEDURE", "ROUTINE", "AGGREGATE", "TYPE", "DOMAIN", "SCHEMA", "COLLATION", "PUBLICATION"}
@@ -88,11 +92,18 @@ def analyze(a: "LockAnalyzer", stmt: ParsedStatement, locks: Any, report: "LockR
         # SET / DROP DEFAULT, DROP NOT NULL, DROP CONSTRAINT and ADD ... NOT VALID do not look at the tables
         if options["action"] in {"T", "N", "X"} or (options["action"] == "C" and options["not_valid"]):
             return Work.METADATA
-        report.warn("LOCKS_UNKNOWN",
-                    msg("ALTER DOMAIN, domain'i kullanan her tabloyu SHARE kilidiyle (yazmaları bloklar) baştan sona okur; "
-                        "bu tablolar bu sürümde belirlenmiyor.",
-                        "ALTER DOMAIN reads every table that uses the domain under a SHARE lock (it blocks writes); this "
-                        "version does not determine which tables those are."), incomplete=True)
+        if a._dependents_unknown(report):
+            return Work.UNKNOWN
+        users = [t for t in resolver.objects.type_users(resolver.type_name(options["name"])) if resolver.relation_kinds.get(t) != "p"]
+        for table in users:
+            locks.add(table, STATEMENT_LOCKS["ALTER DOMAIN"], "ALTER DOMAIN")
+        if not users:
+            return Work.METADATA
+        report.warn("DOMAIN_SCAN",
+                    msg(f"ALTER DOMAIN, domain'i kullanan her tabloyu ({', '.join(users)}) SHARE kilidiyle, yani yazmaları bloklayarak baştan sona "
+                        "okur; süresi tahmin edilmedi. ADD CONSTRAINT ... NOT VALID tabloları okumaz.",
+                        f"ALTER DOMAIN reads every table that uses the domain ({', '.join(users)}) in full under a SHARE lock, which blocks writes; "
+                        "how long that takes was not estimated. ADD CONSTRAINT ... NOT VALID does not read them."), incomplete=True, locks_known=True)
         return Work.UNKNOWN
 
     if node in {"CreatePublicationStmt", "AlterPublicationStmt"}:
@@ -114,6 +125,7 @@ def analyze(a: "LockAnalyzer", stmt: ParsedStatement, locks: Any, report: "LockR
     if node == "DeclareCursorStmt":
         rule = STATEMENT_LOCKS["SELECT FOR" if stmt.row_locking else "SELECT"]
         a._opaque_calls(stmt, report)       # the FETCH that runs them is not analyzed
+        a._stable_functions(stmt.functions_called, locks, report)
         for ref in stmt.tables_read:
             locks.add(resolver.relation(ref)[0], rule, "DECLARE CURSOR")
             a._to_children(ref, rule, "DECLARE CURSOR", locks, report)
@@ -183,7 +195,13 @@ def _drop(a: "LockAnalyzer", stmt: ParsedStatement, locks: Any, report: "LockRep
                 locks.add(f"{r.schema}.{r.name}", rule, ddl.operation)
     elif kind not in _DROP_NO_LOCKS:
         return None
-    if cascade and kind != "PUBLICATION":
+    if cascade and kind in _FOLLOWED:
+        if not a._dependents_unknown(report):
+            roots, going = dependents.drop_roots(stmt, resolver)
+            for name in going - resolver.objects.dropped:
+                locks.add(name, rule, ddl.operation)
+            a._drop_dependents(resolver.objects.reach(roots, going), locks, report)
+    elif cascade and kind != "PUBLICATION":
         report.warn("LOCKS_UNKNOWN",
                     msg(f"{ddl.operation} CASCADE: birlikte düşürülecek bağımlı nesneler ve onların tablolarının kilitleri belirlenemedi.",
                         f"{ddl.operation} CASCADE: the dependent objects dropped along with it, and the locks on their tables, "

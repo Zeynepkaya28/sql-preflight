@@ -104,7 +104,7 @@ def _mode_from_pg(name: str) -> LockMode:
 
 
 def observed_locks(dsn: str, sql: str) -> dict[str, LockMode]:
-    kinds = ["r", "p", "m"] + (["i"] if sql.startswith("REINDEX") else [])      # REINDEX: the locks on the indexes matter too
+    kinds = ["r", "p", "m", "S"] + (["i"] if sql.startswith("REINDEX") else [])      # REINDEX: the locks on the indexes matter too
     with psycopg.connect(dsn) as conn:
         names = dict(
             conn.execute(

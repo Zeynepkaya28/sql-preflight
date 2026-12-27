@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import dataclasses
 import psycopg
 import pytest
 
@@ -231,7 +232,9 @@ def test_truncate_without_cascade_fails_on_referenced_table(snapshot):
 def test_drop_table_reports_referencing_tables(snapshot):
     sa = analyze_script("DROP TABLE shop.orders", snapshot).statements[0]
     assert "DROP_REFERENCED" in codes(sa.impact.notes)
-    assert "DEPENDENTS_UNKNOWN" in codes(sa.impact.notes)
+    assert "DEPENDENTS_UNKNOWN" not in codes(sa.impact.notes)
+    old = dataclasses.replace(snapshot, dependencies=None)      # a snapshot from before they were captured
+    assert "DEPENDENTS_UNKNOWN" in codes(analyze_script("DROP TABLE shop.orders", old).statements[0].impact.notes)
 
 
 @pytest.mark.postgres

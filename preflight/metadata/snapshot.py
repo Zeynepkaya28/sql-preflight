@@ -37,6 +37,7 @@ from preflight.metadata.models import (
     Column,
     ColumnStats,
     Constraint,
+    Dependency,
     ExtendedStatistic,
     Extension,
     ForeignKey,
@@ -635,12 +636,12 @@ def _sequence_usage(conn: psycopg.Connection, schemas: list[str] | None, via_fun
         conn,
         f"""
         WITH links AS (
-            SELECT d.objid AS seq, d.refobjid AS rel, d.refobjsubid AS attnum, d.deptype = 'i' AS identity
+            SELECT d.objid AS seq, d.refobjid AS rel, d.refobjsubid AS attnum, d.deptype = 'i' AS identity, true AS owned
             FROM pg_depend d
             WHERE d.classid = 'pg_class'::regclass AND d.refclassid = 'pg_class'::regclass
               AND d.deptype IN ('a', 'i') AND d.refobjsubid > 0
             UNION
-            SELECT d.refobjid, ad.adrelid, ad.adnum, false
+            SELECT d.refobjid, ad.adrelid, ad.adnum, false, false
             FROM pg_depend d
             JOIN pg_attrdef ad ON ad.oid = d.objid
             WHERE d.classid = 'pg_attrdef'::regclass AND d.refclassid = 'pg_class'::regclass
@@ -651,7 +652,7 @@ def _sequence_usage(conn: psycopg.Connection, schemas: list[str] | None, via_fun
                a.attname AS column, format_type(a.atttypid, a.atttypmod) AS column_type,
                format_type(q.seqtypid, NULL) AS data_type, q.seqincrement AS increment,
                q.seqmin AS min_value, q.seqmax AS max_value, q.seqcycle AS cycle,
-               l.identity, v.last_value,
+               l.identity, v.last_value, l.owned,
                has_sequence_privilege(sc.oid, 'SELECT') OR has_sequence_privilege(sc.oid, 'USAGE') AS visible
         FROM links l
         JOIN pg_class sc ON sc.oid = l.seq AND sc.relkind = 'S'
@@ -662,10 +663,102 @@ def _sequence_usage(conn: psycopg.Connection, schemas: list[str] | None, via_fun
         JOIN pg_attribute a ON a.attrelid = t.oid AND a.attnum = l.attnum AND NOT a.attisdropped
         LEFT JOIN {source} v ON v.schemaname = sn.nspname AND v.sequencename = sc.relname
         WHERE {_SYSTEM_SCHEMA_FILTER}
-        ORDER BY sc.oid, t.oid, a.attnum, l.identity DESC
+        ORDER BY sc.oid, t.oid, a.attnum, l.identity DESC, l.owned DESC
         """,
         {"schemas": schemas},
     )
+
+
+def _dependencies(conn: psycopg.Connection, schemas: list[str]) -> list[Dependency]:
+    """Read from pg_depend, https://www.postgresql.org/docs/18/catalog-pg-depend.html. Only names: none of the functions
+    used here locks a table. A dependency that PostgreSQL also has as automatic does not stop a DROP and is left out."""
+    rows = _fetch(
+        conn,
+        """
+        WITH edges AS (
+            SELECT d.* FROM pg_depend d
+            WHERE d.deptype = 'n' AND d.objid >= 16384 AND d.refobjid >= 16384
+              AND d.refclassid IN ('pg_class'::regclass, 'pg_constraint'::regclass, 'pg_proc'::regclass, 'pg_type'::regclass)
+              AND NOT EXISTS (SELECT 1 FROM pg_depend a WHERE a.classid = d.classid AND a.objid = d.objid AND a.objsubid = d.objsubid
+                              AND a.refclassid = d.refclassid AND a.refobjid = d.refobjid AND a.refobjsubid = d.refobjsubid
+                              AND a.deptype IN ('a', 'i'))
+        ), dependents AS (
+            SELECT e.refclassid, e.refobjid, e.refobjsubid,
+                   CASE WHEN rw.oid IS NOT NULL THEN CASE WHEN rw.rulename <> '_RETURN' THEN 'rule'
+                                                          WHEN rc.relkind = 'm' THEN 'materialized view' ELSE 'view' END
+                        WHEN po.oid IS NOT NULL THEN 'policy' WHEN tg.oid IS NOT NULL THEN 'trigger'
+                        WHEN ad.oid IS NOT NULL THEN CASE WHEN ac.attgenerated <> '' THEN 'generated column' ELSE 'default' END
+                        WHEN pp.oid IS NOT NULL THEN 'publication' WHEN co.oid IS NOT NULL THEN 'constraint' WHEN pr.oid IS NOT NULL THEN 'function'
+                        WHEN rc.relkind = 'c' AND e.objsubid > 0 THEN 'attribute'
+                        WHEN ty.oid IS NOT NULL OR rc.relkind = 'c' THEN 'type' WHEN rc.relkind IN ('i', 'I') THEN 'index'
+                        WHEN rc.oid IS NOT NULL AND e.objsubid > 0 THEN 'column' WHEN rc.oid IS NOT NULL THEN 'table' ELSE 'other' END AS kind,
+                   CASE WHEN rw.rulename = '_RETURN' OR rc.relkind = 'c' THEN rc.relname
+                        ELSE coalesce(rw.rulename, po.polname, tg.tgname, ac.attname, co.conname, pb.pubname,
+                                      pr.proname || '(' || oidvectortypes(pr.proargtypes) || ')', ty.typname, rc.relname,
+                                      pg_describe_object(e.classid, e.objid, e.objsubid)) END AS name,
+                   rc.relkind AS relkind, coalesce(rn.nspname, pn.nspname, tn.nspname) AS schema, rc.relname AS relation
+            FROM edges e
+            LEFT JOIN pg_rewrite rw ON e.classid = 'pg_rewrite'::regclass AND rw.oid = e.objid
+            LEFT JOIN pg_policy po ON e.classid = 'pg_policy'::regclass AND po.oid = e.objid
+            LEFT JOIN pg_trigger tg ON e.classid = 'pg_trigger'::regclass AND tg.oid = e.objid
+            LEFT JOIN pg_attrdef ad ON e.classid = 'pg_attrdef'::regclass AND ad.oid = e.objid
+            LEFT JOIN pg_constraint co ON e.classid = 'pg_constraint'::regclass AND co.oid = e.objid
+            LEFT JOIN pg_proc pr ON e.classid = 'pg_proc'::regclass AND pr.oid = e.objid
+            LEFT JOIN pg_type ty ON e.classid = 'pg_type'::regclass AND ty.oid = e.objid
+            LEFT JOIN pg_publication_rel pp ON e.classid = 'pg_publication_rel'::regclass AND pp.oid = e.objid
+            LEFT JOIN pg_publication pb ON pb.oid = pp.prpubid
+            LEFT JOIN pg_class rc ON rc.oid = coalesce(rw.ev_class, po.polrelid, tg.tgrelid, ad.adrelid, nullif(co.conrelid, 0),
+                                                       pp.prrelid, CASE WHEN e.classid = 'pg_class'::regclass THEN e.objid END)
+            LEFT JOIN pg_attribute ac ON ac.attrelid = rc.oid
+                 AND ac.attnum = coalesce(ad.adnum, CASE WHEN e.classid = 'pg_class'::regclass THEN nullif(e.objsubid, 0) END)
+            LEFT JOIN pg_namespace rn ON rn.oid = rc.relnamespace
+            LEFT JOIN pg_namespace pn ON pn.oid = pr.pronamespace
+            LEFT JOIN pg_namespace tn ON tn.oid = coalesce(ty.typnamespace, CASE WHEN co.contypid <> 0 THEN co.connamespace END)
+            WHERE co.contype IS DISTINCT FROM 'f' AND tg.tgisinternal IS NOT TRUE
+              -- the column of a view: the view itself depends on the type as well
+              AND NOT (e.classid = 'pg_class'::regclass AND rc.relkind IN ('v', 'm') AND e.objsubid > 0)
+        )
+        SELECT DISTINCT d.kind, d.name, d.schema, d.relation, d.relkind,
+               CASE WHEN pr.oid IS NOT NULL THEN 'function' WHEN co.oid IS NOT NULL THEN 'constraint'
+                    WHEN tr.relkind <> 'c' THEN 'row type' WHEN ty.oid IS NOT NULL THEN 'type' ELSE 'relation' END AS on_kind,
+               coalesce(rn.nspname, trn.nspname, pn.nspname, tn.nspname) AS on_schema,
+               coalesce(rc.relname, CASE WHEN tr.relkind <> 'c' THEN tr.relname END,
+                        pr.proname || '(' || oidvectortypes(pr.proargtypes) || ')', ty.typname) AS on_name,
+               coalesce(at.attname, co.conname) AS on_part
+        FROM dependents d
+        LEFT JOIN pg_constraint co ON d.refclassid = 'pg_constraint'::regclass AND co.oid = d.refobjid
+        LEFT JOIN pg_proc pr ON d.refclassid = 'pg_proc'::regclass AND pr.oid = d.refobjid
+        LEFT JOIN pg_type gi ON d.refclassid = 'pg_type'::regclass AND gi.oid = d.refobjid
+        -- an array type is dropped with its element type
+        LEFT JOIN pg_type ty ON ty.oid = CASE WHEN gi.typcategory = 'A' AND gi.typelem <> 0 THEN gi.typelem ELSE gi.oid END
+        LEFT JOIN pg_class tr ON tr.oid = nullif(ty.typrelid, 0)
+        LEFT JOIN pg_class rc ON rc.oid = CASE WHEN d.refclassid = 'pg_class'::regclass THEN d.refobjid ELSE nullif(co.conrelid, 0) END
+        LEFT JOIN pg_attribute at ON d.refclassid = 'pg_class'::regclass AND at.attrelid = d.refobjid AND at.attnum = nullif(d.refobjsubid, 0)
+        LEFT JOIN pg_namespace rn ON rn.oid = rc.relnamespace
+        LEFT JOIN pg_namespace trn ON trn.oid = tr.relnamespace AND tr.relkind <> 'c'
+        LEFT JOIN pg_namespace pn ON pn.oid = pr.pronamespace
+        LEFT JOIN pg_namespace tn ON tn.oid = ty.typnamespace
+        ORDER BY 7, 8, 9, 3, 4, 2, 1
+        """,
+    )
+    found: dict[str, list[Dependency]] = {}
+    for r in rows:
+        if r["on_schema"] is None or r["on_name"] is None:
+            continue
+        plain = r["relation"] is None or r["relkind"] == "c"
+        name = f"{r['schema']}.{r['name']}" if plain and r["schema"] else r["name"]
+        on = f"{r['on_schema']}.{r['on_name']}"
+        found.setdefault(on, []).append(Dependency(
+            kind=r["kind"], name=name, relation=None if plain else f"{r['schema']}.{r['relation']}",
+            on_kind=r["on_kind"], on=on, on_part=r["on_part"]))
+    # those of the captured schemas, and what a CASCADE goes on to from there
+    todo = [on for on in found if on.partition(".")[0] in schemas or any(on.startswith(f"{s}.") for s in schemas)]
+    out: list[Dependency] = []
+    while todo:
+        for dep in found.pop(todo.pop(), []):
+            out.append(dep)
+            todo += [n for n in (dep.relation, dep.name) if n in found]
+    return sorted(out, key=lambda d: (d.on, d.on_part or "", d.relation or "", d.name, d.kind))
 
 
 def _publications(conn: psycopg.Connection) -> list[dict[str, Any]]:
@@ -1024,6 +1117,8 @@ def capture(conn: psycopg.Connection, schemas: list[str] | None = None) -> Snaps
         t["attributes"] = [list(a) for a in t["attributes"]]
         types.append(UserType(**t))
 
+    user_schemas = _fetch(conn, f"SELECT n.nspname AS name FROM pg_namespace n WHERE {_SYSTEM_SCHEMA_FILTER}", {"schemas": schemas})
+    covered = sorted({t.schema for t in tables} | {s["name"] for s in user_schemas})
     return Snapshot(
         format_version=SNAPSHOT_FORMAT_VERSION,
         captured_at=dt.datetime.now(dt.timezone.utc).isoformat(),
@@ -1044,6 +1139,7 @@ def capture(conn: psycopg.Connection, schemas: list[str] | None = None) -> Snaps
         views=views,
         sequence_usage=usage,
         publications=publications,
+        dependencies=_dependencies(conn, covered),
         notes=notes,
     )
 

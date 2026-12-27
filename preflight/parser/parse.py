@@ -522,6 +522,8 @@ def _column_def_details(col: ast.ColumnDef) -> dict[str, Any]:
             details["identity"] = True
         elif kind == "FOREIGN" and c.pktable is not None:
             details["references"] = _range_var(c.pktable).qualified
+            if c.pk_attrs:
+                details["referenced_columns"] = [k.sval for k in c.pk_attrs]
     if col.raw_default is not None:  # ALTER COLUMN TYPE ... USING expr
         details["using"] = _deparse(col.raw_default)
     if col.collClause is not None:
@@ -708,7 +710,7 @@ def _describe(stmt: ast.Node) -> tuple[str, StatementCategory, DdlInfo | None, l
 
     if isinstance(stmt, ast.CreateStmt):
         target = _range_var(stmt.relation)
-        opts: dict[str, Any] = {"if_not_exists": bool(stmt.if_not_exists)}
+        opts: dict[str, Any] = {"if_not_exists": bool(stmt.if_not_exists), **_temporary(stmt.relation, stmt.oncommit)}
         if stmt.partbound is not None:
             opts["partition_of"] = [_range_var(p).qualified for p in stmt.inhRelations or ()]
         elif stmt.inhRelations:
@@ -720,6 +722,15 @@ def _describe(stmt: ast.Node) -> tuple[str, StatementCategory, DdlInfo | None, l
             constraints = [c for e in stmt.tableElts or () for c in (
                 [e] if isinstance(e, ast.Constraint) else getattr(e, "constraints", None) or ())]
             opts["references"] = [_range_var(c.pktable).qualified for c in constraints if c.pktable is not None]
+        columns = [e for e in stmt.tableElts or () if isinstance(e, ast.ColumnDef)]
+        if not like and not stmt.inhRelations and stmt.ofTypename is None and stmt.partbound is None:
+            opts["columns"] = [c.colname for c in columns]
+        opts["foreign_keys"] = [     # (constraint, its columns, the referenced table, the referenced columns)
+            (c.conname, tuple(k.sval for k in c.fk_attrs) if c.fk_attrs else (column,) if column else (),
+             _range_var(c.pktable).qualified, tuple(k.sval for k in c.pk_attrs or ()))
+            for column, c in [*((None, e) for e in stmt.tableElts or () if isinstance(e, ast.Constraint)),
+                              *((e.colname, c) for e in columns for c in e.constraints or () if isinstance(c, ast.Constraint))]
+            if c.pktable is not None]
         ddl = DdlInfo(
             operation="CREATE TABLE",
             object_type="TABLE",
@@ -740,7 +751,7 @@ def _describe(stmt: ast.Node) -> tuple[str, StatementCategory, DdlInfo | None, l
             object_type=objtype,
             object_name=target.qualified if target else None,
             target_table=target,
-            options={"subname": stmt.subname, "new_name": stmt.newname},
+            options={"subname": stmt.subname, "new_name": stmt.newname, "if_exists": bool(stmt.missing_ok)},
         )
         return ddl.operation, StatementCategory.DDL, ddl, notes
 
@@ -756,7 +767,8 @@ def _describe(stmt: ast.Node) -> tuple[str, StatementCategory, DdlInfo | None, l
 
     if isinstance(stmt, ast.CreateSeqStmt):
         ddl = DdlInfo(operation="CREATE SEQUENCE", object_type="SEQUENCE",
-                      object_name=_range_var(stmt.sequence).qualified, options=_sequence_owner(stmt))
+                      object_name=_range_var(stmt.sequence).qualified,
+                      options={**_sequence_owner(stmt), "if_not_exists": bool(stmt.if_not_exists), **_temporary(stmt.sequence)})
         return "CREATE SEQUENCE", StatementCategory.DDL, ddl, notes
 
     if isinstance(stmt, (ast.CreateEnumStmt, ast.CreateRangeStmt, ast.CompositeTypeStmt)):
@@ -776,12 +788,14 @@ def _describe(stmt: ast.Node) -> tuple[str, StatementCategory, DdlInfo | None, l
         objtype = _object_type(stmt.objtype)
         stype = "CREATE MATERIALIZED VIEW" if objtype == "MATERIALIZED VIEW" else "CREATE TABLE AS"
         ddl = DdlInfo(operation=stype, object_type=objtype, object_name=_range_var(stmt.into.rel).qualified,
-                      options={"no_data": bool(stmt.into.skipData), "execute": isinstance(stmt.query, ast.ExecuteStmt)})
+                      options={"no_data": bool(stmt.into.skipData), "execute": isinstance(stmt.query, ast.ExecuteStmt),
+                               "if_not_exists": bool(stmt.if_not_exists), **_temporary(stmt.into.rel, stmt.into.onCommit)})
         return stype, StatementCategory.DDL, ddl, notes
 
     if isinstance(stmt, ast.ViewStmt):
         stype = "CREATE OR REPLACE VIEW" if stmt.replace else "CREATE VIEW"
-        ddl = DdlInfo(operation=stype, object_type="VIEW", object_name=_range_var(stmt.view).qualified)
+        ddl = DdlInfo(operation=stype, object_type="VIEW", object_name=_range_var(stmt.view).qualified,
+                      options=_temporary(stmt.view))
         return stype, StatementCategory.DDL, ddl, notes
 
     if isinstance(stmt, ast.CreateFunctionStmt):
@@ -892,7 +906,8 @@ def _describe(stmt: ast.Node) -> tuple[str, StatementCategory, DdlInfo | None, l
             object_type="TRIGGER",
             object_name=stmt.trigname,
             target_table=target,
-            options={"replace": bool(stmt.replace), "row": bool(stmt.row)},
+            options={"replace": bool(stmt.replace), "row": bool(stmt.row),
+                     "from": _range_var(stmt.constrrel).qualified if stmt.constrrel is not None else None},
         )
         return "CREATE TRIGGER", StatementCategory.DDL, ddl, notes
 
@@ -973,6 +988,14 @@ def _describe(stmt: ast.Node) -> tuple[str, StatementCategory, DdlInfo | None, l
     options = _catalog_options(stmt)
     ddl = None if options is None else DdlInfo(operation=words, object_type=options.pop("object_type", None), options=options)
     return words, category, ddl, notes
+
+
+def _temporary(rel: ast.RangeVar, on_commit: Any = None) -> dict[str, Any]:
+    """{"temporary": ...} for a relation that only this session has, with what COMMIT does to it."""
+    if rel.relpersistence != "t" and rel.schemaname != "pg_temp":
+        return {}
+    dropped = getattr(on_commit, "name", None) == "ONCOMMIT_DROP" or on_commit == 3
+    return {"temporary": "ON COMMIT DROP" if dropped else "YES"}
 
 
 def _sequence_owner(stmt: Any) -> dict[str, Any]:

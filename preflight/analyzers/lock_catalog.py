@@ -147,6 +147,9 @@ STATEMENT_LOCKS: dict[str, LockRule] = {
     "ATTACH INDEX (partition)": LockRule(M.ACCESS_EXCLUSIVE, "pg_locks"),
     "CREATE TABLE LIKE": LockRule(M.ACCESS_SHARE, "pg_locks"),
     "ALTER SEQUENCE": LockRule(M.SHARE_ROW_EXCLUSIVE, "pg_locks"),           # nextval() waits for it
+    "ALTER DOMAIN": LockRule(M.SHARE, "pg_locks"),                          # on each table with a column of the domain
+    "SEQUENCE": LockRule(M.ROW_EXCLUSIVE, "pg_locks"),                       # nextval(), setval(), a serial or identity column
+    "OWNED SEQUENCE": LockRule(M.ACCESS_EXCLUSIVE, "pg_locks"),              # dropped, or TRUNCATE ... RESTART IDENTITY
     "CREATE SEQUENCE": LockRule(M.ACCESS_SHARE, "pg_locks"),                 # the table of OWNED BY
     "COMMENT": LockRule(M.SHARE_UPDATE_EXCLUSIVE, "pg_locks"),
     "COMMENT ON (table)": LockRule(M.ACCESS_SHARE, "pg_locks"),              # the table of a trigger, rule or policy
@@ -405,7 +408,7 @@ def alter_subcommand_work(raw_type: str, details: dict[str, Any],
     if raw_type == "AT_ValidateConstraint":
         return Work.SCAN, None
     if raw_type in {"AT_SetLogged", "AT_SetUnLogged", "AT_SetTableSpace", "AT_SetAccessMethod"}:
-        return Work.REWRITE, None
+        return (Work.METADATA, None) if details.get("unchanged") else (Work.REWRITE, None)
     if raw_type == "AT_AttachPartition":
         return Work.SCAN, msg("Bölümleme kısıtını doğrulayan uygun bir CHECK yoksa eklenen bölüm taranır.", "The attached partition is scanned unless a suitable CHECK constraint proves the partition constraint.")
     return Work.METADATA, None

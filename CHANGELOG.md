@@ -1,5 +1,33 @@
 # Changelog
 
+## Unreleased
+
+**Take a new snapshot to get the first two points.** Older snapshots still work; what they lack is reported as unknown.
+
+### Added
+
+- **What a `CASCADE` drops, and what blocks a `DROP` without it.** The snapshot has the dependencies between objects (`pg_depend`). `DROP ... CASCADE` of tables,
+  columns, types, domains, functions, views and schemas names what goes with it (`CASCADE_DROPS_DEPENDENTS`) and lists the locks; it is no longer "not fully checked".
+  Without `CASCADE` the report says that the statement fails (`DEPENDENTS_EXIST`). `ALTER DOMAIN ... ADD CONSTRAINT` lists the tables it scans.
+- **Statements that PostgreSQL refuses are reported as errors**: `ALREADY_EXISTS`, `DOES_NOT_EXIST`, `COLUMN_IN_USE`, `NO_UNIQUE_KEY`, `WRONG_OBJECT_KIND`,
+  `TOO_MANY_VALUES`, `TOO_FEW_VALUES` and others. Tables, columns, constraints, indexes, types and functions that the script created, renamed or dropped earlier are taken
+  into account, also across the files of a `ci` run. After a `DO` block, `CALL` or a volatile function they are only warnings.
+- `preflight gate` names the statements that will fail (`STATEMENTS_FAIL`). The verdict is still about locks only.
+
+### Changed
+
+- **CI runs that were green can become red**, when a migration has a statement that fails with the schema of the snapshot. If the statement is right, the
+  snapshot is out of date.
+
+### Fixed
+
+- Missing locks: sequences (`nextval`, `setval`, serial and identity columns in `INSERT`, `ALTER TABLE` of such a column, `TRUNCATE ... RESTART IDENTITY`, `DROP TABLE`);
+  partitions of a table that `TRUNCATE ... CASCADE` reaches, that a new table references, or in `DROP INDEX`; the tables under a view in `LOCK TABLE`; the tables that rules write;
+  the tables a called `STABLE` or `IMMUTABLE` function reads; `COPY (DELETE ... RETURNING) TO`; `DROP INDEX` of an index the script created; the children that `INHERIT` reads.
+- Locks that are not taken: on partitions the script detached or dropped, and through foreign keys it dropped, a renamed one included.
+- A temporary table was taken for the permanent table of the same name.
+- `tests/test_against_postgres.py` runs 940 statements on PostgreSQL 18 and compares the locks and the errors with the report.
+
 ## 0.4.50
 
 ### Changed

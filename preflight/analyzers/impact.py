@@ -535,7 +535,7 @@ class ImpactAnalyzer:
         """``key_values``: parent columns the statement compares with constants; only for the
         statement's own target (depth 0), whose keys are known."""
         nodes: list[CascadeNode] = []
-        for fk in self.resolver.foreign_keys_referencing(parent):
+        for fk in self.resolver.remaining_foreign_keys_referencing(parent):
             child = self.resolver.table(TableRef(name=fk.table, schema=fk.schema))
             child_name = f"{fk.schema}.{fk.table}"
 
@@ -718,7 +718,7 @@ f"affected rows are referenced{when}."),
                 "DROP_TABLE_ROWS",
                 msg(f"{table.qualified}: ~{max(table.reltuples, 0):,.0f} satır kalıcı olarak silinir.", f"{table.qualified}: ~{max(table.reltuples, 0):,.0f} rows are deleted permanently."),
             )
-            for fk in self.resolver.foreign_keys_referencing(table):
+            for fk in self.resolver.remaining_foreign_keys_referencing(table):
                 child = f"{fk.schema}.{fk.table}"
                 if child in dropped:
                     continue
@@ -734,10 +734,10 @@ f"affected rows are referenced{when}."),
                     report.warn("DROP_REFERENCED",
                                 msg(f"{child} tablosu {fk.name} ile referans veriyor; CASCADE olmadan DROP TABLE hata verir.", f"{child} references this table via {fk.name}; without CASCADE, DROP TABLE fails."),
                                 incomplete=False)
-            report.warn(
-                "DEPENDENTS_UNKNOWN",
-                msg("Tabloya bağlı view, fonksiyon ve diğer nesneler snapshot'ta yok; CASCADE ile neyin "
-                "düşeceği tam analiz edilmedi.", "Views, functions and other objects that depend on the table are not in the snapshot; what CASCADE "
-"would drop was not fully analyzed.") if cascade else
-                msg("Tabloya bağlı view vb. nesneler snapshot'ta yok; varsa DROP hata verir.", "Views and other objects that depend on the table are not in the snapshot; if there are any, DROP fails."),
-            )
+            if not self.resolver.objects.known:
+                report.warn("DEPENDENTS_UNKNOWN",
+                            msg("Tabloya bağlı view, fonksiyon ve diğer nesneler snapshot'ta yok; CASCADE ile neyin düşeceği tam analiz edilmedi.",
+                                "Views, functions and other objects that depend on the table are not in the snapshot; what CASCADE would drop was "
+                                "not fully analyzed.") if cascade else
+                            msg("Tabloya bağlı view vb. nesneler snapshot'ta yok; varsa DROP hata verir.",
+                                "Views and other objects that depend on the table are not in the snapshot; if there are any, DROP fails."))

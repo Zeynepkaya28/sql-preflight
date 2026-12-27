@@ -165,6 +165,11 @@ def unchecked_statements(analysis: ScriptAnalysis) -> list[UncheckedStatement]:
             for sa in analysis.statements if sa.locks is not None for reason in sa.locks.locks_unknown]
 
 
+def failing_statements(analysis: ScriptAnalysis) -> list[int]:
+    """The statements that PostgreSQL refuses with the schema of the snapshot (analyzers/refused.py)."""
+    return [sa.statement.index for sa in analysis.statements if sa.locks is not None and any(n.severity == Severity.ERROR for n in sa.locks.notes)]
+
+
 def _activity(conn: psycopg.Connection) -> tuple[dict[int, Session], str | None]:
     """Sessions with transaction age; the source is None when ages are hidden from this role."""
     function = conn.execute(
@@ -231,6 +236,13 @@ def check_gate(conn: psycopg.Connection, analysis: ScriptAnalysis, *, samples: i
             msg("CONCURRENTLY işlemleri veritabanındaki tüm eski transaction'ları bekler; transaction yaşları "
             "görünmediği için kontrol edilemedi ('setup-role --activity').", "CONCURRENTLY operations wait for every older transaction in the database; transaction ages are "
 "not visible, so this could not be checked ('setup-role --activity')."), Severity.WARNING))
+    if failing := failing_statements(analysis):
+        numbers = ", ".join(f"#{i}" for i in failing)
+        report.notes.append(Note(
+            "STATEMENTS_FAIL",
+            msg(f"Rapora göre şu ifadeler hata verir: {numbers}. Yeniden denemek bunu değiştirmez; nedenleri 'preflight analyze' raporundadır.",
+                f"According to the report these statements fail: {numbers}. Trying again does not change that; the 'preflight analyze' report gives the reasons."),
+            Severity.WARNING))
     if report.prepared:
         names = ", ".join(f"'{p.gid}' ({p.age:,.0f} s)" if p.age is not None else f"'{p.gid}'" for p in report.prepared)
         report.notes.append(Note(

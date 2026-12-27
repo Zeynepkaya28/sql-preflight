@@ -303,6 +303,8 @@ class SequenceUsage:
     cycle: bool
     identity: bool
     last_value: int | None = None
+    # it belongs to the column (identity, serial, OWNED BY) and is dropped with it. None: not captured
+    owned: bool | None = None
 
     @property
     def qualified(self) -> str:
@@ -337,6 +339,20 @@ class View:
     schema: str
     name: str
     definition: str | None             # None: locked during the snapshot
+
+
+@dataclass
+class Dependency:
+    """An object that needs another one: dropping that one fails, or with CASCADE drops this one too (pg_depend,
+    deptype 'n'). Foreign keys are not listed, ``Snapshot.foreign_keys`` has them."""
+
+    kind: str                  # view | materialized view | rule | policy | trigger | default | generated column |
+                               # constraint | column | table | index | function | type | attribute | publication | other
+    name: str                  # for a column, default or generated column: the column's name; for an attribute: its type
+    relation: str | None       # "schema.name" of the table or view it belongs to, which is locked when it is dropped
+    on_kind: str               # relation | constraint | function | type | row type
+    on: str                    # "schema.name"; a function with its argument types, a constraint's table
+    on_part: str | None = None     # a column of ``on``, or the constraint's name
 
 
 @dataclass
@@ -384,6 +400,9 @@ class Snapshot:
     # whether the database's default collation compares text byte by byte (the C locale, or the builtin
     # provider): sorting text for an index is then ~4x faster. None: not captured (older snapshot).
     byte_order_collation: bool | None = None
+    # what depends on the relations, functions and types of ``schemas``, and on what is dropped along with them; the
+    # dependent objects can be in any schema. None: not captured (older snapshot).
+    dependencies: list[Dependency] | None = None
     notes: list[Note] = field(default_factory=list)
 
     def table(self, name: str, schema: str | None = None) -> Table | None:
