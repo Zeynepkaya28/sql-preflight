@@ -627,7 +627,7 @@ preflight gate migrations/V42__add_column.sql --dsn-env PREFLIGHT_DSN && psql -f
 ```
 
 ```
-✖ WAIT  (1 tables, sampled for 2 s)
+✖ WAIT  (1 tables/indexes, sampled for 2 s)
   • pid 4711: ACCESS SHARE on shop.users; the migration needs ACCESS EXCLUSIVE
     (report / report-job / idle in transaction, transaction 1,840 s)
 → Run the migration with 'SET lock_timeout = '2s';' and retry a few times on failure …
@@ -649,6 +649,13 @@ preflight gate migrations/V42__add_column.sql --dsn-env PREFLIGHT_DSN && psql -f
   `ALTER TABLE` subcommands, `TRUNCATE`, `LOCK TABLE`, `DROP TABLE ... CASCADE`, `VACUUM`, `ANALYZE`, `SELECT`,
   `UPDATE`, `DELETE` and `MERGE` without `ONLY`. A child in a schema the snapshot does not cover is listed by name, with the
   warning `INHERITANCE_CHILDREN_NOT_IN_SNAPSHOT`.
+- **A statement whose locks cannot be known is never a "go".** `DO` blocks, `CALL`, volatile functions, dynamic SQL, most
+  `... CASCADE` drops, `ALTER DOMAIN ... ADD CHECK`, writes to a view and the like give `? NOT FULLY CHECKED` and are listed with
+  the reason. Check them yourself, then run with `--allow-unknown`: the known locks are still checked, the statements are
+  still listed, and the exit code is 0 if nothing blocks.
+- `REINDEX` also waits for sessions that only read the table: a query locks every index of the tables it reads.
+- Locks that depend on the data (foreign key checks, tables a trigger writes) are in the `check` report, but the gate does not
+  wait for them.
 - `SELECT`, `INSERT`, `UPDATE`, `DELETE` and `MERGE` on a partitioned table list the parent only: which partitions they
   lock depends on partition pruning, which is not analyzed. A session that holds only a partition is not seen by the gate for these.
 - Transaction age, state and application name come from the `setup-role --activity` function, which returns no
@@ -658,7 +665,7 @@ preflight gate migrations/V42__add_column.sql --dsn-env PREFLIGHT_DSN && psql -f
   smallest load the [benchmark](benchmarks/RESULTS.md) measured; set what is unusual on your server with
   `busy_sessions_yellow` under `[thresholds]` in `.preflight.toml` (or the file given with `--config`). It does not change the verdict or the exit code,
   and the tool does not know how many CPUs the server has.
-- Exit code: `0` safe to run now, `1` wait. Read-only; it never touches any session.
+- Exit code: `0` safe to run now, `1` wait or not fully checked. Read-only; it never touches any session.
 
 ### `preflight rollback` — rollback script
 

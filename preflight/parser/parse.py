@@ -679,7 +679,10 @@ def _describe(stmt: ast.Node) -> tuple[str, StatementCategory, DdlInfo | None, l
         objtype = _object_type(stmt.removeType)
         objects = []
         for obj in stmt.objects or ():
-            objects.append(_names(obj) if isinstance(obj, (list, tuple)) else _deparse(obj))
+            objects.append(_names(obj) if isinstance(obj, (list, tuple)) else
+                           obj.sval if isinstance(obj, ast.String) else _deparse(obj))
+        # DROP TRIGGER / RULE / POLICY name ON table: the table's name comes before the object's own
+        on = [_name_list_to_table(o[:-1]).qualified for o in stmt.objects or ()] if objtype in {"TRIGGER", "RULE", "POLICY"} else []
         ddl = DdlInfo(
             operation=f"DROP {objtype}",
             object_type=objtype,
@@ -689,9 +692,10 @@ def _describe(stmt: ast.Node) -> tuple[str, StatementCategory, DdlInfo | None, l
                 "cascade": _enum_name(stmt.behavior) == "DROP_CASCADE",
                 "if_exists": bool(stmt.missing_ok),
                 "concurrent": bool(stmt.concurrent),
+                **({"on_table": on} if on else {}),
             },
         )
-        if _enum_name(stmt.removeType) not in _TABLE_OBJECT_TYPES and objtype in {"INDEX", "TRIGGER"}:
+        if objtype == "INDEX":
             notes.append(
                 Note(
                     "TABLE_UNRESOLVED",
@@ -709,6 +713,10 @@ def _describe(stmt: ast.Node) -> tuple[str, StatementCategory, DdlInfo | None, l
             opts["partition_of"] = [_range_var(p).qualified for p in stmt.inhRelations or ()]
         elif stmt.inhRelations:
             opts["inherits"] = [_range_var(p).qualified for p in stmt.inhRelations]
+        like = [_range_var(e.relation).qualified for e in stmt.tableElts or () if isinstance(e, ast.TableLikeClause)]
+        if like:
+            opts["like"] = like
+        if like or "inherits" in opts:
             constraints = [c for e in stmt.tableElts or () for c in (
                 [e] if isinstance(e, ast.Constraint) else getattr(e, "constraints", None) or ())]
             opts["references"] = [_range_var(c.pktable).qualified for c in constraints if c.pktable is not None]
@@ -742,8 +750,27 @@ def _describe(stmt: ast.Node) -> tuple[str, StatementCategory, DdlInfo | None, l
         for opt in stmt.options or ():
             if getattr(opt, "defname", None) == "as" and opt.arg is not None:
                 opts["as"] = _deparse(opt.arg)
+        opts |= _sequence_owner(stmt)
         ddl = DdlInfo(operation="ALTER SEQUENCE", object_type="SEQUENCE", object_name=name, options=opts)
         return "ALTER SEQUENCE", StatementCategory.DDL, ddl, notes
+
+    if isinstance(stmt, ast.CreateSeqStmt):
+        ddl = DdlInfo(operation="CREATE SEQUENCE", object_type="SEQUENCE",
+                      object_name=_range_var(stmt.sequence).qualified, options=_sequence_owner(stmt))
+        return "CREATE SEQUENCE", StatementCategory.DDL, ddl, notes
+
+    if isinstance(stmt, (ast.CreateEnumStmt, ast.CreateRangeStmt, ast.CompositeTypeStmt)):
+        name = _range_var(stmt.typevar).qualified if isinstance(stmt, ast.CompositeTypeStmt) else _names(stmt.typeName)
+        return "CREATE TYPE", StatementCategory.DDL, DdlInfo(operation="CREATE TYPE", object_type="TYPE", object_name=name), notes
+
+    if isinstance(stmt, ast.CreateDomainStmt):
+        constraints = [c for c in stmt.constraints or () if isinstance(c, ast.Constraint)]
+        kinds = {_enum_name(c.contype, "CONSTR_") for c in constraints}
+        default = next((_deparse(c.raw_expr) for c in constraints if _enum_name(c.contype) == "CONSTR_DEFAULT"), None)
+        ddl = DdlInfo(operation="CREATE DOMAIN", object_type="DOMAIN", object_name=_names(stmt.domainname),
+                      options={"base_type": _deparse(stmt.typeName), "not_null": "NOTNULL" in kinds,
+                               "check": "CHECK" in kinds, "default": default})
+        return "CREATE DOMAIN", StatementCategory.DDL, ddl, notes
 
     if isinstance(stmt, ast.CreateTableAsStmt):
         objtype = _object_type(stmt.objtype)
@@ -765,7 +792,10 @@ def _describe(stmt: ast.Node) -> tuple[str, StatementCategory, DdlInfo | None, l
                 Severity.WARNING,
             )
         )
-        return f"CREATE {kind}", StatementCategory.DDL, None, notes
+        read, written = _sql_body_tables(stmt)
+        ddl = DdlInfo(operation=f"CREATE {kind}", object_type=kind, object_name=_names(stmt.funcname),
+                      options={"body_reads": read, "body_writes": written})
+        return f"CREATE {kind}", StatementCategory.DDL, ddl, notes
 
     if isinstance(stmt, ast.GrantStmt):
         return ("GRANT" if stmt.is_grant else "REVOKE"), StatementCategory.DDL, None, notes
@@ -861,7 +891,7 @@ def _describe(stmt: ast.Node) -> tuple[str, StatementCategory, DdlInfo | None, l
             object_type="TRIGGER",
             object_name=stmt.trigname,
             target_table=target,
-            options={"replace": bool(stmt.replace)},
+            options={"replace": bool(stmt.replace), "row": bool(stmt.row)},
         )
         return "CREATE TRIGGER", StatementCategory.DDL, ddl, notes
 
@@ -874,7 +904,12 @@ def _describe(stmt: ast.Node) -> tuple[str, StatementCategory, DdlInfo | None, l
                 parts = parts[:-1]
             if parts:
                 target = TableRef(name=parts[-1], schema=parts[-2] if len(parts) > 1 else None)
-        ddl = DdlInfo(operation="COMMENT", object_type=objtype, target_table=target)
+        options: dict[str, Any] = {}
+        if objtype in {"VIEW", "MATERIALIZED VIEW", "INDEX", "SEQUENCE"}:
+            options["relation"] = _names(stmt.object)
+        elif objtype in {"TRIGGER", "RULE", "POLICY", "TABCONSTRAINT"}:     # ... name ON table
+            options["on_table"] = [_name_list_to_table(stmt.object[:-1]).qualified]
+        ddl = DdlInfo(operation="COMMENT", object_type=objtype, target_table=target, options=options)
         return "COMMENT", StatementCategory.DDL, ddl, notes
 
     if isinstance(stmt, ast.LockStmt):
@@ -934,7 +969,62 @@ def _describe(stmt: ast.Node) -> tuple[str, StatementCategory, DdlInfo | None, l
             Severity.WARNING,
         )
     )
-    return words, category, None, notes
+    options = _catalog_options(stmt)
+    ddl = None if options is None else DdlInfo(operation=words, object_type=options.pop("object_type", None), options=options)
+    return words, category, ddl, notes
+
+
+def _sequence_owner(stmt: Any) -> dict[str, Any]:
+    """OWNED BY table.column of CREATE / ALTER SEQUENCE; OWNED BY NONE names no table."""
+    for opt in stmt.options or ():
+        if getattr(opt, "defname", None) == "owned_by" and isinstance(opt.arg, (list, tuple)) and len(opt.arg) > 1:
+            return {"owned_by": _name_list_to_table(opt.arg[:-1]).qualified}
+    return {}
+
+
+def _sql_body_tables(stmt: ast.CreateFunctionStmt) -> tuple[list[str], list[str]]:
+    """The tables an SQL-language function body names, read and written: CREATE FUNCTION checks the body and locks them
+    (check_function_bodies, on by default). Bodies in other languages are not looked into."""
+    if stmt.sql_body is not None:
+        collector = _Collector()
+        collector.visit(stmt.sql_body)
+        reads, writes = collector.read, collector.written
+    else:
+        options = {o.defname: o.arg for o in stmt.options or () if isinstance(o, ast.DefElem)}
+        language, body = options.get("language"), options.get("as")
+        if not isinstance(language, ast.String) or language.sval.lower() != "sql" or not body:
+            return [], []
+        parsed = parse("".join(b.sval for b in body if isinstance(b, ast.String)))
+        reads = [t for s in parsed.statements for t in s.tables_read]
+        writes = [t for s in parsed.statements for t in s.tables_written]
+    return list(dict.fromkeys(t.qualified for t in reads)), list(dict.fromkeys(t.qualified for t in writes))
+
+
+def _catalog_options(stmt: ast.Node) -> dict[str, Any] | None:
+    """What the lock analysis needs from statements that are otherwise only classified by name."""
+    if isinstance(stmt, (ast.CreatePolicyStmt, ast.AlterPolicyStmt)):
+        return {"on_table": [_range_var(stmt.table).qualified]}
+    if isinstance(stmt, ast.RuleStmt):
+        return {"on_table": [_range_var(stmt.relation).qualified]}
+    if isinstance(stmt, ast.CreateStatsStmt):
+        return {"on_table": [_range_var(r).qualified for r in stmt.relations or () if isinstance(r, ast.RangeVar)]}
+    if isinstance(stmt, ast.AlterObjectDependsStmt):
+        on = [_range_var(stmt.relation).qualified] if stmt.relation is not None else []
+        return {"object_type": _object_type(stmt.objectType), "on_table": on}
+    if isinstance(stmt, (ast.AlterOwnerStmt, ast.AlterObjectSchemaStmt)):
+        return {"object_type": _object_type(stmt.objectType)}
+    if isinstance(stmt, ast.AlterDomainStmt):
+        return {"object_type": "DOMAIN", "name": _names(stmt.typeName), "action": _char(stmt.subtype),
+                "not_valid": bool(getattr(stmt.def_, "skip_validation", False))}
+    if isinstance(stmt, ast.AlterPublicationStmt):
+        return {"object_type": "PUBLICATION", "name": stmt.pubname,
+                "replaces": bool(stmt.pubobjects) and _enum_name(stmt.action) == "AP_SetObjects"}
+    return None
+
+
+def _char(value: Any) -> str:
+    """A C ``char`` field: pglast gives a one-letter string, or its code."""
+    return chr(value) if isinstance(value, int) else str(value or "")
 
 
 def _analyze_statement(stmt: ast.Node, index: int, text: str, line: int) -> ParsedStatement:

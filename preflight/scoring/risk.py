@@ -255,8 +255,13 @@ f"({locks.resources.basis}); check the free space."), "locks")
                      RiskLevel.YELLOW if w.blocked_queries >= t.blocked_queries_yellow else None)
             if level is not None:
                 risk.add(level, "BLOCKED_QUERIES", w.message, "locks")
-        if not locks.complete:
-            risk.add(RiskLevel.YELLOW, "LOCKS_INCOMPLETE", msg("Alınacak kilitler tam analiz edilemedi.", "The locks to be taken could not be fully analyzed."), "analysis")
+
+    # also when no lock is listed: that a statement's locks are unknown does not mean that it takes none
+    if sa.locks is not None and not sa.locks.complete:
+        why = sa.locks.locks_unknown
+        risk.add(RiskLevel.YELLOW, "LOCKS_INCOMPLETE",
+                 msg("Alınacak kilitler tam analiz edilemedi", "The locks to be taken could not be fully analyzed")
+                 + (f": {why[0]}" if why else "."), "analysis")
 
     # -- migration findings
     migration = getattr(sa, "migration", None)
@@ -266,7 +271,7 @@ f"({locks.resources.basis}); check the free space."), "locks")
                 risk.add(RiskLevel.RED, f.code, msg(f"İfade büyük olasılıkla hata verecek: {f.message}", f"The statement will very likely fail: {f.message}"), "migration")
             elif f.severity is Severity.WARNING and f.code not in {"LOCK_TIMEOUT_MISSING"}:
                 level = RiskLevel.YELLOW
-                if f.code == "DATA_LOSS" and stmt.ddl is not None and stmt.ddl.operation == "DROP TABLE":
+                if f.code == "DATA_LOSS" and stmt.ddl is not None and stmt.ddl.operation in {"DROP TABLE", "DROP SCHEMA"}:
                     level = RiskLevel.RED
                 risk.add(level, f.code, f.message, "migration")
 

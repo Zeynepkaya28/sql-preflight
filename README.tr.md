@@ -649,7 +649,7 @@ preflight gate migrations/V42__add_column.sql --dsn-env PREFLIGHT_DSN && psql -f
 ```
 
 ```
-✖ BEKLEYİN  (1 tablo, 2 sn örneklendi)
+✖ BEKLEYİN  (1 tablo/indeks, 2 sn örneklendi)
   • pid 4711: shop.users üzerinde ACCESS SHARE; migration ACCESS EXCLUSIVE istiyor
     (report / report-job / idle in transaction, transaction 1.840 sn)
 → Migration'ı 'SET lock_timeout = '2s';' ile ve hata durumunda birkaç kez yeniden deneyerek çalıştırın …
@@ -671,6 +671,13 @@ preflight gate migrations/V42__add_column.sql --dsn-env PREFLIGHT_DSN && psql -f
   `ALTER TABLE` alt komutu, `TRUNCATE`, `LOCK TABLE`, `DROP TABLE ... CASCADE`, `VACUUM`, `ANALYZE`, `SELECT`, `UPDATE`,
   `DELETE` ve `MERGE`. Snapshot'ın kapsamadığı bir şemadaki alt tablo adıyla listelenir ve
   `INHERITANCE_CHILDREN_NOT_IN_SNAPSHOT` uyarısı verilir.
+- **Kilitleri bilinemeyen bir ifadeye asla "çalıştırılabilir" denmez.** `DO` blokları, `CALL`, volatile fonksiyonlar, dinamik SQL,
+  çoğu `... CASCADE` düşürme, `ALTER DOMAIN ... ADD CHECK`, view'a yazma ve benzerleri `? TAM KONTROL EDİLEMEDİ` sonucunu verir ve
+  nedeniyle listelenir. Bunlara kendiniz bakın, sonra `--allow-unknown` ile çalıştırın: bilinen kilitler yine denetlenir,
+  ifadeler yine listelenir ve engel yoksa çıkış kodu 0 olur.
+- `REINDEX`, tabloyu yalnızca okuyan oturumları da bekler: bir sorgu, okuduğu tablonun bütün indekslerini kilitler.
+- Veriye bağlı kilitler (foreign key kontrolleri, bir trigger'ın yazdığı tablolar) `check` raporundadır, ama gate bunları
+  beklemez.
 - Bölümlenmiş tabloda `SELECT`, `INSERT`, `UPDATE`, `DELETE` ve `MERGE` için yalnızca üst tablo listelenir: hangi
   bölümlerin kilitleneceği bölüm elemeye (partition pruning) bağlıdır ve bu analiz edilmez. Gate, bu ifadelerde yalnızca bir bölümü tutan oturumu görmez.
 - Transaction yaşı, durum ve uygulama adı `setup-role --activity` fonksiyonundan alınır. Bu fonksiyon sorgu
@@ -681,7 +688,7 @@ preflight gate migrations/V42__add_column.sql --dsn-env PREFLIGHT_DSN && psql -f
   [benchmark'ın](benchmarks/RESULTS.tr.md) ölçtüğü en küçük yüktür; sunucunuza göre
   `.preflight.toml` (ya da `--config` ile verilen dosya) içinde `[thresholds]` altındaki `busy_sessions_yellow` ile
   değiştirin. Uyarı kararı ve çıkış kodunu değiştirmez; araç sunucuda kaç CPU bulunduğunu bilmez.
-- Çıkış kodu: `0` şimdi çalıştırılabilir, `1` bekleyin. Salt-okunurdur; hiçbir oturuma dokunmaz.
+- Çıkış kodu: `0` şimdi çalıştırılabilir, `1` bekleyin ya da tam kontrol edilemedi. Salt-okunurdur; hiçbir oturuma dokunmaz.
 
 ### `preflight rollback` — geri alma betiği
 

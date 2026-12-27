@@ -147,7 +147,8 @@ class MigrationAnalyzer:
                        msg(f"{ddl.operation}{' FULL' if ddl.operation == 'VACUUM' else ''} tabloyu ACCESS EXCLUSIVE "
                        "kilit altında baştan yazar.", f"{ddl.operation}{' FULL' if ddl.operation == 'VACUUM' else ''} rewrites the table under an ACCESS EXCLUSIVE "
 "lock."), _online_rewrite_alternative())
-        if ddl.operation.endswith("RENAME"):
+        # queries never name an index, trigger, rule or policy
+        if ddl.operation.endswith("RENAME") and ddl.object_type not in {"INDEX", "TRIGGER", "RULE", "POLICY"}:
             report.add("BREAKING_CHANGE", Severity.WARNING,
                        msg("Yeniden adlandırma, eski adı kullanan uygulama kodunu ve sorguları anında bozar.", "Renaming breaks application code and queries that use the old name immediately."),
                        SafeAlternative(
@@ -156,6 +157,19 @@ class MigrationAnalyzer:
                            msg("Önce uygulamayı iki adı da destekleyecek şekilde yayınlayın (ör. geçici bir view veya "
                            "yeni kolon + çift yazma), sonra yeniden adlandırın, en son eski adı kaldırın.", "First deploy the application so it supports both names (e.g. a temporary view, or a "
 "new column + dual writes), then rename, and remove the old name last.")))
+        if ddl.operation == "DROP SCHEMA" and ddl.options["cascade"]:
+            tables = [t.qualified for t in self.resolver.snapshot.tables if t.schema in ddl.options["objects"]]
+            if tables:
+                names = ", ".join(tables[:5]) + (" ..." if len(tables) > 5 else "")
+                report.add("DATA_LOSS", Severity.WARNING,
+                           msg(f"Şemadaki {len(tables)} tablo ve içlerindeki veri kalıcı olarak silinir ({names}); geri almak için "
+                               "yedekten dönmek gerekir.",
+                               f"The {len(tables)} tables in the schema and their data are deleted permanently ({names}); undoing it "
+                               "means restoring from a backup."))
+        if ddl.operation in {"DROP TYPE", "DROP DOMAIN"} and ddl.options["cascade"]:
+            report.add("DATA_LOSS", Severity.WARNING,
+                       msg("CASCADE, bu tipteki kolonları da içlerindeki veriyle birlikte kalıcı olarak siler.",
+                           "CASCADE also deletes the columns of this type permanently, with their data."))
         if ddl.operation == "DROP TABLE" or any(s.raw_type == "AT_DropColumn" for s in ddl.subcommands):
             what = msg("Tablo", "Table") if ddl.operation == "DROP TABLE" else msg("Kolon", "Column")
             report.add("DATA_LOSS", Severity.WARNING,
@@ -360,9 +374,10 @@ class MigrationAnalyzer:
                 self._type_change(report, sub, table, tname, measured)
             elif raw == "AT_AlterColumnType":
                 self._kept_type_change(report, sub, changes[i], table, tname, measured)
-            elif raw == "AT_AddColumn" and (rewrite or (not measured and self._static_add_column_rewrite(sub))):
+            elif raw == "AT_AddColumn" and (rewrite or (not measured and self._static_rewrite(sub, ddl))):
                 self._add_column_rewrite(report, sub, table, tname)
-            elif raw in {"AT_SetLogged", "AT_SetUnLogged", "AT_SetTableSpace", "AT_SetAccessMethod"}:
+            elif raw in {"AT_SetLogged", "AT_SetUnLogged", "AT_SetTableSpace", "AT_SetAccessMethod"} or (
+                    raw == "AT_SetExpression" and (rewrite if measured else self._static_rewrite(sub, ddl))):
                 report.add("TABLE_REWRITE", Severity.WARNING,
                            msg(f"{sub.action} tabloyu ACCESS EXCLUSIVE kilit altında baştan yazar.", f"{sub.action} rewrites the table under an ACCESS EXCLUSIVE lock."),
                            _online_rewrite_alternative())
@@ -581,11 +596,10 @@ f"(some widenings, e.g. growing varchar(n), do not; {why})."))
         change = self.resolver.type_change(ddl.target_table, sub)
         return alter_subcommand_work(sub.raw_type, sub.details, old_type, change.work if change else None)[0] is Work.REWRITE
 
-    @staticmethod
-    def _static_add_column_rewrite(sub: DdlSubcommand) -> bool:
+    def _static_rewrite(self, sub: DdlSubcommand, ddl: Any) -> bool:
         from preflight.analyzers.lock_catalog import alter_subcommand_work
 
-        return alter_subcommand_work(sub.raw_type, sub.details)[0] is Work.REWRITE
+        return alter_subcommand_work(sub.raw_type, self.resolver.work_details(ddl.target_table, sub))[0] is Work.REWRITE
 
     def _add_column_rewrite(self, report: MigrationReport, sub: DdlSubcommand, table: Table | None, tname: str) -> None:
         col = sub.target or "col"
@@ -594,6 +608,22 @@ f"(some widenings, e.g. growing varchar(n), do not; {why})."))
         pk = _primary_key(table) or "id"
         default = sub.details.get("default")
         ctype = sub.details.get("type") or "tip"
+        domain = self.resolver.domain(sub.details.get("type") or "") \
+            if self.resolver.domain_rewrites(sub.details.get("type"), bool(default)) else None
+        if domain is not None:
+            report.add("ADD_COLUMN_REWRITE", Severity.WARNING,
+                       msg(f"{ctype}, kısıtı ya da volatile DEFAULT'u olan bir domain; {col} kolonu eklenirken tablo ve indeksleri "
+                           "yeniden yazılıyor.", f"{ctype} is a domain with a constraint or a volatile DEFAULT; adding column {col} "
+                           "rewrites the table and its indexes."),
+                       SafeAlternative(
+                           msg("Kolonu domain'in temel tipiyle ekle, kuralı tabloda CHECK olarak tut",
+                               "Add the column with the domain's base type and keep the rule as a CHECK on the table"),
+                           [f"ALTER TABLE {qt} ADD COLUMN {ident(col)} {domain.base_type};"],
+                           msg("Kolon ekleme anlık bir katalog işlemidir. Domain'in kuralını ADD CONSTRAINT ... CHECK (...) NOT VALID, "
+                               "sonra VALIDATE CONSTRAINT ile ekleyin; VALIDATE yazmaları bloklamaz.",
+                               "Adding the column is an instant catalog operation. Add the domain's rule with ADD CONSTRAINT ... CHECK (...) "
+                               "NOT VALID, then VALIDATE CONSTRAINT; VALIDATE does not block writes.")))
+            return
         if sub.details.get("generated_kind") == "STORED":
             alt = SafeAlternative(
                 msg("PostgreSQL 18: VIRTUAL generated kolon", "PostgreSQL 18: VIRTUAL generated column"),

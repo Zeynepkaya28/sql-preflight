@@ -50,7 +50,7 @@ def reaches_children(resolver: Resolver, table: Table | None, sub: Any, only: bo
 def child_work(resolver: Resolver, child: Table, sub: Any) -> Work:
     """What a subcommand that reaches ``child`` does to its rows. Indexes, UNIQUE, EXCLUDE and FOREIGN KEY constraints
     stay on the parent; a PRIMARY KEY makes its columns NOT NULL in the children too, which reads them."""
-    details = sub.details
+    details = resolver.work_details(TableRef(child.name, child.schema), sub)
     if sub.raw_type == "AT_AddConstraint" and details.get("constraint_type") not in {"CHECK", "NOTNULL"}:
         if details.get("constraint_type") != "PRIMARY":
             return Work.METADATA
