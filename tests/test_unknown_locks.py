@@ -150,6 +150,10 @@ KNOWN = [
     "COMMENT ON TABLE t IS 'x'", "COMMENT ON COLUMN t.b IS 'x'", "COMMENT ON COLUMN v.b IS 'x'", "COMMENT ON VIEW v IS 'x'", "COMMENT ON MATERIALIZED VIEW mv IS 'x'",
     "COMMENT ON INDEX t_b IS 'x'", "COMMENT ON SEQUENCE sq IS 'x'", "COMMENT ON TRIGGER tg ON t IS 'x'", "COMMENT ON RULE ru ON t IS 'x'",
     "COMMENT ON POLICY po ON t IS 'x'", "COMMENT ON CONSTRAINT t_pkey ON t IS 'x'", "COMMENT ON FUNCTION f1(int) IS 'x'", "COMMENT ON SCHEMA ul IS 'x'",
+    # what else a CASCADE drops, and the tables with a column of a domain
+    "ALTER DOMAIN d_used ADD CHECK (VALUE > 0)",
+    "DROP TYPE en CASCADE", "DROP DOMAIN d_used CASCADE", "DROP FUNCTION tf() CASCADE", "DROP VIEW v CASCADE", "DROP MATERIALIZED VIEW mv CASCADE",
+    "DROP SEQUENCE sq CASCADE", "DROP SCHEMA ul_side CASCADE",
 ]
 
 
@@ -170,9 +174,7 @@ def test_locks_match_postgres(db, snap, sql):
 
 UNKNOWN = [
     "DO $$ BEGIN DROP TABLE ul.t; END $$", "CALL pr()", "SELECT writes()", "INSERT INTO o SELECT 1 FROM writes()", "EXECUTE x",
-    "ALTER DOMAIN d_used ADD CHECK (VALUE > 0)", "ALTER DOMAIN d_used SET NOT NULL",
-    "DROP TYPE en CASCADE", "DROP DOMAIN d_used CASCADE", "DROP FUNCTION tf() CASCADE", "DROP VIEW v CASCADE", "DROP MATERIALIZED VIEW mv CASCADE",
-    "DROP SEQUENCE sq CASCADE", "DROP SCHEMA ul_side CASCADE", "DROP EXTENSION plpgsql CASCADE", "DROP OWNED BY ul_role", "CREATE EXTENSION hstore",
+    "DROP EXTENSION plpgsql CASCADE", "DROP OWNED BY ul_role", "CREATE EXTENSION hstore",
     "DROP STATISTICS nowhere", "DROP INDEX nowhere", "ALTER INDEX nowhere SET (fillfactor = 50)", "ALTER PUBLICATION nowhere SET TABLE o",
     "UPDATE v SET b = 1", "DELETE FROM v", "INSERT INTO v VALUES (-1, 1)", "CREATE VIEW nv AS SELECT * FROM t; SELECT * FROM nv",
     "SECURITY LABEL ON TABLE t IS 'x'", "VACUUM", "REINDEX SCHEMA nowhere", "CREATE SCHEMA ul_y CREATE TABLE b (x int)",

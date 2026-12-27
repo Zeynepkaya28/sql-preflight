@@ -21,6 +21,7 @@ from pathlib import Path
 from collections.abc import Collection
 from typing import Any
 
+from preflight.analyzers.dependents import ScriptObjects
 from preflight.analyzers.estimates import EstimateSource
 from preflight.analyzers.pipeline import ScriptAnalysis, analyze_script
 from preflight.analyzers.plan_compare import (
@@ -309,6 +310,7 @@ def run_ci(
     reshaped: set[str] = set()
     filled: set[str] = set()
     dropped: set[tuple[str, str]] = set()
+    objects = ScriptObjects(snapshot) if snapshot is not None else None
     for rel in files:
         path = root / rel
         generator = None
@@ -326,7 +328,8 @@ def run_ci(
             continue
         analysis = analyze_script(sql, snapshot, source, config.search_path, None, config.thresholds,
                                   accepted=config.ignore, created_tables=created, throughput=config.throughput,
-                                  reshaped_tables=reshaped, filled_tables=filled, dropped_constraints=dropped)
+                                  reshaped_tables=reshaped, filled_tables=filled, dropped_constraints=dropped,
+                                  script_objects=objects)
         if generator is not None:
             if any(g.name == generator and g.section for g in config.generate):
                 text = msg(f"Yalnızca migration'ın ileri (up) bölümü analiz edildi ([[generate]] {generator}); geri alma (down) "

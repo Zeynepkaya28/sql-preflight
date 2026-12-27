@@ -14,6 +14,7 @@ from preflight.i18n import msg, count
 from dataclasses import dataclass, field
 from typing import Any
 
+from preflight.analyzers.dependents import ScriptObjects
 from preflight.analyzers.estimates import EstimateSource
 from preflight.analyzers.impact import ImpactAnalyzer, ImpactReport
 from preflight.analyzers.lock_catalog import CacheStats, LockMode, Throughput
@@ -109,6 +110,7 @@ def analyze_script(
     reshaped_tables: set[str] | None = None,
     filled_tables: set[str] | None = None,
     dropped_constraints: set[tuple[str, str]] | None = None,
+    script_objects: ScriptObjects | None = None,
 ) -> ScriptAnalysis:
     """Analyze a script.
 
@@ -152,6 +154,9 @@ def analyze_script(
         resolver.filled_in_script = filled_tables
     if dropped_constraints is not None:
         resolver.dropped_constraints = dropped_constraints
+    if script_objects is not None:
+        resolver.objects = script_objects
+    resolver.track()
     path = ScriptSearchPath(resolver)
     given = search_path is not None     # otherwise the connection's own path is the one the snapshot has
     impact_analyzer = ImpactAnalyzer(resolver, source)
@@ -222,6 +227,7 @@ def analyze_script(
                     ctx.lock_timeout_set, local_timeout = False, False
             _score(sa, thresholds, accepted)
             path.follow(stmt)
+            resolver.transaction(stmt)
             continue
         if stmt.statement_type == "SET" and stmt.ddl and stmt.ddl.object_name == "lock_timeout":
             value = (stmt.ddl.options.get("value") or "").strip("'")

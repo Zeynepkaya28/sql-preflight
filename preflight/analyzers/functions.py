@@ -25,6 +25,7 @@ import re
 from typing import Any, Iterable
 
 from pglast import ast, parse_sql
+from pglast.parser import ParseError
 
 from preflight.i18n import msg
 
@@ -187,6 +188,80 @@ def writing_calls(names: Iterable[str], snapshot, path: list[str],
     return out
 
 
+def named_sequences(sql: str) -> list[str]:
+    """The sequences of nextval('name') and setval('name', ...); one that is not a constant is not found."""
+    if "nextval" not in sql.lower() and "setval" not in sql.lower():
+        return []
+    found: list[str] = []
+
+    def walk(n: Any) -> None:
+        if isinstance(n, ast.FuncCall) and n.funcname[-1].sval in {"nextval", "setval"} and n.args:
+            arg = n.args[0].arg if isinstance(n.args[0], ast.TypeCast) else n.args[0]
+            if isinstance(arg, ast.A_Const) and isinstance(arg.val, ast.String):
+                found.append(arg.val.sval.replace('"', ""))
+        if isinstance(n, (list, tuple)):
+            for x in n:
+                walk(x)
+        elif isinstance(n, ast.Node):
+            for attr in n:
+                walk(getattr(n, attr))
+
+    walk(parse_sql(sql)[0].stmt)
+    return found
+
+
+def reads(names: Iterable[str], resolver, redefined: set[str] | frozenset[str] = frozenset()) -> tuple[list[tuple[str, str]], list[str]]:
+    """The tables that the called user functions read, as (table, function), those of the functions they call included,
+    and the functions whose body cannot be read. Only STABLE and IMMUTABLE functions of the snapshot: they cannot write
+    (https://www.postgresql.org/docs/18/xfunc-volatility.html). Functions of extensions are not in the snapshot and not
+    looked into."""
+    from preflight.analyzers.triggers import analyze_function_body
+
+    by_name: dict[str, list[Any]] = {}
+    for f in getattr(resolver.snapshot, "functions", None) or ():
+        by_name.setdefault(f.name, []).append(f)
+    tables: dict[tuple[str, str], None] = {}
+    unread: list[str] = []
+    seen: set[str] = set()
+    todo = list(names)
+    while todo:
+        schema, name = split_name(todo.pop(0))
+        if name in redefined or name not in by_name:
+            continue
+        found = {f.schema for f in by_name[name]}
+        chosen = schema or resolver.schema_of(name, lambda q: q.rpartition(".")[0] in found)
+        for f in by_name[name]:
+            label = f"{f.schema}.{f.name}"
+            if f.schema != chosen or f.signature in seen or declared_volatility(f.definition) == "v":
+                continue
+            seen.add(f.signature)
+            try:
+                node = parse_sql(f.definition)[0].stmt
+            except ParseError:
+                unread.append(label)
+                continue
+            inner = resolver
+            for o in node.options or ():
+                if o.defname == "set" and getattr(o.arg, "name", None) == "search_path":      # the function's own path
+                    path = [a.val.sval for a in o.arg.args or () if isinstance(getattr(a, "val", None), ast.String)]
+                    inner = type(resolver)(resolver.snapshot, path)
+            if node.sql_body is not None:
+                from preflight.parser.parse import _sql_body_tables
+
+                for t in _sql_body_tables(node)[0]:
+                    tables[(inner.relation(t)[0], label)] = None
+                continue
+            options = {o.defname: o.arg for o in node.options or ()}
+            language = options["language"].sval if "language" in options else "?"
+            body = analyze_function_body(language, "".join(s.sval for s in options.get("as") or () if isinstance(s, ast.String)))
+            if not body.analyzable:
+                unread.append(label)
+            for t in body.reads:
+                tables[(inner.relation(t)[0], label)] = None
+            todo += body.calls
+    return list(tables), list(dict.fromkeys(unread))
+
+
 def column_refs(node: Any) -> set[str]:
     """Column names referenced anywhere below ``node`` (last part of each ColumnRef)."""
     found: set[str] = set()
@@ -208,5 +283,5 @@ def column_refs(node: Any) -> set[str]:
     return found
 
 
-__all__ = ["BUILTIN_AGGREGATES", "calls", "column_refs", "created_function", "declared_volatility", "lookup", "may_write",
+__all__ = ["BUILTIN_AGGREGATES", "calls", "column_refs", "created_function", "declared_volatility", "lookup", "may_write", "named_sequences", "reads",
            "search_path", "search_paths", "split_name", "volatility_index", "writing_calls"]

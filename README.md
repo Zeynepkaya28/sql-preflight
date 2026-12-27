@@ -260,7 +260,16 @@ Every entry in `notes` has a machine-readable `code` and a `message` in the sele
   PostgreSQL 18 and are compared with `pg_locks` (`tests/test_lock_catalog.py`). The report names the source of
   each rule: `pg_locks` (measured), `docs` (documentation, for statements that cannot run in a transaction such
   as `CONCURRENTLY` / `VACUUM`) or `default` (the documented ACCESS EXCLUSIVE assumption for unmeasured
-  `ALTER TABLE` subcommands).
+  `ALTER TABLE` subcommands). Another 940 statements and short scripts are run the same way for the locks and for what PostgreSQL
+  refuses (`tests/test_against_postgres.py`); the differences that remain are listed there with their reason.
+- **What a `CASCADE` drops**, and what blocks a `DROP` without it: views, materialized views, foreign keys, columns and defaults, functions, publications.
+  The snapshot reads them from `pg_depend`, and objects the script creates, renames or drops are followed. A snapshot from before 0.4.51 does not
+  have them: the report then says `DEPENDENTS_UNKNOWN`, as before. Take a new one.
+- **Statements that PostgreSQL refuses** are reported as errors (🔴) before you run them: something that already exists or is not there, a column
+  a view or a key uses, a foreign key without a unique key, too many or too few values in an `INSERT`, ... After a statement with an unknown
+  effect (`DO`, `CALL`, a volatile function) such an error is only a warning. No error does not mean that the statement succeeds. Not checked: anything that depends
+  on the rows (duplicates, `NULL`s, foreign key values), privileges, partition bounds, existing policies, the columns of views and of queries on more than one table,
+  and functions whose body, written as a string, uses what is dropped (PostgreSQL does not record that either: the function fails later, when it is called).
 - Behaviours found by measuring that are easy to miss:
   - Dropping an FK (`DROP CONSTRAINT`, `DROP TABLE`) also takes ACCESS EXCLUSIVE on the **referenced** table.
   - `ADD CONSTRAINT ... NOT VALID` does not scan but still takes ACCESS EXCLUSIVE (briefly).
@@ -444,6 +453,9 @@ really lighter:
 | `TABLE_REWRITE` | `VACUUM FULL`, `CLUSTER`, `SET LOGGED/TABLESPACE` | pg_repack / pg_squeeze or a maintenance window |
 | `REFRESH_BLOCKS_READS`, `DETACH_BLOCKS`, `ATTACH_SCAN` | Materialized view / partition operations | `CONCURRENTLY` variants, a matching CHECK constraint |
 | `CASCADE_DROPS_FOREIGN_KEYS`, `CONSTRAINT_REFERENCED` 🔴 | `DROP CONSTRAINT` of a key that foreign keys reference: `CASCADE` drops them too and locks their tables; without it the statement fails | Drop the foreign keys first, one by one, with a short `lock_timeout` |
+| `DEPENDENTS_EXIST`, `COLUMN_IN_USE` 🔴 | A `DROP` without `CASCADE`, or a type change, of something that other objects use: the statement fails | Drop or change the named objects first, in the same transaction |
+| `CASCADE_DROPS_DEPENDENTS` | `CASCADE` also drops the views, columns and other objects that are named | Create again what is still needed |
+| `ALREADY_EXISTS`, `DOES_NOT_EXIST`, `WRONG_OBJECT_KIND`, `NO_UNIQUE_KEY`, ... 🔴 | PostgreSQL refuses the statement with this schema | Correct the statement, or take a new snapshot if it is out of date |
 | `DEFAULT_PARTITION_SCAN` | `ATTACH PARTITION` / `CREATE TABLE ... PARTITION OF` locks the default partition ACCESS EXCLUSIVE and scans it | A CHECK constraint on the default partition that excludes the new range |
 | `ATTACH_BUILDS_INDEX`, `ATTACH_VERIFIES_FK` | `ATTACH PARTITION` builds the parent's indexes the partition lacks and verifies the parent's foreign keys, with the partition locked ACCESS EXCLUSIVE | Build the indexes `CONCURRENTLY` and validate the same foreign key on the partition first |
 | `CONCURRENT_INDEX_PARTITIONED`, `DETACH_CONCURRENTLY_DEFAULT` 🔴 | `CREATE INDEX CONCURRENTLY` on a partitioned table; `DETACH ... CONCURRENTLY` with a default partition (both error in PostgreSQL) | The `ON ONLY` steps above; a plain `DETACH` with a short `lock_timeout` |
@@ -650,17 +662,18 @@ preflight gate migrations/V42__add_column.sql --dsn-env PREFLIGHT_DSN && psql -f
   `ALTER TABLE` subcommands, `TRUNCATE`, `LOCK TABLE`, `DROP TABLE ... CASCADE`, `VACUUM`, `ANALYZE`, `SELECT`,
   `UPDATE`, `DELETE` and `MERGE` without `ONLY`. A child in a schema the snapshot does not cover is listed by name, with the
   warning `INHERITANCE_CHILDREN_NOT_IN_SNAPSHOT`.
-- **A statement whose locks cannot be known is never a "go".** `DO` blocks, `CALL`, volatile functions, dynamic SQL, most
-  `... CASCADE` drops, `ALTER DOMAIN ... ADD CHECK`, writes to a view and the like give `? NOT FULLY CHECKED` and are listed with
+- **A statement whose locks cannot be known is never a "go".** `DO` blocks, `CALL`, volatile functions, dynamic SQL,
+  writes to a view, a `... CASCADE` drop with a snapshot from before 0.4.51 and the like give `? NOT FULLY CHECKED` and are listed with
   the reason. Check them yourself, then run with `--allow-unknown`: the known locks are still checked, the statements are
   still listed, and the exit code is 0 if nothing blocks.
+- `STATEMENTS_FAIL` names the statements that fail whatever the locks are, according to the report. It does not change the verdict.
 - A table that is in neither the snapshot nor the script gives the same verdict, whatever the statement (`TABLE_NOT_IN_SNAPSHOT`): its foreign keys
   and partitions are unknown. Take the snapshot with every schema the script uses. `DROP ... IF EXISTS` of a table missing from a schema
   the snapshot covers does nothing and is not counted.
 - **Unqualified names follow the script's own `search_path`**: `SET [LOCAL]`, `SET SCHEMA`, `RESET`, `DISCARD ALL`, `set_config()`, `SET ROLE`,
   transactions and savepoints, in `check`, `ci`, `gate` and `rollback` alike. A name is unknown, not guessed, when the path has a schema that is not in the
   snapshot, comes from a `DO` block or a value that is not a constant, or depends on a `SET LOCAL` outside a transaction (it does nothing in psql,
-  but it works in a tool that runs the file in one transaction). Not seen: a path changed inside a called function, and temporary tables that hide a table of the same name.
+  but it works in a tool that runs the file in one transaction). Not seen: a path changed inside a called function, and temporary tables that the session had before the script.
 - `REINDEX` also waits for sessions that only read the table: a query locks every index of the tables it reads.
 - Locks that depend on the data (foreign key checks, tables a trigger writes) are in the `check` report, but the gate does not
   wait for them.

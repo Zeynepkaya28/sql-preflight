@@ -3,13 +3,16 @@
 from __future__ import annotations
 
 import re
+from copy import copy
 from dataclasses import dataclass, field, replace
 from functools import cached_property
 from typing import Any, Callable
 
+from pglast import parse_sql
 from pglast.parser import ParseError
 
 from preflight.analyzers import functions
+from preflight.analyzers.dependents import ScriptObjects
 from preflight.analyzers.lock_catalog import Work, volatile_calls
 from preflight.i18n import msg
 from preflight.metadata.models import Column, Constraint, ForeignKey, Index, Snapshot, Table, UserType
@@ -120,6 +123,11 @@ class Resolver:
         self.types_in_script: dict[str, UserType] = {}
         self.functions_in_script: set[str] = set()      # bare names; the snapshot does not describe them
         self.dropped_constraints: set[tuple[str, str]] = set()      # (table, constraint)
+        self.objects = ScriptObjects(snapshot)
+        # what a ROLLBACK takes back; LockAnalyzer adds its own. Changed in place: the files of one CI run share them
+        self.tracked: list[Any] = []
+        self.track()
+        self._marks: list[tuple[str | None, list[Any], dict[str, Any]]] = []       # BEGIN (None) and the savepoints
 
     def covers(self, schema: str) -> bool:
         """Whether the snapshot describes the schema. One without any object looks the same as one that was left out
@@ -139,7 +147,9 @@ class Resolver:
         return found.pop() if len(found) == 1 else None
 
     def _first(self, path: list[str], name: str, exists: Callable[[str], bool]) -> str | None:
-        for schema in path:
+        # a temporary table hides one of the same name, unless search_path names pg_temp after its schema
+        # https://www.postgresql.org/docs/18/runtime-config-client.html#GUC-SEARCH-PATH
+        for schema in path if "pg_temp" in path else ["pg_temp", *path]:
             if exists(f"{schema}.{name}"):
                 return schema
             if schema in self.uncovered:
@@ -148,6 +158,8 @@ class Resolver:
 
     def new_name(self, ref: TableRef) -> str:
         """The name of a relation that a statement creates: in the first schema of search_path that is there."""
+        if ref.name in self.objects.temporary and ref.schema in (None, "pg_temp"):
+            return f"pg_temp.{ref.name}"
         if ref.schema:
             return ref.qualified
         if not self.search_path or self.other_paths:
@@ -156,7 +168,12 @@ class Resolver:
         return f"{first}.{ref.name}"
 
     def _known(self, qualified: str) -> bool:
-        return qualified in self._relations or qualified in self.created_in_script
+        return qualified in self._relations or self._created(qualified)
+
+    def _created(self, qualified: str) -> bool:
+        if qualified.startswith("pg_temp."):
+            return qualified.removeprefix("pg_temp.") in self.objects.temporary
+        return qualified in self.created_in_script
 
     def why_unsure(self, ref: TableRef) -> str | None:
         """Why it cannot be told which relation an unqualified name means; None when it can."""
@@ -182,7 +199,7 @@ class Resolver:
             ref = TableRef.parse(ref)
         if ref.schema:
             return self._by_qualified.get(f"{ref.schema}.{ref.name}")
-        schema = self.schema_of(ref.name, lambda n: n in self._by_qualified or n in self.created_in_script)
+        schema = self.schema_of(ref.name, lambda n: n in self._by_qualified or self._created(n))
         return self._by_qualified.get(f"{schema}.{ref.name}")
 
     def qualified(self, ref: TableRef) -> str:
@@ -191,15 +208,33 @@ class Resolver:
             return t.qualified
         if ref.schema:
             return ref.qualified
-        schema = self.schema_of(ref.name, self.created_in_script.__contains__)
+        schema = self.schema_of(ref.name, self._created)
         return f"{schema}.{ref.name}" if schema is not None else self.new_name(ref)
 
     @cached_property
-    def _relations(self) -> set[str]:
-        """Every relation of the snapshot by name: tables, indexes, views and sequences share one namespace."""
+    def relation_kinds(self) -> dict[str, str]:
+        """Every relation of the snapshot with its pg_class.relkind: tables, indexes, views and sequences share one
+        namespace."""
         snap = self.snapshot
-        return {t.qualified for t in snap.tables} | {f"{t.schema}.{i.name}" for t in snap.tables for i in t.indexes} \
-            | {f"{r.schema}.{r.name}" for r in (*snap.views, *snap.sequences)}
+        return {f"{s.schema}.{s.name}": "S" for s in snap.sequences} | {f"{u.schema}.{u.name}": "S" for u in snap.sequence_usage or []} \
+            | {f"{v.schema}.{v.name}": "v" for v in snap.views} | {f"{t.schema}.{i.name}": "i" for t in snap.tables for i in t.indexes} \
+            | {t.qualified: t.kind for t in snap.tables}
+
+    @property
+    def _relations(self) -> dict[str, str]:
+        return self.relation_kinds
+
+    def owned_sequences(self, table: str, column: str | None = None) -> list[str]:
+        """The sequences of identity and serial columns: they are dropped with the table or the column."""
+        return [f"{u.schema}.{u.name}" for u in self.snapshot.sequence_usage or []
+                if f"{u.table_schema}.{u.table}" == table and column in (None, u.column) and (u.identity if u.owned is None else u.owned)]
+
+    def type_name(self, name: str) -> str:
+        """The qualified name of a type, along search_path."""
+        ref = TableRef.parse(name.replace('"', ""))
+        types = {f"{t.schema}.{t.name}" for t in self.snapshot.types} | {e.on for e in self.objects.edges if e.on_kind == "type"} \
+            | self.objects.created_types
+        return ref.qualified if ref.schema else f"{self.schema_of(ref.name, types.__contains__)}.{ref.name}"
 
     def relation(self, ref: TableRef | str) -> tuple[str, bool]:
         """The qualified name of a table, index, view or sequence, and whether the snapshot has it."""
@@ -259,6 +294,9 @@ class Resolver:
         if sub.raw_type == "AT_SetExpression" and self.column_type(ref, sub.target) is not None:
             generated = next(c.generated for c in self.table(ref).columns if c.name == sub.target)
             return {**sub.details, "generated_kind": {"s": "STORED", "v": "VIRTUAL"}.get(generated or "")}
+        if sub.raw_type in {"AT_SetLogged", "AT_SetUnLogged"} and (table := self.table(ref)) is not None \
+                and self.qualified(ref) not in self.objects.persistence_changed:
+            return {**sub.details, "unchanged": table.persistence == ("p" if sub.raw_type == "AT_SetLogged" else "u")}
         return sub.details
 
     @cached_property
@@ -288,7 +326,7 @@ class Resolver:
         return volatile, left
 
     def is_created_in_script(self, ref: TableRef) -> bool:
-        return self.qualified(ref) in self.created_in_script or ref.qualified in self.created_in_script
+        return self._created(self.qualified(ref)) or ref.qualified in self.created_in_script
 
     def column_type(self, ref: TableRef | None, column: str | None) -> str | None:
         """The column's type in the snapshot (format_type), or None when the snapshot may no longer
@@ -368,8 +406,33 @@ class Resolver:
             return True
         return collation_changes and (ix.key_columns is None or column in ix.key_columns)
 
+    def track(self) -> None:
+        self.tracked[:] = [self.created_in_script, self.reshaped_in_script, self.filled_in_script, self.indexes_in_script,
+                           self.types_in_script, self.functions_in_script, self.dropped_constraints]
+
+    def transaction(self, stmt: Any) -> None:
+        """Called for BEGIN, COMMIT, ROLLBACK and savepoints: what the script changed since is taken back with them."""
+        kind = stmt.statement_type
+        name = getattr(parse_sql(stmt.sql)[0].stmt, "savepoint_name", None)
+        if (kind in {"BEGIN", "START"} and not self._marks) or (kind == "SAVEPOINT" and self._marks):
+            self._marks.append((name if kind == "SAVEPOINT" else None, [copy(c) for c in self.tracked], self.objects.state()))
+        elif kind in {"ROLLBACK", "ROLLBACK TO", "RELEASE"} and self._marks:
+            at = 0 if kind == "ROLLBACK" else next((i for i in range(len(self._marks) - 1, -1, -1) if self._marks[i][0] == name), None)
+            if at is None:
+                return
+            if kind != "RELEASE":
+                for current, before in zip(self.tracked, self._marks[at][1]):
+                    current.clear()
+                    current.update(before)
+                self.objects.restore(self._marks[at][2])
+            del self._marks[at + 1 if kind == "ROLLBACK TO" else at:]
+        elif kind in {"COMMIT", "PREPARE"}:
+            self._marks.clear()
+            self.objects.committed()
+
     def note_reshape(self, stmt: Any) -> None:
         """Called after every statement is analyzed: remember tables whose columns it changes or that it fills."""
+        self.objects.note(stmt, self)
         if stmt.statement_type in {"INSERT", "COPY FROM", "MERGE", "SELECT INTO", "CREATE TABLE AS"}:
             self.filled_in_script |= {self.qualified(ref) for ref in stmt.tables_written}
         ddl = getattr(stmt, "ddl", None)
@@ -409,8 +472,9 @@ class Resolver:
         return found.get(f"{ref.schema or self.schema_of(ref.name, found.__contains__)}.{ref.name}")
 
     def partitions(self, table: Table) -> list[Table]:
-        """Direct partitions of a partitioned table."""
-        return [t for t in self.snapshot.tables if t.parent == table.qualified]
+        """Direct partitions of a partitioned table, without those the script detached or dropped."""
+        gone = self.objects.left_partitions | self.objects.gone
+        return [t for t in self.snapshot.tables if t.parent == table.qualified and t.qualified not in gone]
 
     def descendants(self, table: Table) -> list[Table]:
         """All partitions below a partitioned table, at every level (only those in the snapshot)."""
@@ -428,7 +492,7 @@ class Resolver:
         if names is None:
             names = [t.qualified for t in self.partitions(table) if not t.is_partition]
         own = {child: there for (parent, child), there in (changes or {}).items() if parent == table.qualified}
-        return [n for n in dict.fromkeys([*names, *own]) if own.get(n, True)]
+        return [n for n in dict.fromkeys([*names, *own]) if own.get(n, True) and n not in self.objects.gone]
 
     def all_inheritance_children(self, table: Table, changes: dict[tuple[str, str], bool] | None = None) -> list[str]:
         """The same at every level. A table can be reached by several ways; it is listed once."""
@@ -454,6 +518,11 @@ class Resolver:
             fk for fk in self.snapshot.foreign_keys
             if fk.ref_schema == table.schema and fk.ref_table == table.name and not fk.is_inherited
         ]
+
+    def remaining_foreign_keys_referencing(self, table: Table) -> list[ForeignKey]:
+        """The same, without those that an earlier statement of the script dropped, or whose table it dropped."""
+        return [fk for fk in self.foreign_keys_referencing(table) if not {(f"{fk.schema}.{fk.table}", fk.name), (f"{fk.schema}.{fk.table}", "")}
+                & self.dropped_constraints and f"{fk.schema}.{fk.table}" not in self.objects.gone]
 
     def foreign_keys_from(self, table: Table) -> list[ForeignKey]:
         """FKs declared on ``table``."""

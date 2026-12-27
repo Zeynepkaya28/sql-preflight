@@ -14,7 +14,7 @@ from preflight.i18n import msg
 
 from dataclasses import dataclass, field, replace
 
-from pglast import ast as _ast, parse_sql as _parse_sql
+from pglast import ast as _ast, enums as _enums, parse_sql as _parse_sql
 
 from preflight.analyzers.impact import CascadeNode, ImpactReport
 from preflight.analyzers.lock_catalog import (
@@ -36,7 +36,7 @@ from preflight.analyzers.lock_catalog import (
     blocked_operations,
     conflicts,
 )
-from preflight.analyzers import catalog_statements, functions, inheritance, partitions
+from preflight.analyzers import catalog_statements, dependents, functions, inheritance, partitions, refused
 from preflight.analyzers.resolver import Resolver, TypeChange
 from preflight.analyzers.resources import ResourceEstimate, estimate_resources, fmt_bytes
 from preflight.common import Note, Severity
@@ -229,6 +229,11 @@ class _LockSet:
             current.mode, current.level, current.provenance = rule.mode.label, int(rule.mode), rule.provenance
 
 
+# ALTER TABLE subcommands that also lock the sequence of an identity (or serial) column
+_SEQUENCE_LOCKS = {"AT_DropColumn": "OWNED SEQUENCE", "AT_DropIdentity": "OWNED SEQUENCE", "AT_AlterColumnType": "ALTER SEQUENCE",
+                   "AT_SetIdentity": "ALTER SEQUENCE"}
+
+
 # ALTER TABLE subcommands on a partitioned table that lock only the parent, measured in pg_locks on
 # PostgreSQL 18.7 (tests/test_partitions.py). Subcommands not listed are assumed to reach every
 # partition: a lock too many is a cautious answer, a missing one is a wrong "go".
@@ -277,6 +282,7 @@ class LockAnalyzer:
         self.script_queries: dict[str, ParsedStatement] = {}
         # views the script creates or replaces: the tables under them are not followed
         self.views_in_script: set[str] = set()
+        resolver.tracked += [self._script_constraints, self._inherit_changes, self.script_queries, self.views_in_script]
 
     def analyze(
         self, stmt: ParsedStatement, impact: ImpactReport | None, ctx: ScriptContext,
@@ -289,8 +295,10 @@ class LockAnalyzer:
             return None
         report = LockReport(held_until="transaction" if ctx.in_transaction else "statement")
         locks = _LockSet()
+        gone = frozenset(self.resolver.dropped_constraints)
         work, work_table, work_notes = self._dispatch(stmt, impact, ctx, locks, report)
         self._missing_tables(stmt, locks, report)
+        refused.check(self, stmt, report, work, gone)
 
         report.tables = sorted(locks.locks.values(), key=lambda l: (-l.level, l.table))
         if report.tables:
@@ -396,13 +404,22 @@ class LockAnalyzer:
                             children.append(name)
                         locks.add(name, STATEMENT_LOCKS["TRUNCATE"], "TRUNCATE CASCADE")
             if impact:
-                self._cascade_locks(impact.cascade, locks)
+                self._cascade_locks(impact.cascade, locks, report)
+            if ddl.options.get("restart_identity"):
+                for name in list(locks.locks):
+                    for sequence in self.resolver.owned_sequences(name):
+                        locks.add(sequence, STATEMENT_LOCKS["OWNED SEQUENCE"], "RESTART IDENTITY")
             report.info("TRUNCATE_FAST", msg("TRUNCATE dosyaları değiştirir; süre tablo boyutundan bağımsızdır ama kilit ACCESS EXCLUSIVE'dir.", "TRUNCATE swaps the files; its duration does not depend on the table size, but the lock is ACCESS EXCLUSIVE."))
             return Work.METADATA, None, []
 
         if op == "CREATE INDEX":
             key = "CREATE INDEX CONCURRENTLY" if ddl.options.get("concurrent") else "CREATE INDEX"
             locks.add(q(ddl.target_table), STATEMENT_LOCKS[key], key)
+            if ddl.object_name and ddl.options.get("if_not_exists") and self.resolver.objects.exists(
+                    f"{q(ddl.target_table).rpartition('.')[0]}.{ddl.object_name}", self.resolver):
+                report.info("ALREADY_EXISTS", msg(f"{ddl.object_name} zaten var; IF NOT EXISTS yüzünden ifade bir şey yapmaz.",
+                                                  f"{ddl.object_name} already exists; because of IF NOT EXISTS the statement does nothing."))
+                return Work.METADATA, None, []
             if ddl.object_name:
                 self.resolver.indexes_in_script.add(f"{q(ddl.target_table).rpartition('.')[0]}.{ddl.object_name}")
             indexed = self.resolver.table(ddl.target_table)
@@ -442,7 +459,10 @@ class LockAnalyzer:
             for name in ddl.options.get("objects", []):
                 found = self.resolver.index(name)
                 if found is None and self.resolver.relation(name)[0] in self.resolver.indexes_in_script:
-                    continue        # its table is locked by the CREATE INDEX earlier in the script
+                    if (table := self.resolver.objects.index_tables.get(self.resolver.relation(name)[0])) is not None:
+                        locks.add(table, STATEMENT_LOCKS[key], f"{key} {name}")
+                        self._to_partitions(TableRef.parse(table), STATEMENT_LOCKS[key], f"{key} {name}", locks, report)
+                    continue
                 if found is None:
                     report.warn("INDEX_NOT_IN_SNAPSHOT", msg(f"{name} indeksi snapshot'ta yok; kilitlenecek tablo bilinmiyor.", f"Index {name} is not in the snapshot; the table to be locked is unknown."),
                                 # IF EXISTS on an index that a covered schema does not have: nothing is dropped
@@ -450,6 +470,8 @@ class LockAnalyzer:
                                 and self.resolver.relation(name)[0].rpartition(".")[0] in self.resolver.snapshot.schemas)
                     continue
                 locks.add(found[0].qualified, STATEMENT_LOCKS[key], f"{key} {name}")
+                if found[0].kind == "p":        # every partition is locked before the index goes, attached index or not
+                    self._to_partitions(TableRef.parse(found[0].qualified), STATEMENT_LOCKS[key], f"{key} {name}", locks, report)
             if ddl.options.get("concurrent"):
                 self._not_in_tx(ctx, report, "DROP INDEX CONCURRENTLY")
             return Work.METADATA, None, []
@@ -528,6 +550,8 @@ class LockAnalyzer:
             ]
 
         if op == "CREATE TRIGGER":
+            if ddl.options.get("from"):
+                locks.add(self.resolver.relation(ddl.options["from"])[0], STATEMENT_LOCKS["SELECT"], "CREATE CONSTRAINT TRIGGER ... FROM")
             locks.add(q(ddl.target_table), STATEMENT_LOCKS["CREATE TRIGGER"], "CREATE TRIGGER")
             if ddl.options.get("row"):      # a row trigger is created on every partition too
                 self._to_partitions(ddl.target_table, STATEMENT_LOCKS["CREATE TRIGGER"], "CREATE TRIGGER", locks, report)
@@ -553,6 +577,7 @@ class LockAnalyzer:
                 locks.add(q(ref), _rule(mode, "pg_locks"), "LOCK TABLE")
                 self._to_partitions(ref, _rule(mode, "pg_locks"), "LOCK TABLE", locks, report)
                 self._to_children(ref, _rule(mode, "pg_locks"), "LOCK TABLE", locks, report)
+                self.through_view(ref, _rule(mode, "pg_locks"), "LOCK TABLE", locks, report, runs=False)
             if not ctx.in_transaction:
                 report.error("LOCK_OUTSIDE_TRANSACTION", msg("LOCK TABLE yalnızca bir transaction bloğu içinde kullanılabilir; aksi halde hata verir.", "LOCK TABLE can only be used inside a transaction block; otherwise it fails."))
             return Work.NONE, None, []
@@ -576,7 +601,15 @@ class LockAnalyzer:
                     locks.add(self.resolver.relation(ref)[0], STATEMENT_LOCKS["CREATE TABLE LIKE"], "LIKE")
                 else:
                     locks.add(q(ref), STATEMENT_LOCKS["CREATE TABLE REFERENCES"], "REFERENCES (FK)")
-            self.resolver.created_in_script.add(self.resolver.new_name(ddl.target_table))
+                    self._to_partitions(ref, STATEMENT_LOCKS["CREATE TABLE REFERENCES"], "REFERENCES (FK)", locks, report)
+            created = self._creates(stmt, ddl.target_table)
+            for i, (name, columns, parent, parent_columns) in enumerate(ddl.options.get("foreign_keys") or []):
+                if created is not None:
+                    name = name or f"{created.rpartition('.')[2]}_{'_'.join(columns)}_fkey"
+                    self._script_constraints[(created, name)] = _FkCheck(
+                        name, created, columns, q(TableRef.parse(parent)), parent_columns, validated=True)
+                    self.resolver.dropped_constraints.discard((created, name))
+                    self.resolver.dropped_constraints.discard((created, ""))
             return Work.METADATA, None, []
 
         if op in {"CREATE TABLE AS", "CREATE MATERIALIZED VIEW", "CREATE VIEW", "CREATE OR REPLACE VIEW"}:
@@ -584,6 +617,7 @@ class LockAnalyzer:
             runs = "no_data" in ddl.options and not ddl.options["no_data"]
             if runs:
                 self._opaque_calls(stmt, report)
+                self._stable_functions(stmt.functions_called, locks, report)
             if ddl.options.get("execute"):
                 report.warn("LOCKS_UNKNOWN", msg("CREATE TABLE AS EXECUTE: hazırlanmış sorgunun okuduğu tablolar belirlenmiyor.",
                                                  "CREATE TABLE AS EXECUTE: the tables the prepared query reads are not determined."), incomplete=True)
@@ -599,9 +633,8 @@ class LockAnalyzer:
                 if op == "CREATE OR REPLACE VIEW" and exists:
                     locks.add(name, STATEMENT_LOCKS["REPLACE VIEW"], op)
                     continue
-                name = self.resolver.new_name(ref)
-                self.resolver.created_in_script.add(name)
-                if op == "CREATE MATERIALIZED VIEW":
+                name = self._creates(stmt, ref)
+                if op == "CREATE MATERIALIZED VIEW" and name is not None:
                     self.script_queries[name] = stmt
             return (Work.NONE if "VIEW" in op and "MATERIALIZED" not in op else Work.SCAN), None, []
 
@@ -631,6 +664,8 @@ class LockAnalyzer:
             for ref in stmt.tables_written + stmt.tables_read:
                 locks.add(q(ref), rule, stmt.statement_type)
             if stmt.statement_type == "COPY TO":
+                if stmt.modifications:      # COPY (DELETE ... RETURNING ...) TO: the statement runs like any other
+                    return self._dml(stmt, impact, locks, report)
                 if _parse_sql(stmt.sql)[0].stmt.query is not None:
                     self._opaque_calls(stmt, report)
                     for ref in stmt.tables_read:
@@ -663,6 +698,10 @@ class LockAnalyzer:
         q = self.resolver.qualified
         targets = {q(m.table) for m in stmt.modifications}
         read_rule = STATEMENT_LOCKS["SELECT FOR"] if stmt.row_locking else STATEMENT_LOCKS["SELECT"]
+        if stmt.statement_type != "EXPLAIN":
+            self._stable_functions(stmt.functions_called, locks, report)
+            for sequence in functions.named_sequences(stmt.sql):
+                locks.add(self.resolver.relation(sequence)[0], STATEMENT_LOCKS["SEQUENCE"], "nextval() / setval()")
         for ref in stmt.tables_read:
             name = q(ref)
             if name not in targets:
@@ -678,6 +717,13 @@ class LockAnalyzer:
                                 f"{q(m.table)} is a view: the locks on the tables the {m.operation} writes to are not determined."),
                             incomplete=True)
             table = self.resolver.table(m.table)
+            self._rule_locks(table, m.events, locks, report, frozenset())
+            if table is not None and "INSERT" in m.events:
+                if table.is_partition and table.parent:     # the partition's own bound is checked
+                    locks.add(table.parent, STATEMENT_LOCKS["SELECT"], msg("INSERT: bölümün üst tablosu", "INSERT: parent of the partition"))
+                self._default_sequences(table.qualified, m.columns, locks)
+            if table is not None:
+                self._explicit_defaults(stmt, table, locks)
             # INSERT writes to the named table alone; its children are not even locked
             children = [] if m.operation == "INSERT" else self._to_children(m.table, STATEMENT_LOCKS["DML_TARGET"], m.operation, locks, report)
             if table is None:
@@ -699,11 +745,13 @@ class LockAnalyzer:
                                   msg(f"FK kontrolü ({fk.name})", f"FK check ({fk.name})"), conditional=True)
 
         if impact is not None:
-            self._cascade_locks(impact.cascade, locks)
+            self._cascade_locks(impact.cascade, locks, report)
             for trig in impact.triggers:
                 for w in trig.body.writes:
                     locks.add(self.resolver.qualified(TableRef.parse(w.table)),
                               STATEMENT_LOCKS["DML_TARGET"], f"trigger {trig.trigger}", conditional=True)
+                    if w.operation in {"INSERT", "MERGE"}:
+                        self._default_sequences(self.resolver.qualified(TableRef.parse(w.table)), None, locks)
                 for r in trig.body.reads:
                     locks.add(self.resolver.qualified(TableRef.parse(r)),
                               STATEMENT_LOCKS["SELECT"], f"trigger {trig.trigger}", conditional=True)
@@ -714,7 +762,9 @@ class LockAnalyzer:
                             incomplete=True)
         if stmt.statement_type == "SELECT INTO":
             self._opaque_calls(stmt, report)
-            self.resolver.created_in_script |= {self.resolver.new_name(ref) for ref in stmt.tables_written}
+            self._stable_functions(stmt.functions_called, locks, report)
+            for ref in stmt.tables_written:
+                self._creates(stmt, ref)
         opaque = [] if stmt.statement_type in {"EXPLAIN", "SELECT INTO"} else functions.may_write(
             stmt.functions_called, self.resolver, self.redefined)
         if opaque:      # the impact report already says that their bodies are not analyzed
@@ -724,13 +774,133 @@ class LockAnalyzer:
         work = Work.ROWS if stmt.modifications else Work.NONE
         return work, None, []
 
+    def _explicit_defaults(self, stmt: ParsedStatement, table: Table, locks: _LockSet) -> None:
+        """Columns that are named and still take their default: VALUES (DEFAULT), SET c = DEFAULT, and an identity column
+        with OVERRIDING USER VALUE."""
+        node = _parse_sql(stmt.sql)[0].stmt
+        if not isinstance(node, (_ast.InsertStmt, _ast.UpdateStmt)) or self.resolver.relation(
+                TableRef(node.relation.relname, node.relation.schemaname))[0] != table.qualified:
+            return
+        if isinstance(node, _ast.UpdateStmt):
+            columns = {t.name for t in node.targetList if isinstance(t.val, _ast.SetToDefault)}
+        else:
+            names = [t.name for t in node.cols or ()] or [c.name for c in table.columns]
+            columns = {n for row in getattr(node.selectStmt, "valuesLists", None) or () for n, v in zip(names, row) if isinstance(v, _ast.SetToDefault)}
+            if node.override == _enums.OverridingKind.OVERRIDING_USER_VALUE:
+                columns |= {c.name for c in table.columns if c.identity}
+        if columns:
+            self._default_sequences(table.qualified, [c.name for c in table.columns if c.name not in columns], locks)
+
+    def _default_sequences(self, table: str, columns: list[str] | None, locks: _LockSet) -> None:
+        """The sequences that an INSERT takes the values of the columns it does not name from. ``columns``: None when they
+        are not known."""
+        for u in self.resolver.snapshot.sequence_usage or []:
+            if f"{u.table_schema}.{u.table}" == table and (columns is None or u.column not in columns):
+                locks.add(f"{u.schema}.{u.name}", STATEMENT_LOCKS["SEQUENCE"],
+                          msg(f"{u.column} kolonunun varsayılan değeri", f"default of the column {u.column}"), conditional=columns is None)
+
     def _is_view(self, ref: TableRef) -> bool:
         name = self.resolver.relation(ref)[0]
         return name in self.views_in_script or any(f"{v.schema}.{v.name}" == name for v in self.resolver.snapshot.views)
 
-    def through_view(self, ref: TableRef, rule: LockRule, reason: str, locks: _LockSet, report: LockReport) -> None:
+    def _creates(self, stmt: ParsedStatement, ref: TableRef) -> str | None:
+        """Remember the relation the statement creates, unless IF NOT EXISTS finds it or only this session has it."""
+        if dependents.is_temporary(stmt):
+            return None
+        name = self.resolver.new_name(ref)
+        if stmt.ddl is not None and stmt.ddl.options.get("if_not_exists") and self.resolver.objects.exists(name, self.resolver):
+            return None
+        self.resolver.created_in_script.add(name)
+        return name
+
+    def _rule_locks(self, table: Table | None, events: list[str], locks: _LockSet, report: LockReport, seen: frozenset[str]) -> None:
+        """The tables that the actions of the table's rules (CREATE RULE) name: the rewritten statement locks them whether
+        any row is affected or not. https://www.postgresql.org/docs/18/rules-update.html; measured in pg_locks on
+        PostgreSQL 18 (tests/test_against_postgres.py)."""
+        from preflight.parser import parse
+
+        if table is None or table.qualified in seen:
+            return
+        inner = Resolver(self.resolver.snapshot, None)      # as in through_view
+        for rule in table.rules:
+            if rule.event not in events:
+                continue
+            parsed = parse(rule.definition) if rule.definition else None
+            if parsed is None or not parsed.ok:
+                report.warn("LOCKS_UNKNOWN",
+                            msg(f"{table.qualified} üzerindeki {rule.name} rule'unun tanımı bilinmiyor; yazdığı tablolar da kilitlenir.",
+                                f"The definition of the rule {rule.name} on {table.qualified} is not known; the tables it writes to are locked too."),
+                            incomplete=True)
+                continue
+            action, reason = parsed.statements[0], f"rule {rule.name}"
+            self._opaque_calls(action, report, inner)
+            for ref in action.tables_read:
+                if ref.schema is not None or ref.name not in {"old", "new"}:
+                    under = TableRef.parse(inner.relation(ref)[0])
+                    locks.add(under.qualified, STATEMENT_LOCKS["SELECT"], reason)
+                    self._to_children(under, STATEMENT_LOCKS["SELECT"], reason, locks, report)
+                    self.through_view(under, STATEMENT_LOCKS["SELECT"], reason, locks, report)
+            for m in action.modifications:
+                target = inner.table(m.table)
+                locks.add(inner.qualified(m.table), STATEMENT_LOCKS["DML_TARGET"], reason)
+                if m.operation != "INSERT":
+                    self._to_children(TableRef.parse(inner.qualified(m.table)), STATEMENT_LOCKS["DML_TARGET"], reason, locks, report)
+                self._rule_locks(target, m.events, locks, report, seen | {table.qualified})
+
+    def _stable_functions(self, names: list[str], locks: _LockSet, report: LockReport) -> None:
+        """The tables that STABLE and IMMUTABLE functions read: ACCESS SHARE, which only waits for ACCESS EXCLUSIVE.
+        VOLATILE ones are reported as unknown by functions.may_write."""
+        reads, unread = functions.reads(names, self.resolver, self.redefined)
+        for table, function in reads:
+            ref = TableRef.parse(table)
+            locks.add(self.resolver.relation(ref)[0], STATEMENT_LOCKS["SELECT"], f"{function}()")
+            self._to_children(ref, STATEMENT_LOCKS["SELECT"], f"{function}()", locks, report)
+            self.through_view(ref, STATEMENT_LOCKS["SELECT"], f"{function}()", locks, report)
+        if unread:
+            report.warn("FUNCTION_LOCKS_UNKNOWN",
+                        msg(f"Çağrılan fonksiyonların ({', '.join(unread)}) hangi tabloları okuduğu belirlenemedi.",
+                            f"Which tables the called functions ({', '.join(unread)}) read could not be determined."), incomplete=True)
+
+    def _drop_dependents(self, reached: list[dependents.Reached], locks: _LockSet, report: LockReport) -> None:
+        """What a CASCADE drops besides the object itself: ACCESS EXCLUSIVE on each view, and on the table of each rule,
+        policy, trigger, default, column or constraint (measured in pg_locks on PostgreSQL 18,
+        tests/test_against_postgres.py)."""
+        if not reached:
+            return
+        for dep, sure in reached:
+            if dep.relation is None:
+                continue
+            reason = msg(f"CASCADE: {dependents.describe(dep)} düşürülür", f"CASCADE: {dependents.describe(dep)} is dropped")
+            locks.add(dep.relation, STATEMENT_LOCKS["DROP TABLE"], reason, conditional=not sure)
+            if dep.kind == "index" and (found := self.resolver.index(dep.relation)) is not None:
+                locks.add(found[0].qualified, STATEMENT_LOCKS["DROP TABLE"], reason, conditional=not sure)
+            if dep.kind in {"column", "generated column", "trigger", "table"}:
+                self._to_partitions(TableRef.parse(dep.relation), STATEMENT_LOCKS["DROP TABLE"], reason, locks, report)
+            if dep.kind in {"column", "generated column"}:
+                self._to_children(TableRef.parse(dep.relation), STATEMENT_LOCKS["DROP TABLE"], reason, locks, report)
+            table = self.resolver.table(dep.relation) if dep.kind == "materialized view" else None
+            for ix in table.indexes if table is not None else []:
+                locks.add(f"{table.schema}.{ix.name}", STATEMENT_LOCKS["DROP RELATION"], reason, conditional=not sure)
+        report.warn("CASCADE_DROPS_DEPENDENTS",
+                    msg(f"CASCADE şunları da düşürür: {dependents.names(reached)}. İhtiyaç varsa sonra yeniden oluşturun.",
+                        f"CASCADE also drops: {dependents.names(reached)}. Create them again afterwards if they are needed."))
+
+    def _dependents_unknown(self, report: LockReport) -> bool:
+        """Whether the snapshot is from a version that did not capture the dependencies; says so."""
+        if self.resolver.objects.known:
+            return False
+        report.warn("DEPENDENTS_UNKNOWN",
+                    msg("Snapshot eski bir sürümle alınmış ve nesneler arası bağımlılıkları içermiyor: CASCADE ile düşecek view, policy ve "
+                        "diğer nesneler ve onların kilitleri bilinmiyor. Snapshot'ı yeniden alın.",
+                        "The snapshot was taken by an older version and has no dependencies between objects: the views, policies and other "
+                        "objects that CASCADE drops, and their locks, are unknown. Take the snapshot again."), incomplete=True)
+        return True
+
+    def through_view(self, ref: TableRef, rule: LockRule, reason: str, locks: _LockSet, report: LockReport, runs: bool = True) -> None:
         """A query on a view locks the tables under it in the same mode, views of views included. A materialized view
-        is stored data and is not followed. Measured in pg_locks on PostgreSQL 18 (tests/test_unknown_locks.py)."""
+        is stored data and is not followed. Measured in pg_locks on PostgreSQL 18 (tests/test_unknown_locks.py).
+        ``runs``: False for LOCK TABLE, which does the same but does not run the view's functions
+        (https://www.postgresql.org/docs/18/sql-lock.html) and passes over materialized views."""
         from preflight.parser import parse
 
         views = {f"{v.schema}.{v.name}": v for v in self.resolver.snapshot.views}
@@ -751,9 +921,13 @@ class LockAnalyzer:
                                 f"The tables under the view {name} are unknown (its definition is not in the snapshot, or the script "
                                 "changes it); they are locked too."), incomplete=True)
                 continue
-            self._opaque_calls(parsed.statements[0], report, inner)
+            if runs:
+                self._opaque_calls(parsed.statements[0], report, inner)
+                self._stable_functions(parsed.statements[0].functions_called, locks, report)
             for under in parsed.statements[0].tables_read:
                 table = inner.relation(under)[0]
+                if not runs and self.resolver.relation_kinds.get(table) in {"m", "f", "S"}:
+                    continue
                 locks.add(table, rule, f"{reason} ({name})")
                 self._to_children(TableRef.parse(table), rule, reason, locks, report)
                 todo.append(table)
@@ -781,7 +955,7 @@ class LockAnalyzer:
             self._to_children(TableRef(under.name, under.schema, ref.only), rule, reason, locks, report)
             self.through_view(under, rule, reason, locks, report)
 
-    def _cascade_locks(self, nodes: list[CascadeNode], locks: _LockSet) -> None:
+    def _cascade_locks(self, nodes: list[CascadeNode], locks: _LockSet, report: LockReport) -> None:
         for n in nodes:
             if n.action in {"DELETE", "UPDATE"}:
                 locks.add(n.table, STATEMENT_LOCKS["FK_CHILD_ACTION"], f"FK {n.rule} ({n.fk})", conditional=True)
@@ -789,7 +963,8 @@ class LockAnalyzer:
                 locks.add(n.table, STATEMENT_LOCKS["FK_CHILD_CHECK"], f"FK {n.rule} ({n.fk})", conditional=True)
             elif n.action == "TRUNCATE":
                 locks.add(n.table, STATEMENT_LOCKS["TRUNCATE"], "TRUNCATE CASCADE")
-            self._cascade_locks(n.children, locks)
+                self._to_partitions(TableRef.parse(n.table), STATEMENT_LOCKS["TRUNCATE"], "TRUNCATE CASCADE", locks, report)
+            self._cascade_locks(n.children, locks, report)
 
     def _row_locks(self, stmt: ParsedStatement, impact: ImpactReport) -> list[RowLockInfo]:
         out: list[RowLockInfo] = []
@@ -869,7 +1044,18 @@ class LockAnalyzer:
                 for fk in self.resolver.foreign_keys_referencing(table):
                     child = f"{fk.schema}.{fk.table}"
                     if child not in dropped:
-                        locks.add(child, STATEMENT_LOCKS["DROP TABLE"], msg(f"CASCADE: {fk.name} düşürülür", f"CASCADE: {fk.name} is dropped"))
+                        reason = msg(f"CASCADE: {fk.name} düşürülür", f"CASCADE: {fk.name} is dropped")
+                        locks.add(child, STATEMENT_LOCKS["DROP TABLE"], reason)
+                        self._to_partitions(TableRef(fk.table, fk.schema), STATEMENT_LOCKS["DROP TABLE"], reason, locks, report)
+        for name in list(locks.locks):
+            if name in dropped:
+                for sequence in self.resolver.owned_sequences(name):
+                    locks.add(sequence, STATEMENT_LOCKS["OWNED SEQUENCE"], msg("DROP TABLE: tablonun sequence'i", "DROP TABLE: sequence of the table"))
+        if cascade and not self._dependents_unknown(report):
+            tables = [t for name in dropped if (t := self.resolver.table(name)) is not None]
+            going = dropped | {below.qualified for t in tables for below in self.resolver.descendants(t) if below.is_partition}
+            going |= {s for name in going for s in self.resolver.owned_sequences(name)}
+            self._drop_dependents(self.resolver.objects.reach([dependents.Root("relation", n) for n in sorted(going)], going), locks, report)
         return Work.METADATA, None, []
 
     def _alter_table(self, stmt: ParsedStatement, locks: _LockSet, report: LockReport, ctx: ScriptContext):
@@ -929,10 +1115,11 @@ class LockAnalyzer:
                 self.resolver.dropped_constraints.discard((target, sub.target))
             if sub.raw_type == "AT_DropConstraint" and sub.target:
                 if table is not None:
-                    self._key_dropped(table, sub, locks, report)
-                self.resolver.dropped_constraints.add((target, sub.target))
+                    was = self.resolver.objects.renamed_constraints.get((target, sub.target), sub.target)
+                    self._key_dropped(table, replace(sub, target=was), locks, report)
+                self.resolver.dropped_constraints |= {(target, sub.target), (target, self.resolver.objects.renamed_constraints.get((target, sub.target), sub.target))}
             if sub.raw_type == "AT_DropConstraint" and table is not None:
-                fk = self._known_foreign_key(table, sub.target)
+                fk = self._known_foreign_key(table, self.resolver.objects.renamed_constraints.get((target, sub.target), sub.target))
                 if fk is not None:
                     reason = msg(f"{fk.name} FK'si kaldırılırken referans verilen tablo", f"referenced table while dropping FK {fk.name}")
                     locks.add(fk.parent, STATEMENT_LOCKS["FK_DROP_REFERENCED"], reason)
@@ -941,6 +1128,7 @@ class LockAnalyzer:
             if sub.raw_type == "AT_AddInherit" and sub.details.get("parent"):
                 locks.add(self.resolver.qualified(TableRef.parse(sub.details["parent"])), STATEMENT_LOCKS["INHERIT (parent)"],
                           msg("INHERIT: üst tablo", "INHERIT: parent table"))
+                self._to_children(ddl.target_table, STATEMENT_LOCKS["SELECT"], "INHERIT", locks, report)     # would it inherit from itself?
             if sub.raw_type == "AT_DropInherit" and sub.details.get("parent"):
                 locks.add(self.resolver.qualified(TableRef.parse(sub.details["parent"])), STATEMENT_LOCKS["NO INHERIT (parent)"],
                           msg("NO INHERIT: üst tablo", "NO INHERIT: parent table"))
@@ -964,6 +1152,18 @@ class LockAnalyzer:
                     reason = msg(f"{sub.action} {sub.target}: {name} FK'sinin diğer tablosu", f"{sub.action} {sub.target}: other table of FK {name}")
                     locks.add(f"{schema}.{other}", STATEMENT_LOCKS["FK_COLUMN_TYPE"], reason)
                     self._to_partitions(TableRef(name=other, schema=schema), STATEMENT_LOCKS["FK_COLUMN_TYPE"], reason, locks, report)
+            if sub.raw_type == "AT_DropColumn" and sub.details.get("cascade") and not self._dependents_unknown(report):
+                every = {t.qualified for t in family} | {t.qualified for t in family for t in self.resolver.descendants(t)}
+                roots = [r for name in sorted(every) for r in dependents.column_roots(self.resolver, name, sub.target)]
+                self._drop_dependents(self.resolver.objects.reach(roots), locks, report)
+            if sub.raw_type in _SEQUENCE_LOCKS:
+                for sequence in self.resolver.owned_sequences(target, sub.target):
+                    identity = any(u.identity and f"{u.schema}.{u.name}" == sequence for u in self.resolver.snapshot.sequence_usage or [])
+                    key = _SEQUENCE_LOCKS[sub.raw_type] if sub.raw_type != "AT_AlterColumnType" or identity else "SELECT"
+                    locks.add(sequence, STATEMENT_LOCKS[key], f"{sub.action} {sub.target}")
+            if sub.raw_type in {"AT_SetLogged", "AT_SetUnLogged"} and not self.resolver.work_details(ddl.target_table, sub).get("unchanged"):
+                for sequence in self.resolver.owned_sequences(target):
+                    locks.add(sequence, STATEMENT_LOCKS["OWNED SEQUENCE"], sub.action)
             if sub.raw_type == "AT_AttachPartition" and sub.target:
                 self._attach_locks(ddl, sub, table, locks, report)
             if sub.raw_type in {"AT_DetachPartition", "AT_DetachPartitionFinalize"} and sub.target:
@@ -1004,6 +1204,8 @@ class LockAnalyzer:
         columns = keys.pop(sub.target, None)
         if columns is None and not any(c.name == sub.target and c.type in {"p", "u"} for c in table.constraints):
             return
+        if sub.details.get("cascade") and not self._dependents_unknown(report):
+            self._drop_dependents(self.resolver.objects.reach([dependents.Root("constraint", table.qualified, sub.target)]), locks, report)
         # the snapshot does not say which of two keys on the same columns a foreign key depends on; the columns are
         # unknown when the table was locked while the snapshot was taken
         sure = columns is not None and columns not in keys.values()

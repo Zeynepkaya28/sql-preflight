@@ -51,8 +51,15 @@ def test_long_reader_blocks_an_access_exclusive_migration(admin_dsn, snapshot):
         assert (blocker.table, blocker.held_mode, blocker.needed_mode) == \
             ("shop.users", "ACCESS SHARE", "ACCESS EXCLUSIVE")
         assert blocker.session.state == "idle in transaction"
-        assert blocker.session.application_name == "report-job" and blocker.session.xact_age >= 0.3
+        assert blocker.session.application_name == "report-job" and blocker.session.xact_age >= 0.1   # the lock timeout of _gate
     assert _gate(admin_dsn, snapshot, ALTER).verdict == "go"
+
+
+def test_a_statement_that_fails_is_named(admin_dsn, snapshot):
+    report = _gate(admin_dsn, snapshot, f"{ALTER} ALTER TABLE shop.users DROP COLUMN no_such_column;")
+    note = next(n for n in report.notes if n.code == "STATEMENTS_FAIL")
+    assert "#2" in note.message and "#1" not in note.message
+    assert not any(n.code == "STATEMENTS_FAIL" for n in _gate(admin_dsn, snapshot, ALTER).notes)
 
 
 def test_concurrently_waits_for_any_old_transaction(admin_dsn, snapshot):

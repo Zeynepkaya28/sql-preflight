@@ -271,7 +271,15 @@ içerir. Örnekler:
   içinde çalıştırılıp `pg_locks` ile karşılaştırılıyor (`tests/test_lock_catalog.py`). Her
   kuralın kaynağı raporda yer alır: `pg_locks` (ölçüldü), `docs` (transaction içinde
   çalışamayan `CONCURRENTLY` / `VACUUM` gibi ifadeler için dokümantasyon) veya `default`
-  (ölçülmemiş `ALTER TABLE` alt komutları için belgelenmiş ACCESS EXCLUSIVE varsayımı).
+  (ölçülmemiş `ALTER TABLE` alt komutları için belgelenmiş ACCESS EXCLUSIVE varsayımı). Ayrıca 940 ifade ve kısa betik, hem kilitler
+  hem PostgreSQL'in reddettikleri için aynı şekilde çalıştırılıyor (`tests/test_against_postgres.py`); kalan farklar nedenleriyle orada listeli.
+- **`CASCADE`'in neleri düşürdüğü** ve `CASCADE` yazılmadığında `DROP`'u neyin engellediği: view'lar, materialized view'lar, FK'ler, kolonlar ve varsayılan
+  değerler, fonksiyonlar, publication'lar. Snapshot bunları `pg_depend`'den okur; betiğin oluşturduğu, adını değiştirdiği ve düşürdüğü nesneler izlenir.
+  0.4.51'den önceki snapshot'larda bu bilgi yoktur: rapor eskisi gibi `DEPENDENTS_UNKNOWN` der. Yeni bir snapshot alın.
+- **PostgreSQL'in reddedeceği ifadeler** çalıştırılmadan önce hata (🔴) olarak bildirilir: zaten var olan ya da olmayan bir nesne, bir view'ın veya anahtarın
+  kullandığı kolon, benzersiz anahtarı olmayan FK, `INSERT`'te fazla ya da eksik değer, ... Etkisi bilinmeyen bir ifadeden (`DO`, `CALL`, volatile fonksiyon) sonra
+  bu yalnızca uyarıdır. Hata olmaması ifadenin başarılı olacağı anlamına gelmez. Denetlenmeyenler: satırlara bağlı her şey (yinelenen değerler, `NULL`'lar, FK değerleri),
+  yetkiler, bölüm sınırları, mevcut policy'ler, view'ların ve birden çok tablolu sorguların kolonları, gövdesi metin olarak yazılmış ve düşürülen nesneyi kullanan fonksiyonlar (bunu PostgreSQL de kaydetmez: fonksiyon sonra, çağrıldığında hata verir).
 - Ölçümle bulunan ve göz ardı edilmesi kolay bazı davranışlar:
   - Bir FK'yi kaldırmak (`DROP CONSTRAINT`, `DROP TABLE`) **referans verilen** tabloda da
     ACCESS EXCLUSIVE alır.
@@ -465,6 +473,9 @@ gerçekten daha hafif oldukları doğrulanır:
 | `TABLE_REWRITE` | `VACUUM FULL`, `CLUSTER`, `SET LOGGED/TABLESPACE` | pg_repack / pg_squeeze veya bakım penceresi |
 | `REFRESH_BLOCKS_READS`, `DETACH_BLOCKS`, `ATTACH_SCAN` | Materialized view / partition işlemleri | `CONCURRENTLY` varyantları, eşleşen CHECK kısıtı |
 | `CASCADE_DROPS_FOREIGN_KEYS`, `CONSTRAINT_REFERENCED` 🔴 | FK'lerin dayandığı bir anahtarda `DROP CONSTRAINT`: `CASCADE` onları da düşürür ve tablolarını kilitler; `CASCADE` yoksa ifade hata verir | Önce FK'leri kısa bir `lock_timeout` ile tek tek düşürün |
+| `DEPENDENTS_EXIST`, `COLUMN_IN_USE` 🔴 | Başka nesnelerin kullandığı bir şey `CASCADE` olmadan düşürülüyor ya da tipi değiştiriliyor: ifade hata verir | Adı verilen nesneleri önce, aynı transaction'da düşürün ya da değiştirin |
+| `CASCADE_DROPS_DEPENDENTS` | `CASCADE`, adı verilen view, kolon ve diğer nesneleri de düşürür | Hâlâ gerekenleri yeniden oluşturun |
+| `ALREADY_EXISTS`, `DOES_NOT_EXIST`, `WRONG_OBJECT_KIND`, `NO_UNIQUE_KEY`, ... 🔴 | PostgreSQL bu şemayla ifadeyi reddeder | İfadeyi düzeltin; snapshot eskiyse yenisini alın |
 | `DEFAULT_PARTITION_SCAN` | `ATTACH PARTITION` / `CREATE TABLE ... PARTITION OF` varsayılan partition'ı ACCESS EXCLUSIVE kilitler ve tarar | Varsayılan partition'a yeni aralığı dışlayan bir CHECK kısıtı |
 | `ATTACH_BUILDS_INDEX`, `ATTACH_VERIFIES_FK` | `ATTACH PARTITION`, ebeveynin partition'da olmayan indekslerini kurar ve FK'lerini doğrular; bu sırada partition ACCESS EXCLUSIVE kilitlidir | Önce indeksleri `CONCURRENTLY` kurun ve aynı FK'yi partition'da doğrulayın |
 | `CONCURRENT_INDEX_PARTITIONED`, `DETACH_CONCURRENTLY_DEFAULT` 🔴 | Partition'lı tabloda `CREATE INDEX CONCURRENTLY`; varsayılan partition varken `DETACH ... CONCURRENTLY` (ikisi de PostgreSQL'de hata verir) | Yukarıdaki `ON ONLY` adımları; kısa `lock_timeout` ile düz `DETACH` |
@@ -673,16 +684,17 @@ preflight gate migrations/V42__add_column.sql --dsn-env PREFLIGHT_DSN && psql -f
   `DELETE` ve `MERGE`. Snapshot'ın kapsamadığı bir şemadaki alt tablo adıyla listelenir ve
   `INHERITANCE_CHILDREN_NOT_IN_SNAPSHOT` uyarısı verilir.
 - **Kilitleri bilinemeyen bir ifadeye asla "çalıştırılabilir" denmez.** `DO` blokları, `CALL`, volatile fonksiyonlar, dinamik SQL,
-  çoğu `... CASCADE` düşürme, `ALTER DOMAIN ... ADD CHECK`, view'a yazma ve benzerleri `? TAM KONTROL EDİLEMEDİ` sonucunu verir ve
+  view'a yazma, 0.4.51'den önceki bir snapshot'la `... CASCADE` düşürme ve benzerleri `? TAM KONTROL EDİLEMEDİ` sonucunu verir ve
   nedeniyle listelenir. Bunlara kendiniz bakın, sonra `--allow-unknown` ile çalıştırın: bilinen kilitler yine denetlenir,
   ifadeler yine listelenir ve engel yoksa çıkış kodu 0 olur.
+- `STATEMENTS_FAIL`, rapora göre kilitlerden bağımsız olarak hata verecek ifadeleri adlandırır. Kararı değiştirmez.
 - Ne snapshot'ta ne betikte olan bir tablo, ifade ne olursa olsun aynı sonucu verir (`TABLE_NOT_IN_SNAPSHOT`): FK'leri ve bölümleri
   bilinmez. Snapshot'ı betiğin kullandığı bütün şemalarla alın. Snapshot'ın kapsadığı bir şemada olmayan tablo için `DROP ... IF EXISTS`
   bir şey yapmaz ve sayılmaz.
 - **Şemasız adlar betiğin kendi `search_path`'ini izler**: `SET [LOCAL]`, `SET SCHEMA`, `RESET`, `DISCARD ALL`, `set_config()`, `SET ROLE`,
   transaction'lar ve savepoint'ler; `check`, `ci`, `gate` ve `rollback` için aynı şekilde. Yolda snapshot'ta olmayan bir şema varsa, yol bir `DO` bloğundan ya da sabit
   olmayan bir değerden geliyorsa veya transaction dışındaki bir `SET LOCAL`'e bağlıysa (psql'de etkisizdir, dosyayı tek transaction'da çalıştıran araçta
-  etkilidir) ad tahmin edilmez, bilinmiyor sayılır. Görülmeyenler: çağrılan bir fonksiyonun içinde değişen yol ve aynı adlı bir tabloyu gizleyen geçici tablolar.
+  etkilidir) ad tahmin edilmez, bilinmiyor sayılır. Görülmeyenler: çağrılan bir fonksiyonun içinde değişen yol ve oturumda betikten önce var olan geçici tablolar.
 - `REINDEX`, tabloyu yalnızca okuyan oturumları da bekler: bir sorgu, okuduğu tablonun bütün indekslerini kilitler.
 - Veriye bağlı kilitler (foreign key kontrolleri, bir trigger'ın yazdığı tablolar) `check` raporundadır, ama gate bunları
   beklemez.
