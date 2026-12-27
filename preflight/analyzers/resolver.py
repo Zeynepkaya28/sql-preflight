@@ -5,9 +5,13 @@ from __future__ import annotations
 import re
 from dataclasses import dataclass, field, replace
 from functools import cached_property
-from typing import Any
+from typing import Any, Callable
 
+from pglast.parser import ParseError
+
+from preflight.analyzers import functions
 from preflight.analyzers.lock_catalog import Work, volatile_calls
+from preflight.i18n import msg
 from preflight.metadata.models import Column, Constraint, ForeignKey, Index, Snapshot, Table, UserType
 from preflight.parser.models import TableRef
 
@@ -91,7 +95,17 @@ class Resolver:
         if search_path is None:
             setting = snapshot.settings.get("search_path", {}).get("setting")
             search_path = parse_search_path(setting or '"$user", public', snapshot.server.current_user)
+            self.path_names = tuple(parse_search_path(setting or '"$user", public', "$user"))
+        else:
+            self.path_names = tuple(search_path)
+        # kept up to date by ScriptSearchPath while the statements of a script are analyzed
         self.search_path = search_path
+        self.start_path = tuple(search_path)
+        self.start_user = getattr(snapshot.server, "current_user", None)
+        self.other_paths: list[list[str]] = []          # the path may also be one of these
+        self.unknown_path: int | None = None            # the statement that set a path that is not known
+        self.uncovered: frozenset[str] = frozenset()    # schemas of the path that the snapshot does not describe
+        self.schemas_in_script: set[str] = set()
         self._by_qualified = {t.qualified: t for t in snapshot.tables}
         self._by_name: dict[str, list[Table]] = {}
         for t in snapshot.tables:
@@ -104,17 +118,72 @@ class Resolver:
         self.filled_in_script: set[str] = set()
         self.indexes_in_script: set[str] = set()
         self.types_in_script: dict[str, UserType] = {}
+        self.functions_in_script: set[str] = set()      # bare names; the snapshot does not describe them
+        self.dropped_constraints: set[tuple[str, str]] = set()      # (table, constraint)
+
+    def covers(self, schema: str) -> bool:
+        """Whether the snapshot describes the schema. One without any object looks the same as one that was left out
+        of the snapshot, and does not count."""
+        return schema in self._schemas or schema in self.schemas_in_script
+
+    @cached_property
+    def _schemas(self) -> set[str]:
+        snap = self.snapshot
+        objects = (o for kind in ("tables", "views", "sequences", "functions", "types") for o in getattr(snap, kind, None) or ())
+        return set(getattr(snap, "schemas", None) or ()) | {o.schema for o in objects}
+
+    def schema_of(self, name: str, exists: Callable[[str], bool]) -> str | None:
+        """The schema an unqualified name is found in along search_path; ``exists`` gets "schema.name". None when it is
+        in none of them, or when that cannot be told (see why_unsure)."""
+        found = {self._first(path, name, exists) for path in (self.search_path, *self.other_paths)}
+        return found.pop() if len(found) == 1 else None
+
+    def _first(self, path: list[str], name: str, exists: Callable[[str], bool]) -> str | None:
+        for schema in path:
+            if exists(f"{schema}.{name}"):
+                return schema
+            if schema in self.uncovered:
+                return None
+        return None
+
+    def new_name(self, ref: TableRef) -> str:
+        """The name of a relation that a statement creates: in the first schema of search_path that is there."""
+        if ref.schema:
+            return ref.qualified
+        if not self.search_path or self.other_paths:
+            return ref.name
+        first = next((s for s in self.search_path if s in self.uncovered or self.covers(s)), self.search_path[0])
+        return f"{first}.{ref.name}"
+
+    def _known(self, qualified: str) -> bool:
+        return qualified in self._relations or qualified in self.created_in_script
+
+    def why_unsure(self, ref: TableRef) -> str | None:
+        """Why it cannot be told which relation an unqualified name means; None when it can."""
+        if ref.schema or self.schema_of(ref.name, self._known) is not None or ref.name in self.created_in_script:
+            return None
+        if self.unknown_path is not None:
+            return msg(f"{ref.name} şema adı olmadan yazılmış ve #{self.unknown_path}. ifadenin verdiği search_path bilinmiyor",
+                       f"{ref.name} is written without a schema, and the search_path that statement #{self.unknown_path} sets is not known")
+        if len({self._first(path, ref.name, self._known) for path in (self.search_path, *self.other_paths)}) > 1:
+            return msg(f"{ref.name} şema adı olmadan yazılmış ve hangi tablo olduğu, transaction dışındaki SET LOCAL'in etkili olup "
+                       "olmamasına bağlı (psql'de etkisizdir, dosyayı bir transaction içinde çalıştıran araçlarda etkilidir)",
+                       f"{ref.name} is written without a schema, and which table it is depends on whether the SET LOCAL outside a "
+                       "transaction works (not in psql, but in a tool that runs the file in a transaction)")
+        missing = [s for path in (self.search_path, *self.other_paths) for s in path if s in self.uncovered]
+        if missing:
+            return msg(f"{ref.name} şema adı olmadan yazılmış ve betiğin search_path'e koyduğu {missing[0]} şeması snapshot'ta yok",
+                       f"{ref.name} is written without a schema, and the schema {missing[0]}, which the script puts in "
+                       "search_path, is not in the snapshot")
+        return None
 
     def table(self, ref: TableRef | str) -> Table | None:
         if isinstance(ref, str):
             ref = TableRef.parse(ref)
         if ref.schema:
             return self._by_qualified.get(f"{ref.schema}.{ref.name}")
-        for schema in self.search_path:
-            t = self._by_qualified.get(f"{schema}.{ref.name}")
-            if t is not None:
-                return t
-        return None
+        schema = self.schema_of(ref.name, lambda n: n in self._by_qualified or n in self.created_in_script)
+        return self._by_qualified.get(f"{schema}.{ref.name}")
 
     def qualified(self, ref: TableRef) -> str:
         t = self.table(ref)
@@ -122,7 +191,8 @@ class Resolver:
             return t.qualified
         if ref.schema:
             return ref.qualified
-        return f"{self.search_path[0]}.{ref.name}" if self.search_path else ref.name
+        schema = self.schema_of(ref.name, self.created_in_script.__contains__)
+        return f"{schema}.{ref.name}" if schema is not None else self.new_name(ref)
 
     @cached_property
     def _relations(self) -> set[str]:
@@ -135,9 +205,9 @@ class Resolver:
         """The qualified name of a table, index, view or sequence, and whether the snapshot has it."""
         if isinstance(ref, str):
             ref = TableRef.parse(ref)
-        for schema in [ref.schema] if ref.schema else self.search_path:
-            if f"{schema}.{ref.name}" in self._relations:
-                return f"{schema}.{ref.name}", True
+        schema = ref.schema or self.schema_of(ref.name, self._known)
+        if f"{schema}.{ref.name}" in self._relations:
+            return f"{schema}.{ref.name}", True
         return self.qualified(ref), False
 
     def domain(self, type_name: str) -> UserType | None:
@@ -151,11 +221,8 @@ class Resolver:
         for key in [name] if schema else [bare, *(f"{s}.{bare}" for s in self.search_path)]:
             if key in self.types_in_script:
                 return self.types_in_script[key]
-        for s in [schema] if schema else self.search_path:
-            for t in self.snapshot.types:
-                if (t.schema, t.name) == (s, bare):
-                    return t
-        return None
+        types = {f"{t.schema}.{t.name}": t for t in self.snapshot.types}
+        return types.get(f"{schema or self.schema_of(bare, types.__contains__)}.{bare}")
 
     def domain_rewrites(self, type_name: str | None, has_default: bool) -> bool | None:
         """Whether ADD COLUMN of this type rewrites the table because it is a domain with a constraint, its own or one
@@ -176,7 +243,7 @@ class Resolver:
             return True
         unknown = False
         if found.domain_default and not has_default:
-            volatile, other = volatile_calls(found.domain_default)
+            volatile, other = self.default_calls(found.domain_default)
             if volatile:
                 return True
             unknown = bool(other)
@@ -186,11 +253,39 @@ class Resolver:
     def work_details(self, ref: TableRef | None, sub: Any) -> dict[str, Any]:
         """The details of an ALTER TABLE subcommand for alter_subcommand_work, with what the snapshot adds to them."""
         if sub.raw_type == "AT_AddColumn":
-            return {**sub.details, "domain_rewrites": self.domain_rewrites(sub.details.get("type"), bool(sub.details.get("default")))}
+            default = sub.details.get("default")
+            return {**sub.details, "domain_rewrites": self.domain_rewrites(sub.details.get("type"), bool(default)),
+                    "default_calls": self.default_calls(default) if default else None}
         if sub.raw_type == "AT_SetExpression" and self.column_type(ref, sub.target) is not None:
             generated = next(c.generated for c in self.table(ref).columns if c.name == sub.target)
             return {**sub.details, "generated_kind": {"s": "STORED", "v": "VIRTUAL"}.get(generated or "")}
         return sub.details
+
+    @cached_property
+    def _volatility(self) -> dict[str, dict[int | None, str]] | None:
+        return functions.volatility_index(self.snapshot)
+
+    def default_calls(self, expression: str) -> tuple[set[str], set[str]]:
+        """volatile_calls with the volatility that the snapshot has for the functions it does not know by name."""
+        volatile, unknown = volatile_calls(expression)
+        if not unknown or self._volatility is None or self.unknown_path is not None:
+            return volatile, unknown
+        try:
+            calls = functions.calls(expression)
+        except ParseError:
+            return volatile, unknown
+        left = set()
+        for qualified, nargs in calls:
+            schema, name = functions.split_name(qualified)
+            if name.lower() not in unknown:
+                continue
+            found = [None] if name in self.functions_in_script else [
+                functions.lookup(self._volatility, path, schema, name, nargs) for path in functions.search_paths(self)]
+            if None in found or len({f[1] == "v" for f in found}) > 1:
+                left.add(name)
+            elif found[0][1] == "v":
+                volatile = volatile | {name}
+        return volatile, left
 
     def is_created_in_script(self, ref: TableRef) -> bool:
         return self.qualified(ref) in self.created_in_script or ref.qualified in self.created_in_script
@@ -310,15 +405,8 @@ class Resolver:
         """Find an index by (optionally qualified) name; returns (owner table, index)."""
         if isinstance(ref, str):
             ref = TableRef.parse(ref)
-        schemas = [ref.schema] if ref.schema else self.search_path
-        for schema in schemas:
-            for t in self.snapshot.tables:
-                if t.schema != schema:
-                    continue
-                for idx in t.indexes:
-                    if idx.name == ref.name:
-                        return t, idx
-        return None
+        found = {f"{t.schema}.{i.name}": (t, i) for t in reversed(self.snapshot.tables) for i in reversed(t.indexes)}
+        return found.get(f"{ref.schema or self.schema_of(ref.name, found.__contains__)}.{ref.name}")
 
     def partitions(self, table: Table) -> list[Table]:
         """Direct partitions of a partitioned table."""

@@ -69,8 +69,17 @@ def volatility_index(snapshot) -> dict[str, dict[int | None, str]] | None:
 
 
 def search_path(resolver) -> list[str]:
-    path = list(getattr(resolver, "search_path", None) or ["public"])
+    path = getattr(resolver, "search_path", None)
+    return _with_catalog(["public"] if path is None else list(path))
+
+
+def _with_catalog(path: list[str]) -> list[str]:
     return path if "pg_catalog" in path else ["pg_catalog", *path]
+
+
+def search_paths(resolver) -> list[list[str]]:
+    """search_path and, when the script leaves it open which one is in force, the other possible ones."""
+    return [search_path(resolver), *(_with_catalog(list(p)) for p in getattr(resolver, "other_paths", ()))]
 
 
 def lookup(index: dict[str, dict[int | None, str]], path: list[str], schema: str | None, name: str,
@@ -108,6 +117,31 @@ def created_function(sql: str) -> str | None:
     if not isinstance(node, ast.CreateFunctionStmt):
         return None
     return ".".join(n.sval for n in node.funcname if isinstance(n, ast.String))
+
+
+def calls(expression: str) -> list[tuple[str, int]]:
+    """(name as written, number of arguments) of every function call in an SQL expression."""
+    found: list[tuple[str, int]] = []
+
+    def walk(n: Any) -> None:
+        if isinstance(n, ast.FuncCall):
+            found.append((".".join(p.sval for p in n.funcname), len(n.args or ())))
+        if isinstance(n, (list, tuple)):
+            for x in n:
+                walk(x)
+        elif isinstance(n, ast.Node):
+            for attr in n:
+                walk(getattr(n, attr))
+
+    walk(parse_sql(f"SELECT {expression}")[0].stmt)
+    return found
+
+
+def may_write(names: Iterable[str], resolver, redefined: set[str] | frozenset[str] = frozenset()) -> list[str]:
+    """writing_calls along every search_path that may be in force."""
+    names = list(names)
+    found = (label for path in search_paths(resolver) for label in writing_calls(names, resolver.snapshot, path, redefined))
+    return list(dict.fromkeys(found))
 
 
 def writing_calls(names: Iterable[str], snapshot, path: list[str],
@@ -174,5 +208,5 @@ def column_refs(node: Any) -> set[str]:
     return found
 
 
-__all__ = ["BUILTIN_AGGREGATES", "column_refs", "created_function", "declared_volatility", "lookup",
-           "search_path", "split_name", "volatility_index", "writing_calls"]
+__all__ = ["BUILTIN_AGGREGATES", "calls", "column_refs", "created_function", "declared_volatility", "lookup", "may_write",
+           "search_path", "search_paths", "split_name", "volatility_index", "writing_calls"]

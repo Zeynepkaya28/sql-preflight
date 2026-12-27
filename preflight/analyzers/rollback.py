@@ -35,6 +35,7 @@ from pglast.stream import RawStream
 from preflight.analyzers import functions as fn
 from preflight.analyzers.changes import tables_changed
 from preflight.analyzers.resolver import Resolver
+from preflight.analyzers.search_path import ScriptSearchPath, quoted, unsure_names
 from preflight.common import Note, Severity
 from preflight.metadata.models import Snapshot, Table
 from preflight.parser.models import ParsedStatement, StatementCategory, TableRef
@@ -348,8 +349,13 @@ class RollbackBuilder:
         # https://www.postgresql.org/docs/18/runtime-config-client.html#GUC-ROW-SECURITY
         self.conn.execute("SET LOCAL row_security = off")
         written: dict[str, int] = {}   # table -> first earlier statement of the script that changes it
+        path = ScriptSearchPath(self.resolver)
+        previous: ParsedStatement | None = None
         try:
             for stmt in statements:
+                if previous is not None:
+                    path.follow(previous)
+                previous = stmt
                 if stmt.statement_type in {"SET", "RESET"}:
                     self._track_replication_role(stmt)
                     continue
@@ -359,6 +365,9 @@ class RollbackBuilder:
                 # transaction for the statements after it (all of them still read one snapshot)
                 self.conn.execute("SAVEPOINT pf_stmt")
                 try:
+                    # the backup queries carry the statement's own text: its unqualified names must mean the same
+                    # tables here as in the script and in the resolver, whatever this connection's search_path is
+                    self.conn.execute(f"SET LOCAL search_path = {quoted(self.resolver.search_path)}")
                     plan = self._plan(stmt)
                 finally:
                     self.conn.execute("ROLLBACK TO SAVEPOINT pf_stmt")
@@ -563,10 +572,8 @@ class RollbackBuilder:
         """schema.name of a table or view, following search_path for an unqualified name."""
         if rv.schemaname:
             return f"{rv.schemaname}.{rv.relname}"
-        for schema in resolver.search_path:
-            if resolver.table(TableRef(rv.relname, schema)) is not None or f"{schema}.{rv.relname}" in views:
-                return f"{schema}.{rv.relname}"
-        return resolver.qualified(TableRef(rv.relname, None))
+        schema = resolver.schema_of(rv.relname, lambda n: resolver.table(n) is not None or n in views)
+        return f"{schema}.{rv.relname}" if schema is not None else resolver.qualified(TableRef(rv.relname, None))
 
     @staticmethod
     def _earlier_writes(plan: RollbackPlan, read: set[str], written: dict[str, int]) -> None:
@@ -687,6 +694,12 @@ class RollbackBuilder:
         if any(m.nested for m in stmt.modifications):
             return refuse("ROLLBACK_MODIFYING_CTE", msg("WITH içinde ek yazma işlemi olan ifadeler desteklenmiyor.", "Statements with additional writes inside WITH are not supported."))
 
+        unsure = unsure_names(stmt, self.resolver)
+        if unsure is not None:
+            return refuse("ROLLBACK_SEARCH_PATH", msg(
+                f"{unsure}. Yanlış tablo yedeklenebileceği için betik üretilmedi; tabloyu şema adıyla yazın.",
+                f"{unsure}. No script was generated, because the wrong table could be backed up; write the table with "
+                "its schema."))
         node = parse_sql(stmt.sql)[0].stmt
         table = self.resolver.table(TableRef(node.relation.relname, node.relation.schemaname))
         if table is None:

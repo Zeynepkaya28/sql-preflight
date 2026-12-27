@@ -336,7 +336,8 @@ def alter_subcommand_work(raw_type: str, details: dict[str, Any],
     type in the snapshot, for ALTER COLUMN TYPE; None when unknown or changed earlier in the script.
     ``kept_work``: what such a type change still does when it keeps the rows (Resolver.type_change).
     ``details`` come from Resolver.work_details, which adds what only the snapshot knows: whether the type of a new
-    column is a domain that forces a rewrite, and whether a generated column is STORED.
+    column is a domain that forces a rewrite, the volatility of the functions in its DEFAULT, and whether a generated
+    column is STORED.
     """
     if raw_type == "AT_AddColumn":
         ctype = (details.get("type") or "").lower()
@@ -358,7 +359,7 @@ def alter_subcommand_work(raw_type: str, details: dict[str, Any],
             return Work.INDEX_BUILD, None
         default = details.get("default")
         if default:
-            volatile, unknown = volatile_calls(default)
+            volatile, unknown = details.get("default_calls") or volatile_calls(default)
             if volatile:
                 return Work.REWRITE, msg("Volatile DEFAULT ifadesi her satıra ayrı değer yazar (tablo yeniden yazılır).", "A volatile DEFAULT expression writes a separate value to each row (the table is rewritten).")
             if unknown:

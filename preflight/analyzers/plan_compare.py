@@ -17,6 +17,7 @@ from preflight.analyzers.estimates import EstimateError, EstimateSource, check_e
 from preflight.analyzers.plan_diff import DiffContext, PlanDiff, broken_diff, diff_plans, same_shape
 from preflight.analyzers import partitions
 from preflight.analyzers.resolver import Resolver
+from preflight.analyzers.search_path import ScriptSearchPath, point_source
 from preflight.common import InputError, Note, Severity
 from preflight.metadata.models import Table
 from preflight.parser import ParsedStatement, StatementCategory, parse
@@ -124,11 +125,17 @@ def compare_migration(shadow, queries_sql: str, migration_sql: str,
         err = migration.errors[0]
         raise InputError(msg(f"Migration: {err.message} (satır {err.line})", f"Migration: {err.message} (line {err.line})"))
 
+    point_source(source, resolver, None, search_path is not None)
     before = {q.index: _explain(source, q) for q in queries}
 
     context = DiffContext()
     touched_all: set[str] = set()
+    path = ScriptSearchPath(resolver)
+    previous: ParsedStatement | None = None
     for stmt in migration.statements:
+        if previous is not None:
+            path.follow(previous)
+        previous = stmt
         if stmt.category is StatementCategory.TRANSACTION:
             report.migration_steps.append(MigrationStep(stmt.index, stmt.statement_type, False,
                                                         msg("Gölgede her ifade ayrı uygulanır.", "Each statement is applied to the shadow separately.")))
@@ -136,6 +143,20 @@ def compare_migration(shadow, queries_sql: str, migration_sql: str,
         if stmt.category in (StatementCategory.DML, StatementCategory.QUERY):
             report.migration_steps.append(MigrationStep(stmt.index, stmt.statement_type, False,
                                                         msg("Veri değiştiren ifadeler gölgede uygulanmaz.", "Data-modifying statements are not applied to the shadow.")))
+            continue
+        if stmt.ddl is not None and stmt.ddl.operation in {"SET", "RESET"} and stmt.ddl.object_name in {"search_path", None}:
+            # it would stay in force for the queries planned afterwards, which the application sends in its own session
+            report.migration_steps.append(MigrationStep(stmt.index, stmt.statement_type, False,
+                                                        msg("search_path yalnızca migration'ın sonraki ifadelerine uygulanır.",
+                                                            "search_path is applied to the migration's later statements only.")))
+            continue
+        why = point_source(source, resolver, stmt, search_path is not None)
+        if why is not None:
+            report.migration_steps.append(MigrationStep(stmt.index, stmt.statement_type, False, why))
+            report.notes.append(Note("MIGRATION_STEP_SKIPPED",
+                                     msg(f"Migration #{stmt.index} ({stmt.statement_type}) gölgede uygulanmadı: {why}.",
+                                         f"Migration #{stmt.index} ({stmt.statement_type}) was not applied to the shadow: {why}."),
+                                     Severity.WARNING))
             continue
         update_diff_context(context, stmt)
         touched = touched_tables(stmt, resolver)
@@ -151,6 +172,8 @@ def compare_migration(shadow, queries_sql: str, migration_sql: str,
 f"production, it will very likely fail in production too. {note.message}"),
                 Severity.WARNING))
 
+    path.reset()
+    point_source(source, resolver, None, search_path is not None)
     report.notes.extend(detect_stats_lost(shadow, touched_all, context))
     diffs, notes = diff_after(source, queries, before, context)
     report.diffs.extend(diffs)

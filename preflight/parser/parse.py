@@ -775,7 +775,8 @@ def _describe(stmt: ast.Node) -> tuple[str, StatementCategory, DdlInfo | None, l
     if isinstance(stmt, ast.CreateTableAsStmt):
         objtype = _object_type(stmt.objtype)
         stype = "CREATE MATERIALIZED VIEW" if objtype == "MATERIALIZED VIEW" else "CREATE TABLE AS"
-        ddl = DdlInfo(operation=stype, object_type=objtype, object_name=_range_var(stmt.into.rel).qualified)
+        ddl = DdlInfo(operation=stype, object_type=objtype, object_name=_range_var(stmt.into.rel).qualified,
+                      options={"no_data": bool(stmt.into.skipData), "execute": isinstance(stmt.query, ast.ExecuteStmt)})
         return stype, StatementCategory.DDL, ddl, notes
 
     if isinstance(stmt, ast.ViewStmt):
@@ -855,7 +856,7 @@ def _describe(stmt: ast.Node) -> tuple[str, StatementCategory, DdlInfo | None, l
             object_type="MATERIALIZED VIEW",
             object_name=target.qualified,
             target_table=target,
-            options={"concurrent": bool(stmt.concurrent)},
+            options={"concurrent": bool(stmt.concurrent), "no_data": bool(stmt.skipData)},
         )
         return ddl.operation, StatementCategory.DDL, ddl, notes
 

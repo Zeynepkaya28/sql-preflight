@@ -364,6 +364,18 @@ class ShadowDatabase:
         return effects
 
     @contextlib.contextmanager
+    def using_path(self, path: str | None) -> Iterator[None]:
+        """Run the analyzed SQL with another search_path (SQL text) than production's."""
+        if path is None:
+            yield
+            return
+        self.conn.execute(f"SET search_path = {path}")
+        try:
+            yield
+        finally:
+            self.conn.execute(f"SET search_path = {self._search_path}")
+
+    @contextlib.contextmanager
     def _watchdog(self) -> Iterator[None]:
         """Cancel the runner's statement after ``statement_timeout_s``, from another session.
 
@@ -490,6 +502,9 @@ class ShadowExplainSource:
     """EstimateSource backed by a shadow database (no production connection needed)."""
 
     name = "shadow"
+    # set for each statement by search_path.point_source
+    search_path: str | None = None      # None: production's
+    names_unsure: str | None = None     # why no estimate is possible
 
     def __init__(self, shadow: ShadowDatabase) -> None:
         self.shadow = shadow
@@ -498,10 +513,14 @@ class ShadowExplainSource:
         from preflight.analyzers.estimates import EstimateError, check_explainable
 
         check_explainable(sql)
+        if self.names_unsure is not None:
+            raise EstimateError(self.names_unsure)
         try:
-            return self.shadow.explain(sql, generic=generic)
+            with self.shadow.using_path(self.search_path):
+                return self.shadow.explain(sql, generic=generic)
         except psycopg.Error as exc:
             raise EstimateError(str(exc).splitlines()[0]) from exc
 
     def apply_ddl(self, sql: str, touched: list[str]) -> "DdlEffects":
-        return self.shadow.apply_ddl(sql, touched)
+        with self.shadow.using_path(self.search_path):
+            return self.shadow.apply_ddl(sql, touched)

@@ -23,6 +23,7 @@ Not analyzed: sequences with a negative increment, sequences used only from appl
 
 from __future__ import annotations
 
+from preflight.analyzers.search_path import ScriptSearchPath
 from preflight.common import Note, Severity
 from preflight.i18n import msg
 from preflight.metadata.models import SequenceUsage, Snapshot
@@ -82,10 +83,13 @@ class SequenceAnalyzer:
         # what the script changes: column types and sequence types (looked up over the whole
         # script, so ALTER SEQUENCE ... AS bigint after the ALTER TABLE also counts)
         self.widened_sequences: set[str] = set()
+        path = ScriptSearchPath(resolver)
         for s in statements:
             if s.ddl and s.ddl.operation == "ALTER SEQUENCE" and _norm_type(s.ddl.options.get("as")) in TYPE_MAX:
                 if _norm_type(s.ddl.options["as"]) == "bigint":
                     self.widened_sequences.add(self._seq_name(s.ddl.object_name))
+            path.follow(s)
+        path.reset()
         self.column_types: dict[tuple[str, str], str] = {}
         self.reported: set[str] = set()
 
@@ -94,10 +98,8 @@ class SequenceAnalyzer:
         if ref.schema:
             return ref.qualified
         known = {u.qualified for us in self.by_table.values() for u in us if u.name == ref.name}
-        for schema in self.resolver.search_path:
-            if f"{schema}.{ref.name}" in known:
-                return f"{schema}.{ref.name}"
-        return ref.name
+        schema = self.resolver.schema_of(ref.name, known.__contains__)
+        return f"{schema}.{ref.name}" if schema is not None else ref.name
 
     def analyze(self, stmt: ParsedStatement) -> list[Note]:
         if not self.captured:

@@ -464,6 +464,7 @@ gerçekten daha hafif oldukları doğrulanır:
 | `ADD_COLUMN_REWRITE` | Volatile default / STORED generated kolon | Varsayılansız ekle + `SET DEFAULT` + parça parça doldur; veya PG18 `VIRTUAL` generated kolon |
 | `TABLE_REWRITE` | `VACUUM FULL`, `CLUSTER`, `SET LOGGED/TABLESPACE` | pg_repack / pg_squeeze veya bakım penceresi |
 | `REFRESH_BLOCKS_READS`, `DETACH_BLOCKS`, `ATTACH_SCAN` | Materialized view / partition işlemleri | `CONCURRENTLY` varyantları, eşleşen CHECK kısıtı |
+| `CASCADE_DROPS_FOREIGN_KEYS`, `CONSTRAINT_REFERENCED` 🔴 | FK'lerin dayandığı bir anahtarda `DROP CONSTRAINT`: `CASCADE` onları da düşürür ve tablolarını kilitler; `CASCADE` yoksa ifade hata verir | Önce FK'leri kısa bir `lock_timeout` ile tek tek düşürün |
 | `DEFAULT_PARTITION_SCAN` | `ATTACH PARTITION` / `CREATE TABLE ... PARTITION OF` varsayılan partition'ı ACCESS EXCLUSIVE kilitler ve tarar | Varsayılan partition'a yeni aralığı dışlayan bir CHECK kısıtı |
 | `ATTACH_BUILDS_INDEX`, `ATTACH_VERIFIES_FK` | `ATTACH PARTITION`, ebeveynin partition'da olmayan indekslerini kurar ve FK'lerini doğrular; bu sırada partition ACCESS EXCLUSIVE kilitlidir | Önce indeksleri `CONCURRENTLY` kurun ve aynı FK'yi partition'da doğrulayın |
 | `CONCURRENT_INDEX_PARTITIONED`, `DETACH_CONCURRENTLY_DEFAULT` 🔴 | Partition'lı tabloda `CREATE INDEX CONCURRENTLY`; varsayılan partition varken `DETACH ... CONCURRENTLY` (ikisi de PostgreSQL'de hata verir) | Yukarıdaki `ON ONLY` adımları; kısa `lock_timeout` ile düz `DETACH` |
@@ -675,11 +676,18 @@ preflight gate migrations/V42__add_column.sql --dsn-env PREFLIGHT_DSN && psql -f
   çoğu `... CASCADE` düşürme, `ALTER DOMAIN ... ADD CHECK`, view'a yazma ve benzerleri `? TAM KONTROL EDİLEMEDİ` sonucunu verir ve
   nedeniyle listelenir. Bunlara kendiniz bakın, sonra `--allow-unknown` ile çalıştırın: bilinen kilitler yine denetlenir,
   ifadeler yine listelenir ve engel yoksa çıkış kodu 0 olur.
+- Ne snapshot'ta ne betikte olan bir tablo, ifade ne olursa olsun aynı sonucu verir (`TABLE_NOT_IN_SNAPSHOT`): FK'leri ve bölümleri
+  bilinmez. Snapshot'ı betiğin kullandığı bütün şemalarla alın. Snapshot'ın kapsadığı bir şemada olmayan tablo için `DROP ... IF EXISTS`
+  bir şey yapmaz ve sayılmaz.
+- **Şemasız adlar betiğin kendi `search_path`'ini izler**: `SET [LOCAL]`, `SET SCHEMA`, `RESET`, `DISCARD ALL`, `set_config()`, `SET ROLE`,
+  transaction'lar ve savepoint'ler; `check`, `ci`, `gate` ve `rollback` için aynı şekilde. Yolda snapshot'ta olmayan bir şema varsa, yol bir `DO` bloğundan ya da sabit
+  olmayan bir değerden geliyorsa veya transaction dışındaki bir `SET LOCAL`'e bağlıysa (psql'de etkisizdir, dosyayı tek transaction'da çalıştıran araçta
+  etkilidir) ad tahmin edilmez, bilinmiyor sayılır. Görülmeyenler: çağrılan bir fonksiyonun içinde değişen yol ve aynı adlı bir tabloyu gizleyen geçici tablolar.
 - `REINDEX`, tabloyu yalnızca okuyan oturumları da bekler: bir sorgu, okuduğu tablonun bütün indekslerini kilitler.
 - Veriye bağlı kilitler (foreign key kontrolleri, bir trigger'ın yazdığı tablolar) `check` raporundadır, ama gate bunları
   beklemez.
 - Bölümlenmiş tabloda `SELECT`, `INSERT`, `UPDATE`, `DELETE` ve `MERGE` için yalnızca üst tablo listelenir: hangi
-  bölümlerin kilitleneceği bölüm elemeye (partition pruning) bağlıdır ve bu analiz edilmez. Gate, bu ifadelerde yalnızca bir bölümü tutan oturumu görmez.
+  bölümlerin kilitleneceği bölüm elemeye (partition pruning) bağlıdır ve bu analiz edilmez. `COPY (sorgu)`, `CREATE TABLE AS` ve `REFRESH` sorguları için de böyledir. Gate, bu ifadelerde yalnızca bir bölümü tutan oturumu görmez.
 - Transaction yaşı, durum ve uygulama adı `setup-role --activity` fonksiyonundan alınır. Bu fonksiyon sorgu
   metni döndürmez. Yetkili bir rolde `pg_stat_activity` kullanılır. İkisi de yoksa `ACTIVITY_HIDDEN`
   notu eklenir.
@@ -708,7 +716,8 @@ Bu, aracın **canlıdan satır verisi okuduğu tek komuttur** (IDE modu istisnas
   bu ifadenin okuduğu bir tabloyu değiştiriyorsa, onun bu ifadeye uygun hale getirdiği satırlar yedekte yoktur
   (`ROLLBACK_EARLIER_CHANGE`). "Okuduğu" tablolar: hedef, FROM / USING / alt sorgulardaki tablolar, bir view'ın
   altındaki tablolar (view'ların view'ları dahil; view gövdesindeki adlar, `pg_get_viewdef` onları öyle yazdığı
-  için snapshot'ı alan oturumun `search_path`'ine göre çözülür) ve FK cascade ile ulaşılan alt tablolar.
+  için snapshot'ı alan oturumun `search_path`'ine göre çözülür; ifadenin kendi adları betiğin `search_path`'ine göre çözülür ve hangi tablo olduğu
+  belli değilse plan `ROLLBACK_SEARCH_PATH` ile reddedilir) ve FK cascade ile ulaşılan alt tablolar.
   "Değiştirdiği" tablolar: önceki ifadenin FK eylemleri, her biri alt tabloda yarattığı olayla: ON DELETE CASCADE
   orada siler, ON DELETE SET NULL / SET DEFAULT ve ON UPDATE eylemleri orada günceller ve bu güncelleme alt
   tabloya başvuran FK'lerin ON UPDATE eylemleriyle sürer. `TRUNCATE ... CASCADE`, FK eylemi ne olursa olsun

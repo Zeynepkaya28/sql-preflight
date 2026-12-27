@@ -443,6 +443,7 @@ really lighter:
 | `ADD_COLUMN_REWRITE` | Volatile default / STORED generated column | Add without default + `SET DEFAULT` + backfill in batches; or a PG18 `VIRTUAL` generated column |
 | `TABLE_REWRITE` | `VACUUM FULL`, `CLUSTER`, `SET LOGGED/TABLESPACE` | pg_repack / pg_squeeze or a maintenance window |
 | `REFRESH_BLOCKS_READS`, `DETACH_BLOCKS`, `ATTACH_SCAN` | Materialized view / partition operations | `CONCURRENTLY` variants, a matching CHECK constraint |
+| `CASCADE_DROPS_FOREIGN_KEYS`, `CONSTRAINT_REFERENCED` 🔴 | `DROP CONSTRAINT` of a key that foreign keys reference: `CASCADE` drops them too and locks their tables; without it the statement fails | Drop the foreign keys first, one by one, with a short `lock_timeout` |
 | `DEFAULT_PARTITION_SCAN` | `ATTACH PARTITION` / `CREATE TABLE ... PARTITION OF` locks the default partition ACCESS EXCLUSIVE and scans it | A CHECK constraint on the default partition that excludes the new range |
 | `ATTACH_BUILDS_INDEX`, `ATTACH_VERIFIES_FK` | `ATTACH PARTITION` builds the parent's indexes the partition lacks and verifies the parent's foreign keys, with the partition locked ACCESS EXCLUSIVE | Build the indexes `CONCURRENTLY` and validate the same foreign key on the partition first |
 | `CONCURRENT_INDEX_PARTITIONED`, `DETACH_CONCURRENTLY_DEFAULT` 🔴 | `CREATE INDEX CONCURRENTLY` on a partitioned table; `DETACH ... CONCURRENTLY` with a default partition (both error in PostgreSQL) | The `ON ONLY` steps above; a plain `DETACH` with a short `lock_timeout` |
@@ -653,11 +654,18 @@ preflight gate migrations/V42__add_column.sql --dsn-env PREFLIGHT_DSN && psql -f
   `... CASCADE` drops, `ALTER DOMAIN ... ADD CHECK`, writes to a view and the like give `? NOT FULLY CHECKED` and are listed with
   the reason. Check them yourself, then run with `--allow-unknown`: the known locks are still checked, the statements are
   still listed, and the exit code is 0 if nothing blocks.
+- A table that is in neither the snapshot nor the script gives the same verdict, whatever the statement (`TABLE_NOT_IN_SNAPSHOT`): its foreign keys
+  and partitions are unknown. Take the snapshot with every schema the script uses. `DROP ... IF EXISTS` of a table missing from a schema
+  the snapshot covers does nothing and is not counted.
+- **Unqualified names follow the script's own `search_path`**: `SET [LOCAL]`, `SET SCHEMA`, `RESET`, `DISCARD ALL`, `set_config()`, `SET ROLE`,
+  transactions and savepoints, in `check`, `ci`, `gate` and `rollback` alike. A name is unknown, not guessed, when the path has a schema that is not in the
+  snapshot, comes from a `DO` block or a value that is not a constant, or depends on a `SET LOCAL` outside a transaction (it does nothing in psql,
+  but it works in a tool that runs the file in one transaction). Not seen: a path changed inside a called function, and temporary tables that hide a table of the same name.
 - `REINDEX` also waits for sessions that only read the table: a query locks every index of the tables it reads.
 - Locks that depend on the data (foreign key checks, tables a trigger writes) are in the `check` report, but the gate does not
   wait for them.
 - `SELECT`, `INSERT`, `UPDATE`, `DELETE` and `MERGE` on a partitioned table list the parent only: which partitions they
-  lock depends on partition pruning, which is not analyzed. A session that holds only a partition is not seen by the gate for these.
+  lock depends on partition pruning, which is not analyzed. The same goes for the queries of `COPY (query)`, `CREATE TABLE AS` and `REFRESH`. A session that holds only a partition is not seen by the gate for these.
 - Transaction age, state and application name come from the `setup-role --activity` function, which returns no
   query texts. A privileged role uses `pg_stat_activity`. Without either, the `ACTIVITY_HIDDEN` note is added.
 - With 8 or more sessions running a statement in this database (the median of the samples), a `SERVER_BUSY`
@@ -686,7 +694,8 @@ This is the **only command that reads row data from production** (the IDE mode e
   of the same script changes a table this one reads, rows it makes match are not in the backup
   (`ROLLBACK_EARLIER_CHANGE`). "Reads" covers the target, tables in FROM / USING / sub-selects, the tables under
   a view (views of views too; names in a view body are resolved with the `search_path` of the session that took
-  the snapshot, as `pg_get_viewdef` wrote them), and child tables reached through FK cascades. "Changes" covers
+  the snapshot, as `pg_get_viewdef` wrote them; names in the statement itself with the script's own `search_path`, and the plan is refused with `ROLLBACK_SEARCH_PATH`
+  when it cannot be told which table is meant), and child tables reached through FK cascades. "Changes" covers
   the FK actions of the earlier statement, each with the event it makes in the child: ON DELETE CASCADE deletes
   there, ON DELETE SET NULL / SET DEFAULT and the ON UPDATE actions update there, and that update follows the
   child's own referencing ON UPDATE actions. `TRUNCATE ... CASCADE` empties every referencing table whatever
