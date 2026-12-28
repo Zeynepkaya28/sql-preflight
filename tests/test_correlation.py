@@ -251,9 +251,10 @@ def test_a_range_on_one_column_is_bounded_as_a_whole(admin_dsn, cz):
     rows = sa.impact.modifications[0].estimate.rows
     factor = sa.impact.rows_may_be_low_by or 1.0
     with psycopg.connect(admin_dsn) as conn:
-        real = conn.execute(f"SELECT count(*) FROM cz.t WHERE {sql.split('WHERE ', 1)[1]}").fetchone()[0]
-        window = conn.execute("SELECT count(*) FROM cz.t WHERE committed >= 100 AND committed < 110").fetchone()[0]
-    # the bound is the planner's own estimate of the window, from a histogram of the ANALYZE sample: close to
-    # the real count, not above it for certain
-    assert rows * factor >= 0.8 * real
+        in_window = "SELECT * FROM cz.t WHERE committed >= 100 AND committed < 110"
+        planned = conn.execute(f"EXPLAIN (FORMAT JSON) {in_window}").fetchone()[0][0]["Plan"]["Plan Rows"]
+        window = conn.execute(f"SELECT count(*) FROM ({in_window})").fetchone()[0]
+    # the bound is the planner's own estimate of the window. It is compared with that and not with the real count (1,000):
+    # it comes from a random ANALYZE sample and was between 790 and 1,180 in about 300 runs
+    assert rows * factor == pytest.approx(planned, rel=0.01)
     assert rows * factor < 3 * window      # one end alone (committed < 110) is ~11 times the window
