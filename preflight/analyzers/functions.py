@@ -21,7 +21,9 @@ anywhere.
 
 from __future__ import annotations
 
+import functools
 import re
+from dataclasses import dataclass
 from typing import Any, Iterable
 
 from pglast import ast, parse_sql
@@ -221,6 +223,7 @@ def body_of(function: Any) -> tuple[str, str | None]:
     return options["language"].sval if "language" in options else "sql", source
 
 
+@functools.lru_cache(maxsize=2048)
 def own_search_path(definition: str) -> tuple[str, ...] | None:
     """The search_path of the function's SET clause."""
     try:
@@ -233,7 +236,7 @@ def own_search_path(definition: str) -> tuple[str, ...] | None:
     return None
 
 
-def reads(names: Iterable[str], resolver, redefined: set[str] | frozenset[str] = frozenset()) -> tuple[list[tuple[str, str]], list[str]]:
+def reads(names: Iterable[str], resolver, redefined: set[str] | frozenset[str] = frozenset(), lookup=None) -> tuple[list[tuple[str, str]], list[str]]:
     """The tables that the called user functions read, as (table, function), those of the functions they call included,
     and the functions whose body cannot be read. Only STABLE and IMMUTABLE functions of the snapshot: they cannot write
     (https://www.postgresql.org/docs/18/xfunc-volatility.html). Functions of extensions are not in the snapshot and not
@@ -246,13 +249,14 @@ def reads(names: Iterable[str], resolver, redefined: set[str] | frozenset[str] =
     tables: dict[tuple[str, str], None] = {}
     unread: list[str] = []
     seen: set[str] = set()
-    todo = list(names)
+    todo = [(name, lookup or resolver) for name in names]
     while todo:
-        schema, name = split_name(todo.pop(0))
+        written, finder = todo.pop(0)
+        schema, name = split_name(written)
         if name in redefined or name not in by_name:
             continue
         found = {f.schema for f in by_name[name]}
-        chosen = schema or resolver.schema_of(name, lambda q: q.rpartition(".")[0] in found)
+        chosen = schema or finder.schema_of(name, lambda q: q.rpartition(".")[0] in found)
         for f in by_name[name]:
             label = f"{f.schema}.{f.name}"
             if f.schema != chosen or f.signature in seen or declared_volatility(f.definition) == "v":
@@ -281,8 +285,163 @@ def reads(names: Iterable[str], resolver, redefined: set[str] | frozenset[str] =
                 unread.append(label)
             for t in body.reads:
                 tables[(inner.relation(t)[0], label)] = None
-            todo += body.calls
+            todo += [(call, resolver) for call in body.calls]
     return list(tables), list(dict.fromkeys(unread))
+
+
+@dataclass(frozen=True)
+class Effects:
+    """What running some functions does to tables, those of the functions they call included."""
+
+    reads: tuple[tuple[str, str], ...] = ()             # (table, function)
+    writes: tuple[tuple[str, str, str], ...] = ()       # (table, operation, function)
+    unknown: tuple[str, ...] = ()                       # functions whose body is not known or not all of it can be read
+    external: tuple[str, ...] = ()                      # VOLATILE functions of extensions, which the snapshot leaves out
+    may_raise: bool = False
+
+    def __bool__(self) -> bool:
+        return bool(self.reads or self.writes or self.unknown or self.external)
+
+
+@functools.lru_cache(maxsize=4096)
+def calls_in(sql: str) -> tuple[str, ...]:
+    """The functions that a statement calls, as written; none when it cannot be parsed."""
+    found: dict[str, None] = {}
+
+    def walk(n: Any) -> None:
+        if isinstance(n, ast.FuncCall):
+            found[".".join(p.sval for p in n.funcname)] = None
+        if isinstance(n, (list, tuple)):
+            for x in n:
+                walk(x)
+        elif isinstance(n, ast.Node):
+            for attr in n:
+                walk(getattr(n, attr))
+
+    try:
+        walk(tuple(s.stmt for s in parse_sql(sql)))
+    except ParseError:
+        return ()
+    return tuple(found)
+
+
+def follow(names: Iterable[str], resolver, lookup=None, session=None) -> Effects:
+    """The tables that the called functions read and write. ``lookup``: the resolver that finds the names, when they are
+    not written in the script. A function body runs with the search_path of its caller (``session``), or its own SET
+    search_path (https://www.postgresql.org/docs/18/sql-createfunction.html)."""
+    walk = _Follower(resolver)
+    for name in names:
+        walk.call(name, lookup or resolver, session or resolver)
+    return walk.effects()
+
+
+def follow_body(label: str, language: str, source: str | None, definition: str | None, resolver) -> Effects:
+    """The same for a function whose body is at hand."""
+    walk = _Follower(resolver)
+    walk.body(label, language, source, own_search_path(definition) if definition else None, resolver)
+    return walk.effects()
+
+
+class _Follower:
+    def __init__(self, resolver) -> None:
+        self.resolver = resolver
+        self.reads: dict[tuple[str, str], None] = {}
+        self.writes: dict[tuple[str, str, str], None] = {}
+        self.unknown: dict[str, None] = {}
+        self.external: dict[str, None] = {}
+        self.may_raise = False
+        self.seen: set[str] = set()
+
+    def effects(self) -> Effects:
+        return Effects(tuple(self.reads), tuple(self.writes), tuple(self.unknown), tuple(self.external), self.may_raise)
+
+    def call(self, qualified: str, lookup, session) -> None:
+        schema, name = split_name(qualified)
+        if schema == "pg_catalog":
+            return
+        scripted = {n: b for n, b in self.resolver.objects.bodies.items() if n.rpartition(".")[2] == name}
+        known = {f"{f.schema}.{f.name}" for f in self.resolver.functions_by_name.get(name, ())} | set(scripted)
+        if not known:
+            self._elsewhere(qualified, schema, name)
+            return
+        chosen = schema or lookup.schema_of(name, known.__contains__)
+        # a name that the path does not find (it is another role's, or set in a way that is not known): any of them
+        for full in sorted({f"{chosen}.{name}"} & known if chosen else known):
+            if full in self.seen:
+                continue
+            self.seen.add(full)
+            if full in scripted:
+                self.body(full, *scripted[full], None, session)
+                continue
+            for f in self.resolver.functions_by_name[name]:
+                if f"{f.schema}.{f.name}" == full:
+                    self.body(full, *source_of(f.definition), own_search_path(f.definition), session)
+
+    def _elsewhere(self, qualified: str, schema: str | None, name: str) -> None:
+        """A function that the snapshot has no body of: a built-in one, an extension's, or one in a schema left out."""
+        from preflight.parser.parse import PURE_BUILTINS
+
+        if schema is None and (name.lower() in PURE_BUILTINS or name in BUILTIN_AGGREGATES):
+            return
+        index = self.resolver.volatility_by_name
+        if name in self.resolver.functions_in_script or index is None:
+            self.unknown[qualified] = None
+            return
+        found = index.get(name, {})
+        if schema is None and "pg_catalog" in found:
+            return
+        home = schema or next(iter(found), None)
+        if home not in found:
+            self.unknown[qualified] = None
+        elif home in {e.schema for e in self.resolver.snapshot.extensions} or self.resolver.covers(home):
+            if "v" in found[home]:       # one that is not VOLATILE cannot write
+                self.external[f"{home}.{name}"] = None
+        else:
+            self.unknown[f"{home}.{name}"] = None
+
+    def body(self, label: str, language: str, source: str | None, path: tuple[str, ...] | None, session) -> None:
+        from preflight.analyzers.triggers import analyze_function_body
+
+        inner = type(self.resolver)(self.resolver.snapshot, list(path)) if path is not None else session
+        body = analyze_function_body(language, source)
+        if not body.analyzable:
+            self.unknown[label] = None
+        self.may_raise = self.may_raise or body.may_raise
+        for table in body.reads:
+            if not table.startswith(("pg_catalog.", "information_schema.")) and not (table.startswith("pg_") and "." not in table):
+                self.reads[inner.relation(table)[0], label] = None
+        for w in body.writes:
+            self.writes[inner.relation(w.table)[0], w.operation, label] = None
+        for name in body.user_calls():
+            self.call(name, inner, inner)
+
+
+@functools.lru_cache(maxsize=2048)
+def source_of(definition: str) -> tuple[str, str | None]:
+    """(language, source) of a function; a BEGIN ATOMIC or RETURN body as the statements it consists of."""
+    try:
+        node = parse_sql(definition)[0].stmt
+    except ParseError:
+        return "?", None
+    options = {o.defname: o.arg for o in node.options or ()}
+    if node.sql_body is None:
+        return (options["language"].sval if "language" in options else "?",
+                "".join(s.sval for s in options.get("as") or () if isinstance(s, ast.String)))
+    from pglast.stream import RawStream
+
+    statements: list[str] = []
+
+    def walk(n: Any) -> None:
+        if isinstance(n, (list, tuple)):
+            for x in n:
+                walk(x)
+        elif isinstance(n, ast.ReturnStmt):
+            statements.append(f"SELECT {RawStream()(n.returnval)}")
+        elif n is not None:
+            statements.append(RawStream()(n))
+
+    walk(node.sql_body)
+    return "sql", "; ".join(statements)
 
 
 def column_refs(node: Any) -> set[str]:
@@ -306,5 +465,6 @@ def column_refs(node: Any) -> set[str]:
     return found
 
 
-__all__ = ["BUILTIN_AGGREGATES", "body_of", "calls", "column_refs", "created_function", "declared_volatility", "lookup", "may_write", "named_sequences", "own_search_path", "reads",
-           "search_path", "search_paths", "split_name", "volatility_index", "writing_calls"]
+__all__ = ["BUILTIN_AGGREGATES", "Effects", "body_of", "calls", "calls_in", "column_refs", "created_function", "declared_volatility",
+           "follow", "follow_body", "lookup", "may_write", "named_sequences", "own_search_path", "reads",
+           "search_path", "search_paths", "source_of", "split_name", "volatility_index", "writing_calls"]

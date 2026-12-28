@@ -26,16 +26,17 @@ from __future__ import annotations
 
 from preflight.i18n import msg
 
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
+from typing import Iterable
 
 from pglast import parse_sql
 
 from preflight.analyzers.estimates import EstimateError, EstimateSource, PlanSummary, summarize_plan
 from preflight.analyzers.resolver import Resolver
-from preflight.analyzers import view_writes
-from preflight.analyzers.triggers import FunctionBodyAnalysis, analyze_function_body, trigger_spec
+from preflight.analyzers import functions, hidden_calls, view_writes
+from preflight.analyzers.triggers import FunctionBodyAnalysis, TableWrite, analyze_function_body, trigger_spec
 from preflight.common import Note, Severity
-from preflight.metadata.models import ForeignKey, Table, View
+from preflight.metadata.models import ForeignKey, Table, Trigger, View
 from preflight.parser.models import Modification, ParsedStatement, StatementCategory, TableRef
 
 MAX_CASCADE_DEPTH = 10
@@ -110,12 +111,24 @@ class TriggerImpact:
     body: FunctionBodyAnalysis
 
 
+@dataclass(frozen=True)
+class HiddenCall:
+    """Functions that writing to a table runs although the statement does not name them (hidden_calls.py)."""
+
+    table: str
+    where: str
+    origin: str
+    depth: int
+    effects: functions.Effects
+
+
 @dataclass
 class ImpactReport:
     modifications: list[ModificationImpact] = field(default_factory=list)
     read_estimate: RowEstimate | None = None
     cascade: list[CascadeNode] = field(default_factory=list)
     triggers: list[TriggerImpact] = field(default_factory=list)
+    hidden_calls: list[HiddenCall] = field(default_factory=list)
     estimate_source: str | None = None
     notes: list[Note] = field(default_factory=list)
     # the row estimate can be up to this many times too low (correlated conditions, column
@@ -255,7 +268,8 @@ class ImpactAnalyzer:
                                   key_values=keys)
                 )
             self._rules(table, mod.events, report)
-            self._triggers(table, mod.events, rows, mod.columns, msg("ifadenin kendisi", "the statement itself"), 0, report, set())
+            defaults = {c.name for c in table.columns} if mod.operation == "MERGE" and "INSERT" in mod.events else hidden_calls.defaulted(stmt, table)
+            self._triggers(table, mod.events, rows, mod.columns, msg("ifadenin kendisi", "the statement itself"), 0, report, set(), defaults)
 
         def follow(nodes: list[CascadeNode]) -> None:
             for node in nodes:
@@ -263,7 +277,8 @@ class ImpactAnalyzer:
                 if child is not None and node.action in {"DELETE", "UPDATE", "TRUNCATE"}:
                     cols = node.fk_columns if node.action == "UPDATE" else None
                     self._triggers(child, [node.action], node.estimated_rows, cols,
-                                   f"cascade ({node.fk})", 1, report, set())
+                                   f"cascade ({node.fk})", 1, report, set(),
+                                   set(cols or ()) if node.rule.endswith("SET DEFAULT") else set())
                 follow(node.children)
 
         follow(report.cascade)
@@ -435,8 +450,9 @@ class ImpactAnalyzer:
             if target is None and name in objects.created - objects.created_views:
                 target = View(name.rpartition(".")[0], name.rpartition(".")[2], None)
             if target is not None:
-                self._triggers(target, ["INSERT"], None, columns, msg("ifadenin kendisi", "the statement itself"), 0, report, set())
-        return report if report.triggers or report.notes else None
+                self._triggers(target, ["INSERT"], None, columns, msg("ifadenin kendisi", "the statement itself"), 0, report, set(),
+                               set() if columns is None else None)      # without a list the file has every column
+        return report if report.triggers or report.hidden_calls or report.notes else None
 
     # -- FK cascade
 
@@ -713,7 +729,11 @@ f"affected rows are referenced{when}."),
         depth: int,
         report: ImpactReport,
         visited: set[tuple[str, str]],
+        defaults: set[str] | None = None,
     ) -> None:
+        """The triggers that fire when rows of the table are written, and the functions that this runs besides them.
+        ``defaults``: the columns that take their default value; None when that follows from ``columns``."""
+        self._hidden(table, hidden_calls.of_rows(self.resolver, table, events, columns, defaults), rows, origin, depth, report, visited)
         for trig in self.resolver.objects.triggers_of(table):
             matched = [e for e in trig.events if e in events]
             if not matched:
@@ -738,7 +758,11 @@ f"affected rows are referenced{when}."),
                 elif columns is None:
                     conditional = True
             fires = rows if trig.level == "ROW" else 1.0
-            body = analyze_function_body(trig.function_language, trig.function_source)
+            if spec.when is not None:
+                in_script = (table.qualified, trig.name) in self.resolver.objects.triggers
+                self._hidden(table, [hidden_calls.Source(msg(f"{trig.name} trigger'ının WHEN koşulu", f"WHEN condition of the trigger {trig.name}"),
+                                                         functions.calls_in(f"SELECT {spec.when}"), in_script)], rows, origin, depth, report, visited)
+            body = self._with_calls(trig, analyze_function_body(trig.function_language, trig.function_source))
             report.triggers.append(
                 TriggerImpact(
                     table=table.qualified, trigger=trig.name, timing=trig.timing, level=trig.level,
@@ -757,26 +781,80 @@ f"affected rows are referenced{when}."),
             if body.may_raise:
                 report.info("TRIGGER_MAY_RAISE",
                             msg(f"{table.qualified}.{trig.name} belirli koşullarda hata fırlatıp ifadeyi iptal edebilir.", f"{table.qualified}.{trig.name} can raise an error under certain conditions and abort the statement."))
-            for write in body.writes:
-                target = self.resolver.table(write.table)
-                w = view_writes.resolve(self.resolver, write.table, write.operation, [write.operation]) if target is None else None
-                if w is not None and w.table is not None:
-                    target = self.resolver.table(w.table)
-                elif w is not None and w.unknown is None:
-                    self._through_view(w, report) if depth < MAX_TRIGGER_DEPTH and w.triggered is None else report.warn(
-                        "TRIGGER_CHAIN_TOO_DEEP", msg(f"{trig.name} trigger'ı {w.views[0]} view'ına yazar; onun trigger'ları analiz edilmedi.",
-                                                      f"The trigger {trig.name} writes to the view {w.views[0]}; the triggers of that view were not analyzed."))
-                    continue
-                if target is None:
-                    report.warn("TRIGGER_TARGET_UNKNOWN",
-                                msg(f"{trig.name} trigger'ının yazdığı {write.table} snapshot'ta bulunamadı.", f"{write.table}, written by trigger {trig.name}, was not found in the snapshot."))
-                    continue
-                if depth + 1 > MAX_TRIGGER_DEPTH:
-                    report.warn("TRIGGER_CHAIN_TOO_DEEP",
-                                msg(f"Trigger zinciri {MAX_TRIGGER_DEPTH} seviyeden derin; devamı analiz edilmedi.", f"The trigger chain is deeper than {MAX_TRIGGER_DEPTH} levels; the rest was not analyzed."))
-                    continue
-                self._triggers(target, [write.operation], fires, None, f"trigger {trig.name}",
-                               depth + 1, report, visited | {key})
+            self._written(body.writes, msg(f"{trig.name} trigger'ı", f"The trigger {trig.name}"), f"trigger {trig.name}", fires, depth,
+                          report, visited | {key})
+
+    def _written(self, writes: Iterable[TableWrite], who: str, origin: str, fires: float | None, depth: int, report: ImpactReport,
+                 visited: set[tuple[str, str]]) -> None:
+        """The triggers of the tables that a trigger or another function writes to."""
+        for write in writes:
+            target = self.resolver.table(write.table)
+            w = view_writes.resolve(self.resolver, write.table, write.operation, [write.operation]) if target is None else None
+            if w is not None and w.table is not None:
+                target = self.resolver.table(w.table)
+            elif w is not None and w.unknown is None:
+                self._through_view(w, report) if depth < MAX_TRIGGER_DEPTH and w.triggered is None else report.warn(
+                    "TRIGGER_CHAIN_TOO_DEEP", msg(f"{who} {w.views[0]} view'ına yazar; onun trigger'ları analiz edilmedi.",
+                                                  f"{who} writes to the view {w.views[0]}; the triggers of that view were not analyzed."))
+                continue
+            if target is None:
+                report.warn("TRIGGER_TARGET_UNKNOWN",
+                            msg(f"{who} {write.table} tablosuna yazar; o tablo snapshot'ta bulunamadı.",
+                                f"{who} writes to {write.table}, which was not found in the snapshot."))
+                continue
+            if depth + 1 > MAX_TRIGGER_DEPTH:
+                report.warn("TRIGGER_CHAIN_TOO_DEEP",
+                            msg(f"Trigger zinciri {MAX_TRIGGER_DEPTH} seviyeden derin; devamı analiz edilmedi.", f"The trigger chain is deeper than {MAX_TRIGGER_DEPTH} levels; the rest was not analyzed."))
+                continue
+            self._triggers(target, [write.operation], fires, None, origin, depth + 1, report, visited)
+
+    def _hidden(self, table: Table | View, sources: list[hidden_calls.Source], rows: float | None, origin: str, depth: int,
+                report: ImpactReport, visited: set[tuple[str, str]]) -> None:
+        for where, effects in hidden_calls.follow(self.resolver, sources):
+            call, key = HiddenCall(table.qualified, where, origin, depth, effects), (table.qualified, where)
+            if key in visited or call in report.hidden_calls:
+                continue
+            report.hidden_calls.append(call)
+            if effects.unknown:
+                names = ", ".join(effects.unknown)
+                report.warn("HIDDEN_CALLS_NOT_ANALYZABLE",
+                            msg(f"{table.qualified}: {where} {names} fonksiyonunu çalıştırır; ne yaptığı tam analiz edilemedi.",
+                                f"{table.qualified}: the {where} runs {names}; what it does could not be fully analyzed."))
+            if effects.external:
+                names = ", ".join(effects.external)
+                report.info("EXTENSION_FUNCTION",
+                            msg(f"{table.qualified}: {where} {names} fonksiyonunu çalıştırır. Bir eklentinin ya da C dilindeki fonksiyonların "
+                                "gövdesine bakılmaz; tablo kilitlemediği varsayıldı.",
+                                f"{table.qualified}: the {where} runs {names}. The bodies of functions of extensions and in C are not "
+                                "looked into; it was assumed to lock no table."))
+            for name, operation, function in effects.writes:
+                self._written([TableWrite(name, operation)], msg(f"{function}() fonksiyonu", f"The function {function}()"), f"{function}()",
+                              rows, depth, report, visited | {key})
+
+    def _with_calls(self, trig: Trigger, body: FunctionBodyAnalysis) -> FunctionBodyAnalysis:
+        """The body of a trigger function with what the functions it calls do; its tables found along its own search_path."""
+        schema, _, name = trig.function.rpartition(".")
+        own = next((f for f in self.resolver.functions_by_name.get(name, ()) if f.schema == schema), None)
+        path = functions.own_search_path(own.definition) if own is not None and trig.function not in self.resolver.objects.bodies else None
+        inner, calls = self.resolver, body.user_calls()
+        if path is not None:
+            inner = Resolver(self.resolver.snapshot, list(path))
+            body = replace(body, reads=[inner.relation(t)[0] for t in body.reads],
+                           writes=[TableWrite(inner.relation(w.table)[0], w.operation) for w in body.writes])
+        if not calls:
+            return body
+        effects = functions.follow(calls, self.resolver, inner, inner)
+        problems = list(body.problems)
+        if effects.unknown:
+            names = ", ".join(effects.unknown)
+            problems.append(msg(f"Çağırdığı {names} fonksiyonunun ne yaptığı tam analiz edilemedi.",
+                                f"What the function it calls does ({names}) could not be fully analyzed."))
+        if effects.external:
+            problems.append(msg("Çağrılan fonksiyonların (", "The bodies of the called functions (") + ", ".join(effects.external)
+                            + msg(") içeriği analiz edilmedi.", ") were not analyzed."))
+        return replace(body, analyzable=body.analyzable and not effects.unknown, problems=problems, may_raise=body.may_raise or effects.may_raise,
+                       reads=list(dict.fromkeys([*body.reads, *(t for t, _ in effects.reads)])),
+                       writes=list(dict.fromkeys([*body.writes, *(TableWrite(t, op) for t, op, _ in effects.writes)])))
 
     # -- DROP TABLE
 

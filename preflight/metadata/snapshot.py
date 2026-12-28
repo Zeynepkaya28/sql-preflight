@@ -38,6 +38,7 @@ from preflight.metadata.models import (
     ColumnStats,
     Constraint,
     Dependency,
+    EventTrigger,
     ExtendedStatistic,
     Extension,
     ForeignKey,
@@ -795,6 +796,27 @@ def _publications(conn: psycopg.Connection) -> list[dict[str, Any]]:
     )
 
 
+def _event_triggers(conn: psycopg.Connection) -> list[dict[str, Any]]:
+    """https://www.postgresql.org/docs/18/catalog-pg-event-trigger.html"""
+    return _fetch(
+        conn,
+        """
+        SELECT e.evtname AS name, e.evtevent::text AS event, e.evttags AS tags, e.evtenabled::text AS enabled,
+               n.nspname || '.' || p.proname AS function, l.lanname AS function_language,
+               CASE WHEN l.lanname NOT IN ('c', 'internal') THEN pg_get_functiondef(p.oid) END AS function_definition,
+               (SELECT x.extname::text FROM pg_depend d JOIN pg_extension x ON x.oid = d.refobjid
+                 WHERE d.classid = 'pg_event_trigger'::regclass AND d.objid = e.oid AND d.deptype = 'e'
+                   AND d.refclassid = 'pg_extension'::regclass) AS extension
+        FROM pg_event_trigger e
+        JOIN pg_proc p ON p.oid = e.evtfoid
+        JOIN pg_namespace n ON n.oid = p.pronamespace
+        JOIN pg_language l ON l.oid = p.prolang
+        ORDER BY e.evtname
+        """,
+        {},
+    )
+
+
 def _functions(conn: psycopg.Connection, schemas: list[str] | None) -> list[dict[str, Any]]:
     # C-language functions cannot be recreated without their shared library.
     return _fetch(
@@ -1140,6 +1162,7 @@ def capture(conn: psycopg.Connection, schemas: list[str] | None = None) -> Snaps
         sequence_usage=usage,
         publications=publications,
         dependencies=_dependencies(conn, covered),
+        event_triggers=[EventTrigger(**e) for e in _event_triggers(conn)],
         notes=notes,
     )
 

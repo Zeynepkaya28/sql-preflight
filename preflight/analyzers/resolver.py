@@ -140,6 +140,32 @@ class Resolver:
         objects = (o for kind in ("tables", "views", "sequences", "functions", "types") for o in getattr(snap, kind, None) or ())
         return set(getattr(snap, "schemas", None) or ()) | {o.schema for o in objects}
 
+    @cached_property
+    def functions_by_name(self) -> dict[str, list[Any]]:
+        out: dict[str, list[Any]] = {}
+        for f in getattr(self.snapshot, "functions", None) or ():
+            out.setdefault(f.name, []).append(f)
+        return out
+
+    @cached_property
+    def volatility_by_name(self) -> dict[str, dict[str, set[str]]] | None:
+        """Function name -> {schema: the volatilities of its overloads}; None when the snapshot does not have them."""
+        index = functions.volatility_index(self.snapshot)
+        if index is None:
+            return None
+        out: dict[str, dict[str, set[str]]] = {}
+        for key, overloads in index.items():
+            schema, _, name = key.rpartition(".")
+            out.setdefault(name, {})[schema] = set(overloads.values())
+        return out
+
+    @cached_property
+    def stored(self) -> "Resolver":
+        """Resolves the names in what the snapshot has as text (defaults, constraints, view queries): pg_get_expr and the
+        like leave out a schema that the search_path of the snapshot's session finds
+        (https://www.postgresql.org/docs/18/functions-info.html)."""
+        return Resolver(self.snapshot, None)
+
     def schema_of(self, name: str, exists: Callable[[str], bool]) -> str | None:
         """The schema an unqualified name is found in along search_path; ``exists`` gets "schema.name". None when it is
         in none of them, or when that cannot be told (see why_unsure)."""

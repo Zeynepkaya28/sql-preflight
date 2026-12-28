@@ -20,7 +20,7 @@ from pglast import ast, enums, parse_sql
 
 from preflight.analyzers import functions
 from preflight.i18n import msg
-from preflight.metadata.models import Dependency, Rule, Snapshot, Table, Trigger, View
+from preflight.metadata.models import Dependency, EventTrigger, Rule, Snapshot, Table, Trigger, View
 from preflight.parser.models import TableRef
 
 if TYPE_CHECKING:
@@ -98,6 +98,8 @@ class ScriptObjects:
         self.triggers: dict[tuple[str, str], Trigger] = {}  # the script's: (table, name)
         self.rules: dict[tuple[str, str], Rule] = {}
         self.bodies: dict[str, tuple[str, str]] = {}        # functions the script creates or replaces -> (language, source)
+        self.calls: dict[str, tuple[str, ...]] = {}         # functions in what the script puts on a table or domain
+        self.event_triggers: dict[str, EventTrigger] = {t.name: t for t in getattr(snapshot, "event_triggers", None) or ()}
         self.created_types: set[str] = set()
         self.dropped_types: set[str] = set()
         self.altered_enums: set[str] = set()
@@ -198,9 +200,12 @@ class ScriptObjects:
     def note(self, stmt: Any, resolver: "Resolver") -> None:
         """Called after a statement was analyzed."""
         ddl = stmt.ddl
-        self._note_names(parse_sql(stmt.sql)[0].stmt, resolver)
+        node = parse_sql(stmt.sql)[0].stmt
+        self._note_names(node, resolver)
+        self._note_event_trigger(node, resolver)
         if stmt.statement_type in _OPAQUE or functions.may_write(stmt.functions_called, resolver, resolver.functions_in_script):
             self.opaque = True
+        self._note_calls(stmt, resolver)
         if ddl is None:
             if stmt.statement_type == "SELECT INTO":
                 self._create(stmt, resolver)
@@ -216,6 +221,36 @@ class ScriptObjects:
             self._rename(ddl, resolver)
         elif op == "ALTER TABLE" and ddl.target_table is not None:
             self._alter(ddl, resolver)
+
+    def _note_event_trigger(self, node: Any, resolver: "Resolver") -> None:
+        from preflight.analyzers import event_triggers
+
+        known = self.event_triggers
+        if isinstance(node, ast.CreateEventTrigStmt):
+            known[node.trigname] = event_triggers.created(node, resolver)
+        elif isinstance(node, ast.AlterEventTrigStmt) and node.trigname in known:
+            enabled = node.tgenabled if isinstance(node.tgenabled, str) else chr(node.tgenabled)
+            known[node.trigname] = replace(known[node.trigname], enabled=enabled)
+        elif isinstance(node, ast.DropStmt) and node.removeType == enums.ObjectType.OBJECT_EVENT_TRIGGER:
+            for o in node.objects:
+                known.pop(o.sval, None)
+        elif isinstance(node, ast.RenameStmt) and node.renameType == enums.ObjectType.OBJECT_EVENT_TRIGGER and node.object.sval in known:
+            known[node.newname] = replace(known.pop(node.object.sval), name=node.newname)
+
+    def _note_calls(self, stmt: Any, resolver: "Resolver") -> None:
+        """The defaults, constraints, generated columns and indexes that the script adds run their functions later on."""
+        ddl = stmt.ddl
+        if ddl is None or not stmt.functions_called:
+            return
+        if ddl.operation in {"CREATE TABLE", "CREATE INDEX", "ALTER TABLE"} and ddl.target_table is not None:
+            if ddl.subcommands and all(s.raw_type == "AT_AlterColumnType" for s in ddl.subcommands):
+                return      # USING runs once
+            name = resolver.new_name(ddl.target_table) if ddl.operation == "CREATE TABLE" else resolver.relation(ddl.target_table)[0]
+        elif ddl.operation in {"CREATE DOMAIN", "ALTER DOMAIN"}:
+            name = "domain " + (ddl.options.get("name") or ddl.object_name).rpartition(".")[2]
+        else:
+            return
+        self.calls[name] = tuple(dict.fromkeys([*self.calls.get(name, ()), *stmt.functions_called]))
 
     @staticmethod
     def _only(names: Iterable[str], resolver: "Resolver") -> set[str]:

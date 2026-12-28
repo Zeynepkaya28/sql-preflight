@@ -335,6 +335,20 @@ class Function:
 
 
 @dataclass
+class EventTrigger:
+    """pg_event_trigger, https://www.postgresql.org/docs/18/catalog-pg-event-trigger.html"""
+
+    name: str
+    event: str                         # ddl_command_start | ddl_command_end | sql_drop | table_rewrite | login
+    tags: list[str] | None             # WHEN TAG IN (...); None: every command
+    enabled: str                       # O (origin), D (disabled), R (replica), A (always)
+    function: str                      # schema.name
+    function_language: str
+    function_definition: str | None    # None: written in C
+    extension: str | None = None       # the extension it belongs to
+
+
+@dataclass
 class View:
     schema: str
     name: str
@@ -411,6 +425,7 @@ class Snapshot:
     # what depends on the relations, functions and types of ``schemas``, and on what is dropped along with them; the
     # dependent objects can be in any schema. None: not captured (older snapshot).
     dependencies: list[Dependency] | None = None
+    event_triggers: list[EventTrigger] | None = None        # None: not captured (older snapshot)
     notes: list[Note] = field(default_factory=list)
 
     def table(self, name: str, schema: str | None = None) -> Table | None:

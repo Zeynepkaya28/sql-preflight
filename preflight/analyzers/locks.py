@@ -36,7 +36,7 @@ from preflight.analyzers.lock_catalog import (
     blocked_operations,
     conflicts,
 )
-from preflight.analyzers import catalog_statements, dependents, functions, inheritance, partitions, refused, view_writes
+from preflight.analyzers import catalog_statements, dependents, event_triggers, functions, hidden_calls, inheritance, partitions, refused, view_writes
 from preflight.analyzers.resolver import Resolver, TypeChange
 from preflight.analyzers.resources import ResourceEstimate, estimate_resources, fmt_bytes
 from preflight.common import Note, Severity
@@ -286,6 +286,7 @@ class LockAnalyzer:
         self.script_queries: dict[str, ParsedStatement] = {}
         # views the script creates or replaces: the tables under them are not followed
         self.views_in_script: set[str] = set()
+        self._said_no_event_triggers = False
         resolver.tracked += [self._script_constraints, self._inherit_changes, self.script_queries, self.views_in_script]
 
     def analyze(
@@ -301,6 +302,8 @@ class LockAnalyzer:
         locks = _LockSet()
         gone = frozenset(self.resolver.dropped_constraints)
         work, work_table, work_notes = self._dispatch(stmt, impact, ctx, locks, report)
+        self._ddl_calls(stmt, measured or work, work_table, locks, report)
+        self._event_triggers(stmt, measured or work, locks, report)
         self._missing_tables(stmt, locks, report)
         refused.check(self, stmt, report, work, gone)
 
@@ -341,6 +344,73 @@ class LockAnalyzer:
         report.resources = self._resources(stmt, work, work_table, impact, report)
         self._advice(report, ctx)
         return report
+
+    def _event_triggers(self, stmt: ParsedStatement, work: Work, locks: _LockSet, report: LockReport) -> None:
+        objects = self.resolver.objects
+        if getattr(self.resolver.snapshot, "event_triggers", None) is None and not self._said_no_event_triggers:
+            if event_triggers.command_tags(_parse_sql(stmt.sql)[0].stmt):
+                self._said_no_event_triggers = True
+                report.info("EVENT_TRIGGERS_NOT_CAPTURED",
+                            msg("Snapshot eski bir sürümle alınmış ve event trigger'ları içermiyor; varsa DDL ifadelerinde onlar da çalışır ve "
+                                "kendi tablolarını kilitler. Snapshot'ı yeniden alın.",
+                                "The snapshot was taken by an older version and has no event triggers; if there are any, DDL statements run them "
+                                "too, and they lock their own tables. Take the snapshot again."))
+        for trigger in event_triggers.fired_by(stmt, work, self.resolver):
+            where = f"event trigger {trigger.name}"
+            effects = event_triggers.effects(trigger, self.resolver)
+            if effects is None:
+                owner = trigger.extension or trigger.function
+                report.info("EVENT_TRIGGER_EXTENSION",
+                            msg(f"Bu ifade {trigger.name} event trigger'ını ({owner}) da çalıştırır. Eklentilerin ve C fonksiyonlarının gövdesine "
+                                "bakılmaz; tablo kilitlemediği varsayıldı.",
+                                f"This statement also runs the event trigger {trigger.name} ({owner}). The bodies of extensions and C functions are "
+                                "not looked into; it was assumed to lock no table."))
+                continue
+            if effects.may_raise:
+                report.info("EVENT_TRIGGER_MAY_RAISE",
+                            msg(f"{trigger.name} event trigger'ı ({trigger.function}) belirli koşullarda hata fırlatıp ifadeyi iptal edebilir.",
+                                f"The event trigger {trigger.name} ({trigger.function}) can raise an error under certain conditions and abort the statement."))
+            self._effects(effects, where, locks, report)
+            self._fires_further(effects, report)
+
+    def _fires_further(self, effects: functions.Effects, report: LockReport) -> None:
+        """Triggers on what a function writes to: only the impact analysis of INSERT, UPDATE and DELETE follows those."""
+        for name, operation, function in effects.writes:
+            table = self.resolver.table(name)
+            fired = [t.name for t in self.resolver.objects.triggers_of(table) if operation in t.events and t.enabled in {"O", "A"}] if table else []
+            if fired:
+                report.warn("TRIGGER_LOCKS_UNKNOWN",
+                            msg(f"{function}() {name} tablosuna yazar; oradaki trigger'ların ({', '.join(fired)}) alacağı kilitler izlenmedi.",
+                                f"{function}() writes to {name}; the locks taken by the triggers there ({', '.join(fired)}) were not followed."),
+                            incomplete=True)
+
+    def _ddl_calls(self, stmt: ParsedStatement, work: Work, table: Table | None, locks: _LockSet, report: LockReport) -> None:
+        """The functions that a statement other than INSERT, UPDATE, DELETE and MERGE runs without naming them."""
+        ddl, r, sources = stmt.ddl, self.resolver, []
+        if ddl is None:
+            return
+        if ddl.operation == "CREATE TABLE" and stmt.functions_called:      # only looked at, but that can run an IMMUTABLE one
+            planned = functions.follow(stmt.functions_called, r)
+            self._effects(functions.Effects(reads=planned.reads), "CREATE TABLE", locks, report)
+        if table is None and ddl.target_table is not None:
+            table = r.table(ddl.target_table)
+        if table is not None:
+            only = None
+            if ddl.operation.startswith("REINDEX") and ddl.object_type == "INDEX" and ddl.object_name:
+                only = TableRef.parse(ddl.object_name).name
+            below = [table, *r.descendants(table), *hidden_calls.children(r, table)]
+            if work is Work.REWRITE or ddl.operation.startswith("REINDEX") or ddl.operation == "ANALYZE":
+                sources += [s for t in below for s in hidden_calls.of_indexes(r, t, only)]
+            if ddl.operation == "ANALYZE":
+                sources += [s for t in below for s in hidden_calls.of_statistics(r, t)]
+        for sub in ddl.subcommands:
+            if sub.raw_type in {"AT_AddColumn", "AT_AlterColumnType"}:
+                default = sub.raw_type == "AT_AddColumn" and not (sub.details.get("default") or sub.details.get("has_default"))
+                sources += hidden_calls.of_domain(r, sub.details.get("type") or sub.details.get("new_type"), default=default)
+            if sub.raw_type == "AT_AttachPartition" and table is not None:
+                sources += hidden_calls.of_partition_key(table)
+        for where, effects in hidden_calls.follow(r, sources):
+            self._effects(effects, where, locks, report)
 
     def _missing_tables(self, stmt: ParsedStatement, locks: _LockSet, report: LockReport) -> None:
         """A table that neither the snapshot nor the script has: its foreign keys, partitions, children, triggers and
@@ -429,6 +499,7 @@ class LockAnalyzer:
                 return Work.METADATA, None, []
             if ddl.object_name:
                 self.resolver.indexes_in_script.add(f"{q(ddl.target_table).rpartition('.')[0]}.{ddl.object_name}")
+            self._stable_functions(stmt.functions_called, locks, report)
             indexed = self.resolver.table(ddl.target_table)
             if indexed is not None and indexed.kind == "p" and not ddl.options.get("concurrent"):
                 if ddl.target_table.only:
@@ -681,6 +752,7 @@ class LockAnalyzer:
                     return self._dml(stmt, impact, locks, report)
                 if _parse_sql(stmt.sql)[0].stmt.query is not None:
                     self._opaque_calls(stmt, report)
+                    self._stable_functions(stmt.functions_called, locks, report)
                     for ref in stmt.tables_read:
                         self._to_rows(ref, rule, stmt.statement_type, locks, report)
                         self.through_view(ref, rule, stmt.statement_type, locks, report)
@@ -715,6 +787,11 @@ class LockAnalyzer:
             self._stable_functions(stmt.functions_called, locks, report)
             for sequence in functions.named_sequences(stmt.sql):
                 locks.add(self.resolver.relation(sequence)[0], STATEMENT_LOCKS["SEQUENCE"], "nextval() / setval()")
+            for where, effects in hidden_calls.follow(self.resolver, hidden_calls.of_casts(self.resolver, stmt)):
+                self._effects(effects, where, locks, report)
+        else:       # the planner runs some of them to estimate or to simplify the query
+            planned = functions.follow(stmt.functions_called, self.resolver)
+            self._effects(functions.Effects(reads=planned.reads), "EXPLAIN", locks, report)
         for ref in stmt.tables_read:
             name = q(ref)
             if name not in targets:
@@ -786,10 +863,30 @@ class LockAnalyzer:
                 locks.add(self.resolver.relation(ref)[0], STATEMENT_LOCKS["SELECT"], reason, conditional=True)
                 self._to_rows(ref, STATEMENT_LOCKS["SELECT"], reason, locks, report, conditional=True)
                 self.through_view(ref, STATEMENT_LOCKS["SELECT"], reason, locks, report, conditional=True)
+        for call in impact.hidden_calls:
+            self._effects(call.effects, call.where, locks, report)
         if any(not t.body.analyzable for t in impact.triggers):
             report.warn("TRIGGER_LOCKS_UNKNOWN",
                         msg("Statik analiz edilemeyen trigger'ların alacağı ek kilitler bilinmiyor.", "Additional locks taken by triggers that cannot be analyzed statically are unknown."),
                         incomplete=True)
+
+    def _effects(self, effects: functions.Effects, where: str, locks: _LockSet, report: LockReport) -> None:
+        """The tables that functions lock which the statement does not name; ``where`` they are called."""
+        read = STATEMENT_LOCKS["SELECT"]
+        for table, operation, function in effects.writes:
+            self._indirect_write(TableRef.parse(table), operation, f"{function}(): {where}", locks, report, conditional=True)
+            if operation in {"INSERT", "MERGE"}:
+                self._default_sequences(table, None, locks)
+        for table, function in effects.reads:
+            ref, reason = TableRef.parse(table), f"{function}(): {where}"
+            locks.add(table, read, reason, conditional=True)
+            self._to_rows(ref, read, reason, locks, report, conditional=True)
+            self.through_view(ref, read, reason, locks, report, conditional=True)
+        if effects.unknown:
+            names = ", ".join(effects.unknown)
+            report.warn("FUNCTION_LOCKS_UNKNOWN",
+                        msg(f"{where} {names} fonksiyonunu çalıştırır; onun alacağı kilitler bilinmiyor.",
+                            f"The {where} runs {names}; the locks taken inside it are unknown."), incomplete=True)
 
     def _copied_into(self, stmt: ParsedStatement, ref: TableRef, locks: _LockSet, report: LockReport) -> None:
         """COPY FROM fires triggers and checks foreign keys like an INSERT, but applies no rules, and it writes to a view only
@@ -844,7 +941,7 @@ class LockAnalyzer:
             self._to_rows(ref, read, under, locks, report, conditional=conditional)
             self.through_view(ref, read, under, locks, report, conditional=conditional)
         self._opaque_functions(w.calls, report, inner)
-        self._stable_functions(w.calls, locks, report)
+        self._stable_functions(w.calls, locks, report, inner)
         last = w.triggered or w.instead
         if last is not None and w.events != ["INSERT"]:     # the rows to write are read from the view
             self.through_view(TableRef(last.name, last.schema), read, reason, locks, report, conditional=conditional)
@@ -948,6 +1045,7 @@ class LockAnalyzer:
                 continue
             action, reason = parsed.statements[0], f"rule {rule.name}"
             self._opaque_calls(action, report, inner)
+            self._stable_functions(action.functions_called, locks, report, inner)
             for ref in action.tables_read:
                 if ref.schema is not None or ref.name not in {"old", "new"}:
                     under = TableRef.parse(inner.relation(ref)[0])
@@ -957,10 +1055,10 @@ class LockAnalyzer:
             for m in action.modifications:
                 self._indirect_write(m.table, m.operation, reason, locks, report, conditional, inner, seen | {table.qualified}, m.events)
 
-    def _stable_functions(self, names: list[str], locks: _LockSet, report: LockReport) -> None:
+    def _stable_functions(self, names: list[str], locks: _LockSet, report: LockReport, lookup: Resolver | None = None) -> None:
         """The tables that STABLE and IMMUTABLE functions read: ACCESS SHARE, which only waits for ACCESS EXCLUSIVE.
         VOLATILE ones are reported as unknown by functions.may_write."""
-        reads, unread = functions.reads(names, self.resolver, self.redefined)
+        reads, unread = functions.reads(names, self.resolver, self.redefined, lookup)
         for table, function in reads:
             ref = TableRef.parse(table)
             locks.add(self.resolver.relation(ref)[0], STATEMENT_LOCKS["SELECT"], f"{function}()")
@@ -1034,7 +1132,7 @@ class LockAnalyzer:
                 continue
             if runs:
                 self._opaque_calls(parsed.statements[0], report, inner)
-                self._stable_functions(parsed.statements[0].functions_called, locks, report)
+                self._stable_functions(parsed.statements[0].functions_called, locks, report, inner)
             for under in parsed.statements[0].tables_read:
                 table = inner.relation(under)[0]
                 if not runs and self.resolver.relation_kinds.get(table) in {"m", "f", "S"}:
@@ -1060,6 +1158,7 @@ class LockAnalyzer:
                                 f"The query of the materialized view {name} is not known; the tables it reads are locked too."), incomplete=True)
             return
         self._opaque_calls(query, report, resolver)
+        self._stable_functions(query.functions_called, locks, report, resolver)
         for ref in query.tables_read:
             under = TableRef.parse(resolver.relation(ref)[0])
             locks.add(under.qualified, rule, f"{reason} ({name})")
@@ -1187,6 +1286,7 @@ class LockAnalyzer:
             target = name
         if any(s.raw_type in _RUNS_EXPRESSIONS and not s.details.get("not_valid") for s in ddl.subcommands):
             self._opaque_calls(stmt, report)
+            self._stable_functions(stmt.functions_called, locks, report)
         work, unknown = Work.NONE, False
         notes: list[str] = []
         # one lock level for the whole statement, the strongest any subcommand needs, on every table it reaches
@@ -2294,7 +2394,7 @@ f"~{fmt_seconds(seconds)}: about {blocked:,.0f} queries ({source})."))
         if report.held_until == "transaction":
             report.info("HELD_UNTIL_COMMIT", msg("Kilitler transaction COMMIT/ROLLBACK edilene kadar tutulur.", "Locks are held until the transaction COMMITs/ROLLs BACK."))
         if any(t.conditional for t in report.tables):
-            report.info("CONDITIONAL_LOCKS", msg("Koşullu kilitler (cascade/trigger) yalnızca ilgili satırlar etkilenirse alınır.", "Conditional locks (cascade/trigger) are only taken if the related rows are affected."))
+            report.info("CONDITIONAL_LOCKS", msg("Koşullu kilitler (cascade, trigger, fonksiyon) yalnızca ilgili satırlar etkilenir ya da fonksiyon o tabloya ulaşırsa alınır.", "Conditional locks (cascade, trigger, function) are only taken if the related rows are affected or the function reaches that table."))
 
     @staticmethod
     def _not_in_tx(ctx: ScriptContext, report: LockReport, what: str) -> None:

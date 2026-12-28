@@ -1,5 +1,28 @@
 # Changelog
 
+## Unreleased
+
+**Take a new snapshot for event triggers.** Older snapshots still work; the report then says that it has no event triggers.
+
+### Added
+
+- **Functions that a statement runs without naming them** are followed: in column defaults, `CHECK` constraints, domains, generated columns, index expressions,
+  partition keys and `WHEN` conditions of triggers. The tables they read and write are in the lock list, their writes in the impact report (`HIDDEN_CALLS_NOT_ANALYZABLE`,
+  `EXTENSION_FUNCTION`).
+- **Event triggers** are in the snapshot, and the tables that their functions lock in the report of every DDL statement that fires them (`EVENT_TRIGGER_EXTENSION`,
+  `EVENT_TRIGGER_MAY_RAISE`, `EVENT_TRIGGERS_NOT_CAPTURED`).
+
+### Changed
+
+- **`preflight gate` can say "unknown" where it said "go"**: a default, a constraint, a trigger or an event trigger runs a function whose body cannot be read.
+
+### Fixed
+
+- **Functions that a trigger's function calls** were only mentioned; what they read and write was missing, and the gate said "go".
+- A trigger function with its own `search_path` had its tables looked up with the path of the session.
+- `CREATE INDEX`, `REINDEX`, `ANALYZE`, `REFRESH`, `COPY (query) TO` and table rewrites left out the tables that functions in their expressions read.
+- `ALTER DOMAIN ... ADD CHECK` on a domain that an array column uses is an error (`COLUMN_IN_USE`).
+
 ## 0.4.52
 
 **Take a new snapshot for writes through views.** Older snapshots still work; such writes are then reported as unknown, as before.
