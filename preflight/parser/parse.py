@@ -624,6 +624,7 @@ def _alter_subcommand(cmd: ast.AlterTableCmd) -> DdlSubcommand:
         details["concurrent"] = bool(d.concurrent)
         if d.bound is not None:
             details["default"] = bool(d.bound.is_default)
+            details["bound"] = _deparse(d.bound)
     elif raw in {"AT_AddInherit", "AT_DropInherit"} and isinstance(d, ast.RangeVar):
         details["definition"] = _deparse(d)
         details["parent"] = _range_var(d).qualified

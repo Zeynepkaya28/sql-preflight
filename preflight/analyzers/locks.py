@@ -297,13 +297,18 @@ class LockAnalyzer:
         it replaces the rule-based estimate used for the lock duration. ``rebuilt``: the existing
         indexes it rebuilt there. ``effects``: everything that was measured there."""
         if stmt.category is StatementCategory.TRANSACTION or stmt.statement_type in {"SET", "RESET", "SHOW"}:
-            return None
+            if stmt.statement_type != "SET":
+                return None
+            setting = LockReport(held_until="transaction" if ctx.in_transaction else "statement")
+            refused.check_setting(self, stmt, setting)
+            return setting if setting.notes else None
         report = LockReport(held_until="transaction" if ctx.in_transaction else "statement")
         locks = _LockSet()
         gone = frozenset(self.resolver.dropped_constraints)
         work, work_table, work_notes = self._dispatch(stmt, impact, ctx, locks, report)
         self._ddl_calls(stmt, measured or work, work_table, locks, report)
         self._event_triggers(stmt, measured or work, locks, report)
+        self._row_types(stmt, locks)
         self._missing_tables(stmt, locks, report)
         refused.check(self, stmt, report, work, gone)
 
@@ -344,6 +349,25 @@ class LockAnalyzer:
         report.resources = self._resources(stmt, work, work_table, impact, report)
         self._advice(report, ctx)
         return report
+
+    def _row_types(self, stmt: ParsedStatement, locks: _LockSet) -> None:
+        """A column can have the row type of a table (https://www.postgresql.org/docs/18/rowtypes.html); making one reads
+        that table's columns under ACCESS SHARE."""
+        builtin = getattr(self.resolver.snapshot, "type_names", None)
+        if stmt.ddl is None or builtin is None or stmt.ddl.operation not in {"CREATE TABLE", "ALTER TABLE", "CREATE TYPE"}:
+            return
+        node = _parse_sql(stmt.sql)[0].stmt
+        columns = [getattr(e, "def_", None) or e for e in
+                   getattr(node, "tableElts", None) or getattr(node, "cmds", None) or getattr(node, "coldeflist", None) or ()]
+        for column in columns:
+            if not isinstance(column, _ast.ColumnDef) or column.typeName is None or column.typeName.pct_type:
+                continue
+            *schema, name = [n.sval for n in column.typeName.names]
+            if schema == ["pg_catalog"] or (not schema and f"pg_catalog.{name}" in builtin):
+                continue
+            table, there = self.resolver.relation(TableRef(name, schema[0] if schema else None))
+            if there and self.resolver.relation_kinds[table] in "rpvm":
+                locks.add(table, STATEMENT_LOCKS["ROW TYPE"], msg("kolon tipi", "column type"))
 
     def _event_triggers(self, stmt: ParsedStatement, work: Work, locks: _LockSet, report: LockReport) -> None:
         objects = self.resolver.objects

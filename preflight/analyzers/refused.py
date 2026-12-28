@@ -4,8 +4,9 @@ Each rule was measured on PostgreSQL 18 (tests/test_against_postgres.py). A rule
 script itself settle: the script's own changes are followed (dependents.ScriptObjects), and after a statement whose effect
 is not known (a DO block, a volatile function, CREATE EXTENSION) a refusal is reported as possible, not certain.
 
-Not covered: errors in expressions and queries (types, functions and operators that do not exist, the columns of a join or
-a subquery) and privileges. The shadow database finds the first kind.
+The names in a statement are in refused_names.py, queries and types in refused_queries.py, partition bounds in
+refused_bounds.py. Not covered: functions with the wrong arguments, GROUP BY, function bodies (the shadow database finds
+those) and privileges.
 https://www.postgresql.org/docs/18/sql-altertable.html, https://www.postgresql.org/docs/18/ddl-depend.html
 """
 
@@ -16,7 +17,7 @@ from typing import TYPE_CHECKING, Any, Iterable
 from pglast import ast, enums, parse_sql
 from pglast.parser import ParseError
 
-from preflight.analyzers import functions, refused_content, view_writes
+from preflight.analyzers import functions, refused_bounds, refused_content, refused_names, refused_queries, view_writes
 from preflight.analyzers.dependents import USES_COLUMN_TYPE, Reached, Root, column_roots, drop_roots, family, is_temporary, names
 from preflight.analyzers.lock_catalog import Work
 from preflight.i18n import msg
@@ -61,13 +62,20 @@ _GROUPS = {
 _RANK = {"numeric": 1, "decimal": 1, "real": 2, "float4": 2, "double precision": 2, "float8": 2}
 
 
+def check_setting(a: "LockAnalyzer", stmt: ParsedStatement, report: "LockReport") -> None:
+    """SET ROLE, SET SESSION AUTHORIZATION and SET default_tablespace name something that has to be there."""
+    refused_names.check(_Check(a, stmt, report, frozenset()), parse_sql(stmt.sql)[0].stmt)
+
+
 def check(a: "LockAnalyzer", stmt: ParsedStatement, report: "LockReport", work: Work, gone: frozenset[tuple[str, str]]) -> None:
     """``gone``: (table, constraint) for each constraint that earlier statements dropped."""
-    if stmt.statement_type == "EXPLAIN" and not stmt.modifications:
-        return
     c = _Check(a, stmt, report, gone)
     ddl = stmt.ddl
     node = parse_sql(stmt.sql)[0].stmt
+    refused_queries.check(c, node)
+    refused_names.check(c, node)
+    if stmt.statement_type == "EXPLAIN" and not stmt.modifications:
+        return
     c.gone_relations()
     refused_content.check(c, node)
     c.named_objects(node)
@@ -432,6 +440,10 @@ class _Check:
         node = parse_sql(self.stmt.sql)[0].stmt
         self._columns_exist(name, functions.column_refs([node.whereClause, *(e.expr for e in node.indexParams or ())])
                             | {e.name for e in (*(node.indexParams or ()), *(node.indexIncludingParams or ())) if e.name})
+        columns = self.columns(name)
+        types = self.o.types_of(self.r.table(name), name)
+        refused_queries.table_expressions(self, name, [(x, types.get(x)) for x in columns] if columns is not None else None,
+                                          [*(e.expr for e in node.indexParams or ()), node.whereClause])
         self._immutable([e.expr for e in node.indexParams or () if e.expr is not None], node.whereClause)
         if o["unique"]:
             self._covers_partition_key(name, [c for c in o["columns"]], "UNIQUE INDEX")
@@ -610,6 +622,8 @@ class _Check:
                     continue
                 self._drop_column(name, column, bool(d.get("cascade")), only)
             elif raw == "AT_AddColumn":
+                if d.get("default"):
+                    refused_queries.default(self, f"{name}.{column}", d.get("type"), _expression(d["default"]), stored_now=True)
                 if not d.get("if_exists"):
                     self._add_column(name, column, have, dropped, added, only)
                 self._differs_in_child(name, column, d.get("type"))
@@ -623,6 +637,8 @@ class _Check:
                     continue
                 self._change_type(name, column, sub, only)
             elif raw in _NAMES_COLUMN:
+                if raw == "AT_ColumnDefault" and d.get("default"):
+                    refused_queries.default(self, f"{name}.{column}", self.o.types_of(self.table(name), name).get(column), _expression(d["default"]), stored_now=False)
                 if self._columns_exist(name, [column] if not str(column).isdigit() else [], added):
                     self._column_state(name, column, sub, subs, only)
             elif raw == "AT_AddConstraint":
@@ -643,6 +659,9 @@ class _Check:
                 if found is not None and not found.definitions_incomplete and not self.o.has_named("RULE", name, column, {r.name for r in found.rules}):
                     self.missing(f"{column} rule", name)
             elif raw in {"AT_AttachPartition", "AT_DetachPartition", "AT_AddInherit", "AT_DropInherit"}:
+                if raw == "AT_AttachPartition" and d.get("bound"):
+                    bound = parse_sql(f"CREATE TABLE x PARTITION OF y {d['bound']}")[0].stmt.partbound
+                    refused_bounds.check(self, self.r.relation(column)[0], name, bound)
                 self._parentage(name, raw, column if "Partition" in raw else d.get("parent"))
             elif raw in {"AT_EnableTrig", "AT_DisableTrig", "AT_EnableAlwaysTrig", "AT_EnableReplicaTrig"} and column:
                 found = self.table(name)
@@ -921,6 +940,9 @@ class _Check:
                 return
         expression = parse_sql(f"SELECT {d['expression']}")[0].stmt if d.get("expression") else None
         self._columns_exist(name, [*(d.get("columns") or []), *functions.column_refs(expression)], added)
+        if expression is not None:
+            types = self.o.types_of(table, name)
+            refused_queries.table_expressions(self, name, [(x, types.get(x)) for x in self.columns(name) or ()], [t.val for t in expression.targetList])
         if kind == "PRIMARY":
             self._second_primary_key(name, subs)
         if kind == "NOTNULL" and sub.target and table is not None and name not in self.o.columns:
@@ -1147,6 +1169,10 @@ def _partition_columns(table: Table) -> tuple[set[str], set[str]] | None:
     except ParseError:
         return None
     return {p.name for p in spec.partParams if p.name}, functions.column_refs([p.expr for p in spec.partParams if p.expr is not None])
+
+
+def _expression(text: str) -> Any:
+    return parse_sql(f"SELECT {text}")[0].stmt.targetList[0].val
 
 
 def _output_names(query: Any) -> list[str] | None:
