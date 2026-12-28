@@ -1,6 +1,6 @@
 # Changelog
 
-## Unreleased
+## 0.4.54
 
 **Take a new snapshot for the new errors.** Older snapshots still work; they lack the names of roles, types, tablespaces and policies and the columns of views, and nothing is reported about those.
 
