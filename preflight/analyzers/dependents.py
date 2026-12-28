@@ -17,6 +17,7 @@ from dataclasses import replace
 from typing import TYPE_CHECKING, Any, Iterable, NamedTuple
 
 from pglast import ast, enums, parse_sql
+from pglast.stream import RawStream
 
 from preflight.analyzers import functions
 from preflight.i18n import msg
@@ -111,6 +112,14 @@ class ScriptObjects:
         self.functions_changed = False                      # functions were dropped or altered: which ones is not followed
         self.view_columns: dict[str, dict[str, str]] = {}   # view of the snapshot -> {column: its name now}
         self.temporary: dict[str, bool] = {}                # temporary relations -> ON COMMIT DROP
+        self.views = {v.qualified: v for v in getattr(snapshot, "views", None) or ()}
+        self.types: dict[str, dict[str, str | None]] = {}   # {column: type} of the tables and views the script created or changed
+        self.empties: dict[tuple[str, str], tuple[bool, bool]] = {}     # (table, column) the script created or changed -> (NOT NULL, has a default)
+        self.not_null_unknown: set[str] = set()             # tables that lost a constraint that may have been a NOT NULL
+        self.partition_keys: dict[str, str] = {}            # PARTITION BY ... of the partitioned tables the script created
+        self.bounds: dict[str, tuple[str, str]] = {}        # partition -> (parent, FOR VALUES ...), as the script left them
+        self.roles_changed: dict[str, bool] = {}            # created / dropped
+        self.tablespaces_changed: dict[str, bool] = {}
         self.opaque = False
         self._mentions: dict[str, frozenset[str] | None] = {}
 
@@ -174,9 +183,23 @@ class ScriptObjects:
         unknown effect (``opaque``) they are what is known, and a refusal based on them is only a possible one."""
         if name in self.columns:
             return self.columns[name]
-        if table is None or name in self.dropped or name in self.created:
+        if name in self.dropped or name in self.created:
             return None
+        if table is None:
+            view = self.views.get(name)
+            return [c for c, _ in view.columns] if view is not None and view.columns is not None else None
         return [c.name for c in table.columns]
+
+    def types_of(self, table: Table | None, name: str) -> dict[str, str | None]:
+        """The type of each column whose type is known at this point of the script."""
+        if name in self.types:
+            return self.types[name]
+        if name in self.dropped or name in self.created:
+            return {}
+        if table is None:
+            view = self.views.get(name)
+            return {c: t for c, t in view.columns or ()} if view is not None else {}
+        return {c.name: c.type for c in table.columns}
 
     def has_named(self, kind: str, table: str, name: str, snapshot: set[str]) -> bool:
         """Whether a table has the trigger or rule at this point of the script."""
@@ -265,6 +288,12 @@ class ScriptObjects:
         for written, into in ((node.objects if isinstance(node, ast.DropStmt) else (), self.functions_gone),
                               ([node.object] if isinstance(node, (ast.RenameStmt, ast.AlterObjectSchemaStmt)) else (), self.functions_moved)):
             into |= self._only([".".join(p.sval for p in o.objname) for o in written or () if isinstance(o, ast.ObjectWithArgs)], resolver)
+        for made, dropped, into in ((ast.CreateRoleStmt, ast.DropRoleStmt, self.roles_changed),
+                                    (ast.CreateTableSpaceStmt, ast.DropTableSpaceStmt, self.tablespaces_changed)):
+            if isinstance(node, made):
+                into[getattr(node, "role", None) or node.tablespacename] = True
+            elif isinstance(node, dropped):
+                into |= {r.rolename: False for r in node.roles if r.rolename} if dropped is ast.DropRoleStmt else {node.tablespacename: False}
         if isinstance(node, ast.DropStmt):
             if node.removeType == kinds.OBJECT_PUBLICATION:
                 self.publications_changed |= {o.sval for o in node.objects}
@@ -279,6 +308,10 @@ class ScriptObjects:
             name = resolver.new_name(TableRef.parse(".".join(p.sval for p in node.funcname)))
             self.bodies[name] = (given["language"].sval if "language" in given else "sql",
                                  "".join(s.sval for s in given.get("as") or () if isinstance(s, ast.String)))
+        elif isinstance(node, ast.DefineStmt) and node.kind == kinds.OBJECT_AGGREGATE:
+            self.functions_created.add(node.defnames[-1].sval)
+        elif isinstance(node, ast.CreatePolicyStmt):
+            self.named["POLICY", resolver.relation(TableRef(node.table.relname, node.table.schemaname))[0], node.policy_name] = True
         elif isinstance(node, ast.CreateSchemaStmt):
             self.dropped_schemas.discard(node.schemaname)
         elif isinstance(node, (ast.RenameStmt, ast.AlterObjectSchemaStmt)):
@@ -297,6 +330,13 @@ class ScriptObjects:
                 self.publications_changed |= {node.object.sval, node.newname}
             elif kind in {kinds.OBJECT_FUNCTION, kinds.OBJECT_PROCEDURE, kinds.OBJECT_ROUTINE, kinds.OBJECT_AGGREGATE}:
                 self.functions_changed = True
+                self.functions_created.add(node.newname if renamed else node.object.objname[-1].sval)
+            elif kind in {kinds.OBJECT_ROLE, kinds.OBJECT_TABLESPACE}:
+                into = self.roles_changed if kind == kinds.OBJECT_ROLE else self.tablespaces_changed
+                into |= {node.subname: False, node.newname: True}
+            elif kind == kinds.OBJECT_POLICY:
+                on = resolver.relation(TableRef(node.relation.relname, node.relation.schemaname))[0]
+                self.named |= {("POLICY", on, node.subname): False, ("POLICY", on, node.newname): True}
             elif kind == kinds.OBJECT_SCHEMA:
                 self._rename_schema(node.subname, node.newname, resolver)
 
@@ -433,6 +473,7 @@ class ScriptObjects:
             self.created.add(name)
             self.dropped.discard(name)
             self.columns[name] = options.get("columns")
+            self._describe(stmt, name, resolver)
             for key, columns, parent, referenced in options.get("foreign_keys") or []:
                 self._add_foreign_key(resolver, name, key, columns, parent, referenced)
             if op in {"CREATE VIEW", "CREATE OR REPLACE VIEW"}:
@@ -442,6 +483,34 @@ class ScriptObjects:
                 self._mentions[name] = _mentioned(stmt.sql)
                 under = list(dict.fromkeys(resolver.relation(t)[0] for t in stmt.tables_read))
                 self.edges += [Dependency(kind, ref.name, name, "relation", t, _EVERY if len(under) == 1 else _ANY) for t in under]
+
+    def _describe(self, stmt: Any, name: str, resolver: "Resolver") -> None:
+        """The columns of a new table or view with their types, and the key and bound of a partitioned table."""
+        from preflight.analyzers import refused_queries
+
+        self.types.pop(name, None)
+        self.bounds.pop(name, None)
+        self.partition_keys.pop(name, None)
+        self.empties = {k: v for k, v in self.empties.items() if k[0] != name}
+        node = parse_sql(stmt.sql)[0].stmt
+        if isinstance(node, (ast.ViewStmt, ast.CreateTableAsStmt, ast.SelectStmt)):
+            output = refused_queries.output(node, resolver)
+            if output is not None and None not in (named := [c for c, _ in output]):
+                self.columns[name] = named
+                self.types[name] = dict(output)
+        elif isinstance(node, ast.CreateStmt):
+            if node.partspec is not None:
+                self.partition_keys[name] = stored(node.partspec).removeprefix("PARTITION BY ")
+            if node.partbound is not None:
+                parent = resolver.relation(TableRef(node.inhRelations[0].relname, node.inhRelations[0].schemaname))[0]
+                self.bounds[name] = (parent, stored(node.partbound))
+                self.types[name] = dict(self.types_of(resolver.table(parent), parent))
+                return
+            columns = [e for e in node.tableElts or () if isinstance(e, ast.ColumnDef) and e.typeName is not None]
+            self.types[name] = {c.colname: stored(c.typeName) for c in columns}
+            keys = {k.sval for e in node.tableElts or () if isinstance(e, ast.Constraint) and e.contype == enums.ConstrType.CONSTR_PRIMARY
+                    for k in e.keys or ()}
+            self.empties |= {(name, c.colname): emptiness(c, resolver, c.colname in keys) for c in columns}
 
     def _trigger(self, node: ast.CreateTrigStmt, sql: str, resolver: "Resolver") -> Trigger:
         known = {f"{f.schema}.{f.name}": f for f in resolver.snapshot.functions or ()}
@@ -470,6 +539,10 @@ class ScriptObjects:
                 self.view_columns = {**self.view_columns, old: {**names, was: to}}
             for name in family(resolver, old):
                 current = self.columns_of(resolver.table(name), name)
+                self.types[name] = {to if c == column else c: t for c, t in self.types_of(resolver.table(name), name).items()}
+                self.empties = {(t, to) if (t, c) == (name, column) else (t, c): v for (t, c), v in self.empties.items()}
+                if (name, column) not in self.empties and (known := self.emptiness_of(resolver, name, column)) is not None:
+                    self.empties[name, to] = known
                 if current is not None or name in self.columns:
                     self.columns[name] = [to if c == column else c for c in current] if current is not None else None
                 self.edges = [_renamed(e, name, column, to) for e in self.edges]
@@ -489,12 +562,28 @@ class ScriptObjects:
         self._move(old, new, resolver)
 
     def _move(self, old: str, new: str, resolver: "Resolver") -> None:
-        current = self.columns_of(resolver.table(old), old)
+        current, types = self.columns_of(resolver.table(old), old), self.types_of(resolver.table(old), old)
+        for partition, (parent, bound) in bounds_under(self, resolver, old).items():
+            self.bounds[partition] = (new, bound)
+        if (own := bound_of(self, resolver, old)) is not None:
+            self.bounds.pop(old, None)
+            self.bounds[new] = own
+        if (key := self.partition_keys.pop(old, None) or getattr(resolver.table(old), "partition_key", None)) is not None:
+            self.partition_keys[new] = key
+        table = resolver.table(old)
+        for c in table.columns if table is not None and old not in self.created else ():
+            self.empties.setdefault((old, c.name), self.emptiness_of(resolver, old, c.name) or (False, False))
+        self.empties = {(new if t == old else t, c): v for (t, c), v in self.empties.items()}
+        self.not_null_unknown = {new if t == old else t for t in self.not_null_unknown}
+        self.types = {**{t: v for t, v in self.types.items() if t != old}, new: types}
         self.edges = [_moved(e, old, new) for e in self.edges]
         self.dropped.add(old)
         for own in (self.triggers, self.rules):
             for on, name in [k for k in own if k[0] == old]:
                 own[new, name] = own.pop((on, name))
+        policies = (getattr(resolver.snapshot, "policies", None) or {}).get(old, ()) if old not in self.created else ()
+        self.named |= {("POLICY", new, n): self.has_named("POLICY", old, n, set(policies))
+                       for n in {*policies, *(n for kind, on, n in self.named if (kind, on) == ("POLICY", old))}}
         self.created.discard(old)
         self.created.add(new)
         if old in self.created_views or resolver.relation_kinds.get(old) == "v":
@@ -507,6 +596,10 @@ class ScriptObjects:
         target = resolver.relation(ddl.target_table)[0]
         only = ddl.target_table.only
         every = [target] if only else family(resolver, target)
+        # "ALTER a SET DEFAULT 1, ALTER a DROP DEFAULT": PostgreSQL drops first, whatever the order (AT_PASS_DROP in
+        # src/backend/commands/tablecmds.c; measured)
+        for sub in sorted(ddl.subcommands, key=lambda s: s.raw_type == "AT_ColumnDefault" and "default" in s.details):
+            self._note_column(sub, every, resolver)
         for sub in ddl.subcommands:
             if sub.raw_type == "AT_AddConstraint" and sub.details["constraint_type"] in {"PRIMARY", "UNIQUE"} or sub.details.get("constraints"):
                 self.keys_added.add(target)
@@ -558,6 +651,9 @@ class ScriptObjects:
             elif sub.raw_type in {"AT_DetachPartition", "AT_AttachPartition"} and sub.target:
                 child = resolver.relation(sub.target)[0]
                 self.detached.add(child)
+                self.bounds.pop(child, None)
+                if sub.raw_type == "AT_AttachPartition" and (bound := attached_bound(ddl)) is not None:
+                    self.bounds[child] = (target, bound)
                 if sub.raw_type == "AT_DetachPartition":
                     self.left_partitions.add(child)
                 elif child not in self.gone:
@@ -565,12 +661,96 @@ class ScriptObjects:
                     if table is not None and table.parent == target:
                         self.left_partitions.discard(child)
 
+    def emptiness_of(self, resolver: "Resolver", name: str, column: str) -> tuple[bool, bool] | None:
+        """(NOT NULL, has a default) of a column at this point of the script; None: not known."""
+        if (name, column) in self.empties:
+            return self.empties[name, column]
+        table = resolver.table(name)
+        found = next((c for c in table.columns if c.name == column), None) if table is not None and name not in self.created else None
+        if found is None:
+            return None
+        domain = resolver.domain(found.type)
+        return found.not_null or (domain is not None and domain.domain_not_null), bool(found.has_default or found.default or found.identity or found.generated
+                                    or (domain is not None and domain.domain_default))
+
+    def _note_column(self, sub: Any, tables: list[str], resolver: "Resolver") -> None:
+        raw, column, d = sub.raw_type, sub.target, sub.details
+        for name in tables:
+            table = resolver.table(name)
+            types, before = self.types_of(table, name), self.emptiness_of(resolver, name, column)
+            if raw == "AT_AddColumn" and column not in types:
+                self.types[name] = {**types, column: d.get("type")}
+                node = parse_sql(f"CREATE TABLE x (c {d['type']})")[0].stmt.tableElts[0] if d.get("type") else None
+                not_null, default = emptiness(node, resolver, False) if node is not None else (False, True)
+                kinds_ = set(d.get("constraints") or ())
+                self.empties[name, column] = not_null or bool(kinds_ & {"NOTNULL", "PRIMARY"}), default or bool(kinds_ & {"DEFAULT", "IDENTITY", "GENERATED"})
+            elif raw == "AT_DropColumn":
+                self.types[name] = {c: t for c, t in types.items() if c != column}
+                self.empties.pop((name, column), None)
+            elif raw == "AT_AlterColumnType":
+                self.types[name] = {**types, column: d.get("type")}
+                if before is not None:
+                    domain = resolver.domain(d.get("type") or "")
+                    self.empties[name, column] = before[0], before[1] or domain is not None
+            elif raw == "AT_DropConstraint":
+                known = table.constraints if table is not None and name not in self.created else ()
+                if not any(c.name == column and c.type != "n" for c in known):
+                    self.not_null_unknown.add(name)
+            elif before is not None and raw in {"AT_ColumnDefault", "AT_SetNotNull", "AT_DropNotNull", "AT_AddIdentity", "AT_DropIdentity"}:
+                not_null, default = before
+                if raw == "AT_ColumnDefault":
+                    domain = resolver.domain(self.types_of(table, name).get(column) or "")
+                    default = "default" in d or domain is not None
+                elif raw in {"AT_AddIdentity", "AT_DropIdentity"}:
+                    default = raw == "AT_AddIdentity"
+                else:
+                    not_null = raw == "AT_SetNotNull"
+                self.empties[name, column] = not_null, default
+
     def exists(self, name: str, resolver: "Resolver") -> bool:
         """Whether a relation of that name is there at this point of the script."""
         return name in self.created or (name in resolver.relation_kinds and name not in self.dropped)
 
 
 # ----------------------------------------------------------------- what a statement drops
+
+
+def stored(node: Any) -> str:
+    return RawStream()(node)
+
+
+def serial(type_name: str | None) -> bool:
+    return (type_name or "").lower() in {"serial", "bigserial", "smallserial", "serial4", "serial8", "serial2"}
+
+
+def emptiness(column: Any, resolver: "Resolver", in_key: bool) -> tuple[bool, bool]:
+    """(NOT NULL, has a default) of a column of CREATE TABLE. A domain can bring a default."""
+    kinds = {k.contype for k in column.constraints or ()}
+    given = {enums.ConstrType.CONSTR_DEFAULT, enums.ConstrType.CONSTR_IDENTITY, enums.ConstrType.CONSTR_GENERATED}
+    domain = resolver.domain(stored(column.typeName))
+    return in_key or (domain is not None and domain.domain_not_null) or bool(kinds & {enums.ConstrType.CONSTR_NOTNULL, enums.ConstrType.CONSTR_PRIMARY}), \
+        bool(kinds & given) or serial(column.typeName.names[-1].sval) or (domain is not None and domain.domain_default is not None)
+
+
+def bound_of(o: "ScriptObjects", resolver: "Resolver", name: str) -> tuple[str, str] | None:
+    """(parent, FOR VALUES ...) of a partition at this point of the script."""
+    if name in o.bounds:
+        return o.bounds[name]
+    table = resolver.table(name)
+    if table is None or not table.is_partition or not table.parent or not table.partition_bound or name in o.created | o.dropped | o.detached:
+        return None
+    return table.parent, table.partition_bound
+
+
+def bounds_under(o: "ScriptObjects", resolver: "Resolver", parent: str) -> dict[str, tuple[str, str]]:
+    names_ = [*o.bounds, *(t.qualified for t in resolver.snapshot.tables if t.is_partition and t.parent == parent)]
+    found = {n: bound_of(o, resolver, n) for n in dict.fromkeys(names_) if n not in o.dropped}
+    return {n: b for n, b in found.items() if b is not None and b[0] == parent}
+
+
+def attached_bound(ddl: Any) -> str | None:
+    """The bound of ALTER TABLE ... ATTACH PARTITION."""
+    return next((s.details["bound"] for s in ddl.subcommands if s.raw_type == "AT_AttachPartition" and s.details.get("bound")), None)
 
 
 def drop_roots(stmt: Any, resolver: "Resolver") -> tuple[list[Root], set[str]]:

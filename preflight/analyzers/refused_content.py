@@ -2,8 +2,7 @@
 named twice, more values than columns, ON CONFLICT without a unique index, a CREATE TABLE that contradicts itself.
 
 Part of refused.py, with the same limits: only what the snapshot and the script settle. Each rule was measured on
-PostgreSQL 18 (tests/test_against_postgres.py). The columns of a query are checked for a query on one table without
-subqueries; in a join the shadow database has to find them.
+PostgreSQL 18 (tests/test_against_postgres.py). The names and types in queries are in refused_queries.py.
 https://www.postgresql.org/docs/18/sql-insert.html, sql-createtable.html
 """
 
@@ -12,10 +11,11 @@ from __future__ import annotations
 from collections import Counter
 from typing import TYPE_CHECKING, Any, Iterable
 
-from pglast import ast, enums, parse_sql
+from pglast import ast, enums
 from pglast.stream import RawStream
 
-from preflight.analyzers import functions
+from preflight.analyzers import functions, refused_bounds, refused_queries
+from preflight.analyzers.dependents import stored
 from preflight.i18n import msg
 from preflight.parser.models import TableRef
 
@@ -23,8 +23,6 @@ if TYPE_CHECKING:
     from preflight.analyzers.refused import _Check
 
 _KEYS = {enums.ConstrType.CONSTR_PRIMARY: "PRIMARY KEY", enums.ConstrType.CONSTR_UNIQUE: "UNIQUE"}
-# single names that are rows, not columns: RETURNING old, new and ON CONFLICT's excluded
-_ROWS = {"old", "new", "excluded"}
 
 
 def check(c: "_Check", node: Any) -> None:
@@ -32,16 +30,10 @@ def check(c: "_Check", node: Any) -> None:
         _insert(c, node)
     elif isinstance(node, ast.UpdateStmt):
         _update(c, node)
-    elif isinstance(node, ast.DeleteStmt) and not node.usingClause:
-        _query_columns(c, node.relation, [node.whereClause, _returning(node)], node.withClause)
-    elif isinstance(node, ast.SelectStmt):
-        _select(c, node)
     elif isinstance(node, ast.CopyStmt) and node.relation is not None:
         _named(c, node.relation, [x.sval for x in node.attlist or ()])
     elif isinstance(node, ast.CreateStmt):
         _create_table(c, node)
-    elif isinstance(node, (ast.ViewStmt, ast.CreateTableAsStmt)):
-        _create_from_query(c, node)
     elif isinstance(node, ast.CreateStatsStmt) and len(node.relations) == 1 and isinstance(node.relations[0], ast.RangeVar):
         _named(c, node.relations[0], [*(e.name for e in node.exprs if e.name), *functions.column_refs([e.expr for e in node.exprs])])
     elif isinstance(node, ast.CommentStmt) and node.objtype == enums.ObjectType.OBJECT_COLUMN and len(node.object) in {2, 3}:
@@ -106,8 +98,6 @@ def _update(c: "_Check", node: Any) -> None:
     whole = [t for t in node.targetList if not t.indirection]       # not a[1] = ..., row.field = ...
     _twice(c, [t.name for t in whole], name)
     _only_default(c, name, [t.name for t in whole if not isinstance(t.val, ast.SetToDefault)], "UPDATE")
-    if not node.fromClause:
-        _query_columns(c, node.relation, [[t.val for t in node.targetList], node.whereClause, _returning(node)], node.withClause)
 
 
 def _only_default(c: "_Check", name: str, given: list[str], operation: str, overriding: bool = False) -> None:
@@ -145,43 +135,6 @@ def _on_conflict(c: "_Check", name: str, clause: Any) -> None:
                                      f"{name} ({', '.join(columns)}) has no unique constraint or index; ON CONFLICT fails."))
 
 
-# ----------------------------------------------------------------- queries
-
-
-def _select(c: "_Check", node: Any) -> None:
-    if node.larg is not None or node.valuesLists or len(node.fromClause or ()) != 1 or not isinstance(node.fromClause[0], ast.RangeVar):
-        return
-    # GROUP BY, ORDER BY and HAVING may name an output column
-    outputs = {t.name for t in node.targetList or () if t.name}
-    _query_columns(c, node.fromClause[0], [node.targetList, node.whereClause, node.groupClause, node.havingClause, node.sortClause],
-                   node.withClause, outputs)
-
-
-def _query_columns(c: "_Check", relation: Any, parts: list[Any], ctes: Any, outputs: Iterable[str] = ()) -> None:
-    alias = relation.alias
-    if ctes is not None or (alias is not None and alias.colnames) or _has(parts, ast.SubLink):
-        return
-    used = {n.fields[0].sval for n in _all(parts, ast.ColumnRef) if len(n.fields) == 1 and isinstance(n.fields[0], ast.String)}
-    c._columns_exist(_name(c, relation), used - set(outputs) - _ROWS - ({alias.aliasname} if alias is not None else set()))
-
-
-def _create_from_query(c: "_Check", node: Any) -> None:
-    query, names = node.query, node.aliases if isinstance(node, ast.ViewStmt) else node.into.colNames
-    if not isinstance(query, ast.SelectStmt):
-        return
-    _select(c, query)
-    rows = _rows(query)
-    if rows and names and len(names) > len(rows[0]):
-        c.fails("TOO_FEW_VALUES", msg(f"{len(names)} kolon adı verildi ama sorgu {len(rows[0])} kolon döndürüyor; ifade hata verir.",
-                                      f"{len(names)} column names are given and the query returns {len(rows[0])} columns; the statement fails."))
-    if rows and not query.valuesLists and isinstance(node, ast.ViewStmt):
-        while query.larg is not None:
-            query = query.larg
-        outputs = [t.name or (t.val.fields[-1].sval if isinstance(t.val, ast.ColumnRef) else None) for t in query.targetList or ()]
-        given = [a.sval for a in names or ()]
-        _twice(c, [n for n in [*given, *outputs[len(given):]] if n], c.stmt.ddl.object_name)
-
-
 # ----------------------------------------------------------------- CREATE TABLE
 
 
@@ -197,11 +150,17 @@ def _create_table(c: "_Check", node: Any) -> None:
         if c.kind(parent) not in {"p", None}:
             c.fails("WRONG_OBJECT_KIND", msg(f"{parent} bölümlenmiş bir tablo değil; bölümü olamaz, ifade hata verir.",
                                              f"{parent} is not a partitioned table; it cannot have partitions, the statement fails."))
+        refused_bounds.check(c, name, parent, node.partbound)
     constraints = [(e, None) for e in elements if isinstance(e, ast.Constraint)] + [
         (k, column) for column, e in columns.items() for k in e.constraints or ()]
     if sum(k.contype == enums.ConstrType.CONSTR_PRIMARY for k, _ in constraints) > 1:
         c.fails("ALREADY_EXISTS", msg(f"{name} için birden fazla primary key verildi; ifade hata verir.",
                                       f"{name} is given more than one primary key; the statement fails."))
+    types = [(x, stored(e.typeName)) for x, e in columns.items() if e.typeName is not None]
+    for k, column in constraints:
+        if k.contype == enums.ConstrType.CONSTR_DEFAULT and column is not None:
+            refused_queries.default(c, f"{name}.{column}", dict(types).get(column), k.raw_expr, stored_now=False)
+    refused_queries.table_expressions(c, name, types, [k.raw_expr for k, _ in constraints if k.contype == enums.ConstrType.CONSTR_CHECK])
     # LIKE, INHERITS, OF and PARTITION OF bring columns that are not listed here
     closed = not node.inhRelations and node.ofTypename is None and not any(isinstance(e, ast.TableLikeClause) for e in elements)
     keys = node.partspec.partParams if node.partspec is not None else ()
@@ -245,23 +204,6 @@ def _twice(c: "_Check", columns: list[str], where: str) -> None:
     if twice:
         c.fails("NAMED_TWICE", msg(f"{where}: {', '.join(twice)} kolonu birden fazla kez yazılmış; ifade hata verir.",
                                    f"{where}: the column {', '.join(twice)} is named more than once; the statement fails."))
-
-
-def _returning(node: Any) -> Any:
-    clause = getattr(node, "returningClause", None)     # PostgreSQL 18's parser
-    return clause.exprs if clause is not None else getattr(node, "returningList", None)
-
-
-def _all(node: Any, kind: type) -> list[Any]:
-    if isinstance(node, (list, tuple)):
-        return [x for n in node for x in _all(n, kind)]
-    if not isinstance(node, ast.Node):
-        return []
-    return [*([node] if isinstance(node, kind) else []), *(x for attr in node for x in _all(getattr(node, attr), kind))]
-
-
-def _has(node: Any, kind: type) -> bool:
-    return bool(_all(node, kind))
 
 
 __all__ = ["check"]

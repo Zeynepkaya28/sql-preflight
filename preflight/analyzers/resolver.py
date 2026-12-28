@@ -121,6 +121,7 @@ class Resolver:
         self.filled_in_script: set[str] = set()
         self.indexes_in_script: set[str] = set()
         self.types_in_script: dict[str, UserType] = {}
+        self.name_sets: dict[str, tuple[set[str], set[str]]] = {}      # see refused_names.py; only what the snapshot says
         self.functions_in_script: set[str] = set()      # bare names; the snapshot does not describe them
         self.dropped_constraints: set[tuple[str, str]] = set()      # (table, constraint)
         self.objects = ScriptObjects(snapshot)

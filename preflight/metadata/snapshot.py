@@ -545,6 +545,40 @@ def _views(conn: psycopg.Connection, oids: list[int], safe: bool = False) -> lis
     )
 
 
+def _names(conn: psycopg.Connection, schemas: list[str] | None) -> dict[str, Any]:
+    """The names a statement can refer to. pg_roles, pg_tablespace and pg_policy can be read by every role
+    (https://www.postgresql.org/docs/18/view-pg-roles.html). Objects with an OID below 16384 are PostgreSQL's own
+    (FirstNormalObjectId, src/include/access/transam.h)."""
+    system = r"('pg_catalog', 'information_schema') AND n.nspname NOT LIKE 'pg\_toast%%' AND n.nspname NOT LIKE 'pg\_temp\_%%'"
+    policies = _fetch(conn, f"""
+        SELECT n.nspname || '.' || c.relname AS relation, array_agg(p.polname::text ORDER BY p.polname) AS names
+        FROM pg_policy p JOIN pg_class c ON c.oid = p.polrelid JOIN pg_namespace n ON n.oid = c.relnamespace
+        WHERE {_SYSTEM_SCHEMA_FILTER}
+        GROUP BY 1 ORDER BY 1
+        """, {"schemas": schemas})
+    row = _fetch(conn, rf"""
+        SELECT ARRAY(SELECT rolname::text FROM pg_roles ORDER BY 1) AS roles,
+               ARRAY(SELECT spcname::text FROM pg_tablespace ORDER BY 1) AS tablespaces,
+               ARRAY(SELECT n.nspname || '.' || t.typname FROM pg_type t JOIN pg_namespace n ON n.oid = t.typnamespace
+                     WHERE NOT EXISTS (SELECT 1 FROM pg_type e WHERE e.typarray = t.oid)
+                       AND (t.typtype <> 'c' OR n.nspname NOT IN {system}) ORDER BY 1) AS type_names,
+               ARRAY(SELECT DISTINCT n.nspname || '.' || p.proname FROM pg_proc p JOIN pg_namespace n ON n.oid = p.pronamespace
+                     WHERE p.prokind IN ('a', 'p') ORDER BY 1) AS other_functions,
+               EXISTS (SELECT 1 FROM pg_operator WHERE oid >= 16384 AND oprleft < 16384 AND oprright < 16384
+                       AND oprname IN ('=', '<>', '<', '>', '<=', '>=', '~~', '!~~', '~~*', '!~~*', '~', '!~', '~*', '!~*'))
+                 OR EXISTS (SELECT 1 FROM pg_cast WHERE oid >= 16384 AND castsource < 16384 AND casttarget < 16384) AS own_operators
+        """, {})[0]
+    return {**row, "policies": {p["relation"]: p["names"] for p in policies}}
+
+
+def _view_columns(conn: psycopg.Connection, oids: list[int]) -> dict[int, list[list[str]]]:
+    rows = _fetch(conn, """
+        SELECT a.attrelid AS oid, a.attname AS name, format_type(a.atttypid, a.atttypmod) AS type FROM pg_attribute a
+        WHERE a.attrelid = ANY(%(oids)s) AND a.attnum > 0 AND NOT a.attisdropped ORDER BY a.attrelid, a.attnum
+        """, {"oids": oids})
+    return {oid: [[r["name"], r["type"]] for r in found] for oid, found in _group(rows, "oid").items()}
+
+
 def _view_oids(conn: psycopg.Connection, schemas: list[str] | None) -> list[int]:
     rows = _fetch(
         conn,
@@ -1106,7 +1140,8 @@ def capture(conn: psycopg.Connection, schemas: list[str] | None = None) -> Snaps
     view_rows, views_locked = _fetch_lock_tolerant(conn, _views, view_oids)
     view_rules = _group(_fetch_lock_tolerant(conn, _rules, view_oids)[0], "oid")
     view_triggers = _group(_triggers(conn, view_oids), "oid") if view_oids else {}
-    views = [View(schema=v["schema"], name=v["name"], definition=v["definition"], triggers=[_trigger(t) for t in view_triggers.get(v["oid"], [])],
+    view_columns = _view_columns(conn, view_oids)
+    views = [View(schema=v["schema"], name=v["name"], definition=v["definition"], columns=view_columns.get(v["oid"], []), triggers=[_trigger(t) for t in view_triggers.get(v["oid"], [])],
                   rules=[_rule(x) for x in view_rules.get(v["oid"], [])],
                   updatable=None if v["updatable"] is None else [e for bit, e in _UPDATABLE.items() if v["updatable"] & bit]) for v in view_rows]
     if views_locked:
@@ -1163,6 +1198,7 @@ def capture(conn: psycopg.Connection, schemas: list[str] | None = None) -> Snaps
         publications=publications,
         dependencies=_dependencies(conn, covered),
         event_triggers=[EventTrigger(**e) for e in _event_triggers(conn)],
+        **_names(conn, schemas),
         notes=notes,
     )
 

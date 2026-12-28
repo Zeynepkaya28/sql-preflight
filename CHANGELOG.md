@@ -1,5 +1,29 @@
 # Changelog
 
+## Unreleased
+
+**Take a new snapshot for the new errors.** Older snapshots still work; they lack the names of roles, types, tablespaces and policies and the columns of views, and nothing is reported about those.
+
+### Added
+
+More statements that PostgreSQL refuses are reported as errors before you run them. 850 measured statements were added to the comparison with PostgreSQL 18:
+
+- **Names that are not there**: roles, types, functions, tablespaces and policies (`DOES_NOT_EXIST`), and roles, tablespaces and policies that already exist (`ALREADY_EXISTS`).
+- **Partition bounds** that overlap another partition, are empty, or do not fit the partition key (`PARTITION_BOUND`).
+- **Columns and aliases in every query**: joins, subqueries, `WITH`, views, `MERGE`, `RETURNING`; also a name that two of the tables have (`AMBIGUOUS_COLUMN`), a name used twice in `FROM`,
+  and sides of a `UNION` or subqueries with the wrong number of columns (`COLUMN_COUNT`).
+- **`NOT NULL` columns without a default** that an `INSERT` leaves out (`NOT_NULL_MISSING`); only a warning when it depends on whether there are rows to insert.
+- **Constants and types**: a constant that is not a value of the column's type or does not fit (`INVALID_VALUE`), and types that cannot be compared or assigned (`TYPE_MISMATCH`; only a warning
+  when the database has comparison operators or casts of its own between built-in types).
+
+### Changed
+
+- **`preflight ci` and `preflight gate` can fail on a statement they let pass before**, because it is now known that PostgreSQL refuses it.
+
+### Fixed
+
+- A column whose type is the row type of a table locks that table (ACCESS SHARE); the lock was missing from the report of `CREATE TABLE`, `ALTER TABLE` and `CREATE TYPE`.
+
 ## 0.4.53
 
 **Take a new snapshot for event triggers.** Older snapshots still work; the report then says that it has no event triggers.

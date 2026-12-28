@@ -146,6 +146,7 @@ STATEMENT_LOCKS: dict[str, LockRule] = {
     "ATTACH INDEX (parent)": LockRule(M.SHARE_UPDATE_EXCLUSIVE, "pg_locks"),
     "ATTACH INDEX (partition)": LockRule(M.ACCESS_EXCLUSIVE, "pg_locks"),
     "CREATE TABLE LIKE": LockRule(M.ACCESS_SHARE, "pg_locks"),
+    "ROW TYPE": LockRule(M.ACCESS_SHARE, "pg_locks"),       # a column whose type is the row type of a table or view
     "ALTER SEQUENCE": LockRule(M.SHARE_ROW_EXCLUSIVE, "pg_locks"),           # nextval() waits for it
     "ALTER DOMAIN": LockRule(M.SHARE, "pg_locks"),                          # on each table with a column of the domain
     "SEQUENCE": LockRule(M.ROW_EXCLUSIVE, "pg_locks"),                       # nextval(), setval(), a serial or identity column

@@ -357,6 +357,7 @@ class View:
     triggers: list[Trigger] | None = None
     rules: list[Rule] | None = None            # without the one that is the view's query
     updatable: list[str] | None = None         # INSERT, UPDATE, DELETE: what works on it (pg_relation_is_updatable)
+    columns: list[list[str]] | None = None     # [name, type]
 
     @property
     def qualified(self) -> str:
@@ -426,6 +427,13 @@ class Snapshot:
     # dependent objects can be in any schema. None: not captured (older snapshot).
     dependencies: list[Dependency] | None = None
     event_triggers: list[EventTrigger] | None = None        # None: not captured (older snapshot)
+    # Names only, to tell a name that does not exist from one that was not captured. None: older snapshot
+    roles: list[str] | None = None
+    tablespaces: list[str] | None = None
+    type_names: list[str] | None = None        # "schema.name" of every type in every schema, without the array types
+    other_functions: list[str] | None = None   # "schema.name" of aggregates and procedures: function_volatility has the rest
+    policies: dict[str, list[str]] | None = None    # "schema.table" -> the names of its policies
+    own_operators: bool | None = None          # a comparison or cast between built-in types was added to PostgreSQL's
     notes: list[Note] = field(default_factory=list)
 
     def table(self, name: str, schema: str | None = None) -> Table | None:

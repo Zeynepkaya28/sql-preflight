@@ -271,15 +271,19 @@ içerir. Örnekler:
   içinde çalıştırılıp `pg_locks` ile karşılaştırılıyor (`tests/test_lock_catalog.py`). Her
   kuralın kaynağı raporda yer alır: `pg_locks` (ölçüldü), `docs` (transaction içinde
   çalışamayan `CONCURRENTLY` / `VACUUM` gibi ifadeler için dokümantasyon) veya `default`
-  (ölçülmemiş `ALTER TABLE` alt komutları için belgelenmiş ACCESS EXCLUSIVE varsayımı). Ayrıca 940 ifade ve kısa betik, hem kilitler
+  (ölçülmemiş `ALTER TABLE` alt komutları için belgelenmiş ACCESS EXCLUSIVE varsayımı). Ayrıca 1.800 ifade ve kısa betik, hem kilitler
   hem PostgreSQL'in reddettikleri için aynı şekilde çalıştırılıyor (`tests/test_against_postgres.py`); kalan farklar nedenleriyle orada listeli.
 - **`CASCADE`'in neleri düşürdüğü** ve `CASCADE` yazılmadığında `DROP`'u neyin engellediği: view'lar, materialized view'lar, FK'ler, kolonlar ve varsayılan
   değerler, fonksiyonlar, publication'lar. Snapshot bunları `pg_depend`'den okur; betiğin oluşturduğu, adını değiştirdiği ve düşürdüğü nesneler izlenir.
   0.4.51'den önceki snapshot'larda bu bilgi yoktur: rapor eskisi gibi `DEPENDENTS_UNKNOWN` der. Yeni bir snapshot alın.
 - **PostgreSQL'in reddedeceği ifadeler** çalıştırılmadan önce hata (🔴) olarak bildirilir: zaten var olan ya da olmayan bir nesne, bir view'ın veya anahtarın
-  kullandığı kolon, benzersiz anahtarı olmayan FK, `INSERT`'te fazla ya da eksik değer, ... Etkisi bilinmeyen bir ifadeden (`DO`, `CALL`, volatile fonksiyon) sonra
+  kullandığı kolon, benzersiz anahtarı olmayan FK, `INSERT`'te fazla ya da eksik değer, olmayan bir rol, tip, fonksiyon, tablespace ya da policy,
+  başka bir bölümünkiyle çakışan bölüm sınırı, birleştirilen tablo ve view'ların hiçbirinde olmayan kolon, `INSERT`'te atlanan `NOT NULL` kolon, kolonun tipinde olmayan
+  sabit (`'2025-02-30'`), aralarında operatör olmayan tiplerin karşılaştırılması (`text = integer`), ... Etkisi bilinmeyen bir ifadeden (`DO`, `CALL`, volatile fonksiyon) sonra
   bu yalnızca uyarıdır. Hata olmaması ifadenin başarılı olacağı anlamına gelmez. Denetlenmeyenler: satırlara bağlı her şey (yinelenen değerler, `NULL`'lar, FK değerleri),
-  yetkiler, bölüm sınırları, mevcut policy'ler, view'ların (yazmalar dışında) ve birden çok tablolu sorguların kolonları.
+  yetkiler, yanlış argümanla çağrılan fonksiyonlar, fonksiyon sonuçlarının ve onları çağıran alt sorguların tipleri, `GROUP BY`, bileşik tiplerin alanları, bir view'ın altındaki `NOT NULL`
+  kolonlar ve metin bölüm sınırlarının sırası. 0.4.54'ten önceki snapshot'larda rollerin, tiplerin, aggregate'lerin, tablespace'lerin ve policy'lerin adları ile view'ların
+  kolonları yoktur; bunlar hakkında bir şey bildirilmez. Yeni bir snapshot alın.
 - **Betiğin hata vermeden bozduğu fonksiyonlar** (`FUNCTION_BREAKS`): PostgreSQL, metin olarak yazılmış bir gövdenin neleri kullandığını izlemez. Bir tabloyu,
   kolonu, sequence'i veya fonksiyonu düşürmek ya da adını değiştirmek başarılı olur, fonksiyon ise bir sonraki çağrısında hata verir. Rapor bu fonksiyonları ve onları
   trigger olarak çağıran tabloları adlandırır. Tam okunamayan bir gövde (dinamik SQL, başka diller) o adı içeriyorsa bildirilir (`FUNCTION_MAY_BREAK`).
@@ -489,7 +493,7 @@ gerçekten daha hafif oldukları doğrulanır:
 | `CASCADE_DROPS_FOREIGN_KEYS`, `CONSTRAINT_REFERENCED` 🔴 | FK'lerin dayandığı bir anahtarda `DROP CONSTRAINT`: `CASCADE` onları da düşürür ve tablolarını kilitler; `CASCADE` yoksa ifade hata verir | Önce FK'leri kısa bir `lock_timeout` ile tek tek düşürün |
 | `DEPENDENTS_EXIST`, `COLUMN_IN_USE` 🔴 | Başka nesnelerin kullandığı bir şey `CASCADE` olmadan düşürülüyor ya da tipi değiştiriliyor: ifade hata verir | Adı verilen nesneleri önce, aynı transaction'da düşürün ya da değiştirin |
 | `CASCADE_DROPS_DEPENDENTS` | `CASCADE`, adı verilen view, kolon ve diğer nesneleri de düşürür | Hâlâ gerekenleri yeniden oluşturun |
-| `ALREADY_EXISTS`, `DOES_NOT_EXIST`, `WRONG_OBJECT_KIND`, `NO_UNIQUE_KEY`, ... 🔴 | PostgreSQL bu şemayla ifadeyi reddeder | İfadeyi düzeltin; snapshot eskiyse yenisini alın |
+| `ALREADY_EXISTS`, `DOES_NOT_EXIST`, `WRONG_OBJECT_KIND`, `NO_UNIQUE_KEY`, `AMBIGUOUS_COLUMN`, `NOT_NULL_MISSING`, `INVALID_VALUE`, `TYPE_MISMATCH`, `PARTITION_BOUND`, ... 🔴 | PostgreSQL bu şemayla ifadeyi reddeder | İfadeyi düzeltin; snapshot eskiyse yenisini alın |
 | `DEFAULT_PARTITION_SCAN` | `ATTACH PARTITION` / `CREATE TABLE ... PARTITION OF` varsayılan partition'ı ACCESS EXCLUSIVE kilitler ve tarar | Varsayılan partition'a yeni aralığı dışlayan bir CHECK kısıtı |
 | `ATTACH_BUILDS_INDEX`, `ATTACH_VERIFIES_FK` | `ATTACH PARTITION`, ebeveynin partition'da olmayan indekslerini kurar ve FK'lerini doğrular; bu sırada partition ACCESS EXCLUSIVE kilitlidir | Önce indeksleri `CONCURRENTLY` kurun ve aynı FK'yi partition'da doğrulayın |
 | `CONCURRENT_INDEX_PARTITIONED`, `DETACH_CONCURRENTLY_DEFAULT` 🔴 | Partition'lı tabloda `CREATE INDEX CONCURRENTLY`; varsayılan partition varken `DETACH ... CONCURRENTLY` (ikisi de PostgreSQL'de hata verir) | Yukarıdaki `ON ONLY` adımları; kısa `lock_timeout` ile düz `DETACH` |

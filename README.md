@@ -260,15 +260,19 @@ Every entry in `notes` has a machine-readable `code` and a `message` in the sele
   PostgreSQL 18 and are compared with `pg_locks` (`tests/test_lock_catalog.py`). The report names the source of
   each rule: `pg_locks` (measured), `docs` (documentation, for statements that cannot run in a transaction such
   as `CONCURRENTLY` / `VACUUM`) or `default` (the documented ACCESS EXCLUSIVE assumption for unmeasured
-  `ALTER TABLE` subcommands). Another 940 statements and short scripts are run the same way for the locks and for what PostgreSQL
+  `ALTER TABLE` subcommands). Another 1,800 statements and short scripts are run the same way for the locks and for what PostgreSQL
   refuses (`tests/test_against_postgres.py`); the differences that remain are listed there with their reason.
 - **What a `CASCADE` drops**, and what blocks a `DROP` without it: views, materialized views, foreign keys, columns and defaults, functions, publications.
   The snapshot reads them from `pg_depend`, and objects the script creates, renames or drops are followed. A snapshot from before 0.4.51 does not
   have them: the report then says `DEPENDENTS_UNKNOWN`, as before. Take a new one.
 - **Statements that PostgreSQL refuses** are reported as errors (🔴) before you run them: something that already exists or is not there, a column
-  a view or a key uses, a foreign key without a unique key, too many or too few values in an `INSERT`, ... After a statement with an unknown
+  a view or a key uses, a foreign key without a unique key, too many or too few values in an `INSERT`, a role, type, function, tablespace or policy
+  that is not there, a partition bound that overlaps another, a column that none of the joined tables or views has, a `NOT NULL` column that an `INSERT` leaves out,
+  a constant that is not a value of the column's type (`'2025-02-30'`), a comparison of types that have no operator (`text = integer`), ... After a statement with an unknown
   effect (`DO`, `CALL`, a volatile function) such an error is only a warning. No error does not mean that the statement succeeds. Not checked: anything that depends
-  on the rows (duplicates, `NULL`s, foreign key values), privileges, partition bounds, existing policies, the columns of views (except in writes) and of queries on more than one table.
+  on the rows (duplicates, `NULL`s, foreign key values), privileges, functions called with the wrong arguments, the types of function results and subqueries that call them,
+  `GROUP BY`, attributes of composite types, `NOT NULL` columns under a view, and the order of text partition bounds. A snapshot from before 0.4.54 does not have the names of roles,
+  types, aggregates, tablespaces and policies nor the columns of views, so nothing is reported about them. Take a new one.
 - **Functions that the script breaks without an error** (`FUNCTION_BREAKS`): PostgreSQL does not track what a body written as a string uses, so
   dropping or renaming a table, column, sequence or function succeeds and the function fails the next time it is called. The report names the functions,
   and the tables whose triggers call them. A body that cannot be read in full (dynamic SQL, other languages) is reported if it contains the
@@ -469,7 +473,7 @@ really lighter:
 | `CASCADE_DROPS_FOREIGN_KEYS`, `CONSTRAINT_REFERENCED` 🔴 | `DROP CONSTRAINT` of a key that foreign keys reference: `CASCADE` drops them too and locks their tables; without it the statement fails | Drop the foreign keys first, one by one, with a short `lock_timeout` |
 | `DEPENDENTS_EXIST`, `COLUMN_IN_USE` 🔴 | A `DROP` without `CASCADE`, or a type change, of something that other objects use: the statement fails | Drop or change the named objects first, in the same transaction |
 | `CASCADE_DROPS_DEPENDENTS` | `CASCADE` also drops the views, columns and other objects that are named | Create again what is still needed |
-| `ALREADY_EXISTS`, `DOES_NOT_EXIST`, `WRONG_OBJECT_KIND`, `NO_UNIQUE_KEY`, ... 🔴 | PostgreSQL refuses the statement with this schema | Correct the statement, or take a new snapshot if it is out of date |
+| `ALREADY_EXISTS`, `DOES_NOT_EXIST`, `WRONG_OBJECT_KIND`, `NO_UNIQUE_KEY`, `AMBIGUOUS_COLUMN`, `NOT_NULL_MISSING`, `INVALID_VALUE`, `TYPE_MISMATCH`, `PARTITION_BOUND`, ... 🔴 | PostgreSQL refuses the statement with this schema | Correct the statement, or take a new snapshot if it is out of date |
 | `DEFAULT_PARTITION_SCAN` | `ATTACH PARTITION` / `CREATE TABLE ... PARTITION OF` locks the default partition ACCESS EXCLUSIVE and scans it | A CHECK constraint on the default partition that excludes the new range |
 | `ATTACH_BUILDS_INDEX`, `ATTACH_VERIFIES_FK` | `ATTACH PARTITION` builds the parent's indexes the partition lacks and verifies the parent's foreign keys, with the partition locked ACCESS EXCLUSIVE | Build the indexes `CONCURRENTLY` and validate the same foreign key on the partition first |
 | `CONCURRENT_INDEX_PARTITIONED`, `DETACH_CONCURRENTLY_DEFAULT` 🔴 | `CREATE INDEX CONCURRENTLY` on a partitioned table; `DETACH ... CONCURRENTLY` with a default partition (both error in PostgreSQL) | The `ON ONLY` steps above; a plain `DETACH` with a short `lock_timeout` |

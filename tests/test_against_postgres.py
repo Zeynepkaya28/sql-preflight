@@ -1,9 +1,10 @@
-"""About 900 statements and short scripts, run on PostgreSQL 18 and compared with the report:
+"""About 1,800 statements and short scripts, run on PostgreSQL 18 and compared with the report:
 
 - a statement that PostgreSQL refuses is reported as one that fails, and no other statement is;
 - every lock PostgreSQL takes on a table, view or sequence is in the report.
 
-The schema is in fixtures/against_postgres.sql, the statements in fixtures/against_postgres.txt, one script per line. What the
+The schema is in fixtures/against_postgres.sql, the statements in fixtures/against_postgres.txt
+and fixtures/refused_queries.txt, one script per line. What the
 report leaves out on purpose is listed here with the reason, and a line that no longer needs its entry fails too.
 """
 
@@ -24,31 +25,67 @@ from preflight.gate import unchecked_statements
 from preflight.metadata.snapshot import take_snapshot
 from preflight.parser import parse
 
-STATEMENTS = (FIXTURES / "against_postgres.txt").read_text(encoding="utf-8").splitlines()
+STATEMENTS = [line for name in ("against_postgres.txt", "refused_queries.txt") for line in (FIXTURES / name).read_text(encoding="utf-8").splitlines()]
 RELATIONS = "SELECT c.oid, n.nspname || '.' || c.relname, c.relkind::text FROM pg_class c JOIN pg_namespace n ON n.oid = c.relnamespace " \
             "WHERE n.nspname IN ('g', 'g2')"
 
 DATA = "whether it fails depends on the rows"
+TYPES = "the type of the expression is not worked out: a function, a subquery, UNION with a constant, or a value made with +"
+ATTRIBUTES = "attributes of composite types and rows are not checked"
+ARGUMENTS = "only the names of functions are checked, not their arguments or what they return"
+VIEW = "the NOT NULL columns under a view are not checked"
 UNKNOWN = "the name is not in the snapshot: the report says so and the gate does not let it pass"
 MAYBE = "which of the joined tables a column of the view belongs to is not worked out: the report warns that the statement may fail"
 NOT_REPORTED = {
     "CREATE UNIQUE INDEX ON p(t)": DATA,
     "UPDATE p SET id=999999 WHERE id=2999": DATA,
     "INSERT INTO p(id) VALUES(1) ON CONFLICT(u) DO UPDATE SET t='z'": DATA,
-    "INSERT INTO lone DEFAULT VALUES": "NOT NULL is not checked against the values of an INSERT",
     "SELECT currval('s_id_seq')": "depends on the session",
     "CLUSTER p": "the snapshot does not say which index a table was clustered on",
-    "CREATE TABLE z PARTITION OF q FOR VALUES FROM (50) TO (60)": "partition bounds are not compared",
     "ALTER TABLE lone OF comp": "the columns are not compared with the type",
     "ALTER TABLE lone ALTER a SET STORAGE EXTERNAL": "the storage a type allows is not checked",
-    "CREATE POLICY pol ON p": "the snapshot has no list of policies",
     "ALTER PUBLICATION gpub ADD TABLE pubt": "the snapshot does not say how a table came into a publication",
-    "CREATE VIEW z(x,y,k) AS SELECT * FROM lone": "the columns of a * are not counted",
     "CREATE TABLE z(a int REFERENCES z(a))": "a foreign key of a new table to itself is not checked",
     "CREATE EXTENSION plpgsql": "the snapshot leaves plpgsql out",
     "DROP VIEW vj; ALTER TABLE f ALTER y TYPE bigint; CREATE VIEW vj AS SELECT p.id,f.y FROM p JOIN f ON f.p_id=p.id; ALTER TABLE f ALTER y TYPE numeric": MAYBE,
+    "MERGE INTO lone l USING f ON false WHEN NOT MATCHED THEN INSERT(b) VALUES(1)": DATA,
+    "CREATE TABLE z(a money DEFAULT 'x')": "constants are read only for the common types",
+    "SELECT * FROM p WHERE id=ANY('{1,x}')": "the elements of an array constant are not read",
+    "SELECT * FROM p WHERE id IN ('3000000000',5)": "with other numbers in the list the constant is read as their common type",
+    "SELECT '1e400'::float8": "the range is only checked for whole numbers",
+    "WITH c AS (SELECT * FROM d), d AS (SELECT 1) SELECT 1": "a CTE is taken to be visible to the ones before it when looking for missing tables",
+    "SELECT id FROM p LIMIT id": "columns in LIMIT are not refused",
+    "SELECT nope FROM jsonb_array_elements('[1]') x": "the columns of a function in FROM are not known",
+    "SELECT 1 FROM lone JOIN g2.lone ON lone.a=zz": "two tables with the same name and no alias",
+    "CREATE TABLE zt(a serial[])": "arrays of serial",
+    "CREATE TABLE zt(a int4, b int8, c float8, d bool, e timestamptz, f bpchar, g \"char\", h name, i oid, j regclass, k xid8, l tsvector, m int4range, n int4multirange, o record)": "pseudo-types",
+    "CREATE TYPE zz AS RANGE (subtype=int4); CREATE TABLE zt(a zz, b zzmultirange, c zz_multirange)": "names of multirange types are not checked",
+    "CREATE FUNCTION zf(a p.nope%TYPE) RETURNS int LANGUAGE sql AS 'SELECT 1'": "%TYPE is not followed",
+    "CREATE FUNCTION zf() RETURNS int LANGUAGE nosuchlang AS 'x'": "the snapshot has no list of languages",
+    "CREATE TABLE z PARTITION OF q FOR VALUES FROM (200) TO (300); DROP TABLE z; CREATE TABLE z2 PARTITION OF q FOR VALUES FROM (250) TO (400)":
+        "the foreign key to the parent also holds a partition that the script creates",
+    "CREATE TABLE n(a text) PARTITION BY RANGE(a); CREATE TABLE n1 PARTITION OF n FOR VALUES FROM ('a') TO ('m'); CREATE TABLE n2 PARTITION OF n FOR VALUES FROM ('b') TO ('z')":
+        "the order of texts depends on the collation",
+    "DECLARE cu CURSOR FOR SELECT id FROM p; UPDATE p SET t='x' WHERE CURRENT OF cu": "depends on the session",
+    **dict.fromkeys(["INSERT INTO lone(a,b) SELECT 'x',1 UNION SELECT 'y',2", "SELECT * FROM p WHERE t = (SELECT max(id) FROM p)", "SELECT 1 UNION SELECT 'x'",
+                     "SELECT id FROM p UNION SELECT 'x'", "SELECT * FROM p WHERE lower(t)=5", "SELECT NULL UNION SELECT NULL UNION SELECT 1",
+                     "CREATE TABLE z PARTITION OF q FOR VALUES FROM (10+90) TO (300)"], TYPES),
+    **dict.fromkeys(["SELECT (c).nope FROM p LIMIT 1", "SELECT (p).nope FROM p LIMIT 1"], ATTRIBUTES),
+    **dict.fromkeys(["CREATE TRIGGER zt AFTER INSERT ON p FOR EACH ROW EXECUTE FUNCTION sqlf()", "CREATE AGGREGATE zz(int)(sfunc=nosuch, stype=int)",
+                     "CREATE OPERATOR = (leftarg=text,rightarg=int,function=int4eq)", "SELECT lower(e::text), md5(t), digest(t,'md5') FROM p LIMIT 1",
+                     "SELECT crypt('a',gen_salt('md5'))"], ARGUMENTS),
+    **dict.fromkeys(["INSERT INTO vw(t) VALUES('x')", "INSERT INTO upv(b) VALUES(1)"], VIEW),
+    "ALTER TABLE p ADD COLUMN nw jsonb DEFAULT '{}'; SELECT nw->'a'->>'b' FROM p WHERE nw->>'b'='1' AND nw @> '{}'; UPDATE p SET nw='[]'": "a table whose row type is the type of a column elsewhere",
+    'CREATE TABLE z AS SELECT current_date, now(), extract(year FROM now()), \'a\'::text, 1::int, NULL::int4 AS n4, EXISTS(SELECT 1), nullif(1,2), greatest(1,2), row(1,2) AS r; SELECT "current_date",now,extract,text,int4,n4,"exists","nullif",greatest FROM z': "pseudo-types",
+    "SELECT date_trunc('day',ts) AS d, count(*) FROM p GROUP BY d ORDER BY d": "what GROUP BY requires is not checked",
+    'SELECT count(p), count(p.*), row_to_json(p), to_jsonb(p.*) FROM p': "what GROUP BY requires is not checked",
+    'CREATE CAST (en AS int) WITH INOUT; SELECT 1 FROM p WHERE e::int=1': DATA,
+    "SELECT * FROM p WHERE to_tsvector(t) @@ to_tsquery('a') OR t % 'a'": "operators other than comparisons and LIKE are not checked",
+    "CREATE TABLE n(a timestamptz) PARTITION BY RANGE(a); CREATE TABLE n1 PARTITION OF n FOR VALUES FROM ('2025-01-01') TO ('2025-02-01'); CREATE TABLE n2 PARTITION OF n FOR VALUES FROM ('2025-02-01 00:00+03') TO ('2025-03-01')":
+        "depends on the time zone of the session",
+    "SELECT * FROM p, g2.p": UNKNOWN,
     **dict.fromkeys(["ALTER TABLE MixT ADD COLUMN z int", "CREATE TABLE z(LIKE nope)", "ALTER TABLE q DETACH PARTITION nope", "REINDEX INDEX nope",
-                     "REFRESH MATERIALIZED VIEW nope", "SELECT * FROM nope", "SELECT nope(1)", "GRANT SELECT ON nope TO CURRENT_USER"], UNKNOWN),
+                     "REFRESH MATERIALIZED VIEW nope", "SELECT * FROM nope", "GRANT SELECT ON nope TO CURRENT_USER"], UNKNOWN),
 }
 
 
