@@ -176,7 +176,7 @@ UNKNOWN = [
     "DO $$ BEGIN DROP TABLE ul.t; END $$", "CALL pr()", "SELECT writes()", "INSERT INTO o SELECT 1 FROM writes()", "EXECUTE x",
     "DROP EXTENSION plpgsql CASCADE", "DROP OWNED BY ul_role", "CREATE EXTENSION hstore",
     "DROP STATISTICS nowhere", "DROP INDEX nowhere", "ALTER INDEX nowhere SET (fillfactor = 50)", "ALTER PUBLICATION nowhere SET TABLE o",
-    "UPDATE v SET b = 1", "DELETE FROM v", "INSERT INTO v VALUES (-1, 1)", "CREATE VIEW nv AS SELECT * FROM t; SELECT * FROM nv",
+    "CREATE VIEW nv AS SELECT * FROM t; UPDATE nv SET b = 1", "CREATE VIEW nv AS SELECT * FROM t; SELECT * FROM nv",
     "SECURITY LABEL ON TABLE t IS 'x'", "VACUUM", "REINDEX SCHEMA nowhere", "CREATE SCHEMA ul_y CREATE TABLE b (x int)",
 ]
 

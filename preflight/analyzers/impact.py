@@ -28,11 +28,14 @@ from preflight.i18n import msg
 
 from dataclasses import dataclass, field
 
+from pglast import parse_sql
+
 from preflight.analyzers.estimates import EstimateError, EstimateSource, PlanSummary, summarize_plan
 from preflight.analyzers.resolver import Resolver
+from preflight.analyzers import view_writes
 from preflight.analyzers.triggers import FunctionBodyAnalysis, analyze_function_body, trigger_spec
 from preflight.common import Note, Severity
-from preflight.metadata.models import ForeignKey, Table
+from preflight.metadata.models import ForeignKey, Table, View
 from preflight.parser.models import Modification, ParsedStatement, StatementCategory, TableRef
 
 MAX_CASCADE_DEPTH = 10
@@ -203,6 +206,8 @@ class ImpactAnalyzer:
 
     def analyze(self, stmt: ParsedStatement) -> ImpactReport | None:
         is_drop_table = stmt.ddl is not None and stmt.ddl.operation == "DROP TABLE"
+        if stmt.statement_type == "COPY FROM":
+            return self._copied_into(stmt)
         if not stmt.modifications and stmt.category is not StatementCategory.QUERY and not is_drop_table:
             return None
         report = ImpactReport(estimate_source=self.source.name if self.source else None)
@@ -228,9 +233,16 @@ class ImpactAnalyzer:
         for mod in stmt.modifications:
             report.modifications.append(self._modification(mod, stmt, plan, remaining, generic, where_cols, report))
 
+        for w in view_writes.through(stmt):
+            self._through_view(w, report)
         for mod, mi in zip(stmt.modifications, report.modifications):
             table = self.resolver.table(mod.table)
             if table is None:
+                name = self.resolver.relation(mod.table)[0]
+                if name in self.resolver.objects.created - self.resolver.objects.created_views:     # what the script put on it
+                    made = View(name.rpartition(".")[0], name.rpartition(".")[2], None)
+                    self._rules(made, mod.events, report)
+                    self._triggers(made, mod.events, mi.estimate.rows, mod.columns, msg("ifadenin kendisi", "the statement itself"), 0, report, set())
                 continue
             rows = mi.estimate.rows
             truncate_cascade = bool(stmt.ddl and stmt.ddl.options.get("cascade"))
@@ -242,7 +254,7 @@ class ImpactAnalyzer:
                                   truncated={self.resolver.qualified(m.table) for m in stmt.modifications},
                                   key_values=keys)
                 )
-            self._rules(table, mod, report)
+            self._rules(table, mod.events, report)
             self._triggers(table, mod.events, rows, mod.columns, msg("ifadenin kendisi", "the statement itself"), 0, report, set())
 
         def follow(nodes: list[CascadeNode]) -> None:
@@ -271,6 +283,10 @@ class ImpactAnalyzer:
         if stmt.statement_type == "SELECT INTO":
             return None, generic
         if self.source is None:
+            return None, generic
+        if any(w.triggered or w.ruled for w in view_writes.through(stmt)) and hasattr(self.source, "apply_ddl"):
+            report.warn("ESTIMATE_FAILED", msg("Gölge veritabanında view'ların trigger ve rule'ları yoktur; planlayıcı tahmini alınmadı.",
+                                               "The shadow database does not have the triggers and rules of views; no planner estimate was taken."))
             return None, generic
         try:
             return summarize_plan(self.source.explain(stmt.sql, generic=generic)), generic
@@ -309,6 +325,8 @@ class ImpactAnalyzer:
         table = self.resolver.table(mod.table)
         qualified = self.resolver.qualified(mod.table)
         if table is None:
+            if (w := next((w for w in view_writes.through(stmt) if w.views[0] == self.resolver.relation(mod.table)[0]), None)) is not None:
+                return self._view_modification(w, mod, plan, remaining, generic, report)
             if self.resolver.is_created_in_script(mod.table):
                 report.info("TABLE_CREATED_IN_SCRIPT", msg(f"{qualified} bu script içinde oluşturuluyor; istatistiği yok.", f"{qualified} is created in this script; it has no statistics."))
             else:
@@ -370,6 +388,55 @@ class ImpactAnalyzer:
             qualified, mod.operation, mod.events, mod.columns, mod.nested, True,
             RowEstimate(rows, table_rows, percent, source, level, reasons), access,
         )
+
+    def _view_modification(self, w: view_writes.ViewWrite, mod: Modification, plan: PlanSummary | None, remaining: list, generic: bool,
+                           report: ImpactReport) -> ModificationImpact:
+        """A view whose trigger or rule writes instead, or whose table is not known: the rows of the view that are written."""
+        name = w.views[0]
+        match = next((e for e in remaining if e.operation.upper() == mod.operation and e.relation.rsplit(".", 1)[-1] in {
+            v.rsplit(".", 1)[-1] for v in w.views}), None)
+        if match is None:
+            if w.refused is None:
+                report.warn("ESTIMATE_UNAVAILABLE", msg(f"{name}: view üzerinden etkilenecek satır sayısı tahmin edilemedi.",
+                                                        f"{name}: the number of rows affected through the view could not be estimated."))
+            estimate = RowEstimate(None, None, None, "none", "unknown", [msg("View'ın kendi satırı yoktur.", "A view has no rows of its own.")])
+        else:
+            remaining.remove(match)
+            estimate = RowEstimate(match.rows, None, None, "explain_generic" if generic else "explain", "medium",
+                                   [msg("View'ın yazılacak satırları.", "The rows of the view to be written.")])
+        return ModificationImpact(name, mod.operation, mod.events, mod.columns, mod.nested, True, estimate)
+
+    def _through_view(self, w: view_writes.ViewWrite, report: ImpactReport) -> None:
+        chain = " → ".join(w.views)
+        if w.table is not None:
+            report.info("WRITES_THROUGH_VIEW", msg(f"{chain} bir view; {w.operation} {w.table.qualified} tablosuna yazar.",
+                                                   f"{chain} is a view; the {w.operation} writes to the table {w.table.qualified}."))
+        elif w.unknown is not None:
+            report.warn("VIEW_TARGET_UNKNOWN", w.unknown)
+        for view in w.ruled:
+            names = ", ".join(r.name for r in view.rules or ())
+            report.warn("RULE_REWRITES", msg(f"{view.qualified} üzerindeki RULE ({names}) ifadeyi yeniden yazar; onun etkilediği satırlar analiz edilmedi.",
+                                             f"A RULE on {view.qualified} ({names}) rewrites the statement; the rows it affects were not analyzed."))
+        if w.triggered is not None:
+            report.info("INSTEAD_OF_TRIGGER", msg(f"{w.triggered.qualified} üzerindeki INSTEAD OF trigger {w.operation} yerine çalışır.",
+                                                  f"The INSTEAD OF trigger on {w.triggered.qualified} runs in place of the {w.operation}."))
+            rows = next((m.estimate.rows for m in report.modifications if m.table == w.views[0]), None)
+            self._triggers(w.triggered, w.events, rows, w.columns, msg("ifadenin kendisi", "the statement itself"), 0, report, set())
+
+    def _copied_into(self, stmt: ParsedStatement) -> ImpactReport | None:
+        """COPY FROM fires the triggers of an INSERT (https://www.postgresql.org/docs/18/sql-copy.html). How many rows the file
+        has is not known."""
+        report = ImpactReport(estimate_source=None)
+        objects = self.resolver.objects
+        columns = [c.sval for c in parse_sql(stmt.sql)[0].stmt.attlist or ()] or None
+        for ref in stmt.tables_written:
+            name = self.resolver.relation(ref)[0]
+            target = self.resolver.table(ref) or next((v for v in self.resolver.snapshot.views if v.qualified == name and name not in objects.gone), None)
+            if target is None and name in objects.created - objects.created_views:
+                target = View(name.rpartition(".")[0], name.rpartition(".")[2], None)
+            if target is not None:
+                self._triggers(target, ["INSERT"], None, columns, msg("ifadenin kendisi", "the statement itself"), 0, report, set())
+        return report if report.triggers or report.notes else None
 
     # -- FK cascade
 
@@ -535,7 +602,7 @@ class ImpactAnalyzer:
         """``key_values``: parent columns the statement compares with constants; only for the
         statement's own target (depth 0), whose keys are known."""
         nodes: list[CascadeNode] = []
-        for fk in self.resolver.remaining_foreign_keys_referencing(parent):
+        for fk in self.resolver.remaining_foreign_keys_referencing(parent, above=True):
             child = self.resolver.table(TableRef(name=fk.table, schema=fk.schema))
             child_name = f"{fk.schema}.{fk.table}"
 
@@ -626,8 +693,8 @@ f"affected rows are referenced{when}."),
 
     # -- rules and triggers
 
-    def _rules(self, table: Table, mod: Modification, report: ImpactReport) -> None:
-        hits = [r.name for r in table.rules if r.event in mod.events]
+    def _rules(self, table: Table | View, events: list[str], report: ImpactReport) -> None:
+        hits = [r.name for r in self.resolver.objects.rules_of(table) if r.event in events]
         if hits:
             report.warn(
                 "RULE_REWRITES",
@@ -638,7 +705,7 @@ f"affected rows are referenced{when}."),
 
     def _triggers(
         self,
-        table: Table,
+        table: Table | View,
         events: list[str],
         rows: float | None,
         columns: list[str] | None,
@@ -647,7 +714,7 @@ f"affected rows are referenced{when}."),
         report: ImpactReport,
         visited: set[tuple[str, str]],
     ) -> None:
-        for trig in table.triggers:
+        for trig in self.resolver.objects.triggers_of(table):
             matched = [e for e in trig.events if e in events]
             if not matched:
                 continue
@@ -692,6 +759,14 @@ f"affected rows are referenced{when}."),
                             msg(f"{table.qualified}.{trig.name} belirli koşullarda hata fırlatıp ifadeyi iptal edebilir.", f"{table.qualified}.{trig.name} can raise an error under certain conditions and abort the statement."))
             for write in body.writes:
                 target = self.resolver.table(write.table)
+                w = view_writes.resolve(self.resolver, write.table, write.operation, [write.operation]) if target is None else None
+                if w is not None and w.table is not None:
+                    target = self.resolver.table(w.table)
+                elif w is not None and w.unknown is None:
+                    self._through_view(w, report) if depth < MAX_TRIGGER_DEPTH and w.triggered is None else report.warn(
+                        "TRIGGER_CHAIN_TOO_DEEP", msg(f"{trig.name} trigger'ı {w.views[0]} view'ına yazar; onun trigger'ları analiz edilmedi.",
+                                                      f"The trigger {trig.name} writes to the view {w.views[0]}; the triggers of that view were not analyzed."))
+                    continue
                 if target is None:
                     report.warn("TRIGGER_TARGET_UNKNOWN",
                                 msg(f"{trig.name} trigger'ının yazdığı {write.table} snapshot'ta bulunamadı.", f"{write.table}, written by trigger {trig.name}, was not found in the snapshot."))

@@ -69,6 +69,7 @@ _TRIGGER_TYPE_INSTEAD = 1 << 6
 
 # pg_rewrite.ev_type codes
 _RULE_EVENTS = {"1": "SELECT", "2": "UPDATE", "3": "INSERT", "4": "DELETE"}
+_UPDATABLE = {8: "INSERT", 4: "UPDATE", 16: "DELETE"}       # pg_relation_is_updatable
 
 # Planner-relevant settings outside the "Query Tuning" categories.
 _EXTRA_SETTINGS = [
@@ -451,6 +452,17 @@ def _triggers(conn: psycopg.Connection, oids: list[int]) -> list[dict[str, Any]]
     )
 
 
+def _trigger(row: dict[str, Any]) -> Trigger:
+    timing, events, level = decode_trigger_type(row["tgtype"])
+    return Trigger(name=row["name"], timing=timing, events=events, level=level, enabled=row["enabled"],
+                   is_constraint_trigger=row["is_constraint_trigger"], definition=row["definition"], function=row["function"],
+                   function_language=row["function_language"], function_source=row["function_source"])
+
+
+def _rule(row: dict[str, Any]) -> Rule:
+    return Rule(name=row["name"], event=_RULE_EVENTS.get(row["event"], row["event"]), definition=row["definition"])
+
+
 def _rules(conn: psycopg.Connection, oids: list[int], safe: bool = False) -> list[dict[str, Any]]:
     definition = "NULL::text" if safe else "pg_get_ruledef(r.oid)"
     return _fetch(
@@ -515,11 +527,15 @@ def _relation_defs(conn: psycopg.Connection, oids: list[int], safe: bool = False
 
 
 def _views(conn: psycopg.Connection, oids: list[int], safe: bool = False) -> list[dict[str, Any]]:
+    """pg_relation_is_updatable is what information_schema.views reads is_updatable and is_insertable_into from
+    (https://www.postgresql.org/docs/18/infoschema-views.html), INSTEAD OF triggers included here. Its bits are
+    1 << CmdType: UPDATE 2, INSERT 3, DELETE 4 (src/include/nodes/nodes.h)."""
     definition = "NULL::text" if safe else "pg_get_viewdef(c.oid)"
+    updatable = "NULL::int" if safe else "pg_relation_is_updatable(c.oid, true)"
     return _fetch(
         conn,
         f"""
-        SELECT c.oid, n.nspname AS schema, c.relname AS name, {definition} AS definition
+        SELECT c.oid, n.nspname AS schema, c.relname AS name, {definition} AS definition, {updatable} AS updatable
         FROM pg_class c JOIN pg_namespace n ON n.oid = c.relnamespace
         WHERE c.oid = ANY(%(oids)s)
         ORDER BY c.oid
@@ -974,24 +990,6 @@ def capture(conn: psycopg.Connection, schemas: list[str] | None = None) -> Snaps
             )
             for i in indexes.get(oid, [])
         ]
-        table_triggers = []
-        for t in triggers.get(oid, []):
-            timing, events, level = decode_trigger_type(t["tgtype"])
-            table_triggers.append(
-                Trigger(
-                    name=t["name"],
-                    timing=timing,
-                    events=events,
-                    level=level,
-                    enabled=t["enabled"],
-                    is_constraint_trigger=t["is_constraint_trigger"],
-                    definition=t["definition"],
-                    function=t["function"],
-                    function_language=t["function_language"],
-                    function_source=t["function_source"],
-                )
-            )
-
         table = Table(
             schema=r["schema"],
             name=r["name"],
@@ -1026,11 +1024,8 @@ def capture(conn: psycopg.Connection, schemas: list[str] | None = None) -> Snaps
             constraints=[
                 Constraint(**{k: v for k, v in c.items() if k != "oid"}) for c in constraints.get(oid, [])
             ],
-            triggers=table_triggers,
-            rules=[
-                Rule(name=x["name"], event=_RULE_EVENTS.get(x["event"], x["event"]), definition=x["definition"])
-                for x in rules.get(oid, [])
-            ],
+            triggers=[_trigger(t) for t in triggers.get(oid, [])],
+            rules=[_rule(x) for x in rules.get(oid, [])],
             stats=stats_by_rel.get((r["schema"], r["name"]), []),
         )
         tables.append(table)
@@ -1085,8 +1080,13 @@ def capture(conn: psycopg.Connection, schemas: list[str] | None = None) -> Snaps
             )
         )
 
-    view_rows, views_locked = _fetch_lock_tolerant(conn, _views, _view_oids(conn, schemas))
-    views = [View(schema=v["schema"], name=v["name"], definition=v["definition"]) for v in view_rows]
+    view_oids = _view_oids(conn, schemas)
+    view_rows, views_locked = _fetch_lock_tolerant(conn, _views, view_oids)
+    view_rules = _group(_fetch_lock_tolerant(conn, _rules, view_oids)[0], "oid")
+    view_triggers = _group(_triggers(conn, view_oids), "oid") if view_oids else {}
+    views = [View(schema=v["schema"], name=v["name"], definition=v["definition"], triggers=[_trigger(t) for t in view_triggers.get(v["oid"], [])],
+                  rules=[_rule(x) for x in view_rules.get(v["oid"], [])],
+                  updatable=None if v["updatable"] is None else [e for bit, e in _UPDATABLE.items() if v["updatable"] & bit]) for v in view_rows]
     if views_locked:
         notes.append(
             Note(

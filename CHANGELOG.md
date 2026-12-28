@@ -1,5 +1,37 @@
 # Changelog
 
+## Unreleased
+
+**Take a new snapshot for writes through views.** Older snapshots still work; such writes are then reported as unknown, as before.
+
+### Added
+
+- **Functions that a script breaks without an error** (`FUNCTION_BREAKS`, `FUNCTION_MAY_BREAK`): a body written as a string that uses a table, column, sequence or
+  function that the script drops or renames. PostgreSQL gives no error, the function fails the next time it is called.
+- **Writes through a view** are followed to the table under it, with its rows, triggers, foreign keys and locks, and through the `INSTEAD OF` triggers and rules of the
+  view. A write that the view does not allow is reported as an error (`VIEW_NOT_UPDATABLE`).
+- **The partitions a query may lock** are listed for `SELECT`, `INSERT`, `UPDATE`, `DELETE`, `MERGE`, `COPY`, `CREATE TABLE AS` and `REFRESH`, and through foreign keys,
+  views and triggers. Which ones pruning leaves out is not worked out; they are marked.
+
+### Changed
+
+- **`preflight gate` can say "wait" where it said "go"**: a session that holds only one partition of a table the script queries counts (`PARTITION_MAY_BE_PRUNED`).
+- **CI runs that were green can become yellow or red**: functions that would break, and writes that a view does not allow.
+
+### Fixed
+
+- A trigger function with an assignment (`NEW.updated_at := now()`) was reported as not analyzable.
+- Triggers, rules and function bodies that the script itself creates or replaces were not taken into account in the statements after them.
+- A write to a partition left out the foreign keys declared on the tables above it, and an `UPDATE` of it the lock on its parent.
+- **`COPY ... FROM` left out the triggers it fires, the foreign keys it checks and the sequences it uses.** A `COPY` into a view without an `INSTEAD OF INSERT` trigger,
+  or into a materialized view, is an error (`COPY_NOT_A_TABLE`).
+- A query on a partition that is partitioned itself left out the lock on the tables above it; `ON UPDATE CASCADE` left out the check of the new values.
+- A partitioned table whose partitions the script detached was reported as `PARTITIONS_NOT_IN_SNAPSHOT`.
+- `CREATE TRIGGER` that a view or materialized view does not take, and `TRUNCATE` triggers `FOR EACH ROW`, are errors.
+- A write to a view said `TABLE_NOT_IN_SNAPSHOT` although the view is in the snapshot.
+- `ALTER TABLE` subcommands that a view or materialized view does not take (`DISABLE TRIGGER`, `INHERIT`, `SET UNLOGGED`, ...) and `MERGE` into a table with rules are errors.
+- `SET UNLOGGED` was shown as `SET UN LOGGED`; other subcommands have their SQL names too.
+
 ## 0.4.51
 
 **Take a new snapshot to get the first two points.** Older snapshots still work; what they lack is reported as unknown.

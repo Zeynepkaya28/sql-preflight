@@ -268,8 +268,14 @@ Every entry in `notes` has a machine-readable `code` and a `message` in the sele
 - **Statements that PostgreSQL refuses** are reported as errors (🔴) before you run them: something that already exists or is not there, a column
   a view or a key uses, a foreign key without a unique key, too many or too few values in an `INSERT`, ... After a statement with an unknown
   effect (`DO`, `CALL`, a volatile function) such an error is only a warning. No error does not mean that the statement succeeds. Not checked: anything that depends
-  on the rows (duplicates, `NULL`s, foreign key values), privileges, partition bounds, existing policies, the columns of views and of queries on more than one table,
-  and functions whose body, written as a string, uses what is dropped (PostgreSQL does not record that either: the function fails later, when it is called).
+  on the rows (duplicates, `NULL`s, foreign key values), privileges, partition bounds, existing policies, the columns of views (except in writes) and of queries on more than one table.
+- **Functions that the script breaks without an error** (`FUNCTION_BREAKS`): PostgreSQL does not track what a body written as a string uses, so
+  dropping or renaming a table, column, sequence or function succeeds and the function fails the next time it is called. The report names the functions,
+  and the tables whose triggers call them. A body that cannot be read in full (dynamic SQL, other languages) is reported if it contains the
+  name (`FUNCTION_MAY_BREAK`). Not seen: `SELECT *` into a variable whose fields no longer fit, and names built at run time.
+- **Writes through a view** are followed to the table under it: its rows, triggers, foreign keys and locks. `INSTEAD OF` triggers and rules of the view
+  are followed too, and a write that a view does not allow is an error (`VIEW_NOT_UPDATABLE`). A snapshot from before 0.4.52 does not have what
+  this needs: the write is then "not determined". Take a new one. The same goes for a view the script itself creates, changes or renames.
 - Behaviours found by measuring that are easy to miss:
   - Dropping an FK (`DROP CONSTRAINT`, `DROP TABLE`) also takes ACCESS EXCLUSIVE on the **referenced** table.
   - `ADD CONSTRAINT ... NOT VALID` does not scan but still takes ACCESS EXCLUSIVE (briefly).
@@ -663,7 +669,7 @@ preflight gate migrations/V42__add_column.sql --dsn-env PREFLIGHT_DSN && psql -f
   `UPDATE`, `DELETE` and `MERGE` without `ONLY`. A child in a schema the snapshot does not cover is listed by name, with the
   warning `INHERITANCE_CHILDREN_NOT_IN_SNAPSHOT`.
 - **A statement whose locks cannot be known is never a "go".** `DO` blocks, `CALL`, volatile functions, dynamic SQL,
-  writes to a view, a `... CASCADE` drop with a snapshot from before 0.4.51 and the like give `? NOT FULLY CHECKED` and are listed with
+  writes to a view that the script creates, changes or renames, a `... CASCADE` drop with a snapshot from before 0.4.51 and the like give `? NOT FULLY CHECKED` and are listed with
   the reason. Check them yourself, then run with `--allow-unknown`: the known locks are still checked, the statements are
   still listed, and the exit code is 0 if nothing blocks.
 - `STATEMENTS_FAIL` names the statements that fail whatever the locks are, according to the report. It does not change the verdict.
@@ -677,8 +683,9 @@ preflight gate migrations/V42__add_column.sql --dsn-env PREFLIGHT_DSN && psql -f
 - `REINDEX` also waits for sessions that only read the table: a query locks every index of the tables it reads.
 - Locks that depend on the data (foreign key checks, tables a trigger writes) are in the `check` report, but the gate does not
   wait for them.
-- `SELECT`, `INSERT`, `UPDATE`, `DELETE` and `MERGE` on a partitioned table list the parent only: which partitions they
-  lock depends on partition pruning, which is not analyzed. The same goes for the queries of `COPY (query)`, `CREATE TABLE AS` and `REFRESH`. A session that holds only a partition is not seen by the gate for these.
+- Queries and `INSERT`, `UPDATE`, `DELETE`, `MERGE` on a partitioned table list every partition. Which of them are really locked depends on
+  partition pruning, which is not worked out: `WHERE id = 5` may lock only one. The report marks them ("if the statement reaches it"), and a
+  session that holds such a partition makes the gate say `✖ WAIT`, with the note `PARTITION_MAY_BE_PRUNED`.
 - Transaction age, state and application name come from the `setup-role --activity` function, which returns no
   query texts. A privileged role uses `pg_stat_activity`. Without either, the `ACTIVITY_HIDDEN` note is added.
 - With 8 or more sessions running a statement in this database (the median of the samples), a `SERVER_BUSY`

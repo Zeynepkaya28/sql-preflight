@@ -163,13 +163,23 @@ def _impact_rows(grid: Table, impact: ImpactReport) -> None:
 def _lock_rows(grid: Table, locks: LockReport) -> None:
     if locks.tables:
         lines = []
+        groups: dict[tuple, list[str]] = {}     # the partitions of a table that take the same lock share a line
         for lock in locks.tables:
+            key = (lock.level, *lock.reasons, lock.conditional) if lock.may_be_pruned else (lock.table,)
+            groups.setdefault(key, []).append(lock.table)
+        for lock in locks.tables:
+            names = groups.pop((lock.level, *lock.reasons, lock.conditional) if lock.may_be_pruned else (lock.table,), None)
+            if names is None:
+                continue
             style = "red" if lock.level >= 8 else "yellow" if lock.level >= 5 else ""
-            line = Text(f"{lock.table}: ")
+            more = msg(f" ve {len(names) - 5} bölüm daha", f" and {len(names) - 5} more partitions") if len(names) > 5 else ""
+            line = Text(f"{', '.join(names[:5])}{more}: ")
             line.append(lock.mode, style=style)
             line.append(f"  ({'; '.join(lock.reasons)})", style="dim")
             if lock.conditional:
                 line.append(msg(" koşullu", " conditional"), style="dim")
+            elif lock.may_be_pruned:
+                line.append(msg(" ifade o bölüme ulaşırsa", " if the statement reaches it"), style="dim")
             if lock.provenance != "pg_locks":
                 line.append(f" [{lock.provenance}]", style="dim")
             lines.append(line)

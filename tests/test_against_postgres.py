@@ -31,7 +31,6 @@ RELATIONS = "SELECT c.oid, n.nspname || '.' || c.relname, c.relkind::text FROM p
 DATA = "whether it fails depends on the rows"
 UNKNOWN = "the name is not in the snapshot: the report says so and the gate does not let it pass"
 MAYBE = "which of the joined tables a column of the view belongs to is not worked out: the report warns that the statement may fail"
-VIEW = "writes through a view are reported as not determined"
 NOT_REPORTED = {
     "CREATE UNIQUE INDEX ON p(t)": DATA,
     "UPDATE p SET id=999999 WHERE id=2999": DATA,
@@ -48,16 +47,8 @@ NOT_REPORTED = {
     "CREATE TABLE z(a int REFERENCES z(a))": "a foreign key of a new table to itself is not checked",
     "CREATE EXTENSION plpgsql": "the snapshot leaves plpgsql out",
     "DROP VIEW vj; ALTER TABLE f ALTER y TYPE bigint; CREATE VIEW vj AS SELECT p.id,f.y FROM p JOIN f ON f.p_id=p.id; ALTER TABLE f ALTER y TYPE numeric": MAYBE,
-    "INSERT INTO onev VALUES(1)": VIEW,
-    "UPDATE vj SET y=1": VIEW,
-    "INSERT INTO upv(nope) VALUES(1)": VIEW,
     **dict.fromkeys(["ALTER TABLE MixT ADD COLUMN z int", "CREATE TABLE z(LIKE nope)", "ALTER TABLE q DETACH PARTITION nope", "REINDEX INDEX nope",
                      "REFRESH MATERIALIZED VIEW nope", "SELECT * FROM nope", "SELECT nope(1)", "GRANT SELECT ON nope TO CURRENT_USER"], UNKNOWN),
-}
-# "Partition locks of plain queries and DML" in the README: which partitions remain after pruning is not worked out
-PARTITIONS_NOT_LISTED = {
-    "CREATE TABLE z AS SELECT * FROM q", "SELECT * FROM q", "SELECT * FROM q WHERE a=5", "INSERT INTO q VALUES (5,5)", "UPDATE q SET a=150 WHERE a=5",
-    "DELETE FROM p WHERE id=1", "DELETE FROM q WHERE a=1", "MERGE INTO q USING f ON f.x=q.a WHEN MATCHED THEN DELETE",
 }
 
 
@@ -128,7 +119,7 @@ def test_the_report_and_postgres_agree(db, snap, script):
     assert not any(before), f"PostgreSQL runs it: {before}"
     if failed is not None:
         assert bool(reported[failed]) != (script in NOT_REPORTED), f"{error}; reported: {reported[failed]}"
-        if NOT_REPORTED.get(script) in {UNKNOWN, VIEW}:
+        if NOT_REPORTED.get(script) == UNKNOWN:
             assert unchecked_statements(analysis)
         if NOT_REPORTED.get(script) == MAYBE:
             assert "COLUMN_MAY_BE_IN_USE" in _codes(analysis.statements[failed])
@@ -138,11 +129,11 @@ def test_the_report_and_postgres_agree(db, snap, script):
         return
     listed = {lock.table: lock.level for lock in analysis.statements[-1].locks.tables} if analysis.statements[-1].locks else {}
     missing = {name: level for name, level in locks.items() if listed.get(name, 0) < level}
-    assert bool(missing) == (script in PARTITIONS_NOT_LISTED), missing
+    assert not missing
 
 
 def test_every_exception_is_still_a_statement():
-    assert set(NOT_REPORTED) | PARTITIONS_NOT_LISTED <= set(STATEMENTS)
+    assert set(NOT_REPORTED) <= set(STATEMENTS)
 
 
 def test_the_files_of_a_ci_run_share_what_the_script_did(tmp_path, snap):

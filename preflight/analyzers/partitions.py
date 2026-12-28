@@ -16,8 +16,18 @@ from preflight.metadata.models import ForeignKey, Index, Table
 def lineage(resolver: Resolver, table: Table) -> list[Table]:
     """The partitioned table and the partitioned tables above it: a foreign key of any of them reaches it."""
     out = [table]
-    while out[-1].parent and (above := resolver.table(out[-1].parent)) is not None and above not in out:
+    while out[-1].is_partition and out[-1].parent and (above := resolver.table(out[-1].parent)) is not None and above not in out:
         out.append(above)
+    return out
+
+
+def above(resolver: Resolver, table: Table) -> list[Table]:
+    """The partitioned tables above a partition, without those the script has detached it from."""
+    out: list[Table] = []
+    for below, t in zip(up := lineage(resolver, table), up[1:]):
+        if below.qualified in resolver.objects.detached:
+            break
+        out.append(t)
     return out
 
 
@@ -35,7 +45,7 @@ def own_foreign_keys(resolver: Resolver, table: Table) -> list[ForeignKey]:
 
 def referencing_foreign_keys(resolver: Resolver, table: Table) -> list[ForeignKey]:
     """Foreign keys that point at a partitioned table or at one above it."""
-    return [fk for t in lineage(resolver, table) for fk in resolver.foreign_keys_referencing(t)]
+    return [fk for t in [table, *above(resolver, table)] for fk in resolver.foreign_keys_referencing(t)]
 
 
 def equivalent_foreign_key(resolver: Resolver, fk: ForeignKey, partition: Table) -> ForeignKey | None:

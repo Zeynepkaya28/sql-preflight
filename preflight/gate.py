@@ -21,6 +21,8 @@ https://www.postgresql.org/docs/18/monitoring-stats.html#MONITORING-PG-STAT-ACTI
   them back; their ``pg_locks`` rows have no ``pid`` (NULL). They are matched through
   ``pg_prepared_xacts`` and always count as blockers: they never end on their own.
   https://www.postgresql.org/docs/18/view-pg-prepared-xacts.html
+* Which partitions a query locks depends on partition pruning, which is not worked out: a session that holds any partition
+  the query may reach counts, and the note PARTITION_MAY_BE_PRUNED says so.
 * A statement whose locks are not all known (a DO block, a volatile function, a CASCADE, ...) makes the verdict
   ``unknown``: "go" would claim something that was not checked. ``allow_unknown`` (``--allow-unknown``) is for
   someone who has looked at those statements; they are still listed.
@@ -106,6 +108,7 @@ class Blocker:
     seen_in_samples: int
     session: Session | None = None
     prepared: str | None = None   # gid of the prepared transaction holding the lock
+    may_be_pruned: bool = False   # a partition that the migration's query may not reach (TableLock.may_be_pruned)
 
 
 @dataclass
@@ -158,6 +161,12 @@ def needed_locks(analysis: ScriptAnalysis) -> dict[str, LockMode]:
             if lock.table not in out or mode > out[lock.table]:
                 out[lock.table] = mode
     return out
+
+
+def prunable_partitions(analysis: ScriptAnalysis) -> set[str]:
+    """The partitions that are only locked if partition pruning does not leave them out."""
+    locks = [lock for sa in analysis.statements if sa.locks is not None for lock in sa.locks.tables if not lock.conditional]
+    return {lock.table for lock in locks if lock.may_be_pruned} - {lock.table for lock in locks if not lock.may_be_pruned}
 
 
 def unchecked_statements(analysis: ScriptAnalysis) -> list[UncheckedStatement]:
@@ -214,10 +223,11 @@ def check_gate(conn: psycopg.Connection, analysis: ScriptAnalysis, *, samples: i
         report.active_sessions = int(statistics.median(active))
     report.prepared = [PreparedXact(*row) for row in conn.execute(_PREPARED_SQL).fetchall()]
 
+    prunable = prunable_partitions(analysis)
     for (pid, rel, mode, granted, gid), count in sorted(seen.items(), key=lambda kv: (kv[0][0] or 0, kv[0][1:3])):
         if pid is None:   # prepared transaction: holds the lock until someone ends it
             report.blockers.append(Blocker(None, rel, _PG_LOCK_MODES[mode].label, needed[rel].label, granted,
-                                           count, None, gid or "?"))
+                                           count, None, gid or "?", rel in prunable))
             continue
         session = sessions.get(pid)
         age = session.xact_age if session and report.activity_source else None
@@ -225,7 +235,7 @@ def check_gate(conn: psycopg.Connection, analysis: ScriptAnalysis, *, samples: i
         long_enough = age is not None and age >= lock_timeout_s
         if long_enough or (age is None and persistent) or not granted:
             report.blockers.append(Blocker(pid, rel, _PG_LOCK_MODES[mode].label, needed[rel].label, granted, count,
-                                           session if report.activity_source else None))
+                                           session if report.activity_source else None, None, rel in prunable))
     if concurrent and report.activity_source:
         report.old_transactions = sorted(
             (s for s in sessions.values() if s.xact_age is not None and s.xact_age >= old_xact_s),
@@ -236,6 +246,14 @@ def check_gate(conn: psycopg.Connection, analysis: ScriptAnalysis, *, samples: i
             msg("CONCURRENTLY işlemleri veritabanındaki tüm eski transaction'ları bekler; transaction yaşları "
             "görünmediği için kontrol edilemedi ('setup-role --activity').", "CONCURRENTLY operations wait for every older transaction in the database; transaction ages are "
 "not visible, so this could not be checked ('setup-role --activity')."), Severity.WARNING))
+    if pruned := sorted({b.table for b in report.blockers if b.may_be_pruned}):
+        report.notes.append(Note(
+            "PARTITION_MAY_BE_PRUNED",
+            msg(f"{', '.join(pruned)}: bölümlenmiş bir tablonun bölümü. İfadenin WHERE koşulu ya da eklediği satırlar ona ulaşmıyorsa kilitlenmez ve "
+                "bu bir engel değildir; hangi bölümlerin kalacağı burada hesaplanmaz.",
+                f"{', '.join(pruned)}: a partition of a partitioned table. If the statement's WHERE clause rules it out, or no inserted row "
+                "goes there, it is not locked and this is no blocker; which partitions remain is not worked out here."),
+            Severity.INFO))
     if failing := failing_statements(analysis):
         numbers = ", ".join(f"#{i}" for i in failing)
         report.notes.append(Note(

@@ -16,7 +16,7 @@ from typing import TYPE_CHECKING, Any, Iterable
 from pglast import ast, enums, parse_sql
 from pglast.parser import ParseError
 
-from preflight.analyzers import functions, refused_content
+from preflight.analyzers import functions, refused_content, view_writes
 from preflight.analyzers.dependents import USES_COLUMN_TYPE, Reached, Root, column_roots, drop_roots, family, is_temporary, names
 from preflight.analyzers.lock_catalog import Work
 from preflight.i18n import msg
@@ -33,7 +33,14 @@ _KIND_NAMES = {"r": ("bir tablo", "a table"), "p": ("bölümlenmiş bir tablo", 
 _SYSTEM_COLUMNS = {"tableoid", "xmin", "cmin", "xmax", "cmax", "ctid"}
 # ALTER TABLE subcommands that a view or materialized view does not take
 _TABLES_ONLY = {"AT_AddColumn", "AT_DropColumn", "AT_AlterColumnType", "AT_SetNotNull", "AT_DropNotNull", "AT_AddConstraint",
-                "AT_DropConstraint", "AT_ValidateConstraint", "AT_AddIdentity", "AT_EnableRowSecurity", "AT_AttachPartition"}
+                "AT_DropConstraint", "AT_ValidateConstraint", "AT_AddIdentity", "AT_EnableRowSecurity", "AT_DisableRowSecurity",
+                "AT_ForceRowSecurity", "AT_NoForceRowSecurity", "AT_AttachPartition", "AT_AddInherit", "AT_DropInherit", "AT_AddOf", "AT_DropOf",
+                "AT_SetLogged", "AT_SetUnLogged", "AT_DropExpression", "AT_EnableTrig", "AT_EnableAlwaysTrig", "AT_EnableReplicaTrig",
+                "AT_DisableTrig", "AT_EnableTrigAll", "AT_DisableTrigAll", "AT_EnableTrigUser", "AT_DisableTrigUser", "AT_EnableRule",
+                "AT_EnableAlwaysRule", "AT_EnableReplicaRule", "AT_DisableRule"}
+# those that a materialized view takes and a view does not
+_NOT_A_VIEW = {"AT_SetStatistics", "AT_SetStorage", "AT_SetCompression", "AT_SetOptions", "AT_ResetOptions", "AT_SetTableSpace",
+               "AT_ClusterOn", "AT_DropCluster", "AT_ReplicaIdentity", "AT_SetAccessMethod"}
 # subcommands that name an existing column
 _NAMES_COLUMN = {"AT_ColumnDefault", "AT_SetNotNull", "AT_DropNotNull", "AT_SetStatistics", "AT_SetStorage", "AT_SetCompression",
                  "AT_AddIdentity", "AT_SetIdentity", "AT_DropIdentity", "AT_SetExpression", "AT_DropExpression", "AT_SetOptions",
@@ -516,12 +523,28 @@ class _Check:
         if not isinstance(node, ast.CreateTrigStmt):
             return
         name = self.r.relation(TableRef(node.relation.relname, node.relation.schemaname))[0]
+        row, instead, truncate = node.row, node.timing == 64, bool(node.events & 32)      # TRIGGER_TYPE_INSTEAD, TRIGGER_TYPE_TRUNCATE
+        if truncate and row:
+            self.fails("WRONG_OBJECT_KIND", msg("TRUNCATE trigger'ı FOR EACH ROW olamaz; ifade hata verir.", "A TRUNCATE trigger cannot be FOR EACH ROW; the statement fails."))
+        if (kind := self.kind(name)) in {"m", "S", "i"}:
+            tr, en = _KIND_NAMES[kind]
+            self.fails("WRONG_OBJECT_KIND", msg(f"{name} {tr}; trigger'ı olamaz.", f"{name} is {en}; it cannot have triggers."))
+        if kind == "v":
+            view = next((v for v in self.r.snapshot.views if v.qualified == name), None)
+            if view is not None and not node.replace and self.o.has_named("TRIGGER", name, node.trigname, {t.name for t in view.triggers or ()}):
+                self.exists(msg(f"{name} üzerinde {node.trigname} trigger'ı", f"The trigger {node.trigname} on {name}"))
+            if not instead and (row or truncate):
+                self.fails("WRONG_OBJECT_KIND", msg(f"{name} bir view; satır düzeyinde BEFORE/AFTER ya da TRUNCATE trigger'ı olamaz.",
+                                                    f"{name} is a view; it cannot have a row-level BEFORE or AFTER trigger, or a TRUNCATE trigger."))
+            if instead and (not row or node.columns or node.whenClause is not None):
+                self.fails("WRONG_OBJECT_KIND", msg("INSTEAD OF trigger FOR EACH ROW olmalıdır; kolon listesi ve WHEN koşulu alamaz. İfade hata verir.",
+                                                    "An INSTEAD OF trigger has to be FOR EACH ROW, without a column list or a WHEN condition; the statement fails."))
         found = self.table(name)
         if found is None:
             return
         if not node.replace and self.o.has_named("TRIGGER", name, node.trigname, {t.name for t in found.triggers}):
             self.exists(msg(f"{name} üzerinde {node.trigname} trigger'ı", f"The trigger {node.trigname} on {name}"))
-        if node.timing == 64 and found.kind in "rp":        # TRIGGER_TYPE_INSTEAD
+        if instead and found.kind in "rp":
             self.fails("WRONG_OBJECT_KIND", msg(f"{name} bir tablo; INSTEAD OF trigger yalnızca view'larda olur.",
                                                 f"{name} is a table; only views can have INSTEAD OF triggers."))
         self._columns_exist(name, [c.sval for c in node.columns or ()])
@@ -566,7 +589,7 @@ class _Check:
         name = self.r.relation(ddl.target_table)[0]
         subs, kind = ddl.subcommands, self.kind(name)
         if kind in {"v", "m"}:
-            wrong = [s.action for s in subs if s.raw_type in _TABLES_ONLY]
+            wrong = [s.action for s in subs if s.raw_type in _TABLES_ONLY or s.raw_type in (_NOT_A_VIEW if kind == "v" else {"AT_ColumnDefault"})]
             if wrong:
                 tr, en = _KIND_NAMES[kind]
                 self.fails("WRONG_OBJECT_KIND", msg(f"{name} {tr}; {wrong[0]} hata verir.", f"{name} is {en}; {wrong[0]} fails."))
@@ -1077,9 +1100,16 @@ class _Check:
     # ----------------------------------------------------------------- DML
 
     def modifications(self) -> None:
+        for w in view_writes.through(self.stmt):
+            if w.refused is not None:
+                self.fails("VIEW_NOT_UPDATABLE", w.refused)
         for m in self.stmt.modifications:
             name = self.r.relation(m.table)[0]
             kind = self.kind(name)
+            table = self.table(name)
+            if m.operation == "MERGE" and table is not None and any(self.o.has_named("RULE", name, r.name, {r.name}) for r in table.rules):
+                self.fails("WRONG_OBJECT_KIND", msg(f"{name} üzerinde rule var; MERGE rule'u olan bir tabloda çalışmaz, ifade hata verir.",
+                                                    f"{name} has rules; MERGE does not work on a table with rules, the statement fails."))
             if kind == "m" or (m.operation == "TRUNCATE" and kind in {"v", "S", "i"}):
                 tr, en = _KIND_NAMES[kind]
                 self.fails("WRONG_OBJECT_KIND", msg(f"{name} {tr}; {m.operation} hata verir.", f"{name} is {en}; {m.operation} fails."))
