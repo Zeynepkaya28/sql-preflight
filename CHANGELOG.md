@@ -1,6 +1,6 @@
 # Changelog
 
-## Unreleased
+## 0.4.52
 
 **Take a new snapshot for writes through views.** Older snapshots still work; such writes are then reported as unknown, as before.
 
