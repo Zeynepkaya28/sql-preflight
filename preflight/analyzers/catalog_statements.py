@@ -128,7 +128,7 @@ def analyze(a: "LockAnalyzer", stmt: ParsedStatement, locks: Any, report: "LockR
         a._stable_functions(stmt.functions_called, locks, report)
         for ref in stmt.tables_read:
             locks.add(resolver.relation(ref)[0], rule, "DECLARE CURSOR")
-            a._to_children(ref, rule, "DECLARE CURSOR", locks, report)
+            a._to_rows(ref, rule, "DECLARE CURSOR", locks, report)
             a.through_view(ref, rule, "DECLARE CURSOR", locks, report)
         return Work.NONE
 

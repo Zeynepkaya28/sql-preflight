@@ -165,11 +165,11 @@ def scan_definitions(snapshot: Snapshot) -> list[str]:
         kinds = secret_kinds(v.definition)
         if kinds:
             found.append(f"{v.schema}.{v.name} ({', '.join(kinds)})")
-    for t in snapshot.tables:
-        for trg in t.triggers:
-            kinds = secret_kinds(trg.definition)
+    for t in (*snapshot.tables, *snapshot.views):
+        for part in (*(t.triggers or ()), *(t.rules or ())):
+            kinds = secret_kinds(part.definition)
             if kinds:
-                found.append(f"{t.schema}.{t.name}.{trg.name} ({', '.join(kinds)})")
+                found.append(f"{t.schema}.{t.name}.{part.name} ({', '.join(kinds)})")
     if found:
         snapshot.notes.append(Note(
             "SECRETS_IN_DEFINITIONS",

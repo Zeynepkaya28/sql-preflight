@@ -339,6 +339,14 @@ class View:
     schema: str
     name: str
     definition: str | None             # None: locked during the snapshot
+    # None: not captured (older snapshot), or locked
+    triggers: list[Trigger] | None = None
+    rules: list[Rule] | None = None            # without the one that is the view's query
+    updatable: list[str] | None = None         # INSERT, UPDATE, DELETE: what works on it (pg_relation_is_updatable)
+
+    @property
+    def qualified(self) -> str:
+        return f"{self.schema}.{self.name}"
 
 
 @dataclass

@@ -210,6 +210,29 @@ def named_sequences(sql: str) -> list[str]:
     return found
 
 
+def body_of(function: Any) -> tuple[str, str | None]:
+    """(language, source) of a function of the snapshot; the source is None when it is not a string (BEGIN ATOMIC)."""
+    try:
+        node = parse_sql(function.definition)[0].stmt
+    except ParseError:
+        return "?", None
+    options = {o.defname: o.arg for o in node.options or ()}
+    source = None if node.sql_body is not None else "".join(s.sval for s in options.get("as") or () if isinstance(s, ast.String))
+    return options["language"].sval if "language" in options else "sql", source
+
+
+def own_search_path(definition: str) -> tuple[str, ...] | None:
+    """The search_path of the function's SET clause."""
+    try:
+        node = parse_sql(definition)[0].stmt
+    except ParseError:
+        return None
+    for o in node.options or ():
+        if o.defname == "set" and getattr(o.arg, "name", None) == "search_path":
+            return tuple(a.val.sval for a in o.arg.args or () if isinstance(getattr(a, "val", None), ast.String))
+    return None
+
+
 def reads(names: Iterable[str], resolver, redefined: set[str] | frozenset[str] = frozenset()) -> tuple[list[tuple[str, str]], list[str]]:
     """The tables that the called user functions read, as (table, function), those of the functions they call included,
     and the functions whose body cannot be read. Only STABLE and IMMUTABLE functions of the snapshot: they cannot write
@@ -283,5 +306,5 @@ def column_refs(node: Any) -> set[str]:
     return found
 
 
-__all__ = ["BUILTIN_AGGREGATES", "calls", "column_refs", "created_function", "declared_volatility", "lookup", "may_write", "named_sequences", "reads",
+__all__ = ["BUILTIN_AGGREGATES", "body_of", "calls", "column_refs", "created_function", "declared_volatility", "lookup", "may_write", "named_sequences", "own_search_path", "reads",
            "search_path", "search_paths", "split_name", "volatility_index", "writing_calls"]

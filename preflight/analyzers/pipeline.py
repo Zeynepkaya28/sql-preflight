@@ -14,6 +14,8 @@ from preflight.i18n import msg, count
 from dataclasses import dataclass, field
 from typing import Any
 
+from preflight.analyzers import view_writes
+from preflight.analyzers.broken_functions import BrokenFunctions
 from preflight.analyzers.dependents import ScriptObjects
 from preflight.analyzers.estimates import EstimateSource
 from preflight.analyzers.impact import ImpactAnalyzer, ImpactReport
@@ -209,6 +211,7 @@ def analyze_script(
             result.analysis_scope.append("plan_diff")
 
     ctx = ScriptContext()
+    broken = BrokenFunctions(resolver)
     local_timeout = False
     schema_changed: list[int] = []
     block: TransactionBlock | None = None
@@ -237,8 +240,10 @@ def analyze_script(
             ctx.lock_timeout_set = False
 
         unsure = point_source(source, resolver, stmt, given)
+        stmt = view_writes.expand(stmt, resolver)       # sa.statement stays as it is written
         sa.impact = impact_analyzer.analyze(stmt)
-        _correlation(sa, resolver, thresholds, result.estimate_source, source)
+        if stmt is sa.statement:        # its conditions and its text name the table, not a view
+            _correlation(sa, resolver, thresholds, result.estimate_source, source)
         if sa.impact is not None and schema_changed and any(n.code == "ESTIMATE_FAILED" for n in sa.impact.notes):
             earlier = ", #".join(map(str, schema_changed))
             sa.impact.info(
@@ -273,7 +278,9 @@ def analyze_script(
         _duration_range(sa)
         sa.migration = migration_analyzer.analyze(stmt, sa.locks, effects, lock_timeout_set=ctx.lock_timeout_set)
         resolver.note_reshape(stmt)
-        _batch_suggestion(sa, resolver, thresholds, ctx)
+        broken.follow(sa)
+        if stmt is sa.statement:
+            _batch_suggestion(sa, resolver, thresholds, ctx)
         sa.notes.extend(sequence_analyzer.analyze(stmt))
         sa.notes.extend(replication_analyzer.analyze(stmt))
         sa.notes.extend(wraparound_analyzer.analyze(stmt, sa.locks))
@@ -284,6 +291,8 @@ def analyze_script(
             block.statements.append(stmt.index)
             _merge_block_locks(block, sa)
         path.follow(stmt)
+    for sa in broken.report():
+        _score(sa, thresholds, accepted)
     path.reset()
     point_source(source, resolver, None, given)
 
@@ -313,7 +322,7 @@ def _merge_block_locks(block: TransactionBlock, sa: StatementAnalysis) -> None:
         reason = f"#{sa.statement.index} {sa.statement.statement_type}"
         cur = existing.get(lock.table)
         if cur is None:
-            new = TableLock(lock.table, lock.mode, lock.level, lock.provenance, [reason], lock.conditional)
+            new = TableLock(lock.table, lock.mode, lock.level, lock.provenance, [reason], lock.conditional, lock.may_be_pruned)
             block.locks.append(new)
             existing[lock.table] = new
         else:
@@ -322,6 +331,7 @@ def _merge_block_locks(block: TransactionBlock, sa: StatementAnalysis) -> None:
             if lock.level > cur.level:
                 cur.mode, cur.level, cur.provenance = lock.mode, lock.level, lock.provenance
             cur.conditional = cur.conditional and lock.conditional
+            cur.may_be_pruned = cur.may_be_pruned and lock.may_be_pruned
 
 
 def _finish_block(block: TransactionBlock, result: ScriptAnalysis) -> None:
@@ -426,7 +436,7 @@ def _batch_suggestion(sa: StatementAnalysis, resolver: Resolver, thresholds: Ris
 def _score(sa: StatementAnalysis, thresholds: RiskThresholds, accepted: dict[str, str] | None) -> None:
     sa.risk = assess_statement(sa, thresholds)
     inline, notes = inline_suppressions(sa.statement.leading_comments)
-    sa.notes.extend(notes)
+    sa.notes.extend(n for n in notes if n not in sa.notes)
     apply_acceptance(sa.risk, inline, origin="inline")
     apply_acceptance(sa.risk, accepted or {}, origin="config")
 

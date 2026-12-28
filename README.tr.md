@@ -279,7 +279,14 @@ içerir. Örnekler:
 - **PostgreSQL'in reddedeceği ifadeler** çalıştırılmadan önce hata (🔴) olarak bildirilir: zaten var olan ya da olmayan bir nesne, bir view'ın veya anahtarın
   kullandığı kolon, benzersiz anahtarı olmayan FK, `INSERT`'te fazla ya da eksik değer, ... Etkisi bilinmeyen bir ifadeden (`DO`, `CALL`, volatile fonksiyon) sonra
   bu yalnızca uyarıdır. Hata olmaması ifadenin başarılı olacağı anlamına gelmez. Denetlenmeyenler: satırlara bağlı her şey (yinelenen değerler, `NULL`'lar, FK değerleri),
-  yetkiler, bölüm sınırları, mevcut policy'ler, view'ların ve birden çok tablolu sorguların kolonları, gövdesi metin olarak yazılmış ve düşürülen nesneyi kullanan fonksiyonlar (bunu PostgreSQL de kaydetmez: fonksiyon sonra, çağrıldığında hata verir).
+  yetkiler, bölüm sınırları, mevcut policy'ler, view'ların (yazmalar dışında) ve birden çok tablolu sorguların kolonları.
+- **Betiğin hata vermeden bozduğu fonksiyonlar** (`FUNCTION_BREAKS`): PostgreSQL, metin olarak yazılmış bir gövdenin neleri kullandığını izlemez. Bir tabloyu,
+  kolonu, sequence'i veya fonksiyonu düşürmek ya da adını değiştirmek başarılı olur, fonksiyon ise bir sonraki çağrısında hata verir. Rapor bu fonksiyonları ve onları
+  trigger olarak çağıran tabloları adlandırır. Tam okunamayan bir gövde (dinamik SQL, başka diller) o adı içeriyorsa bildirilir (`FUNCTION_MAY_BREAK`).
+  Görülmeyenler: alanları artık uymayan bir değişkene `SELECT *` ve çalışma anında oluşturulan adlar.
+- **View üzerinden yazma**, alttaki tabloya kadar izlenir: satırları, trigger'ları, FK'leri ve kilitleri. View'ın `INSTEAD OF` trigger'ları ve rule'ları da izlenir;
+  view'ın izin vermediği bir yazma hatadır (`VIEW_NOT_UPDATABLE`). 0.4.52'den önceki snapshot'larda gereken bilgi yoktur: yazma "belirlenemedi" kalır. Yeni bir
+  snapshot alın. Betiğin kendisinin oluşturduğu, değiştirdiği ya da adını değiştirdiği view'lar için de böyledir.
 - Ölçümle bulunan ve göz ardı edilmesi kolay bazı davranışlar:
   - Bir FK'yi kaldırmak (`DROP CONSTRAINT`, `DROP TABLE`) **referans verilen** tabloda da
     ACCESS EXCLUSIVE alır.
@@ -684,7 +691,7 @@ preflight gate migrations/V42__add_column.sql --dsn-env PREFLIGHT_DSN && psql -f
   `DELETE` ve `MERGE`. Snapshot'ın kapsamadığı bir şemadaki alt tablo adıyla listelenir ve
   `INHERITANCE_CHILDREN_NOT_IN_SNAPSHOT` uyarısı verilir.
 - **Kilitleri bilinemeyen bir ifadeye asla "çalıştırılabilir" denmez.** `DO` blokları, `CALL`, volatile fonksiyonlar, dinamik SQL,
-  view'a yazma, 0.4.51'den önceki bir snapshot'la `... CASCADE` düşürme ve benzerleri `? TAM KONTROL EDİLEMEDİ` sonucunu verir ve
+  betiğin oluşturduğu, değiştirdiği ya da adını değiştirdiği bir view'a yazma, 0.4.51'den önceki bir snapshot'la `... CASCADE` düşürme ve benzerleri `? TAM KONTROL EDİLEMEDİ` sonucunu verir ve
   nedeniyle listelenir. Bunlara kendiniz bakın, sonra `--allow-unknown` ile çalıştırın: bilinen kilitler yine denetlenir,
   ifadeler yine listelenir ve engel yoksa çıkış kodu 0 olur.
 - `STATEMENTS_FAIL`, rapora göre kilitlerden bağımsız olarak hata verecek ifadeleri adlandırır. Kararı değiştirmez.
@@ -698,8 +705,9 @@ preflight gate migrations/V42__add_column.sql --dsn-env PREFLIGHT_DSN && psql -f
 - `REINDEX`, tabloyu yalnızca okuyan oturumları da bekler: bir sorgu, okuduğu tablonun bütün indekslerini kilitler.
 - Veriye bağlı kilitler (foreign key kontrolleri, bir trigger'ın yazdığı tablolar) `check` raporundadır, ama gate bunları
   beklemez.
-- Bölümlenmiş tabloda `SELECT`, `INSERT`, `UPDATE`, `DELETE` ve `MERGE` için yalnızca üst tablo listelenir: hangi
-  bölümlerin kilitleneceği bölüm elemeye (partition pruning) bağlıdır ve bu analiz edilmez. `COPY (sorgu)`, `CREATE TABLE AS` ve `REFRESH` sorguları için de böyledir. Gate, bu ifadelerde yalnızca bir bölümü tutan oturumu görmez.
+- Bölümlenmiş tabloda sorgular ile `INSERT`, `UPDATE`, `DELETE` ve `MERGE` için bütün bölümler listelenir. Gerçekte hangilerinin kilitleneceği
+  bölüm elemeye (partition pruning) bağlıdır ve bu hesaplanmaz: `WHERE id = 5` yalnızca birini kilitleyebilir. Rapor onları "ifade o bölüme
+  ulaşırsa" diye işaretler; böyle bir bölümü tutan bir oturum varsa gate, `PARTITION_MAY_BE_PRUNED` notuyla `✖ BEKLEYİN` der.
 - Transaction yaşı, durum ve uygulama adı `setup-role --activity` fonksiyonundan alınır. Bu fonksiyon sorgu
   metni döndürmez. Yetkili bir rolde `pg_stat_activity` kullanılır. İkisi de yoksa `ACTIVITY_HIDDEN`
   notu eklenir.

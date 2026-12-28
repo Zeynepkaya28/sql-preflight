@@ -575,14 +575,15 @@ def gate(
             who = f"{s.usename or '?'} / {s.application_name or '-'} / {s.state or '?'}" if s else msg("oturum bilgisi gizli", "session details hidden")
             age = msg(f", transaction {s.xact_age:,.0f} sn", f", transaction {s.xact_age:,.0f} s") if s and s.xact_age is not None else ""
             queue = msg(" (kuyrukta bekliyor)", " (waiting in the queue)") if not b.granted else ""
+            wants, needs = ("isteyebilir", "may need") if b.may_be_pruned else ("istiyor", "needs")
             if b.prepared is not None:
                 console.print(msg(f"  • prepared transaction '{b.prepared}': {b.table} üzerinde {b.held_mode}; migration "
-                                  f"{b.needed_mode} istiyor (COMMIT PREPARED / ROLLBACK PREPARED edilene kadar sürer)",
-                                  f"  • prepared transaction '{b.prepared}': {b.held_mode} on {b.table}; the migration needs "
+                                  f"{b.needed_mode} {wants} (COMMIT PREPARED / ROLLBACK PREPARED edilene kadar sürer)",
+                                  f"  • prepared transaction '{b.prepared}': {b.held_mode} on {b.table}; the migration {needs} "
                                   f"{b.needed_mode} (held until COMMIT PREPARED / ROLLBACK PREPARED)"))
                 continue
             console.print(msg(f"  • pid {b.pid}: {b.table} üzerinde {b.held_mode}{queue}; migration {b.needed_mode} "
-                          f"istiyor ({who}{age})", f"  • pid {b.pid}: {b.held_mode} on {b.table}{queue}; the migration needs {b.needed_mode} "
+                          f"{wants} ({who}{age})", f"  • pid {b.pid}: {b.held_mode} on {b.table}{queue}; the migration {needs} {b.needed_mode} "
 f"({who}{age})"))
         for s in report.old_transactions:
             console.print(msg(f"  • pid {s.pid}: {s.xact_age:,.0f} sn'dir açık transaction ({s.usename or '?'} / "

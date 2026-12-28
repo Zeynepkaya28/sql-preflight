@@ -399,7 +399,6 @@ def test_no_false_unknowns(snap, sql):
 ])
 def test_the_tables_under_a_query(db, snap, sql):
     real = _real(db, sql)
-    real.pop("sp_a.pt1", None)      # README: the partitions a query reads are not listed
     assert _locks(_run(sql, snap)[-1]) == real
 
 

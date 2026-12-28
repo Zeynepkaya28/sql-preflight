@@ -18,7 +18,7 @@ from dataclasses import dataclass, field
 from typing import Any
 
 from pglast import ast, parse_plpgsql, parse_sql
-from pglast.parser import ParseError
+from pglast.parser import ParseError, scan
 
 from preflight.parser import parse as parse_sql_script
 from preflight.parser.parse import PURE_BUILTINS
@@ -110,10 +110,69 @@ def _walk_plpgsql(node: Any, result: FunctionBodyAnalysis) -> None:
                 result.may_raise = True
         elif key == "PLpgSQL_expr" and isinstance(value, dict):
             query = value.get("query", "")
-            # parseMode 0 = complete SQL statement, otherwise an expression
-            _absorb_sql(result, query if value.get("parseMode", 0) == 0 else f"SELECT {query}")
+            _absorb_sql(result, _as_statement(query, value.get("parseMode", 0)))
             continue
         _walk_plpgsql(value, result)
+
+
+def _as_statement(query: str, mode: int) -> str:
+    """An expression of PL/pgSQL as a SELECT. ``mode`` is RawParseMode (src/include/parser/parser.h): 0 a statement, 2 an
+    expression, 3 to 5 an assignment, whose target may name a column (NEW.total) or have subscripts."""
+    if mode == 0:
+        return query
+    return f"SELECT {query if mode < 3 else _assignment(query)[1]}"
+
+
+def _assignment(query: str) -> tuple[str, str]:
+    """(target, value)"""
+    depth = 0
+    for token in scan(query):
+        depth += {"ASCII_91": 1, "ASCII_40": 1, "ASCII_93": -1, "ASCII_41": -1}.get(token.name, 0)
+        if depth == 0 and token.name in {"COLON_EQUALS", "ASCII_61"}:
+            return query[:token.start], query[token.end + 1:]
+    return "NULL", query
+
+
+def _parse_plpgsql(source: str) -> Any:
+    return parse_plpgsql("CREATE FUNCTION preflight_tmp() RETURNS trigger LANGUAGE plpgsql AS "
+                         f"$preflight_body${source}$preflight_body$")
+
+
+def embedded_sql(language: str, source: str | None) -> tuple[list[str], list[str], bool]:
+    """(the SQL statements of a function's body, the %TYPE and %ROWTYPE it declares, whether that is all of it)."""
+    if language == "sql" and source is not None:
+        return [source], [], True
+    if language != "plpgsql" or source is None:
+        return [], [], False
+    try:
+        tree = _parse_plpgsql(source)
+    except ParseError:
+        return [], [], False
+    queries: list[str] = []
+    types: list[str] = []
+    dynamic = False
+
+    def walk(node: Any) -> None:
+        nonlocal dynamic
+        if isinstance(node, list):
+            for item in node:
+                walk(item)
+        elif isinstance(node, dict):
+            for key, value in node.items():
+                if key in _DYNAMIC_NODES or (key == "PLpgSQL_stmt_open" and "dynquery" in value):
+                    dynamic = True
+                if key == "PLpgSQL_type" and "%" in value.get("typname", ""):
+                    types.append(value["typname"])
+                if key == "PLpgSQL_expr":
+                    query, mode = value.get("query", ""), value.get("parseMode", 0)
+                    queries.append(_as_statement(query, mode))
+                    if mode >= 3:
+                        queries.append(f"SELECT {_assignment(query)[0]}")
+                    continue
+                walk(value)
+
+    walk(tree)
+    return queries, types, not dynamic
 
 
 @functools.lru_cache(maxsize=512)
@@ -124,12 +183,8 @@ def analyze_function_body(language: str, source: str | None) -> FunctionBodyAnal
         result.problems.append(msg("Fonksiyon kaynağı yok.", "No function source."))
         return result
     if language == "plpgsql":
-        wrapped = (
-            "CREATE FUNCTION preflight_tmp() RETURNS trigger LANGUAGE plpgsql AS "
-            f"$preflight_body${source}$preflight_body$"
-        )
         try:
-            tree = parse_plpgsql(wrapped)
+            tree = _parse_plpgsql(source)
         except ParseError as exc:
             result.analyzable = False
             result.problems.append(msg(f"PL/pgSQL gövdesi ayrıştırılamadı: {exc.args[0] if exc.args else exc}", f"Could not parse the PL/pgSQL body: {exc.args[0] if exc.args else exc}"))

@@ -159,7 +159,7 @@ f"{text(stmt.statement_type)}</summary>"), "", code_block(stmt.sql), ""]
             if m.estimate.rows is not None:
                 parts.append(msg(f"- Etkilenecek satır: **~{m.estimate.rows:,.0f}** ({text(m.table)}, güven: {m.estimate.confidence})", f"- Rows affected: **~{m.estimate.rows:,.0f}** ({text(m.table)}, confidence: {m.estimate.confidence})"))
     if sa.locks is not None and sa.locks.tables:
-        locks = ", ".join(f"{text(l.table)}: {l.mode}" for l in sa.locks.tables[:4])
+        locks = ", ".join(f"{text(l.table)}: {l.mode}" for l in [l for l in sa.locks.tables if not l.may_be_pruned][:4])
         parts.append(msg(f"- Kilitler: {locks}", f"- Locks: {locks}"))
     if sa.migration is not None:
         source = msg("gölgede ölçüldü", "measured in the shadow") if sa.migration.work_source == "shadow" else msg("kurallarla tahmin", "estimated by rules")

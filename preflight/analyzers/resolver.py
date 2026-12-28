@@ -519,9 +519,12 @@ class Resolver:
             if fk.ref_schema == table.schema and fk.ref_table == table.name and not fk.is_inherited
         ]
 
-    def remaining_foreign_keys_referencing(self, table: Table) -> list[ForeignKey]:
-        """The same, without those that an earlier statement of the script dropped, or whose table it dropped."""
-        return [fk for fk in self.foreign_keys_referencing(table) if not {(f"{fk.schema}.{fk.table}", fk.name), (f"{fk.schema}.{fk.table}", "")}
+    def remaining_foreign_keys_referencing(self, table: Table, above: bool = False) -> list[ForeignKey]:
+        """The same, without those that an earlier statement of the script dropped, or whose table it dropped. ``above``:
+        also those that point at a partitioned table that this one is a partition of; they are checked for its rows too."""
+        from preflight.analyzers.partitions import referencing_foreign_keys
+
+        return [fk for fk in (referencing_foreign_keys(self, table) if above else self.foreign_keys_referencing(table)) if not {(f"{fk.schema}.{fk.table}", fk.name), (f"{fk.schema}.{fk.table}", "")}
                 & self.dropped_constraints and f"{fk.schema}.{fk.table}" not in self.objects.gone]
 
     def foreign_keys_from(self, table: Table) -> list[ForeignKey]:

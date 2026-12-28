@@ -36,11 +36,11 @@ from preflight.analyzers.lock_catalog import (
     blocked_operations,
     conflicts,
 )
-from preflight.analyzers import catalog_statements, dependents, functions, inheritance, partitions, refused
+from preflight.analyzers import catalog_statements, dependents, functions, inheritance, partitions, refused, view_writes
 from preflight.analyzers.resolver import Resolver, TypeChange
 from preflight.analyzers.resources import ResourceEstimate, estimate_resources, fmt_bytes
 from preflight.common import Note, Severity
-from preflight.metadata.models import Column, ForeignKey, Index, Table
+from preflight.metadata.models import Column, ForeignKey, Index, Table, View
 from preflight.parser.models import ParsedStatement, StatementCategory, TableRef
 
 LONG_LOCK_SECONDS = 1.0
@@ -83,6 +83,9 @@ class TableLock:
     provenance: str
     reasons: list[str] = field(default_factory=list)
     conditional: bool = False
+    # a partition of a table that the statement names: locked unless partition pruning leaves it out, which is not
+    # worked out here. The gate checks it.
+    may_be_pruned: bool = False
 
 
 @dataclass
@@ -217,14 +220,15 @@ class _LockSet:
     def __init__(self) -> None:
         self.locks: dict[str, TableLock] = {}
 
-    def add(self, table: str, rule: LockRule, reason: str, *, conditional: bool = False) -> None:
+    def add(self, table: str, rule: LockRule, reason: str, *, conditional: bool = False, may_be_pruned: bool = False) -> None:
         current = self.locks.get(table)
         if current is None:
-            self.locks[table] = TableLock(table, rule.mode.label, int(rule.mode), rule.provenance, [reason], conditional)
+            self.locks[table] = TableLock(table, rule.mode.label, int(rule.mode), rule.provenance, [reason], conditional, may_be_pruned)
             return
         if reason not in current.reasons:
             current.reasons.append(reason)
         current.conditional = current.conditional and conditional
+        current.may_be_pruned = current.may_be_pruned and may_be_pruned
         if int(rule.mode) > current.level:
             current.mode, current.level, current.provenance = rule.mode.label, int(rule.mode), rule.provenance
 
@@ -374,7 +378,10 @@ class LockAnalyzer:
 
     def _opaque_calls(self, stmt: ParsedStatement, report: LockReport, resolver: Resolver | None = None) -> None:
         """The functions a statement runs may lock any table; see functions.py for which ones cannot."""
-        opaque = functions.may_write(stmt.functions_called, resolver or self.resolver, self.redefined)
+        self._opaque_functions(stmt.functions_called, report, resolver)
+
+    def _opaque_functions(self, names: list[str], report: LockReport, resolver: Resolver | None = None) -> None:
+        opaque = functions.may_write(names, resolver or self.resolver, self.redefined)
         if opaque:
             names = ", ".join(opaque)
             report.warn("FUNCTION_LOCKS_UNKNOWN",
@@ -624,7 +631,7 @@ class LockAnalyzer:
             for ref in stmt.tables_read:
                 locks.add(q(ref), STATEMENT_LOCKS["SELECT"], op)
                 if runs:
-                    self._to_children(ref, STATEMENT_LOCKS["SELECT"], op, locks, report)
+                    self._to_rows(ref, STATEMENT_LOCKS["SELECT"], op, locks, report)
                     self.through_view(ref, STATEMENT_LOCKS["SELECT"], op, locks, report)
             for ref in stmt.tables_written:
                 name, exists = self.resolver.relation(ref)
@@ -663,13 +670,19 @@ class LockAnalyzer:
             rule = STATEMENT_LOCKS["DML_TARGET"] if stmt.statement_type == "COPY FROM" else STATEMENT_LOCKS["SELECT"]
             for ref in stmt.tables_written + stmt.tables_read:
                 locks.add(q(ref), rule, stmt.statement_type)
+            if stmt.statement_type == "COPY FROM":
+                for ref in stmt.tables_written:
+                    self._to_partitions(ref, rule, stmt.statement_type, locks, report, may_be_pruned=True)
+                    self._copied_into(stmt, ref, locks, report)
+                if impact is not None:
+                    self._trigger_locks(impact, locks, report)
             if stmt.statement_type == "COPY TO":
                 if stmt.modifications:      # COPY (DELETE ... RETURNING ...) TO: the statement runs like any other
                     return self._dml(stmt, impact, locks, report)
                 if _parse_sql(stmt.sql)[0].stmt.query is not None:
                     self._opaque_calls(stmt, report)
                     for ref in stmt.tables_read:
-                        self._to_children(ref, rule, stmt.statement_type, locks, report)
+                        self._to_rows(ref, rule, stmt.statement_type, locks, report)
                         self.through_view(ref, rule, stmt.statement_type, locks, report)
                     return Work.ROWS, None, []
                 for ref in stmt.tables_read:
@@ -707,24 +720,26 @@ class LockAnalyzer:
             if name not in targets:
                 reason = ", ".join(stmt.row_locking) if stmt.row_locking else msg("okuma", "read")
                 locks.add(name, read_rule, reason)
-                self._to_children(ref, read_rule, reason, locks, report)
+                self._to_rows(ref, read_rule, reason, locks, report)
                 self.through_view(ref, read_rule, reason, locks, report)
+        for w in view_writes.through(stmt):
+            self._view_locks(w, w.operation, locks, report)
         for m in stmt.modifications:
+            if self._is_view(m.table):      # _view_locks: a trigger or a rule writes instead, or it is not known what does
+                continue
             locks.add(q(m.table), STATEMENT_LOCKS["DML_TARGET"], m.operation)
-            if self._is_view(m.table):
-                report.warn("LOCKS_UNKNOWN",
-                            msg(f"{q(m.table)} bir view: {m.operation} işleminin yazdığı tabloların kilitleri belirlenmiyor.",
-                                f"{q(m.table)} is a view: the locks on the tables the {m.operation} writes to are not determined."),
-                            incomplete=True)
             table = self.resolver.table(m.table)
-            self._rule_locks(table, m.events, locks, report, frozenset())
+            name = q(m.table)
+            made = View(name.rpartition(".")[0], name.rpartition(".")[2], None) if name in self.resolver.objects.created else None
+            self._rule_locks(table or made, m.events, locks, report, frozenset())
+            if table is not None and {"INSERT", "UPDATE"} & set(m.events):
+                self._above(table, m.operation, locks)
             if table is not None and "INSERT" in m.events:
-                if table.is_partition and table.parent:     # the partition's own bound is checked
-                    locks.add(table.parent, STATEMENT_LOCKS["SELECT"], msg("INSERT: bölümün üst tablosu", "INSERT: parent of the partition"))
                 self._default_sequences(table.qualified, m.columns, locks)
             if table is not None:
                 self._explicit_defaults(stmt, table, locks)
             # INSERT writes to the named table alone; its children are not even locked
+            self._to_partitions(m.table, STATEMENT_LOCKS["DML_TARGET"], m.operation, locks, report, may_be_pruned=True)
             children = [] if m.operation == "INSERT" else self._to_children(m.table, STATEMENT_LOCKS["DML_TARGET"], m.operation, locks, report)
             if table is None:
                 continue
@@ -732,34 +747,20 @@ class LockAnalyzer:
                 deleted = "DELETE" in m.events
                 if fk.enforced and (deleted or m.columns is None or set(fk.ref_columns) & set(m.columns)):
                     acts = {fk.on_delete if deleted else "", fk.on_update if "UPDATE" in m.events else ""} - {"", "NO ACTION", "RESTRICT"}
-                    locks.add(f"{fk.schema}.{fk.table}", STATEMENT_LOCKS["FK_CHILD_ACTION" if acts else "FK_CHILD_CHECK"],
-                              msg(f"FK kontrolü ({fk.name})", f"FK check ({fk.name})"), conditional=True)
+                    self._foreign_key_lock(TableRef(fk.table, fk.schema), "FK_CHILD_ACTION" if acts else "FK_CHILD_CHECK", fk.name, locks, report)
             if "INSERT" in m.events or "UPDATE" in m.events:
                 changed = [table, *(t for t in map(self.resolver.table, children) if t is not None and "UPDATE" in m.events)]
-                for fk in [fk for t in changed for fk in self.resolver.foreign_keys_from(t)]:
+                for fk in [fk for t in changed for fk in partitions.own_foreign_keys(self.resolver, t)]:
                     if not fk.enforced:
                         continue
                     touched = "INSERT" in m.events or m.columns is None or set(fk.columns) & set(m.columns)
                     if touched:
-                        locks.add(f"{fk.ref_schema}.{fk.ref_table}", STATEMENT_LOCKS["FK_PARENT_CHECK"],
-                                  msg(f"FK kontrolü ({fk.name})", f"FK check ({fk.name})"), conditional=True)
+                        self._foreign_key_lock(TableRef(fk.ref_table, fk.ref_schema), "FK_PARENT_CHECK", fk.name, locks, report)
 
         if impact is not None:
             self._cascade_locks(impact.cascade, locks, report)
-            for trig in impact.triggers:
-                for w in trig.body.writes:
-                    locks.add(self.resolver.qualified(TableRef.parse(w.table)),
-                              STATEMENT_LOCKS["DML_TARGET"], f"trigger {trig.trigger}", conditional=True)
-                    if w.operation in {"INSERT", "MERGE"}:
-                        self._default_sequences(self.resolver.qualified(TableRef.parse(w.table)), None, locks)
-                for r in trig.body.reads:
-                    locks.add(self.resolver.qualified(TableRef.parse(r)),
-                              STATEMENT_LOCKS["SELECT"], f"trigger {trig.trigger}", conditional=True)
+            self._trigger_locks(impact, locks, report)
             report.row_locks = self._row_locks(stmt, impact)
-            if any(not t.body.analyzable for t in impact.triggers):
-                report.warn("TRIGGER_LOCKS_UNKNOWN",
-                            msg("Statik analiz edilemeyen trigger'ların alacağı ek kilitler bilinmiyor.", "Additional locks taken by triggers that cannot be analyzed statically are unknown."),
-                            incomplete=True)
         if stmt.statement_type == "SELECT INTO":
             self._opaque_calls(stmt, report)
             self._stable_functions(stmt.functions_called, locks, report)
@@ -774,12 +775,122 @@ class LockAnalyzer:
         work = Work.ROWS if stmt.modifications else Work.NONE
         return work, None, []
 
+    def _trigger_locks(self, impact: ImpactReport, locks: _LockSet, report: LockReport) -> None:
+        for trig in impact.triggers:
+            for w in trig.body.writes:
+                self._indirect_write(TableRef.parse(w.table), w.operation, f"trigger {trig.trigger}", locks, report, conditional=True)
+                if w.operation in {"INSERT", "MERGE"}:
+                    self._default_sequences(self.resolver.qualified(TableRef.parse(w.table)), None, locks)
+            for r in trig.body.reads:
+                ref, reason = TableRef.parse(r), f"trigger {trig.trigger}"
+                locks.add(self.resolver.relation(ref)[0], STATEMENT_LOCKS["SELECT"], reason, conditional=True)
+                self._to_rows(ref, STATEMENT_LOCKS["SELECT"], reason, locks, report, conditional=True)
+                self.through_view(ref, STATEMENT_LOCKS["SELECT"], reason, locks, report, conditional=True)
+        if any(not t.body.analyzable for t in impact.triggers):
+            report.warn("TRIGGER_LOCKS_UNKNOWN",
+                        msg("Statik analiz edilemeyen trigger'ların alacağı ek kilitler bilinmiyor.", "Additional locks taken by triggers that cannot be analyzed statically are unknown."),
+                        incomplete=True)
+
+    def _copied_into(self, stmt: ParsedStatement, ref: TableRef, locks: _LockSet, report: LockReport) -> None:
+        """COPY FROM fires triggers and checks foreign keys like an INSERT, but applies no rules, and it writes to a view only
+        through an INSTEAD OF INSERT trigger (https://www.postgresql.org/docs/18/sql-copy.html)."""
+        name, table = self.resolver.relation(ref)[0], self.resolver.table(ref)
+        columns = [c.sval for c in _parse_sql(stmt.sql)[0].stmt.attlist or ()] or None
+        if table is not None and table.kind != "m":
+            self._above(table, stmt.statement_type, locks)
+            if columns is not None:     # without a list the file has every column
+                self._default_sequences(table.qualified, columns, locks)
+            for fk in partitions.own_foreign_keys(self.resolver, table):
+                if fk.enforced and (columns is None or set(fk.columns) & set(columns)):
+                    self._foreign_key_lock(TableRef(fk.ref_table, fk.ref_schema), "FK_PARENT_CHECK", fk.name, locks, report)
+            return
+        view = next((v for v in self.resolver.snapshot.views if v.qualified == name), None)
+        objects = self.resolver.objects
+        if name in objects.created_views or view is not None and view.triggers is None:
+            report.warn("LOCKS_UNKNOWN", msg(f"{name} view'ının INSTEAD OF trigger'ları bilinmiyor (view betikte oluşturuldu ya da snapshot eski); "
+                                             "yazdıkları tablolar da kilitlenir.",
+                                             f"The INSTEAD OF triggers of the view {name} are not known (the script creates the view, or the snapshot is "
+                                             "old); the tables they write to are locked too."), incomplete=True)
+        elif (view is not None and not any(t.timing == "INSTEAD OF" and "INSERT" in t.events for t in objects.triggers_of(view))
+              or view is None and self.resolver.relation_kinds.get(name) == "m" and name not in objects.created):
+            report.error("COPY_NOT_A_TABLE", msg(f"{name} bir view; COPY ... FROM ona yalnızca bir INSTEAD OF INSERT trigger'ı varsa yazabilir. İfade hata verir.",
+                                                 f"{name} is a view; COPY ... FROM can only write to it if it has an INSTEAD OF INSERT trigger. The statement fails."))
+
+    def _above(self, table: Table, reason: str, locks: _LockSet) -> None:
+        """The tables above a partition: its own bound is read from them. Measured in pg_locks on PostgreSQL 18: when rows are
+        written to a partition, and for every query on a partition that is partitioned itself."""
+        for t in partitions.above(self.resolver, table):
+            locks.add(t.qualified, STATEMENT_LOCKS["SELECT"], msg(f"{reason}: bölümün üst tablosu", f"{reason}: parent of the partition"))
+
+    def _foreign_key_lock(self, ref: TableRef, key: str, name: str, locks: _LockSet, report: LockReport) -> None:
+        reason = msg(f"FK kontrolü ({name})", f"FK check ({name})")
+        locks.add(ref.qualified, STATEMENT_LOCKS[key], reason, conditional=True)
+        self._to_partitions(ref, STATEMENT_LOCKS[key], reason, locks, report, conditional=True, may_be_pruned=True)
+
+    def _view_locks(self, w: view_writes.ViewWrite, reason: str, locks: _LockSet, report: LockReport, conditional: bool = False,
+                    seen: frozenset[str] = frozenset()) -> None:
+        """The views that a write goes through and what their queries, rules and triggers lock; not the table under them."""
+        rule, read = STATEMENT_LOCKS["DML_TARGET"], STATEMENT_LOCKS["SELECT"]
+        for name in w.views:
+            locks.add(name, rule, reason, conditional=conditional)
+        if w.unknown is not None or w.refused is not None:
+            if w.unknown is not None:
+                report.warn("LOCKS_UNKNOWN", w.unknown + msg(" O tablolar da kilitlenir.", " Those tables are locked too."), incomplete=True)
+            return
+        inner = Resolver(self.resolver.snapshot, None)      # as in through_view
+        for name in dict.fromkeys(inner.relation(t)[0] for t in w.reads):
+            ref, under = TableRef.parse(name), f"{reason} ({w.views[-1]})"
+            locks.add(name, read, under, conditional=conditional)
+            self._to_rows(ref, read, under, locks, report, conditional=conditional)
+            self.through_view(ref, read, under, locks, report, conditional=conditional)
+        self._opaque_functions(w.calls, report, inner)
+        self._stable_functions(w.calls, locks, report)
+        last = w.triggered or w.instead
+        if last is not None and w.events != ["INSERT"]:     # the rows to write are read from the view
+            self.through_view(TableRef(last.name, last.schema), read, reason, locks, report, conditional=conditional)
+        for view in w.ruled:
+            self._rule_locks(view, w.events, locks, report, seen, conditional=conditional)
+        for name in w.views:        # a view's column can have a default of its own
+            if "INSERT" in w.events:
+                self._default_sequences(name, [], locks)
+        if w.table is not None and "INSERT" in w.events and w.inserted is not None:
+            self._default_sequences(w.table.qualified, w.inserted, locks)
+
+    def _indirect_write(self, ref: TableRef, operation: str, reason: str, locks: _LockSet, report: LockReport, conditional: bool = False,
+                        resolver: Resolver | None = None, seen: frozenset[str] = frozenset(), events: list[str] | None = None) -> None:
+        """A write by a rule or a trigger: the table, or the one under the view that is written to."""
+        rule, events = STATEMENT_LOCKS["DML_TARGET"], events or [operation]
+        name = (resolver or self.resolver).relation(ref)[0]
+        if operation != "TRUNCATE" and (w := view_writes.resolve(self.resolver, name, operation, events)) is not None:
+            self._view_locks(w, reason, locks, report, conditional, seen)
+            if w.table is None:
+                return
+            ref, name = w.table, w.table.qualified
+        schema, _, bare = name.rpartition(".")
+        ref, table = TableRef(bare, schema or None, ref.only), self.resolver.table(name)
+        locks.add(name, rule, reason, conditional=conditional)
+        self._to_partitions(ref, rule, reason, locks, report, conditional=conditional, may_be_pruned=True)
+        if operation != "INSERT":
+            self._to_children(ref, rule, reason, locks, report, conditional=conditional)
+        self._rule_locks(table, events, locks, report, seen, conditional=conditional)
+        for fk in partitions.own_foreign_keys(self.resolver, table) if table is not None and {"INSERT", "UPDATE"} & set(events) else []:
+            if fk.enforced:
+                self._foreign_key_lock(TableRef(fk.ref_table, fk.ref_schema), "FK_PARENT_CHECK", fk.name, locks, report)
+        for fk in partitions.referencing_foreign_keys(self.resolver, table) if table is not None and {"DELETE", "UPDATE"} & set(events) else []:
+            if fk.enforced:
+                self._foreign_key_lock(TableRef(fk.table, fk.schema), "FK_CHILD_ACTION", fk.name, locks, report)
+
     def _explicit_defaults(self, stmt: ParsedStatement, table: Table, locks: _LockSet) -> None:
         """Columns that are named and still take their default: VALUES (DEFAULT), SET c = DEFAULT, and an identity column
         with OVERRIDING USER VALUE."""
         node = _parse_sql(stmt.sql)[0].stmt
-        if not isinstance(node, (_ast.InsertStmt, _ast.UpdateStmt)) or self.resolver.relation(
-                TableRef(node.relation.relname, node.relation.schemaname))[0] != table.qualified:
+        if not isinstance(node, (_ast.InsertStmt, _ast.UpdateStmt)):
+            return
+        name = self.resolver.relation(TableRef(node.relation.relname, node.relation.schemaname))[0]
+        if name != table.qualified:
+            # through a view: its columns are not matched with the DEFAULTs, all of the table's sequences count
+            if any(name in w.views for w in view_writes.through(stmt)) and "DEFAULT" in stmt.sql.upper():
+                self._default_sequences(table.qualified, [], locks)
             return
         if isinstance(node, _ast.UpdateStmt):
             columns = {t.name for t in node.targetList if isinstance(t.val, _ast.SetToDefault)}
@@ -813,7 +924,8 @@ class LockAnalyzer:
         self.resolver.created_in_script.add(name)
         return name
 
-    def _rule_locks(self, table: Table | None, events: list[str], locks: _LockSet, report: LockReport, seen: frozenset[str]) -> None:
+    def _rule_locks(self, table: Table | View | None, events: list[str], locks: _LockSet, report: LockReport, seen: frozenset[str],
+                    conditional: bool = False) -> None:
         """The tables that the actions of the table's rules (CREATE RULE) name: the rewritten statement locks them whether
         any row is affected or not. https://www.postgresql.org/docs/18/rules-update.html; measured in pg_locks on
         PostgreSQL 18 (tests/test_against_postgres.py)."""
@@ -821,10 +933,12 @@ class LockAnalyzer:
 
         if table is None or table.qualified in seen:
             return
-        inner = Resolver(self.resolver.snapshot, None)      # as in through_view
-        for rule in table.rules:
+        objects = self.resolver.objects
+        for rule in objects.rules_of(table):
             if rule.event not in events:
                 continue
+            # a rule of the script has the names as they are written, the snapshot's as in through_view
+            inner = self.resolver if (table.qualified, rule.name) in objects.rules else Resolver(self.resolver.snapshot, None)
             parsed = parse(rule.definition) if rule.definition else None
             if parsed is None or not parsed.ok:
                 report.warn("LOCKS_UNKNOWN",
@@ -837,15 +951,11 @@ class LockAnalyzer:
             for ref in action.tables_read:
                 if ref.schema is not None or ref.name not in {"old", "new"}:
                     under = TableRef.parse(inner.relation(ref)[0])
-                    locks.add(under.qualified, STATEMENT_LOCKS["SELECT"], reason)
-                    self._to_children(under, STATEMENT_LOCKS["SELECT"], reason, locks, report)
-                    self.through_view(under, STATEMENT_LOCKS["SELECT"], reason, locks, report)
+                    locks.add(under.qualified, STATEMENT_LOCKS["SELECT"], reason, conditional=conditional)
+                    self._to_rows(under, STATEMENT_LOCKS["SELECT"], reason, locks, report, conditional=conditional)
+                    self.through_view(under, STATEMENT_LOCKS["SELECT"], reason, locks, report, conditional=conditional)
             for m in action.modifications:
-                target = inner.table(m.table)
-                locks.add(inner.qualified(m.table), STATEMENT_LOCKS["DML_TARGET"], reason)
-                if m.operation != "INSERT":
-                    self._to_children(TableRef.parse(inner.qualified(m.table)), STATEMENT_LOCKS["DML_TARGET"], reason, locks, report)
-                self._rule_locks(target, m.events, locks, report, seen | {table.qualified})
+                self._indirect_write(m.table, m.operation, reason, locks, report, conditional, inner, seen | {table.qualified}, m.events)
 
     def _stable_functions(self, names: list[str], locks: _LockSet, report: LockReport) -> None:
         """The tables that STABLE and IMMUTABLE functions read: ACCESS SHARE, which only waits for ACCESS EXCLUSIVE.
@@ -854,7 +964,7 @@ class LockAnalyzer:
         for table, function in reads:
             ref = TableRef.parse(table)
             locks.add(self.resolver.relation(ref)[0], STATEMENT_LOCKS["SELECT"], f"{function}()")
-            self._to_children(ref, STATEMENT_LOCKS["SELECT"], f"{function}()", locks, report)
+            self._to_rows(ref, STATEMENT_LOCKS["SELECT"], f"{function}()", locks, report)
             self.through_view(ref, STATEMENT_LOCKS["SELECT"], f"{function}()", locks, report)
         if unread:
             report.warn("FUNCTION_LOCKS_UNKNOWN",
@@ -896,7 +1006,8 @@ class LockAnalyzer:
                         "objects that CASCADE drops, and their locks, are unknown. Take the snapshot again."), incomplete=True)
         return True
 
-    def through_view(self, ref: TableRef, rule: LockRule, reason: str, locks: _LockSet, report: LockReport, runs: bool = True) -> None:
+    def through_view(self, ref: TableRef, rule: LockRule, reason: str, locks: _LockSet, report: LockReport, runs: bool = True,
+                     conditional: bool = False) -> None:
         """A query on a view locks the tables under it in the same mode, views of views included. A materialized view
         is stored data and is not followed. Measured in pg_locks on PostgreSQL 18 (tests/test_unknown_locks.py).
         ``runs``: False for LOCK TABLE, which does the same but does not run the view's functions
@@ -928,8 +1039,8 @@ class LockAnalyzer:
                 table = inner.relation(under)[0]
                 if not runs and self.resolver.relation_kinds.get(table) in {"m", "f", "S"}:
                     continue
-                locks.add(table, rule, f"{reason} ({name})")
-                self._to_children(TableRef.parse(table), rule, reason, locks, report)
+                locks.add(table, rule, f"{reason} ({name})", conditional=conditional)
+                self._to_rows(TableRef(table.rpartition(".")[2], table.rpartition(".")[0], under.only), rule, reason, locks, report, conditional, pruned=runs)
                 todo.append(table)
 
     def _stored_query(self, name: str, reason: str, locks: _LockSet, report: LockReport) -> None:
@@ -952,15 +1063,24 @@ class LockAnalyzer:
         for ref in query.tables_read:
             under = TableRef.parse(resolver.relation(ref)[0])
             locks.add(under.qualified, rule, f"{reason} ({name})")
-            self._to_children(TableRef(under.name, under.schema, ref.only), rule, reason, locks, report)
+            self._to_rows(TableRef(under.name, under.schema, ref.only), rule, reason, locks, report)
             self.through_view(under, rule, reason, locks, report)
 
     def _cascade_locks(self, nodes: list[CascadeNode], locks: _LockSet, report: LockReport) -> None:
         for n in nodes:
             if n.action in {"DELETE", "UPDATE"}:
                 locks.add(n.table, STATEMENT_LOCKS["FK_CHILD_ACTION"], f"FK {n.rule} ({n.fk})", conditional=True)
+                self._to_partitions(TableRef.parse(n.table), STATEMENT_LOCKS["FK_CHILD_ACTION"], f"FK {n.rule} ({n.fk})", locks, report,
+                                    conditional=True, may_be_pruned=True)
+                child = self.resolver.table(n.table)
+                if n.action == "UPDATE" and child is not None and not n.rule.endswith("SET NULL"):      # the new values are checked in turn
+                    for fk in partitions.own_foreign_keys(self.resolver, child):
+                        if fk.enforced and set(fk.columns) & set(n.fk_columns):
+                            self._foreign_key_lock(TableRef(fk.ref_table, fk.ref_schema), "FK_PARENT_CHECK", fk.name, locks, report)
             elif n.action == "CHECK" and n.rule.startswith("ON "):
                 locks.add(n.table, STATEMENT_LOCKS["FK_CHILD_CHECK"], f"FK {n.rule} ({n.fk})", conditional=True)
+                self._to_partitions(TableRef.parse(n.table), STATEMENT_LOCKS["FK_CHILD_CHECK"], f"FK {n.rule} ({n.fk})", locks, report,
+                                    conditional=True, may_be_pruned=True)
             elif n.action == "TRUNCATE":
                 locks.add(n.table, STATEMENT_LOCKS["TRUNCATE"], "TRUNCATE CASCADE")
                 self._to_partitions(TableRef.parse(n.table), STATEMENT_LOCKS["TRUNCATE"], "TRUNCATE CASCADE", locks, report)
@@ -1473,7 +1593,16 @@ class LockAnalyzer:
         cost.parts.append(what + msg(f": {mb:,.1f} MB / {t.scan_mb_per_s:,.0f} MB/sn", f": {mb:,.1f} MB / {t.scan_mb_per_s:,.0f} MB/s")
                           + f" ({t.label_for('scan_mb_per_s')})")
 
-    def _to_partitions(self, ref: TableRef, rule: LockRule, reason: str, locks: _LockSet, report: LockReport) -> None:
+    def _to_rows(self, ref: TableRef, rule: LockRule, reason: str, locks: _LockSet, report: LockReport, conditional: bool = False,
+                 pruned: bool = True) -> None:
+        """The tables that hold the rows a query reads: the partitions that pruning may leave (all of them are listed, see
+        TableLock.may_be_pruned) and the inheritance children. ``pruned``: False when every partition is locked.
+        https://www.postgresql.org/docs/18/ddl-partitioning.html#DDL-PARTITION-PRUNING"""
+        self._to_partitions(ref, rule, reason, locks, report, conditional=conditional, may_be_pruned=pruned)
+        self._to_children(ref, rule, reason, locks, report, conditional=conditional)
+
+    def _to_partitions(self, ref: TableRef, rule: LockRule, reason: str, locks: _LockSet, report: LockReport, *,
+                       conditional: bool = False, may_be_pruned: bool = False) -> None:
         """Without ONLY, ALTER TABLE / TRUNCATE / DROP on a partitioned table act on every partition
         too, and lock each of them in the same mode (ATTACH/DETACH PARTITION are the exception).
         https://www.postgresql.org/docs/18/sql-altertable.html ("If ONLY is not specified, the table
@@ -1482,10 +1611,13 @@ class LockAnalyzer:
         table = self.resolver.table(ref)
         if table is None or table.kind != "p" or ref.only:
             return
+        if may_be_pruned and not conditional:
+            self._above(table, reason, locks)
         parts = self.resolver.descendants(table)
         for part in parts:
-            locks.add(part.qualified, rule, msg(f"{reason}: {table.qualified} bölümü", f"{reason}: partition of {table.qualified}"))
-        if not parts:
+            locks.add(part.qualified, rule, msg(f"{reason}: {table.qualified} bölümü", f"{reason}: partition of {table.qualified}"),
+                      conditional=conditional, may_be_pruned=may_be_pruned)
+        if not parts and not any(t.parent == table.qualified for t in self.resolver.snapshot.tables):    # else: the script detached or dropped them
             report.warn("PARTITIONS_NOT_IN_SNAPSHOT",
                         msg(f"{table.qualified} bölümlü bir tablo ama bölümleri snapshot'ta yok; bölümlerin alacağı "
                             "kilitler listelenemedi (snapshot'ı bölümlerin şemalarıyla birlikte alın).",
@@ -1494,7 +1626,7 @@ class LockAnalyzer:
                         incomplete=True)
 
     def _to_children(self, ref: TableRef, rule: LockRule, reason: str, locks: _LockSet, report: LockReport,
-                     direct: bool = False) -> list[str]:
+                     direct: bool = False, conditional: bool = False) -> list[str]:
         """The inheritance children (CREATE TABLE ... INHERITS) the statement also acts on, unless it says ONLY; added
         to ``locks`` and returned. ``direct``: only those right below the table, whatever ``ref`` says.
         https://www.postgresql.org/docs/18/ddl-inherit.html"""
@@ -1504,7 +1636,8 @@ class LockAnalyzer:
         find = self.resolver.inheritance_children if direct else self.resolver.all_inheritance_children
         children = find(table, self._inherit_changes)
         for name in children:
-            locks.add(name, rule, msg(f"{reason}: {table.qualified} tablosunun kalıtım alt tablosu", f"{reason}: inheritance child of {table.qualified}"))
+            locks.add(name, rule, msg(f"{reason}: {table.qualified} tablosunun kalıtım alt tablosu", f"{reason}: inheritance child of {table.qualified}"),
+                      conditional=conditional)
         unknown = [n for n in children if self.resolver.table(n) is None]
         if unknown and not any(n.code == "INHERITANCE_CHILDREN_NOT_IN_SNAPSHOT" for n in report.notes):
             names = ", ".join(unknown[:5]) + (" ..." if len(unknown) > 5 else "")
@@ -2122,7 +2255,7 @@ f"({fmt_bytes(est.max_wal_size_bytes)}): extra checkpoints add I/O load, and rep
             if w is None:
                 continue
             qps = w.writes_per_s + (w.reads_per_s if blocks_reads else 0.0)
-            what = msg("okuma ve yazma", "read and write") if blocks_reads else "yazma"
+            what = msg("okuma ve yazma", "read and write") if blocks_reads else msg("yazma", "write")
             window = fmt_seconds(w.observed_seconds) if w.observed_seconds >= 1 else msg("kısa bir süre", "a short while")
             source = msg(f"pg_stat_statements ortalaması, son {window}; yoğun saatlerde daha fazla", f"pg_stat_statements average, last {window}; more at peak hours")
             if seconds is None:
