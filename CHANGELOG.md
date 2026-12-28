@@ -1,6 +1,6 @@
 # Changelog
 
-## Unreleased
+## 0.4.53
 
 **Take a new snapshot for event triggers.** Older snapshots still work; the report then says that it has no event triggers.
 
