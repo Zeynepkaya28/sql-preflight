@@ -45,6 +45,9 @@ class FunctionBodyAnalysis:
     may_raise: bool = False
     problems: list[str] = field(default_factory=list)
 
+    def user_calls(self) -> list[str]:
+        return [c for c in self.calls if not c.startswith("pg_catalog.") and c.lower() not in PURE_BUILTINS]
+
 
 @dataclass(frozen=True)
 class TriggerSpec:
@@ -199,12 +202,4 @@ def analyze_function_body(language: str, source: str | None) -> FunctionBodyAnal
     if result.dynamic_sql:
         result.analyzable = False
         result.problems.append(msg("Dinamik SQL (EXECUTE) içeriyor; çalıştırılacak sorgular bilinmiyor.", "Contains dynamic SQL (EXECUTE); the queries it runs are unknown."))
-    opaque = [
-        c for c in result.calls
-        if not c.startswith("pg_catalog.") and c.lower() not in PURE_BUILTINS
-    ]
-    if opaque:
-        result.problems.append(
-            msg("Çağrılan fonksiyonların (", "The bodies of the called functions (") + ", ".join(opaque) + msg(") içeriği analiz edilmedi.", ") were not analyzed.")
-        )
     return result

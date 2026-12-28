@@ -227,7 +227,7 @@ içerir. Örnekler:
   (`FK_NOT_INDEXED`). PG18 `NOT ENFORCED` FK'ler etkisiz olarak gösterilir.
 - **Trigger'lar:** Olay ve `UPDATE OF` kolonlarına göre eşleştirilir. `WHEN` koşulu olanlar
   "koşullu" işaretlenir. PL/pgSQL gövdeleri PostgreSQL'in PL/pgSQL parser'ıyla çözülür ve
-  trigger'ın yazdığı tablolar bulunur; zincir 3 seviyeye kadar izlenir. Dinamik SQL
+  trigger'ın yazdığı tablolar bulunur, çağırdığı fonksiyonlar da izlenir; zincir 3 seviyeye kadar izlenir. Dinamik SQL
   (`EXECUTE`), C/plpython gibi diller ve `RAISE EXCEPTION` ayrıca belirtilir.
 - **İlişkili kolonlar:** `WHERE` birden fazla kolonu `AND` ile koşulluyorsa planlayıcı bunları bağımsız
   sayar; kolonlar ilişkiliyse gerçek satır sayısı çok daha yüksek olabilir (benchmark'ta 4,5 kat).
@@ -287,6 +287,13 @@ içerir. Örnekler:
 - **View üzerinden yazma**, alttaki tabloya kadar izlenir: satırları, trigger'ları, FK'leri ve kilitleri. View'ın `INSTEAD OF` trigger'ları ve rule'ları da izlenir;
   view'ın izin vermediği bir yazma hatadır (`VIEW_NOT_UPDATABLE`). 0.4.52'den önceki snapshot'larda gereken bilgi yoktur: yazma "belirlenemedi" kalır. Yeni bir
   snapshot alın. Betiğin kendisinin oluşturduğu, değiştirdiği ya da adını değiştirdiği view'lar için de böyledir.
+- **İfadenin adını anmadan çalıştırdığı fonksiyonlar**, okudukları ve yazdıkları tablolara kadar izlenir: kolon varsayılanları, `CHECK` kısıtları, domain'ler, üretilmiş
+  kolonlar, indeks ifadeleri, bölümleme anahtarları ve trigger'ların `WHEN` koşulları ile bunların çağırdığı fonksiyonlar. Kilitleri "koşullu" işaretlenir. Okunamayan bir gövde
+  (dinamik SQL, başka diller) ifadenin kilitlerini bilinmez yapar (`FUNCTION_LOCKS_UNKNOWN`); gate o zaman "geçebilirsiniz" demez. Eklentilerin ve C dilindeki
+  fonksiyonların tablo kilitlemediği varsayılır; rapor bunlardan `VOLATILE` olanları adlandırır. Listelenmeyenler: row-level security policy'lerindeki fonksiyonlar (ifadeyi çalıştıran role bağlıdır).
+- **Event trigger'lar**: Fonksiyonlarının kilitlediği tablolar, onları çalıştıran DDL ifadelerinde listelenir; betiğin oluşturduğu, kapattığı ya da düşürdüğü
+  event trigger'lar da hesaba katılır. Eklentilere ait olanlar (`pgaudit`, ...) yalnızca adlandırılır. 0.4.53'ten önceki snapshot'larda bu bilgi yoktur; ilk DDL ifadesine
+  `EVENT_TRIGGERS_NOT_CAPTURED` notu eklenir. `DO` bloğunun içindeki DDL izlenmez.
 - Ölçümle bulunan ve göz ardı edilmesi kolay bazı davranışlar:
   - Bir FK'yi kaldırmak (`DROP CONSTRAINT`, `DROP TABLE`) **referans verilen** tabloda da
     ACCESS EXCLUSIVE alır.
@@ -703,7 +710,7 @@ preflight gate migrations/V42__add_column.sql --dsn-env PREFLIGHT_DSN && psql -f
   olmayan bir değerden geliyorsa veya transaction dışındaki bir `SET LOCAL`'e bağlıysa (psql'de etkisizdir, dosyayı tek transaction'da çalıştıran araçta
   etkilidir) ad tahmin edilmez, bilinmiyor sayılır. Görülmeyenler: çağrılan bir fonksiyonun içinde değişen yol ve oturumda betikten önce var olan geçici tablolar.
 - `REINDEX`, tabloyu yalnızca okuyan oturumları da bekler: bir sorgu, okuduğu tablonun bütün indekslerini kilitler.
-- Veriye bağlı kilitler (foreign key kontrolleri, bir trigger'ın yazdığı tablolar) `check` raporundadır, ama gate bunları
+- Veriye bağlı kilitler (foreign key kontrolleri; bir trigger'ın, event trigger'ın ya da varsayılan veya kısıttaki bir fonksiyonun kullandığı tablolar) `check` raporundadır, ama gate bunları
   beklemez.
 - Bölümlenmiş tabloda sorgular ile `INSERT`, `UPDATE`, `DELETE` ve `MERGE` için bütün bölümler listelenir. Gerçekte hangilerinin kilitleneceği
   bölüm elemeye (partition pruning) bağlıdır ve bu hesaplanmaz: `WHERE id = 5` yalnızca birini kilitleyebilir. Rapor onları "ifade o bölüme
@@ -1128,7 +1135,7 @@ Bağlanan rol için `preflight setup-role` ile oluşturulan en az yetkili rol ö
 Snapshot (JSON) şunları içerir: sunucu sürümü, planlayıcıyı etkileyen ayarlar
 (`random_page_cost`, `work_mem`, `enable_*` …), tablolar (`reltuples`, `relpages`,
 `relallvisible`, `relallfrozen`, boyut), kolonlar, indeksler, kısıtlar, yabancı anahtarlar
-(`ON DELETE` aksiyonu, PG18 `NOT ENFORCED`), trigger'lar (fonksiyon kaynağıyla), rule'lar,
+(`ON DELETE` aksiyonu, PG18 `NOT ENFORCED`), trigger'lar (fonksiyon kaynağıyla), event trigger'lar, rule'lar,
 `pg_stats` satırları, genişletilmiş istatistik tanımları ve gölge veritabanı için tipler, sequence'lar,
 fonksiyonlar, view'lar ve partition tanımları. Snapshot biçimi sürümlüdür (`format_version: 2`); eski
 bir snapshot yüklenmek istenirse yeniden alınması istenir. 0.4.14 ve öncesiyle alınan snapshot'larda indekslerin
@@ -1153,7 +1160,7 @@ parolalı bağlantı dizesi, API anahtarı, AWS anahtarı ve özel anahtar için
 ## Güvenlik modeli
 
 **Canlıdan satır verisi okunmaz.** Yalnızca sistem katalogları ve istatistik görünümleri
-sorgulanır (`pg_class`, `pg_attribute`, `pg_index`, `pg_constraint`, `pg_trigger`,
+sorgulanır (`pg_class`, `pg_attribute`, `pg_index`, `pg_constraint`, `pg_trigger`, `pg_event_trigger`,
 `pg_stats`, `pg_stat_all_tables`, `pg_settings`). Testlerde bu, snapshot öncesi ve sonrası
 tablo tarama sayaçlarının (`seq_scan`, `idx_scan`) değişmediği doğrulanarak kontrol edilir.
 İki istisna var, ikisi de ancak siz seçerseniz çalışır: `rollback` (IDE modu) yedeklediği satırları okur,

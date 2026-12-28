@@ -71,8 +71,7 @@ def test_other_languages_are_not_silently_safe():
 
 def test_user_function_calls_inside_trigger_are_reported():
     body = analyze_function_body("plpgsql", "BEGIN PERFORM billing.recalc(NEW.id); RETURN NEW; END")
-    assert body.analyzable
-    assert any("billing.recalc" in p for p in body.problems)
+    assert body.analyzable and body.user_calls() == ["billing.recalc"]      # followed by impact.py: tests/test_hidden_calls.py
 
 
 def test_trigger_spec():

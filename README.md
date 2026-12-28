@@ -218,7 +218,7 @@ Every entry in `notes` has a machine-readable `code` and a `message` in the sele
   FKs are shown as inactive.
 - **Triggers:** matched by event and `UPDATE OF` columns; those with a `WHEN` condition are marked
   "conditional". PL/pgSQL bodies are parsed with PostgreSQL's own PL/pgSQL parser to find the tables a trigger
-  writes; chains are followed up to 3 levels. Dynamic SQL (`EXECUTE`), languages such as C/plpython and
+  writes, and so are the functions it calls; chains are followed up to 3 levels. Dynamic SQL (`EXECUTE`), languages such as C/plpython and
   `RAISE EXCEPTION` are reported separately.
 - **Correlated columns:** when `WHERE` combines conditions on several columns with `AND`, the planner treats them
   as independent; if the columns are correlated the real row count can be far higher (4.5× in the benchmark).
@@ -276,6 +276,14 @@ Every entry in `notes` has a machine-readable `code` and a `message` in the sele
 - **Writes through a view** are followed to the table under it: its rows, triggers, foreign keys and locks. `INSTEAD OF` triggers and rules of the view
   are followed too, and a write that a view does not allow is an error (`VIEW_NOT_UPDATABLE`). A snapshot from before 0.4.52 does not have what
   this needs: the write is then "not determined". Take a new one. The same goes for a view the script itself creates, changes or renames.
+- **Functions that a statement runs without naming them** are followed to the tables they read and write: those in column defaults, `CHECK` constraints,
+  domains, generated columns, index expressions, partition keys and `WHEN` conditions of triggers, and the functions those call. Their locks are marked "conditional".
+  A body that cannot be read (dynamic SQL, other languages) makes the locks of the statement unknown (`FUNCTION_LOCKS_UNKNOWN`), so the gate does not
+  say "go". Functions of extensions and in C are assumed to lock no table; the report names those that are `VOLATILE`. Not listed: functions in row-level security policies, which depend
+  on the role that runs the statement.
+- **Event triggers**: the tables that their functions lock are listed for the DDL statements that fire them, with those the script creates,
+  disables or drops. The ones of an extension (`pgaudit`, ...) are only named. A snapshot from before 0.4.53 does not have them; the first DDL statement then
+  gets the note `EVENT_TRIGGERS_NOT_CAPTURED`. The DDL inside a `DO` block is not followed.
 - Behaviours found by measuring that are easy to miss:
   - Dropping an FK (`DROP CONSTRAINT`, `DROP TABLE`) also takes ACCESS EXCLUSIVE on the **referenced** table.
   - `ADD CONSTRAINT ... NOT VALID` does not scan but still takes ACCESS EXCLUSIVE (briefly).
@@ -681,7 +689,7 @@ preflight gate migrations/V42__add_column.sql --dsn-env PREFLIGHT_DSN && psql -f
   snapshot, comes from a `DO` block or a value that is not a constant, or depends on a `SET LOCAL` outside a transaction (it does nothing in psql,
   but it works in a tool that runs the file in one transaction). Not seen: a path changed inside a called function, and temporary tables that the session had before the script.
 - `REINDEX` also waits for sessions that only read the table: a query locks every index of the tables it reads.
-- Locks that depend on the data (foreign key checks, tables a trigger writes) are in the `check` report, but the gate does not
+- Locks that depend on the data (foreign key checks, tables that a trigger, an event trigger or a function in a default or constraint uses) are in the `check` report, but the gate does not
   wait for them.
 - Queries and `INSERT`, `UPDATE`, `DELETE`, `MERGE` on a partitioned table list every partition. Which of them are really locked depends on
   partition pruning, which is not worked out: `WHERE id = 5` may lock only one. The report marks them ("if the statement reaches it"), and a
@@ -1099,7 +1107,7 @@ For the connecting role, the least-privilege role created with `preflight setup-
 The snapshot (JSON) contains: the server version, settings that affect the planner (`random_page_cost`,
 `work_mem`, `enable_*` …), tables (`reltuples`, `relpages`, `relallvisible`, `relallfrozen`, size), columns,
 indexes, constraints, foreign keys (`ON DELETE` action, PG18 `NOT ENFORCED`), triggers (with the function
-source), rules, `pg_stats` rows, extended statistics definitions, and for the shadow database types, sequences,
+source), event triggers, rules, `pg_stats` rows, extended statistics definitions, and for the shadow database types, sequences,
 functions, views and partition definitions. The format is versioned (`format_version: 2`); loading an older
 snapshot asks you to take it again. Snapshots taken with 0.4.14 or earlier have no key column count for indexes
 (`n_key_columns`); it is then read from the index definition, and an index without one is not used as a key.
@@ -1122,7 +1130,7 @@ they are listed by name (`SECRETS_IN_DEFINITIONS`) but not removed, because the 
 ## Security model
 
 **No row data is read from production.** Only system catalogs and statistics views are queried (`pg_class`,
-`pg_attribute`, `pg_index`, `pg_constraint`, `pg_trigger`, `pg_stats`, `pg_stat_all_tables`, `pg_settings`).
+`pg_attribute`, `pg_index`, `pg_constraint`, `pg_trigger`, `pg_event_trigger`, `pg_stats`, `pg_stat_all_tables`, `pg_settings`).
 Tests check this by verifying that table scan counters (`seq_scan`, `idx_scan`) do not change across a snapshot.
 There are two exceptions, both opt-in: `rollback` (IDE mode) reads the rows it backs up, and `check --verify-data`
 counts rows (numbers only, [details](#counting-on-production---verify-data)).
@@ -1218,7 +1226,7 @@ preflight/
   shadow/      server.py (Docker container, sandbox), ddl.py (snapshot → DDL), database.py (statistics
                transfer, settings, sparse files, applying the script's DDL)
   analyzers/   impact.py (rows, cascades, triggers), locks.py + lock_catalog.py (locks),
-               triggers.py (PL/pgSQL analysis), estimates.py (EXPLAIN), pipeline.py;
+               triggers.py (PL/pgSQL analysis), hidden_calls.py, event_triggers.py, estimates.py (EXPLAIN), pipeline.py;
                plan_diff.py + plan_compare.py (plan comparison);
                migration.py (measured work, findings, safe alternatives); batching.py; resources.py;
                correlation.py; rollback.py (IDE-mode rollback: backup + reverse script);

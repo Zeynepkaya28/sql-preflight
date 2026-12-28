@@ -170,6 +170,10 @@ def scan_definitions(snapshot: Snapshot) -> list[str]:
             kinds = secret_kinds(part.definition)
             if kinds:
                 found.append(f"{t.schema}.{t.name}.{part.name} ({', '.join(kinds)})")
+    scanned = {f"{f.schema}.{f.name}" for f in snapshot.functions}
+    for e in snapshot.event_triggers or ():
+        if e.function not in scanned and (kinds := secret_kinds(e.function_definition)):
+            found.append(f"{e.function} ({', '.join(kinds)})")
     if found:
         snapshot.notes.append(Note(
             "SECRETS_IN_DEFINITIONS",

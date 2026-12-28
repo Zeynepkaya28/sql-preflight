@@ -1093,6 +1093,15 @@ class _Check:
         domains = {f"{t.schema}.{t.name}" for t in self.r.snapshot.types if t.kind == "domain"}
         users = [Reached(e, True) for e in self.o.edges if e.kind == "column" and e.on in held and (
             e.on_kind == "row type" or (e.on_kind == "type" and e.on not in domains))]
+        family = {name}
+        while more := {f"{t.schema}.{t.name}" for t in self.r.snapshot.types if t.base_type and self.r.stored.type_name(t.base_type) in family} - family:
+            family |= more
+        arrays = [f"{t.qualified}.{c.name}" for t in self.r.snapshot.tables if t.qualified not in self.o.dropped for c in t.columns
+                  if c.type.endswith("[]") and self.r.stored.type_name(c.type.removesuffix("[]")) in family
+                  and c.name in (self.o.columns_of(t, t.qualified) or ())]
+        if arrays and not users:
+            self.fails("COLUMN_IN_USE", msg(f"{o['name']} domain'i bir dizi kolonunda kullanılıyor: {', '.join(arrays)}. İfade hata verir.",
+                                            f"The domain {o['name']} is used in an array column: {', '.join(arrays)}. The statement fails."))
         if users:
             self.fails("COLUMN_IN_USE", msg(f"{o['name']} domain'i bir satır ya da bileşik tip içinde kullanılıyor: {names(users)}. İfade hata verir.",
                                             f"The domain {o['name']} is used inside a row or composite type: {names(users)}. The statement fails."))

@@ -158,6 +158,10 @@ def _impact_rows(grid: Table, impact: ImpactReport) -> None:
             line.append(f"  [{t.origin}]", style="dim")
             lines.append(line)
         grid.add_row(msg("Trigger'lar", "Triggers"), Text("\n").join(lines))
+    writing = [c for c in impact.hidden_calls if c.effects.writes]
+    if writing:
+        grid.add_row(msg("Dolaylı yazma", "Indirect writes"), Text("\n").join(
+            Text(f"{c.table}, {c.where}: " + ", ".join(f"{fn}() → {op} {t}" for t, op, fn in c.effects.writes)) for c in writing))
 
 
 def _lock_rows(grid: Table, locks: LockReport) -> None:
