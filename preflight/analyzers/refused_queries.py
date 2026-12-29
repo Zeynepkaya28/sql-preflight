@@ -8,12 +8,13 @@ the columns of one of the tables are not known (a function in FROM, a table that
 about the names that could be its columns. Each rule was measured on PostgreSQL 18 (tests/test_refused_queries.py).
 https://www.postgresql.org/docs/18/sql-select.html, queries-table-expressions.html, sql-expressions.html
 
-Not covered: functions with the wrong arguments, GROUP BY and aggregates, attributes of composite types, and the bodies of
-functions and rules. The shadow database finds those.
+Not covered: most functions with the wrong arguments, attributes of composite types, and the bodies of functions and rules.
+The shadow database finds those. How the parts of a query go together (GROUP BY, FOR UPDATE ...) is in refused_shape.py.
 """
 
 from __future__ import annotations
 
+import re
 from collections import Counter
 from dataclasses import dataclass, field, replace
 from typing import TYPE_CHECKING, Any, Callable, Iterable
@@ -21,7 +22,7 @@ from typing import TYPE_CHECKING, Any, Callable, Iterable
 from pglast import ast, enums
 from pglast.stream import RawStream
 
-from preflight.analyzers import literals
+from preflight.analyzers import literals, refused_shape
 from preflight.analyzers.literals import Constant
 from preflight.i18n import msg
 from preflight.parser.models import TableRef
@@ -41,6 +42,8 @@ _ROW_FUNCTIONS = set("""
     pg_restore_relation_stats pg_typeof quote_literal quote_nullable record_out record_send row_to_json to_json to_jsonb
 """.split())
 _KINDS = enums.A_Expr_Kind
+_NOW = {"now", "transaction_timestamp", "statement_timestamp", "clock_timestamp"}
+_SESSION_VALUES = {"CURRENT_DATE": "date", "CURRENT_TIMESTAMP": "timestamp with time zone", "LOCALTIMESTAMP": "timestamp without time zone"}
 Columns = list[tuple[str | None, str | None]]       # (name, type); None: not known
 
 
@@ -56,6 +59,7 @@ class _Item:
     qualified_only: bool = False            # old and new in RETURNING
     joined: bool = False                    # part of a JOIN: its system columns need the table's name in front
     out_of_reach: bool = False              # there, but not visible from here: another item of the same FROM clause
+    source: str | None = None               # schema.name of the table, also when it has an alias
 
     def names(self) -> set[str | None]:
         return {n for n, _ in self.columns or ()}
@@ -90,7 +94,8 @@ class Queries:
         self.said: set[str] = set()
         self.lost: dict[str, list[str]] = {}        # table -> columns it does not have
         snapshot = resolver.snapshot
-        self.own_operators = getattr(snapshot, "own_operators", None) is not False
+        self.own_operators = getattr(snapshot, "own_operators", None) is not False or "extension" in self.o.operators_created
+        self.own_arithmetic = getattr(snapshot, "own_arithmetic", None) is not False or self.own_operators
 
     # ----------------------------------------------------------------- reporting
 
@@ -104,9 +109,9 @@ class Queries:
             self.said.add(text)
             self._possible(code, text)
 
-    def mismatch(self, text: str, extra: str) -> None:
+    def mismatch(self, text: str, extra: str, arithmetic: bool = False) -> None:
         """A missing operator or cast, unless the database has more of them than PostgreSQL."""
-        if not self.own_operators:
+        if not (self.own_arithmetic if arithmetic else self.own_operators):
             self.fails("TYPE_MISMATCH", f"{text}; {extra}")
         else:
             self.possible("TYPE_MISMATCH", text + msg(
@@ -151,7 +156,11 @@ class Queries:
         return None
 
     def _row_function(self, name: str) -> bool:
-        if name in _ROW_FUNCTIONS or name in self.o.functions_created or name in self.r.functions_in_script:
+        return name in _ROW_FUNCTIONS or self.own_function(name)
+
+    def own_function(self, name: str) -> bool:
+        """Whether the database or the script has a function with that name that is not one of PostgreSQL's."""
+        if name in self.o.functions_created or name in self.r.functions_in_script:
             return True
         found = (self.r.volatility_by_name or {}).get(name, {})
         return any(schema != "pg_catalog" for schema in found) or any(
@@ -203,7 +212,7 @@ class Queries:
             columns, name, system = ctes[relation.relname], None, False
         else:
             columns, name, system = self.describe(TableRef(relation.relname, relation.schemaname))
-        item = _Item(given.aliasname if given is not None else relation.relname, columns, None if given is not None else name, system)
+        item = _Item(given.aliasname if given is not None else relation.relname, columns, None if given is not None else name, system, source=name)
         return self._renamed(item, given)
 
     def describe(self, ref: TableRef) -> tuple[Columns | None, str | None, bool]:
@@ -262,7 +271,9 @@ class Queries:
             return self._join(node, before, ctes)
         else:                                   # XMLTABLE, JSON_TABLE
             alias = getattr(node, "alias", None)
-            item = _Item(alias.aliasname if alias is not None else None, None)
+            named = _json_columns(node.columns) if isinstance(node, ast.JsonTable) else [
+                (c.colname, "integer" if c.for_ordinality else RawStream()(c.typeName)) for c in node.columns or ()] if isinstance(node, ast.RangeTableFunc) else None
+            item = self._renamed(_Item(alias.aliasname if alias is not None else None, named), alias)
         return [item], item.columns
 
     def _function(self, node: Any, before: _Level, ctes: dict) -> _Item:
@@ -298,7 +309,7 @@ class Queries:
         if node.quals is not None:
             here = _Level([*left, *right], before.parent)
             hidden = [replace(i, out_of_reach=True) for i in before.items]
-            self.expression(node.quals, replace(here, items=[*here.items, *hidden]), ctes)
+            self.condition(node.quals, replace(here, items=[*here.items, *hidden]), ctes, "JOIN ... ON")
         star = None if left_star is None or right_star is None else merged + [c for c in left_star + right_star if c[0] not in using]
         if node.alias is not None:
             item = self._renamed(_Item(node.alias.aliasname, star), node.alias)
@@ -375,6 +386,7 @@ class Queries:
                 if a and b and a.group != b.group and "array" not in (a.group, b.group):
                     self.mismatch(msg(f"{what}: {n or '?'} kolonu bir tarafta {t}, öbür tarafta {u}", f"{what}: the column {n or '?'} is {t} on one side and {u} on the other"),
                                   msg("ifade hata verir.", "the statement fails."))
+        refused_shape.set_operation(self, node, parent or _Level([]))
         outputs = {n for n, _ in out or ()}
         for sort in node.sortClause or ():
             bare = _bare_name(sort.node)
@@ -397,8 +409,8 @@ class Queries:
         level, star = self.from_clause(node.fromClause, parent, ctes)
         out = self._targets(node.targetList, level, star, ctes)
         names = {n for n, _ in out or [(None, None)]}
-        self.expression(node.whereClause, level, ctes)
-        self.expression(node.havingClause, level, ctes)
+        self.condition(node.whereClause, level, ctes, "WHERE")
+        self.condition(node.havingClause, level, ctes, "HAVING")
         for item in node.groupClause or ():
             self._output_or_input(item, names, level, ctes, out, "GROUP BY")
         for item in [*(s.node for s in node.sortClause or ()), *(d for d in node.distinctClause or () if d is not None)]:
@@ -407,6 +419,7 @@ class Queries:
         for lock in node.lockingClause or ():
             for relation in lock.lockedRels or ():
                 self._item(_Level(level.items), relation.relname, None)
+        refused_shape.check(self, node, level)
         return out
 
     def _output_or_input(self, item: Any, names: set[str | None], level: _Level, ctes: dict, out: Columns | None, clause: str) -> None:
@@ -501,7 +514,7 @@ class Queries:
             if clause.infer is not None:
                 self.walk([clause.infer.indexElems, clause.infer.whereClause], _Level([target]), ctes)
             self._set(clause.targetList, target, _Level([target, excluded]), ctes)
-            self.expression(clause.whereClause, _Level([target, excluded]), ctes)
+            self.condition(clause.whereClause, _Level([target, excluded]), ctes, "WHERE")
         return self._returning(node, [target], target, ctes)
 
     def _insert_select(self, source: Any, parent: _Level | None, ctes: dict, target: _Item, into: list[str] | None) -> Columns | None:
@@ -568,8 +581,8 @@ class Queries:
         target = self.table(node.relation, {})
         level = self._beside(target, node.fromClause, ctes)
         self._set(node.targetList, target, level, ctes)
-        if not isinstance(node.whereClause, ast.CurrentOfExpr):
-            self.expression(node.whereClause, level, ctes)
+        refused_shape.conditions(self, level, [t.val for t in node.targetList or ()], "UPDATE ... SET")
+        self._which_rows(node.whereClause, level, ctes)
         return self._returning(node, level.items, target, ctes)
 
     def _beside(self, target: _Item, others: Any, ctes: dict) -> _Level:
@@ -582,16 +595,20 @@ class Queries:
         ctes = self._with(node.withClause, parent, ctes)
         target = self.table(node.relation, {})
         level = self._beside(target, node.usingClause, ctes)
-        if not isinstance(node.whereClause, ast.CurrentOfExpr):
-            self.expression(node.whereClause, level, ctes)
+        self._which_rows(node.whereClause, level, ctes)
         return self._returning(node, level.items, target, ctes)
+
+    def _which_rows(self, where: Any, level: _Level, ctes: dict) -> None:
+        if not isinstance(where, ast.CurrentOfExpr):
+            self.condition(where, level, ctes, "WHERE")
+            refused_shape.conditions(self, level, where, "WHERE")
 
     def _merge(self, node: Any, parent: _Level | None, ctes: dict) -> Columns | None:
         ctes = self._with(node.withClause, parent, ctes)
         target = self.table(node.relation, {})
         source = self._beside(target, [node.sourceRelation], ctes).items[1:]
         both = _Level([target, *source])
-        self.expression(node.joinCondition, both, ctes)
+        self.expression(node.joinCondition, both, ctes)        # PostgreSQL 18 does not insist on a boolean here
         for when in node.mergeWhenClauses or ():
             seen = when.matchKind.name
             level = both
@@ -599,7 +616,7 @@ class Queries:
                 level = _Level([replace(target, out_of_reach=True), *source])
             elif seen.endswith("NOT_MATCHED_BY_SOURCE"):
                 level = _Level([target, *(replace(i, out_of_reach=True) for i in source)])
-            self.expression(when.condition, level, ctes)
+            self.condition(when.condition, level, ctes, "WHEN")
             if when.commandType != enums.CmdType.CMD_INSERT:
                 self._set(when.targetList, target, level, ctes)
                 continue
@@ -645,17 +662,89 @@ class Queries:
             return self._operator(node, level, ctes)
         if isinstance(node, ast.CollateClause):
             found = self.expression(node.arg, level, ctes)
+            self.collate(found if isinstance(found, str) else None)
             return found if isinstance(found, str) else None
-        if isinstance(node, ast.CaseExpr) and node.arg is not None:
+        if isinstance(node, ast.BoolExpr):
+            for part in node.args:
+                self.condition(part, level, ctes, node.boolop.name.removesuffix("_EXPR"))
+            return "boolean"
+        if isinstance(node, ast.CaseExpr):
             subject = self.expression(node.arg, level, ctes)
+            results = []
             for when in node.args:
-                self.compare("=", subject, self.expression(when.expr, level, ctes))
-                self.expression(when.result, level, ctes)
-            self.expression(node.defresult, level, ctes)
-            return None
+                if node.arg is not None:
+                    self.compare("=", subject, self.expression(when.expr, level, ctes))
+                else:
+                    self.condition(when.expr, level, ctes, "CASE WHEN")
+                results.append(self.expression(when.result, level, ctes))
+            return self.common("CASE", [*results, self.expression(node.defresult, level, ctes)])
+        if isinstance(node, (ast.CoalesceExpr, ast.MinMaxExpr)):
+            what = "COALESCE" if isinstance(node, ast.CoalesceExpr) else node.op.name.removeprefix("IS_")
+            return self.common(what, [self.expression(x, level, ctes) for x in node.args])
+        if isinstance(node, ast.SQLValueFunction):
+            return _SESSION_VALUES.get(node.op.name.removeprefix("SVFOP_").removesuffix("_N"))
+        if isinstance(node, ast.FuncCall):
+            return self._call(node, level, ctes)
         for attr in node:
             self.walk(getattr(node, attr), level, ctes)
-        return "boolean" if isinstance(node, (ast.BoolExpr, ast.NullTest, ast.BooleanTest)) else None
+        return "boolean" if isinstance(node, (ast.NullTest, ast.BooleanTest)) else None
+
+    def _call(self, node: Any, level: _Level, ctes: dict) -> str | None:
+        name = node.funcname[-1].sval
+        given = [self.expression(x, level, ctes) for x in node.args or ()]
+        self.walk([node.agg_order, node.over], level, ctes)
+        self.condition(node.agg_filter, level, ctes, "FILTER")
+        if self.own_function(name):
+            return None
+        if name in {"sum", "avg"} and len(given) == 1 and given[0] is not None:
+            t = literals.of_constant(given[0]) if isinstance(given[0], Constant) else literals.describe(given[0], self.r)
+            if t is not None and (t.group in {"string", "boolean", "date", "uuid", "json", "jsonb"} or t.group.startswith("enum:")):
+                self.fails("TYPE_MISMATCH", msg(f"{name}({t.name}) diye bir fonksiyon yok; ifade hata verir. Değeri sayıya dönüştürün (::numeric).",
+                                                f"There is no function {name}({t.name}); the statement fails. Convert the value to a number (::numeric)."))
+        return "timestamp with time zone" if name in _NOW and not given else None
+
+    def condition(self, node: Any, level: _Level, ctes: dict | None, where: str) -> None:
+        """An expression that has to be true or false."""
+        found = self.expression(node, level, ctes)
+        if found is None or (isinstance(found, Constant) and found.kind == "null"):
+            return
+        if isinstance(found, Constant) and found.kind == "string":
+            self._readable(found.value, "boolean")
+            return
+        t = literals.of_constant(found) if isinstance(found, Constant) else literals.describe(found, self.r)
+        if t is not None and t.group != "boolean":
+            shown = found if isinstance(found, str) else t.name
+            self.mismatch(msg(f"{where} için boolean bir değer gerekir, verilen {shown}", f"{where} needs a boolean value and is given {shown}"),
+                          msg("ifade hata verir.", "the statement fails."))
+
+    def common(self, what: str, found: list[str | Constant | None]) -> str | None:
+        """The type that the values of CASE, COALESCE, GREATEST and LEAST have together
+        (https://www.postgresql.org/docs/18/typeconv-union-case.html); None: not certain."""
+        given = [f for f in found if not (isinstance(f, Constant) and f.kind == "null")]
+        quoted = [f for f in given if isinstance(f, Constant) and f.kind == "string"]
+        rest = [f for f in given if f not in quoted]
+        types = [(f, literals.of_constant(f) if isinstance(f, Constant) else literals.describe(f, self.r)) for f in rest if f is not None]
+        known = [(f if isinstance(f, str) else t.name, t) for f, t in types if t is not None]
+        for name, t in known[1:]:
+            if literals.category(t) != literals.category(known[0][1]):
+                self.fails("TYPE_MISMATCH", msg(f"{what} değerlerinin tipleri bir araya gelmiyor ({known[0][0]} ve {name}); ifade hata verir. Birini açıkça dönüştürün (::tip).",
+                                                f"The values of {what} have types that do not go together ({known[0][0]} and {name}); the statement fails. Convert one explicitly (::type)."))
+                return None
+        if not known or len(known) != len(rest):
+            return None
+        same = len({t.name for _, t in known}) == 1
+        # of several number types the widest one reads the constants
+        read_as = known[0][0] if same else "numeric" if known[0][1].group == "number" else None
+        for constant in quoted if read_as else ():
+            if not self._readable(constant.value, read_as):
+                return None
+        return re.sub(r"\s*\(.*?\)", "", known[0][0]) if same else None
+
+    def collate(self, type_name: str | None) -> None:
+        """https://www.postgresql.org/docs/18/collation.html: only text types have a collation."""
+        t = literals.describe(type_name, self.r)
+        if t is not None and t.group != "string" and t.group != "array":
+            self.fails("TYPE_MISMATCH", msg(f"{type_name} tipi COLLATE almaz; ifade hata verir.", f"The type {type_name} does not take COLLATE; the statement fails."))
 
     def _sublink(self, node: Any, level: _Level, ctes: dict, wanted: int) -> str | None:
         """``wanted``: how many columns the subquery has to have when nothing in it says so (a row on the left of =)."""
@@ -688,12 +777,23 @@ class Queries:
     def _readable(self, value: str, type_name: str | None, whole_range: bool = True) -> bool:
         t = literals.describe(type_name, self.r)
         if t is None or not literals.unreadable(value, t) or (not whole_range and literals.out_of_range(value, t)):
+            if t is not None and (t.name, value) in self.o.new_labels:
+                self._new_label(t.name, value)
             return True
         shown = value if len(value) <= 40 else value[:37] + "..."
         extra = msg(f" (olanlar: {', '.join(t.labels[:10])})", f" (there are: {', '.join(t.labels[:10])})") if t.labels else ""
         self.fails("INVALID_VALUE", msg(f"'{shown}', {type_name} tipinde bir değer değil{extra}; ifade hata verir.",
                                         f"'{shown}' is not a value of the type {type_name}{extra}; the statement fails."))
         return False
+
+    def _new_label(self, enum: str, label: str) -> None:
+        text = msg(f"'{label}' etiketi {enum} tipine bu betikte eklendi", f"The label '{label}' was added to {enum} in this script")
+        if self.o.new_labels[enum, label]:
+            self.fails("NEW_ENUM_VALUE", text + msg("; eklendiği transaction commit edilmeden kullanılamaz, ifade hata verir.",
+                                                    "; it cannot be used before that transaction is committed, the statement fails."))
+        else:
+            self.possible("NEW_ENUM_VALUE", text + msg("; migration aracınız betiği tek transaction içinde çalıştırıyorsa ifade hata verir. ADD VALUE'yu ayrı bir migration'a alın.",
+                                                       "; if your migration tool runs the script in one transaction, the statement fails. Put ADD VALUE into a migration of its own."))
 
     def _operator(self, node: Any, level: _Level, ctes: dict) -> str | Constant | None:
         op = node.name[-1].sval if node.name and len(node.name) == 1 else ""
@@ -719,6 +819,11 @@ class Queries:
                 right = self.expression(node.rexpr, level, ctes)
                 if isinstance(right, str) and right.endswith("[]"):
                     self.compare(op, left, right[:-2])
+                elif isinstance(right, str) or (isinstance(right, Constant) and right.kind not in {"string", "null"}):
+                    t = literals.of_constant(right) if isinstance(right, Constant) else literals.describe(right, self.r)
+                    if t is not None and t.group != "array":
+                        self.fails("TYPE_MISMATCH", msg(f"ANY / ALL'ın sağında bir dizi olmalı, verilen {t.name}; ifade hata verir.",
+                                                        f"ANY / ALL needs an array on the right and is given {t.name}; the statement fails."))
             return "boolean"
         if isinstance(node.lexpr, ast.RowExpr) and isinstance(node.rexpr, ast.SubLink):
             self._sublink(node.rexpr, level, ctes, len(node.lexpr.args))
@@ -732,6 +837,8 @@ class Queries:
         if kind in {_KINDS.AEXPR_DISTINCT, _KINDS.AEXPR_NOT_DISTINCT}:
             self.compare("=", left, right)
             return "boolean"
+        if kind == _KINDS.AEXPR_OP and op in literals.ARITHMETIC:
+            return self._arithmetic(op, node.lexpr is None, left, right)
         if node.lexpr is None:
             return None
         if op in literals.COMPARISONS | literals.PATTERNS:
@@ -741,6 +848,31 @@ class Queries:
         if isinstance(left, str) and (t := literals.describe(left, self.r)) is not None and t.group in {"json", "jsonb"}:
             return {"->": left, "#>": left, "->>": "text", "#>>": "text"}.get(op)
         return None
+
+    def _arithmetic(self, op: str, alone: bool, left: str | Constant | None, right: str | Constant | None) -> str | None:
+        """+ - * / % and ||; ``alone``: a sign in front of a value."""
+        sides = [right] if alone else [left, right]
+        if any(s is None or (isinstance(s, Constant) and s.kind == "null") for s in sides):
+            return None
+        quoted = [isinstance(s, Constant) and s.kind == "string" for s in sides]
+        types = [None if q else literals.of_constant(s) if isinstance(s, Constant) else literals.describe(s, self.r) for s, q in zip(sides, quoted)]
+        if all(quoted) or any(t is None and not q for t, q in zip(types, quoted)):
+            return None
+        shown = [s if isinstance(s, str) else t.name if t is not None else "" for s, t in zip(sides, types)]
+        if any(quoted):
+            at = quoted.index(False)
+            if literals.taken_as(op, types[at], first=at == 0) and not self._readable(sides[1 - at].value, shown[at], whole_range=False) \
+                    and types[at].group == "date" and literals.like_interval(sides[1 - at].value):
+                self.fails("INVALID_VALUE", msg(f"Tarihten çıkarılan tırnaklı sabit bir tarih sayılır; '{sides[1 - at].value}' için interval '{sides[1 - at].value}' yazın.",
+                                                f"A quoted constant subtracted from a date is read as a date; write interval '{sides[1 - at].value}'."))
+            return None
+        if op not in self.o.operators_created and "cast" not in self.o.operators_created and not literals.computable(op, types):
+            text = f"{op} {shown[0]}" if alone else f"{shown[0]} {op} {shown[1]}"
+            self.mismatch(msg(f"{text} diye bir operatör yok", f"There is no operator {text}"),
+                          msg("ifade hata verir. Taraflardan birini açıkça dönüştürün (::tip).", "the statement fails. Convert one side explicitly (::type)."), arithmetic=True)
+            return None
+        same = {t.name for t in types}
+        return next(iter(same)) if len(same) == 1 and same <= set(literals.INTEGERS) else None
 
     def _rows(self, op: str, left: Any, right: Any, level: _Level, ctes: dict) -> None:
         """(a, b) = (1, 2) compares the columns one by one."""
@@ -838,8 +970,9 @@ def check(c: "_Check", node: Any) -> None:
             _names_of_new_relation(c, node, found)
     elif isinstance(node, (ast.CreatePolicyStmt, ast.AlterPolicyStmt)):
         level = _Level([queries.table(node.table, {})])
-        for expression in (node.qual, node.with_check):
-            queries.expression(expression, level)
+        for expression, what in ((node.qual, "USING"), (node.with_check, "WITH CHECK")):
+            queries.condition(expression, level, {}, what)
+            refused_shape.conditions(queries, level, expression, what)
         queries.finish()
 
 
@@ -859,17 +992,43 @@ def _names_of_new_relation(c: "_Check", node: Any, found: Columns | None) -> Non
                                    f"{where}: the column {', '.join(twice)} is named more than once; the statement fails."))
 
 
-def table_expressions(c: "_Check", name: str, columns: Columns | None, expressions: Iterable[Any]) -> None:
-    """The types in a CHECK constraint, an index expression or predicate. Missing columns are found elsewhere."""
+def collate(c: "_Check", type_name: str) -> None:
+    Queries(c.r, c.fails, c.report.warn).collate(type_name)
+
+
+def calls(expression: Any) -> list[Any]:
+    return [n for n in refused_shape.nodes(expression) if isinstance(n, ast.FuncCall)]
+
+
+def generated(c: "_Check", where: str, table: str, type_name: str | None, expression: Any, columns: Columns | None) -> None:
+    """GENERATED ALWAYS AS (...)."""
+    queries = Queries(c.r, c.fails, c.report.warn, names=False)
+    found = queries.expression(expression, _Level([_Item(table.rpartition(".")[2], columns, table, True)]))
+    refused_shape.simple(queries, expression, msg("Üretilen bir kolon", "A generated column"))
+    queries.assign_type(found, type_name, where, False)
+
+
+def table_expressions(c: "_Check", name: str, columns: Columns | None, expressions: Iterable[Any], what: str, condition: bool = False) -> None:
+    """The types in a CHECK constraint (``condition``), an index expression or predicate. Missing columns are found elsewhere."""
     queries = Queries(c.r, c.fails, c.report.warn, names=False)
     level = _Level([_Item(name.rpartition(".")[2], columns, name, True)])
     for expression in expressions:
-        queries.expression(expression, level)
+        if condition:
+            queries.condition(expression, level, {}, what)
+        else:
+            queries.expression(expression, level)
+        refused_shape.simple(queries, expression, what[:1].upper() + what[1:])
 
 
 def default(c: "_Check", where: str, type_name: str | None, expression: Any, stored_now: bool) -> None:
     """The DEFAULT of a column."""
     queries = Queries(c.r, c.fails, c.report.warn, names=False)
+    refused_shape.simple(queries, expression, "DEFAULT")
+    used = next((n for n in refused_shape.nodes(expression) if isinstance(n, ast.ColumnRef)), None)
+    if used is not None:
+        queries.fails("NOT_ALLOWED_HERE", msg(f"DEFAULT bir kolon ({RawStream()(used)}) kullanamaz; ifade hata verir.",
+                                              f"DEFAULT cannot use a column ({RawStream()(used)}); the statement fails."))
+        return
     queries.assign_type(queries.expression(expression, _Level([])), type_name, where, stored_now)
 
 
@@ -890,6 +1049,16 @@ def _constant(node: Any) -> Constant | None:
     if isinstance(value, ast.Boolean):
         return Constant("boolean", value.boolval)
     return Constant("string", value.sval) if isinstance(value, ast.String) else None
+
+
+def _json_columns(columns: Any) -> Columns:
+    out: Columns = []
+    for c in columns or ():
+        if c.coltype.name == "JTC_NESTED":
+            out += _json_columns(c.columns)
+        else:
+            out.append((c.name, "integer" if c.typeName is None else RawStream()(c.typeName)))
+    return out
 
 
 def _bare_name(node: Any) -> str | None:

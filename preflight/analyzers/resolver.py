@@ -437,10 +437,17 @@ class Resolver:
         self.tracked[:] = [self.created_in_script, self.reshaped_in_script, self.filled_in_script, self.indexes_in_script,
                            self.types_in_script, self.functions_in_script, self.dropped_constraints]
 
+    @property
+    def in_block(self) -> bool:
+        """Whether the script opened a transaction block that is not closed yet."""
+        return bool(self._marks)
+
     def transaction(self, stmt: Any) -> None:
         """Called for BEGIN, COMMIT, ROLLBACK and savepoints: what the script changed since is taken back with them."""
         kind = stmt.statement_type
         name = getattr(parse_sql(stmt.sql)[0].stmt, "savepoint_name", None)
+        if kind in {"BEGIN", "START"} and not self._marks:
+            self.objects.committed()        # what came before was not in a block
         if (kind in {"BEGIN", "START"} and not self._marks) or (kind == "SAVEPOINT" and self._marks):
             self._marks.append((name if kind == "SAVEPOINT" else None, [copy(c) for c in self.tracked], self.objects.state()))
         elif kind in {"ROLLBACK", "ROLLBACK TO", "RELEASE"} and self._marks:

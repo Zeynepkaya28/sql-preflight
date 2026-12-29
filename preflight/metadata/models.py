@@ -434,6 +434,7 @@ class Snapshot:
     other_functions: list[str] | None = None   # "schema.name" of aggregates and procedures: function_volatility has the rest
     policies: dict[str, list[str]] | None = None    # "schema.table" -> the names of its policies
     own_operators: bool | None = None          # a comparison or cast between built-in types was added to PostgreSQL's
+    own_arithmetic: bool | None = None         # the same for + - * / % ||
     notes: list[Note] = field(default_factory=list)
 
     def table(self, name: str, schema: str | None = None) -> Table | None:

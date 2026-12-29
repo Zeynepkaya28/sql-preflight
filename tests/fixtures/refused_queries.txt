@@ -896,3 +896,411 @@ SELECT r.* FROM jsonb_populate_recordset(NULL::lone,'[{"a":1}]') r WHERE r.a=1
 SELECT a FROM jsonb_populate_recordset(NULL::lone,'[{"a":1}]')
 SELECT * FROM lone FOR NO KEY UPDATE NOWAIT
 SELECT x.a FROM lone AS x(a,b), LATERAL (VALUES (x.a)) v(w) WHERE w=1
+SELECT p.id, count(*) FROM p JOIN f ON f.p_id=p.id GROUP BY p.id HAVING count(*)>1 ORDER BY 2 DESC LIMIT 5
+SELECT id, row_number() OVER w, sum(u) OVER (w ROWS 2 PRECEDING) FROM p WINDOW w AS (PARTITION BY e ORDER BY id) LIMIT 3
+SELECT id, sum(u) OVER (PARTITION BY nope) FROM p
+SELECT id, sum(u) OVER w2 FROM p WINDOW w AS (ORDER BY id)
+SELECT * FROM p, LATERAL (SELECT y FROM f WHERE f.p_id=p.id ORDER BY y LIMIT 1) l WHERE l.y>5 AND p.id<9
+SELECT * FROM p, (SELECT y FROM f WHERE f.p_id=p.id) l
+SELECT e, d, count(*) FROM p GROUP BY GROUPING SETS ((e),(d),()) ORDER BY grouping(e,d)
+SELECT e, d, count(*) FROM p GROUP BY ROLLUP(e, nope)
+SELECT * FROM p TABLESAMPLE system(1) REPEATABLE(5) WHERE id>5
+SELECT p.* FROM p TABLESAMPLE nosuch(1)
+SELECT a.id, b.id FROM p a FULL JOIN p b USING(u) WHERE u<4
+SELECT u, id FROM p a FULL JOIN p b USING(u) WHERE u<4
+SELECT x.* FROM (VALUES (1,'a'),(2,'b')) x(n,s) WHERE x.n=1 AND s='a'
+SELECT x.z FROM (VALUES (1,'a'),(2,'b')) x(n,s)
+SELECT * FROM (VALUES (1,'a'),(2)) x
+SELECT * FROM (VALUES (1,'a')) x(n,s,t)
+SELECT * FROM json_table('[{"a":1}]'::jsonb, '$[*]' COLUMNS (a int PATH '$.a', o FOR ORDINALITY)) jt WHERE jt.a=1 AND o=1
+SELECT * FROM json_table('[{"a":1}]'::jsonb, '$[*]' COLUMNS (a int PATH '$.a')) jt WHERE jt.nope=1
+SELECT * FROM xmltable('/a' PASSING '<a/>' COLUMNS x int PATH 'b') xt WHERE xt.x IS NULL
+SELECT * FROM rows from (generate_series(1,2), generate_series(1,3)) WITH ORDINALITY AS r(a,b,o) WHERE o=1 AND r.a=1
+SELECT * FROM unnest(ARRAY[1,2], ARRAY['a','b']) AS u(i,s) WHERE i=1 AND s='a'
+SELECT g FROM generate_series(1,3) g WHERE g>1
+SELECT g.g FROM generate_series(1,3) g WHERE g.g>1
+SELECT d::date FROM generate_series('2025-01-01'::date,'2025-01-05','1 day') d WHERE d>'2025-01-02'
+SELECT id FROM p WHERE (id,u) IN (SELECT x FROM f)
+SELECT id FROM p WHERE (id,t) = (1,2)
+SELECT id FROM p WHERE (id,t) = (1,'2')
+SELECT id FROM p WHERE (id,u) > (1,'x')
+SELECT id FROM p WHERE ROW(id,u) IS NOT NULL LIMIT 1
+SELECT id FROM p WHERE id = ANY(ARRAY[1,2])
+SELECT id FROM p WHERE id = ANY(ARRAY['a','b'])
+SELECT id FROM p WHERE t = ANY(ARRAY[1,2])
+SELECT id FROM p WHERE id = ALL(SELECT t FROM p)
+SELECT id FROM p WHERE id = ANY(5)
+SELECT id FROM p WHERE t = ANY('{a,b}')
+SELECT id FROM p WHERE NOT t
+SELECT id FROM p WHERE id
+SELECT id FROM p WHERE id AND true
+SELECT id FROM p WHERE t AND true
+SELECT id FROM p WHERE 'x'
+SELECT id FROM p WHERE 't'
+SELECT id FROM p WHERE 1
+SELECT id FROM p WHERE NULL
+SELECT * FROM p JOIN f ON p.id
+SELECT * FROM p JOIN f ON p.id=f.x AND f.y
+SELECT CASE WHEN id THEN 1 END FROM p
+SELECT CASE WHEN id=1 THEN 1 ELSE 'x' END FROM p
+SELECT CASE WHEN id=1 THEN 1 ELSE t END FROM p
+SELECT CASE e WHEN 'q' THEN 1 END FROM p
+SELECT CASE e WHEN 'a' THEN 1 ELSE 0 END FROM p LIMIT 1
+SELECT coalesce(id,'x') FROM p
+SELECT coalesce(id,t) FROM p
+SELECT coalesce(t,'x') FROM p LIMIT 1
+SELECT coalesce(e,'a') FROM p LIMIT 1
+SELECT coalesce(e,'zz') FROM p LIMIT 1
+SELECT coalesce(ts,'infinity') FROM p LIMIT 1
+SELECT greatest(id,'x') FROM p
+SELECT nullif(id,'x') FROM p
+SELECT nullif(t,'x') FROM p LIMIT 1
+SELECT id FROM p WHERE coalesce(t,'')=''
+SELECT id FROM p WHERE coalesce(u,0)='x'
+SELECT id FROM p WHERE coalesce(e::text,'')='q' LIMIT 1
+SELECT id||t FROM p LIMIT 1
+SELECT id||u FROM p
+SELECT id+t FROM p
+SELECT id+'1' FROM p LIMIT 1
+SELECT id+'x' FROM p
+SELECT t+1 FROM p
+SELECT -t FROM p
+SELECT ts+1 FROM p
+SELECT ts+'1 day' FROM p LIMIT 1
+SELECT ts-'1 day'::interval FROM p LIMIT 1
+SELECT ts-'1 day' FROM p
+SELECT now()-ts FROM p LIMIT 1
+SELECT id/0 FROM p LIMIT 1
+SELECT 1/0
+SELECT id FROM p WHERE ts > now() - '30 days'
+SELECT id FROM p WHERE ts > now() - '30 dayz'::interval
+SELECT id FROM p WHERE ts > current_date - 30 LIMIT 1
+SELECT id FROM p WHERE ts > current_date - '30 days'::interval LIMIT 1
+SELECT id FROM p WHERE ts BETWEEN '2025-01-01' AND '2025-13-01'
+SELECT id FROM p WHERE ts::date = '2025-01-01'
+SELECT id FROM p WHERE ts::date = '2025-01-32'
+SELECT id FROM p WHERE date(ts) = '2025-01-01'
+SELECT id FROM p WHERE ts AT TIME ZONE 'UTC' > now() LIMIT 1
+SELECT id FROM p WHERE extract(year FROM ts)='x'
+SELECT id FROM p WHERE extract(nosuch FROM ts)=1
+SELECT id FROM p WHERE t COLLATE "C" = 'x' LIMIT 1
+SELECT id FROM p WHERE t COLLATE "nosuch" = 'x'
+SELECT id FROM p WHERE id COLLATE "C" = 1
+SELECT id FROM p ORDER BY t COLLATE "nosuch"
+CREATE TABLE z(a text COLLATE "nosuch")
+ALTER TABLE p ALTER t TYPE text COLLATE "C"
+ALTER TABLE lone ALTER b TYPE int COLLATE "C"
+CREATE INDEX ON p(t COLLATE "nosuch")
+CREATE INDEX ON p(t COLLATE "C" text_pattern_ops)
+CREATE COLLATION zc (provider=icu, locale='und'); CREATE TABLE z(a text COLLATE zc)
+SELECT sum(t) FROM p
+SELECT sum(id) FROM p WHERE sum(id)>1
+SELECT id FROM p WHERE count(*)>1
+SELECT max(max(id)) FROM p
+SELECT id, count(*) FROM p
+SELECT t, count(*) FROM p GROUP BY id
+SELECT t, count(*) FROM p GROUP BY u
+SELECT id FROM p GROUP BY 3
+SELECT DISTINCT ON (u) u, id FROM p ORDER BY id
+SELECT DISTINCT u FROM p ORDER BY id
+SELECT id FROM p UNION SELECT x FROM f ORDER BY id LIMIT 2
+SELECT id FROM p FOR UPDATE SKIP LOCKED LIMIT 1
+SELECT count(*) FROM p FOR UPDATE
+SELECT DISTINCT id FROM p FOR UPDATE
+SELECT p.id FROM p JOIN f ON f.p_id=p.id FOR UPDATE OF nope
+SELECT a.id FROM p a FOR UPDATE OF p
+SELECT p.id FROM p LEFT JOIN f ON f.p_id=p.id FOR UPDATE OF f
+SELECT p.id FROM p LEFT JOIN f ON f.p_id=p.id WHERE p.id=1 FOR NO KEY UPDATE OF p
+SELECT p.*, count(f.x) FROM p LEFT JOIN f ON f.p_id=p.id GROUP BY p.id
+SELECT a.t, count(*) FROM p a JOIN f b ON b.p_id=a.id GROUP BY a.id
+SELECT a.t, b.y, count(*) FROM p a JOIN f b ON b.p_id=a.id GROUP BY a.id
+SELECT a.t, max(b.y) FROM p a JOIN f b ON b.p_id=a.id GROUP BY b.p_id
+SELECT t||'x', count(*) FROM p GROUP BY t
+SELECT t||'x' AS k, count(*) FROM p GROUP BY k
+SELECT upper(t) AS k, count(*) FROM p GROUP BY 1 ORDER BY upper(t)
+SELECT upper(t), count(*) FROM p GROUP BY upper(t) HAVING upper(t)<>'Y'
+SELECT upper(t), v FROM p GROUP BY upper(t)
+SELECT count(*) FILTER (WHERE u>5), sum(u) FROM p
+SELECT count(*) FILTER (WHERE u) FROM p
+SELECT (SELECT max(o.id) FROM f) FROM p o
+SELECT x, (SELECT count(o.id)) FROM p o, f GROUP BY x
+SELECT o.id FROM p o WHERE EXISTS (SELECT 1 FROM f WHERE f.p_id=o.id HAVING count(*)>0) LIMIT 1
+SELECT o.e FROM p o GROUP BY o.e HAVING EXISTS (SELECT 1 FROM f WHERE f.x=count(o.id))
+SELECT o.e, (SELECT i.y FROM f i WHERE i.x=max(o.id)) FROM p o GROUP BY o.e
+SELECT id, (SELECT count(*) FROM f WHERE f.p_id=p.id) FROM p WHERE id<3
+SELECT id, rank() OVER (ORDER BY count(*)) FROM p GROUP BY id LIMIT 2
+SELECT e, sum(count(*)) OVER () FROM p GROUP BY e
+SELECT e, sum(sum(u)) OVER (ORDER BY e) FROM p GROUP BY e
+SELECT t, sum(u) OVER () FROM p LIMIT 1
+SELECT t, sum(sum(u)) OVER (ORDER BY v) FROM p GROUP BY t
+SELECT percentile_cont(0.5) WITHIN GROUP (ORDER BY u) FROM p
+SELECT mode() WITHIN GROUP (ORDER BY t), t FROM p GROUP BY t
+SELECT e, grouping(e), count(*) FROM p GROUP BY CUBE(e)
+SELECT coalesce(e::text,'all'), count(*) FROM p GROUP BY ROLLUP(e)
+SELECT current_date, count(*) FROM p
+SELECT 1, 'x', count(*) FROM p
+SELECT p, count(*) FROM p GROUP BY p
+SELECT p.id, count(*) FROM p GROUP BY p
+SELECT g, count(*) FROM generate_series(1,3) g GROUP BY g
+SELECT s.n, count(*) FROM (SELECT id AS n, t FROM p) s GROUP BY s.n
+SELECT s.t, count(*) FROM (SELECT id AS n, t FROM p) s GROUP BY s.n
+SELECT s.t, count(*) FROM vw s GROUP BY s.id
+WITH c AS (SELECT id, t FROM p) SELECT t, count(*) FROM c GROUP BY id
+SELECT u, count(*) FROM p JOIN f2 USING(u) GROUP BY u
+SELECT p.u, count(*) FROM p JOIN f2 USING(u) GROUP BY u
+SELECT f2.u, count(*) FROM p LEFT JOIN f2 USING(u) GROUP BY p.u
+CREATE TABLE z(a int PRIMARY KEY, b text); SELECT b, count(*) FROM z GROUP BY a
+CREATE TABLE z(a int, b text); ALTER TABLE z ADD PRIMARY KEY(a); SELECT b, count(*) FROM z GROUP BY a
+ALTER TABLE lone ALTER a SET NOT NULL, ADD PRIMARY KEY(a); SELECT b, count(*) FROM lone GROUP BY a
+SELECT b, count(*) FROM lone GROUP BY a
+SELECT t FROM p GROUP BY id HAVING true
+SELECT t FROM p HAVING true
+SELECT 1 FROM p HAVING count(*)>1
+SELECT count(*) FROM p ORDER BY id
+SELECT id FROM p GROUP BY id ORDER BY t
+SELECT e FROM p GROUP BY e ORDER BY max(id)
+SELECT e AS id FROM p GROUP BY e ORDER BY id
+SELECT DISTINCT t AS q FROM p ORDER BY p.t
+SELECT DISTINCT t AS q FROM p ORDER BY q
+SELECT DISTINCT p.t FROM p ORDER BY t
+SELECT DISTINCT lower(t) FROM p ORDER BY lower(t)
+SELECT DISTINCT * FROM p, f WHERE p.id=f.x AND p.c IS NULL AND p.id<3 ORDER BY f.y
+SELECT DISTINCT ON (e) e, id FROM p ORDER BY e, id
+SELECT DISTINCT ON (e, u) e, id FROM p ORDER BY u, e, id
+SELECT DISTINCT ON (e, u) e, id FROM p ORDER BY u, id, e
+SELECT DISTINCT ON (e) id FROM p
+SELECT DISTINCT ON (1) id, t FROM p ORDER BY id, t
+SELECT DISTINCT ON (p.e) id FROM p ORDER BY e
+SELECT DISTINCT count(*) FROM p GROUP BY e ORDER BY count(*)
+SELECT p.id FROM p JOIN f ON f.p_id=p.id FOR UPDATE LIMIT 1
+SELECT p.id FROM p LEFT JOIN f ON f.p_id=p.id FOR UPDATE
+SELECT p.id FROM p LEFT JOIN f ON f.p_id=p.id FOR UPDATE OF p
+SELECT p.id FROM p LEFT JOIN f ON f.p_id=p.id WHERE f.y>5 FOR UPDATE LIMIT 1
+SELECT p.id FROM p LEFT JOIN f ON f.p_id=p.id WHERE p.id>5 FOR UPDATE LIMIT 1
+SELECT p.id FROM f RIGHT JOIN p ON f.p_id=p.id FOR SHARE OF f
+SELECT p.id FROM p LEFT JOIN (SELECT p_id FROM f) f ON f.p_id=p.id FOR UPDATE
+SELECT p.id FROM p LEFT JOIN f ON f.p_id=p.id JOIN lone ON lone.a=f.y FOR UPDATE
+SELECT id FROM (SELECT DISTINCT id FROM p) s FOR UPDATE
+SELECT id FROM (SELECT id FROM p LIMIT 1 FOR UPDATE) s
+SELECT id FROM p WHERE id IN (SELECT max(x) FROM f) FOR UPDATE
+SELECT id, row_number() OVER () FROM p FOR UPDATE
+SELECT id FROM p UNION SELECT x FROM f FOR UPDATE
+SELECT id FROM p GROUP BY id FOR UPDATE
+WITH c AS (SELECT id FROM p WHERE id<3 FOR UPDATE) SELECT count(*) FROM c
+SELECT rank() OVER w FROM p WINDOW w AS (PARTITION BY e), w2 AS (w ORDER BY id) LIMIT 1
+SELECT rank() OVER (w ORDER BY id) FROM p WINDOW w AS (PARTITION BY e) LIMIT 1
+SELECT rank() OVER (w ORDER BY id) FROM p
+SELECT id FROM p WHERE rank() OVER ()=1
+SELECT id FROM p WINDOW w AS (nope ORDER BY id)
+SELECT id FROM p JOIN f ON count(*)=1
+UPDATE p SET u=max(id) WHERE id=1
+UPDATE p SET u=(SELECT max(id) FROM p)+u WHERE id=1
+DELETE FROM p WHERE id=max(id)
+DELETE FROM p WHERE id=(SELECT max(id) FROM p)
+DELETE FROM f WHERE x=1 AND p_id
+UPDATE lone SET b=1 WHERE a
+UPDATE lone SET b=1 WHERE NOT (a=1 OR b IS NULL)
+UPDATE lone SET b=1 WHERE a=1 OR 'yes'
+UPDATE lone SET b=1 WHERE a=1 OR 'maybe'
+INSERT INTO lone(a) SELECT count(*) FROM p GROUP BY e HAVING count(*)>1
+CREATE VIEW z AS SELECT e, t, count(*) FROM p GROUP BY e
+CREATE VIEW z AS SELECT e, count(*) FROM p GROUP BY e; SELECT count FROM z WHERE e='a'
+CREATE VIEW z AS SELECT coalesce(u,0) AS u2, now() AS n FROM p; SELECT * FROM z WHERE u2='x'
+CREATE VIEW z AS SELECT coalesce(u,0) AS u2, now() AS n FROM p; SELECT * FROM z WHERE n>'2025-01-01' AND u2=5
+CREATE TABLE z(a boolean, b dom); SELECT 1 FROM z WHERE a AND NOT a OR b>0
+CREATE TABLE z(a boolean, b dom); SELECT 1 FROM z WHERE b
+CREATE DOMAIN zb AS boolean; CREATE TABLE z(a zb); SELECT 1 FROM z WHERE a
+SELECT coalesce(id, 5000000000) FROM p LIMIT 1
+SELECT coalesce(id, '5000000000') FROM p LIMIT 1
+SELECT coalesce(id, 5000000000, '6000000000') FROM p LIMIT 1
+SELECT coalesce(n, 0), coalesce(n, id), coalesce(n,'1.5'), coalesce(id, 1.5) FROM p LIMIT 1
+SELECT coalesce(id, 1.5, '2.5') FROM p LIMIT 1
+SELECT coalesce(1.5, id, '2.5') FROM p LIMIT 1
+SELECT coalesce(t, v), coalesce(v, 'x'), coalesce(v, t, 'x'), coalesce(v, name 'x') FROM p LIMIT 1
+SELECT coalesce(d, 0), coalesce(d, id) FROM p LIMIT 1
+SELECT coalesce(d, 'x') FROM p LIMIT 1
+SELECT coalesce(ts, now()), coalesce(ts, current_date), coalesce(ts, 'now'), coalesce(ts::date, ts) FROM p LIMIT 1
+SELECT coalesce(ts, 5) FROM p
+SELECT coalesce(ts, id) FROM p
+SELECT coalesce(ts, '') FROM p
+SELECT coalesce(e, t) FROM p
+SELECT coalesce(NULL, 'x'), coalesce('a', 'b')
+SELECT coalesce(NULL, 'x', 5)
+SELECT coalesce(ARRAY[1], '{}'), coalesce('{}', ARRAY[1])
+SELECT coalesce(ARRAY[1], 5)
+SELECT coalesce(to_jsonb(id), '{}'), coalesce('{}'::jsonb, '[]'), coalesce('{}'::json, '{}') FROM p LIMIT 1
+SELECT CASE WHEN id=1 THEN 'x' WHEN id=2 THEN t ELSE v END FROM p LIMIT 1
+SELECT CASE WHEN id=1 THEN NULL ELSE id END, CASE WHEN id=1 THEN 1.5 ELSE id END FROM p LIMIT 1
+SELECT CASE WHEN id=1 THEN ts ELSE '2025-01-01' END FROM p LIMIT 1
+SELECT CASE WHEN id=1 THEN ts ELSE '' END FROM p LIMIT 1
+SELECT CASE WHEN true THEN 1 END, CASE WHEN 'true' THEN 1 END, CASE WHEN NULL THEN 1 END
+SELECT CASE WHEN id=1 THEN true ELSE 0 END FROM p
+SELECT greatest(id,u,5), least(ts,now()), greatest(t,'a') FROM p LIMIT 1
+SELECT id+1, id*1.5, id-u, n*id, n/2, id%2, -id, +id, id+d, 2*id FROM p LIMIT 1
+SELECT id*'2', '2'*id, n+'1.5', 5-'3', '3'-5 FROM p LIMIT 1
+SELECT n+'x' FROM p
+SELECT id+'1.5' FROM p
+SELECT id||'x', 'x'||id, t||id, id||t, ts||'x', true||'x', e||'x' FROM p LIMIT 1
+SELECT e||t, t||e, ts||t FROM p LIMIT 1
+SELECT ts||ts FROM p
+SELECT id||true FROM p
+SELECT e||e FROM p
+SELECT t||NULL, NULL+1, id+NULL FROM p LIMIT 1
+SELECT t+t FROM p
+SELECT t*2 FROM p
+SELECT true+1
+SELECT -true
+SELECT ts-ts, ts+interval '1 day', ts-interval '1 day', ts::date-1, ts::date+1, 1+ts::date, ts::date-ts::date, ts::date-ts, ts-ts::date FROM p LIMIT 1
+SELECT ts::date+1.5 FROM p
+SELECT ts::date+5000000000 FROM p
+SELECT ts::date+ts::date FROM p
+SELECT 1-ts::date FROM p
+SELECT ts::date+'1 day' FROM p LIMIT 1
+SELECT ts::date-'1 day' FROM p LIMIT 1
+SELECT ts::date-'2025-01-01' FROM p LIMIT 1
+SELECT ts::date||'x', ts::date + time '10:00' FROM p LIMIT 1
+SELECT '1 day'+ts, '2025-01-01'-ts, '1 day'+now() FROM p LIMIT 1
+SELECT '1 day'-ts FROM p
+SELECT ts*2 FROM p
+SELECT ts+t FROM p
+SELECT now()-'1 hour'::interval, now()+'1 hour', now()-'2025-01-01', current_timestamp-interval '1 h', localtimestamp-'2025-01-01'
+SELECT now()-'1 hour'
+SELECT current_date-'7 days'
+SELECT current_date-7
+SELECT now()-7
+SELECT now()-ts, now()-current_date FROM p LIMIT 1
+UPDATE p SET ts=now()-'7 days' WHERE id=1
+DELETE FROM p WHERE ts<now()-'7 days' AND id<0
+DELETE FROM p WHERE ts<now()-interval '7 days' AND id<0
+DELETE FROM p WHERE ts<current_date-7 AND id<0
+DELETE FROM p WHERE ts<now()-7
+ALTER TABLE p ADD COLUMN x2 timestamptz DEFAULT now()+'7 days'
+ALTER TABLE p ADD COLUMN x2 timestamptz DEFAULT now()-'7 days'
+SELECT id FROM p WHERE id=ANY(ARRAY[1,2]) AND id=ANY('{1,2}'::int[]) AND id=ANY(SELECT x FROM f) AND id=ANY(NULL)
+SELECT id FROM p WHERE id=ANY(t)
+SELECT id FROM p WHERE id=ANY(u)
+SELECT sum(id), sum(n), avg(d), sum(1.5), sum(NULL::int), sum('5'::int), sum(interval '1 s') FROM p
+SELECT avg(e) FROM p
+SELECT avg(ts) FROM p
+SELECT sum(true)
+SELECT sum('5')
+SELECT max(ts), min(t), max(e), count(DISTINCT t), string_agg(t, ',' ORDER BY id), array_agg(id) FROM p
+SELECT string_agg(t, ',' ORDER BY max(id)) FROM p
+SELECT jt.* FROM json_table('[{"a":1,"b":[1]}]'::jsonb, '$[*]' COLUMNS (a int PATH '$.a', NESTED PATH '$.b[*]' COLUMNS (c int PATH '$'), o FOR ORDINALITY, e boolean EXISTS PATH '$.z')) jt WHERE c=1 AND o=1 AND NOT e
+SELECT q FROM json_table('[1]'::jsonb, '$[*]' COLUMNS (a int PATH '$')) AS jt(q)
+SELECT x FROM xmltable('/a' PASSING '<a/>' COLUMNS x int PATH 'b', o FOR ORDINALITY) xt WHERE o=1
+SELECT nope FROM xmltable('/a' PASSING '<a/>' COLUMNS x int PATH 'b') xt
+CREATE FUNCTION sum(text) RETURNS int LANGUAGE sql IMMUTABLE AS 'SELECT 1'; SELECT g.sum(t) FROM p LIMIT 1
+CREATE FUNCTION zn(int) RETURNS bool LANGUAGE sql AS 'SELECT true'; SELECT 1 FROM p WHERE zn(id) AND NOT zn(u) LIMIT 1
+CREATE AGGREGATE zagg(int)(sfunc=int4pl, stype=int); SELECT zagg(id) FROM p WHERE id<5
+CREATE AGGREGATE zagg(int)(sfunc=int4pl, stype=int); SELECT e, zagg(id) FROM p GROUP BY e
+CREATE OPERATOR + (leftarg=text,rightarg=text,function=textcat); SELECT t+t FROM p LIMIT 1
+MERGE INTO lone USING f ON f.x WHEN MATCHED THEN DELETE
+MERGE INTO lone USING f ON f.x=lone.a WHEN MATCHED AND lone.b THEN DELETE
+CREATE INDEX ON p(id) WHERE u
+CREATE INDEX ON p(id) WHERE e='a' AND u IS NOT NULL
+CREATE INDEX ON p((t+1))
+CREATE INDEX ON p((id+1), (t||'x'), coalesce(u,0))
+ALTER TABLE p ADD CHECK (id)
+ALTER TABLE p ADD CHECK (id>0 AND t) NOT VALID
+ALTER TABLE p ADD CHECK (id>0 AND coalesce(u,0)>=0) NOT VALID
+CREATE TABLE z(a int CHECK (a>0 AND a+b>'0'), b int, c text CHECK (c||'x'<>'x'), CHECK (coalesce(b,0)<5))
+CREATE POLICY zp ON lone USING (a)
+CREATE POLICY zp ON lone USING (a=1 AND b)
+SELECT id FROM p WHERE (SELECT true) AND EXISTS(SELECT 1) AND (SELECT u FROM p LIMIT 1) IS NULL
+SELECT id FROM p WHERE (SELECT u FROM p LIMIT 1)
+SELECT id FROM p WHERE t LIKE 'x%' AND id IS DISTINCT FROM 5 AND e IS NOT NULL AND (id=1) IS TRUE
+SELECT id FROM p WHERE (id=1)=(u=1) AND true IS NOT FALSE LIMIT 1
+CREATE TABLE z AS SELECT * FROM p WHERE false; INSERT INTO z(t) VALUES('x'); INSERT INTO z(nope) VALUES(1)
+CREATE TABLE z(LIKE p INCLUDING ALL); INSERT INTO z(t) VALUES('x')
+CREATE TABLE z(LIKE p); INSERT INTO z(t) VALUES('x')
+CREATE TABLE z(LIKE s INCLUDING ALL); INSERT INTO z(a) VALUES(1)
+CREATE TABLE z(LIKE s); INSERT INTO z(a) VALUES(1)
+CREATE TABLE z(LIKE s INCLUDING DEFAULTS); INSERT INTO z(a) VALUES(1)
+CREATE TABLE z(LIKE s INCLUDING DEFAULTS INCLUDING IDENTITY); INSERT INTO z(a) VALUES(1)
+CREATE TABLE z(LIKE s INCLUDING DEFAULTS INCLUDING IDENTITY EXCLUDING ALL); INSERT INTO z(a) VALUES(1)
+CREATE TABLE z(LIKE dv); INSERT INTO z DEFAULT VALUES; SELECT nope FROM z
+CREATE TABLE z(x text, LIKE lone, y int); INSERT INTO z VALUES('x',1,2,3); INSERT INTO z VALUES('x','y',2,3)
+CREATE TABLE z(x text, LIKE lone, y int); INSERT INTO z VALUES('x',1,2,3,4)
+CREATE TABLE z(LIKE sub INCLUDING GENERATED); INSERT INTO z(a) VALUES(1); INSERT INTO z(b) VALUES(1)
+CREATE TABLE z(LIKE sub INCLUDING GENERATED); ALTER TABLE z ADD COLUMN c int GENERATED ALWAYS AS (b+1) STORED
+CREATE TABLE z(LIKE sub); ALTER TABLE z ADD COLUMN c int GENERATED ALWAYS AS (b+1) STORED
+CREATE TABLE z(LIKE comp); SELECT x FROM z
+CREATE TABLE z(LIKE vw); SELECT id,t FROM z; INSERT INTO z VALUES(1,'x')
+CREATE TABLE z(LIKE p, LIKE f); SELECT id,x FROM z
+CREATE TABLE z(LIKE lone, a int)
+CREATE TABLE z OF comp; INSERT INTO z VALUES(1,'x')
+CREATE TABLE z OF comp(x WITH OPTIONS DEFAULT 5); INSERT INTO z(y) VALUES('x')
+CREATE TABLE z(LIKE lone) INHERITS(ih); INSERT INTO z(a,b) VALUES(1,2)
+CREATE TABLE z(c int) INHERITS(ih); INSERT INTO z(a,b,c) VALUES(1,2,3)
+CREATE TEMP TABLE z(LIKE p INCLUDING ALL); INSERT INTO z(id) VALUES(1); UPDATE z SET u=id+1; INSERT INTO p(id,t) SELECT id+100000,t FROM z
+CREATE TEMP TABLE z ON COMMIT DROP AS SELECT id, u+1 AS k, coalesce(t,'') AS t FROM p; CREATE INDEX ON z(k); UPDATE p SET t=z.t FROM z WHERE z.id=p.id AND z.k=5
+CREATE TABLE q3(LIKE q INCLUDING DEFAULTS INCLUDING CONSTRAINTS); ALTER TABLE q ATTACH PARTITION q3 FOR VALUES FROM (200) TO (300)
+CREATE TABLE z(id bigserial PRIMARY KEY, st en NOT NULL DEFAULT 'a', tot numeric(12,2) NOT NULL DEFAULT 0, at timestamptz NOT NULL DEFAULT now(), meta jsonb NOT NULL DEFAULT '{}', tags text[] NOT NULL DEFAULT '{}', k uuid DEFAULT gen_random_uuid(), CHECK (tot>=0), CHECK (st IN ('a','b')))
+CREATE TABLE z(a text, sv tsvector GENERATED ALWAYS AS (setweight(to_tsvector('english', coalesce(a,'')),'A')) STORED); CREATE INDEX ON z USING gin(sv)
+CREATE TABLE z(a int, b int, tot int GENERATED ALWAYS AS (a*b) STORED, pct numeric GENERATED ALWAYS AS (CASE WHEN b=0 THEN 0 ELSE a::numeric/b END) STORED)
+CREATE TABLE z(a jsonb, b text GENERATED ALWAYS AS (a->>'x') STORED, c int GENERATED ALWAYS AS ((a->>'y')::int) STORED); CREATE INDEX ON z(b,c)
+CREATE TABLE z(f text, l text, full_name text GENERATED ALWAYS AS (f||' '||l)); SELECT full_name FROM z WHERE full_name LIKE 'x%'
+CREATE TABLE z(a timestamp, d date GENERATED ALWAYS AS (a::date) STORED, y int GENERATED ALWAYS AS (extract(year FROM a)) STORED); CREATE INDEX ON z(d)
+CREATE TABLE z(a timestamptz, d date GENERATED ALWAYS AS ((a AT TIME ZONE 'UTC')::date) STORED)
+CREATE TABLE z(a int, b varchar(3) GENERATED ALWAYS AS ('x'||a) STORED)
+CREATE TABLE z(a int, b text GENERATED ALWAYS AS (a) STORED)
+CREATE TABLE z(a text, b int GENERATED ALWAYS AS (length(a)) STORED, c bool GENERATED ALWAYS AS (a IS NOT NULL) STORED)
+ALTER TABLE p ADD COLUMN a1 int DEFAULT 5 NOT NULL, ADD COLUMN a2 text DEFAULT 'x'||'y'
+ALTER TABLE lone ADD COLUMN a1 timestamptz DEFAULT now() - interval '1 day', ADD COLUMN a2 int DEFAULT (1+2)*3, ADD COLUMN a3 text DEFAULT current_user
+ALTER TABLE lone ADD COLUMN a1 int DEFAULT lone.a
+ALTER TABLE lone ALTER b SET DEFAULT a
+ALTER TABLE lone ALTER b SET DEFAULT (SELECT 1)
+ALTER TABLE lone ALTER b SET DEFAULT 1+2
+ALTER TABLE lone ADD CHECK (a BETWEEN 1 AND 5 OR b IS NULL), ADD CHECK ((a>0) IS TRUE), ADD CHECK (NULL), ADD CHECK (true)
+ALTER TABLE lone ADD CHECK ('yes'), ADD CHECK (g2.fo(a)>0), ADD CHECK (ckf(a)), ADD CHECK (NOT ckf(b))
+ALTER TABLE lone ADD CHECK (sum(a)>0)
+ALTER DOMAIN dom ADD CHECK (VALUE<(SELECT 5))
+CREATE DOMAIN zd AS int CHECK (VALUE)
+CREATE DOMAIN zd AS int CHECK (VALUE>0) DEFAULT (SELECT 1)
+CREATE POLICY zp ON lone USING ((SELECT count(*) FROM p)>0) WITH CHECK (a IN (SELECT id FROM p) AND current_user='x')
+CREATE POLICY zp ON lone USING (max(a)>1)
+CREATE POLICY zp ON lone USING (true) WITH CHECK (b)
+CREATE TRIGGER zt BEFORE UPDATE ON lone FOR EACH ROW WHEN (NEW.a) EXECUTE FUNCTION trf()
+CREATE TRIGGER zt BEFORE UPDATE ON lone FOR EACH ROW WHEN (NEW.a > OLD.a) EXECUTE FUNCTION trf()
+BEGIN; ALTER TYPE en ADD VALUE 'c'; ALTER TABLE lone ADD COLUMN x en
+ALTER TABLE a1 ADD CHECK (c>0) NO INHERIT; ALTER TABLE a2 NO INHERIT a1; ALTER TABLE a2 INHERIT a1
+ALTER TABLE a2 NO INHERIT a1; ALTER TABLE a2 INHERIT a1; ALTER TABLE a2 INHERIT a1
+CREATE SEQUENCE zs MAXVALUE 100 CYCLE; ALTER SEQUENCE zs OWNER TO postgres; ALTER SEQUENCE zs INCREMENT 5 MINVALUE -10 START 3 CACHE 10; SELECT nextval('zs'), setval('zs',50)
+CREATE TABLE z(id int GENERATED ALWAYS AS IDENTITY (START WITH 1000 INCREMENT BY 1 MINVALUE 1 CACHE 5) PRIMARY KEY, b text); INSERT INTO z(b) VALUES('x') RETURNING id; UPDATE z SET id=DEFAULT
+CREATE TABLE z(id int GENERATED BY DEFAULT AS IDENTITY, b text); INSERT INTO z(id,b) VALUES(5,'x'); UPDATE z SET id=6 WHERE id=5; ALTER TABLE z ALTER id RESTART WITH 100
+CREATE TYPE zz AS ENUM('a','b'); CREATE TABLE z(x zz DEFAULT 'a', y zz[]); INSERT INTO z VALUES('b','{a}'); UPDATE z SET x='a' WHERE x IN ('a','b'); INSERT INTO z VALUES('q')
+CREATE TYPE zz AS ENUM('a','b'); CREATE TABLE z(x zz); SELECT 1 FROM z WHERE x='A'
+CREATE TYPE zz AS ENUM('a','b'); CREATE TABLE z(x zz); SELECT 1 FROM z WHERE x=1
+CREATE TYPE zz AS ENUM('a','b'); CREATE TABLE z(x zz, t text); SELECT 1 FROM z WHERE x::text=t AND x>'a' ORDER BY x
+CREATE TYPE zz AS ENUM('a','b'); DROP TYPE zz; CREATE TYPE zz AS ENUM('c'); SELECT 'c'::zz
+CREATE TYPE zz AS ENUM('a','b'); DROP TYPE zz; CREATE TYPE zz AS ENUM('c'); SELECT 'a'::zz
+CREATE TYPE g2.zz AS ENUM('a','b'); CREATE TABLE z(x g2.zz DEFAULT 'a'); INSERT INTO z VALUES('b'); INSERT INTO z VALUES('q')
+SELECT id, t, count(*) OVER (PARTITION BY e) FROM p GROUP BY id, t, e LIMIT 1
+SELECT date_trunc('day', ts) AS d, count(*) FROM p GROUP BY d ORDER BY d
+SELECT date_trunc('day', ts) AS ts, count(*) FROM p GROUP BY date_trunc('day', ts) ORDER BY ts
+SELECT e, count(*) AS n FROM p GROUP BY e HAVING count(*)>1 ORDER BY n DESC, e
+SELECT p.id, p.t, sum(f.y) AS s FROM p LEFT JOIN f ON f.p_id=p.id WHERE p.u>0 GROUP BY p.id ORDER BY s DESC NULLS LAST LIMIT 5
+SELECT CASE WHEN u>5 THEN 'big' ELSE 'small' END AS k, avg(n)::numeric(10,2) FROM p GROUP BY k
+SELECT CASE WHEN u>5 THEN 'big' ELSE t END AS k, avg(n) FROM p GROUP BY 1
+SELECT row_number() OVER (PARTITION BY e ORDER BY id) AS rn, id FROM p ORDER BY rn LIMIT 1
+WITH r AS (SELECT id, row_number() OVER (PARTITION BY e ORDER BY id) AS rn FROM p) DELETE FROM lone USING r WHERE lone.a=r.id AND r.rn>1
+SELECT id FROM p WHERE u=1 FOR UPDATE SKIP LOCKED
+SELECT count(*) FROM (SELECT id FROM p WHERE u<5 FOR UPDATE) x
+WITH d AS (SELECT id FROM p ORDER BY id LIMIT 2 FOR UPDATE SKIP LOCKED) UPDATE p SET t='x' FROM d WHERE p.id=d.id
+SELECT x, array_agg(y ORDER BY y DESC), string_agg(y::text, ',') FILTER (WHERE y>1) FROM f GROUP BY x LIMIT 1
+SELECT greatest(max(id), 5), coalesce(sum(u),0)+1, round(avg(n),2), count(*)*1.0/nullif(count(u),0) FROM p
+SELECT id, (SELECT max(y) FROM f WHERE f.p_id=p.id) m, (SELECT sum(y)+max(p.id) FROM f) FROM p WHERE id<2 GROUP BY id
+SELECT l.a, x.m FROM lone l CROSS JOIN LATERAL (SELECT max(y) AS m FROM f WHERE f.x=l.a) x
+SELECT p.id FROM p JOIN LATERAL (SELECT p.u+count(*) AS k FROM f WHERE f.p_id=p.id) z ON z.k>1 LIMIT 1
+INSERT INTO lone(a,b) SELECT x, max(y) FROM f GROUP BY x HAVING x<3
+INSERT INTO lone(a,b) SELECT x, y FROM f GROUP BY x
+INSERT INTO lone(a) VALUES(max(1))
+UPDATE lone SET b=s.m FROM (SELECT x, max(y) m FROM f GROUP BY x) s WHERE s.x=lone.a
+CREATE MATERIALIZED VIEW z AS SELECT e, t, count(*) FROM p GROUP BY e, t; CREATE UNIQUE INDEX ON z(e,t); REFRESH MATERIALIZED VIEW z
+SELECT id FROM p WHERE ts BETWEEN now() - interval '1 day' AND now() AND ts > current_date - 30 AND ts::date = current_date
+SELECT now() - ts > interval '1 day', extract(epoch FROM now()-ts)/60 > 5, (now()-ts)*2 FROM p LIMIT 1
+SELECT d + 1, d * 2.5, d || '', -d, d % 2 FROM p LIMIT 1
+SELECT '{"a":1}'::jsonb || '{"b":2}', '{"a":1}'::jsonb - 'a', ARRAY[1]||2, 2||ARRAY[1], ARRAY[1]||ARRAY[2]
+SELECT int4range(1,5)*int4range(2,8), point(1,2)+point(1,1), '10.0.0.1'::inet+5, B'1'||B'0', '\x01'::bytea||'\x02'::bytea, 5::money*2
+SELECT time '10:00' + interval '1 h', date '2025-01-01' + time '10:00', time '10:00' - time '09:00', interval '1 h' * 2, 2 * interval '1 h', interval '1 h' / 2, -interval '1 h'

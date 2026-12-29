@@ -835,8 +835,8 @@ class LockAnalyzer:
             self._rule_locks(table or made, m.events, locks, report, frozenset())
             if table is not None and {"INSERT", "UPDATE"} & set(m.events):
                 self._above(table, m.operation, locks)
-            if table is not None and "INSERT" in m.events:
-                self._default_sequences(table.qualified, m.columns, locks)
+            if "INSERT" in m.events:
+                self._default_sequences(name, m.columns, locks)
             if table is not None:
                 self._explicit_defaults(stmt, table, locks)
             # INSERT writes to the named table alone; its children are not even locked
@@ -1030,6 +1030,11 @@ class LockAnalyzer:
             if f"{u.table_schema}.{u.table}" == table and (columns is None or u.column not in columns):
                 locks.add(f"{u.schema}.{u.name}", STATEMENT_LOCKS["SEQUENCE"],
                           msg(f"{u.column} kolonunun varsayılan değeri", f"default of the column {u.column}"), conditional=columns is None)
+        for e in self.resolver.objects.edges:       # also the defaults that the script sets or copies with LIKE
+            if (e.kind, e.relation) == ("default", table) and self.resolver.relation_kinds.get(e.on) == "S" and e.on not in self.resolver.objects.created \
+                    and (columns is None or e.name not in columns):
+                locks.add(e.on, STATEMENT_LOCKS["SEQUENCE"], msg(f"{e.name} kolonunun varsayılan değeri", f"default of the column {e.name}"),
+                          conditional=columns is None)
 
     def _is_view(self, ref: TableRef) -> bool:
         name = self.resolver.relation(ref)[0]

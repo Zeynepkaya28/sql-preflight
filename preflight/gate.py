@@ -36,7 +36,7 @@ from preflight.i18n import msg
 
 import statistics
 import time
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 
 import psycopg
 
@@ -60,7 +60,8 @@ SELECT l.pid, l.mode, l.granted, n.nspname || '.' || c.relname AS rel,
                                      JOIN pg_prepared_xacts p ON p.transaction = x.transactionid
                                      WHERE x.locktype = 'transactionid' AND x.pid IS NULL
                                        AND x.virtualtransaction = l.virtualtransaction
-                                     LIMIT 1) END AS gid
+                                     LIMIT 1) END AS gid,
+       l.virtualtransaction
 FROM pg_locks l
 JOIN pg_class c ON c.oid = l.relation
 JOIN pg_namespace n ON n.oid = c.relnamespace
@@ -205,17 +206,23 @@ def check_gate(conn: psycopg.Connection, analysis: ScriptAnalysis, *, samples: i
     concurrent = waits_for_older_transactions(analysis)
     tables = sorted(needed)
     seen: dict[tuple[int | None, str, str, bool, str | None], int] = {}
+    # When a transaction was first and last seen with the lock, by the clock of this computer: the age that the server gives
+    # is too small, even negative, when its clock is set back (measured in a container under load). virtualtransaction is
+    # another one for each transaction of a session: https://www.postgresql.org/docs/18/view-pg-locks.html
+    spans: dict[tuple, tuple[float, float]] = {}
     active: list[int] = []
     started = time.monotonic()
     for i in range(max(1, samples)):
         if i:
             time.sleep(interval)
-        for pid, mode, granted, rel, gid in conn.execute(_LOCKS_SQL, (tables,)).fetchall():
+        asked = time.monotonic()
+        for pid, mode, granted, rel, gid, transaction in conn.execute(_LOCKS_SQL, (tables,)).fetchall():
             held = _PG_LOCK_MODES.get(mode)
             if held is None or not conflicts(needed[rel], held):
                 continue
             key = (pid, rel, mode, granted, gid)
             seen[key] = seen.get(key, 0) + 1
+            spans[key, transaction] = (spans.get((key, transaction), (asked, asked))[0], asked)
         sessions, report.activity_source = _activity(conn)
         active.append(sum(s.state == "active" and s.backend_type == "client backend" for s in sessions.values()))
     report.sampled_seconds = time.monotonic() - started
@@ -223,6 +230,9 @@ def check_gate(conn: psycopg.Connection, analysis: ScriptAnalysis, *, samples: i
         report.active_sessions = int(statistics.median(active))
     report.prepared = [PreparedXact(*row) for row in conn.execute(_PREPARED_SQL).fetchall()]
 
+    watched: dict[tuple, float] = {}
+    for (key, _), (first, last) in spans.items():
+        watched[key] = max(watched.get(key, 0.0), last - first)
     prunable = prunable_partitions(analysis)
     for (pid, rel, mode, granted, gid), count in sorted(seen.items(), key=lambda kv: (kv[0][0] or 0, kv[0][1:3])):
         if pid is None:   # prepared transaction: holds the lock until someone ends it
@@ -231,6 +241,9 @@ def check_gate(conn: psycopg.Connection, analysis: ScriptAnalysis, *, samples: i
             continue
         session = sessions.get(pid)
         age = session.xact_age if session and report.activity_source else None
+        if session and age is not None and age < (held_for := watched[pid, rel, mode, granted, gid]):
+            age = held_for
+            session = replace(session, xact_age=age)
         persistent = count == max(1, samples)
         long_enough = age is not None and age >= lock_timeout_s
         if long_enough or (age is None and persistent) or not granted:

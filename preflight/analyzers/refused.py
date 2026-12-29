@@ -4,9 +4,10 @@ Each rule was measured on PostgreSQL 18 (tests/test_against_postgres.py). A rule
 script itself settle: the script's own changes are followed (dependents.ScriptObjects), and after a statement whose effect
 is not known (a DO block, a volatile function, CREATE EXTENSION) a refusal is reported as possible, not certain.
 
-The names in a statement are in refused_names.py, queries and types in refused_queries.py, partition bounds in
-refused_bounds.py. Not covered: functions with the wrong arguments, GROUP BY, function bodies (the shadow database finds
-those) and privileges.
+The names in a statement are in refused_names.py, queries and types in refused_queries.py, how the parts of a query go
+together in refused_shape.py, sequences, generated columns, enums and parents in refused_ddl.py, partition bounds in
+refused_bounds.py. Not covered: most functions with the wrong arguments, function bodies (the shadow database finds those)
+and privileges.
 https://www.postgresql.org/docs/18/sql-altertable.html, https://www.postgresql.org/docs/18/ddl-depend.html
 """
 
@@ -17,7 +18,7 @@ from typing import TYPE_CHECKING, Any, Iterable
 from pglast import ast, enums, parse_sql
 from pglast.parser import ParseError
 
-from preflight.analyzers import functions, refused_bounds, refused_content, refused_names, refused_queries, view_writes
+from preflight.analyzers import functions, refused_bounds, refused_content, refused_ddl, refused_names, refused_queries, view_writes
 from preflight.analyzers.dependents import USES_COLUMN_TYPE, Reached, Root, column_roots, drop_roots, family, is_temporary, names
 from preflight.analyzers.lock_catalog import Work
 from preflight.i18n import msg
@@ -58,6 +59,13 @@ _GROUPS = {
     **dict.fromkeys(["json", "jsonb"], "json"), "date": "date",
     **dict.fromkeys(["timestamp", "timestamp without time zone", "timestamptz", "timestamp with time zone"], "date"),
 }
+# functions of PostgreSQL 18 none of whose overloads is IMMUTABLE (pg_proc.provolatile), those that fit an expression
+_NEVER_IMMUTABLE = set("""
+    array_to_json array_to_string clock_timestamp concat concat_ws convert convert_from convert_to current_setting currval enum_first
+    enum_last enum_range format format_type gen_random_uuid json_build_array json_build_object jsonb_build_array jsonb_build_object
+    lastval make_timestamptz nextval now random random_normal row_to_json setval statement_timestamp timeofday to_char to_date to_json
+    to_jsonb to_number transaction_timestamp uuidv4 uuidv7 version""".split())
+_NOT_IMMUTABLE_WITH = {("age", 1), ("to_tsvector", 1), ("to_tsquery", 1), ("plainto_tsquery", 1), ("phraseto_tsquery", 1), ("websearch_to_tsquery", 1)}
 # numbers convert to a later one of these implicitly, not back: a numeric column cannot reference an integer key
 _RANK = {"numeric": 1, "decimal": 1, "real": 2, "float4": 2, "double precision": 2, "float8": 2}
 
@@ -78,6 +86,7 @@ def check(a: "LockAnalyzer", stmt: ParsedStatement, report: "LockReport", work: 
         return
     c.gone_relations()
     refused_content.check(c, node)
+    refused_ddl.check(c, node)
     c.named_objects(node)
     if ddl is None:
         c.modifications()
@@ -443,13 +452,16 @@ class _Check:
         columns = self.columns(name)
         types = self.o.types_of(self.r.table(name), name)
         refused_queries.table_expressions(self, name, [(x, types.get(x)) for x in columns] if columns is not None else None,
-                                          [*(e.expr for e in node.indexParams or ()), node.whereClause])
+                                          [e.expr for e in node.indexParams or ()], msg("indeks ifadesi", "an index expression"))
+        refused_queries.table_expressions(self, name, [(x, types.get(x)) for x in columns] if columns is not None else None,
+                                          [node.whereClause], msg("indeksin WHERE'i", "the WHERE of an index"), condition=True)
         self._immutable([e.expr for e in node.indexParams or () if e.expr is not None], node.whereClause)
         if o["unique"]:
             self._covers_partition_key(name, [c for c in o["columns"]], "UNIQUE INDEX")
 
-    def _immutable(self, expressions: list[Any], predicate: Any) -> None:
-        """"All functions and operators used in an index definition must be “immutable”"
+    def _immutable(self, expressions: list[Any], predicate: Any, column: str | None = None) -> None:
+        """``column``: the generated column the expression is for; without it, an index.
+        "All functions and operators used in an index definition must be “immutable”"
         (https://www.postgresql.org/docs/18/sql-createindex.html)."""
         found: list[str] = []
 
@@ -457,7 +469,7 @@ class _Check:
             if isinstance(n, ast.FuncCall):
                 parts = [p.sval for p in n.funcname]
                 schema, name = (parts[-2] if len(parts) > 1 else None), parts[-1]
-                if name in {"now", "random", "clock_timestamp", "nextval", "statement_timestamp", "gen_random_uuid"} and schema in (None, "pg_catalog"):
+                if (name in _NEVER_IMMUTABLE or (name, len(n.args or ())) in _NOT_IMMUTABLE_WITH) and schema in (None, "pg_catalog"):
                     found.append(name)
                 elif name not in self.a.redefined:
                     same = [f for f in self.r.snapshot.functions or [] if f.name == name and schema in (None, f.schema)]
@@ -473,7 +485,10 @@ class _Check:
                     walk(getattr(n, attr))
 
         walk([*expressions, predicate])
-        if found:
+        if found and column is not None:
+            self.fails("NOT_IMMUTABLE", msg(f"Üretilen kolon {column}, IMMUTABLE olmayan fonksiyon kullanıyor ({', '.join(dict.fromkeys(found))}); ifade hata verir.",
+                                            f"The generated column {column} uses functions that are not IMMUTABLE ({', '.join(dict.fromkeys(found))}); the statement fails."))
+        elif found:
             self.fails("NOT_IMMUTABLE", msg(f"İndeks IMMUTABLE olmayan fonksiyon kullanıyor ({', '.join(dict.fromkeys(found))}); CREATE INDEX hata verir.",
                                             f"The index uses functions that are not IMMUTABLE ({', '.join(dict.fromkeys(found))}); CREATE INDEX fails."))
 
@@ -627,7 +642,7 @@ class _Check:
                 if not d.get("if_exists"):
                     self._add_column(name, column, have, dropped, added, only)
                 self._differs_in_child(name, column, d.get("type"))
-                rewritten = rewritten or work is Work.REWRITE
+                rewritten = rewritten or work is Work.REWRITE or (self._new_value(d) and not (d.get("if_exists") and column in (have or ())))
                 if d.get("references"):
                     self.foreign_key(d["references"], d.get("referenced_columns") or [], [d.get("type")], name)
                 if "PRIMARY" in d["constraints"]:
@@ -680,9 +695,8 @@ class _Check:
     def _differs_in_child(self, name: str, column: str, type_name: str | None) -> None:
         """A child that has the column already keeps it, if the type is the same."""
         for child in self._children(name):
-            table = self.table(child)
-            old = next((c.type for c in table.columns if c.name == column), None) if table is not None and child not in self.o.columns else None
-            if old and type_name and _group(old) and _group(type_name) and _type_text(old) != _type_text(type_name):
+            old = self.o.types_of(self.table(child), child).get(column)
+            if refused_ddl.differ(self, old, type_name):
                 self.fails("ALREADY_EXISTS", msg(f"Alt tablo {child} üzerinde {column} kolonu zaten var ve tipi farklı ({old}); ifade hata verir.",
                                                  f"The child table {child} already has the column {column} with another type ({old}); the statement fails."))
 
@@ -736,6 +750,27 @@ class _Check:
             listed = ", ".join([*lost, *extra])
             self.fails("COLUMNS_DIFFER", msg(f"{child} ile {parent} tablolarının kolonları farklı ({listed}); ifade hata verir.",
                                              f"{child} and {parent} have different columns ({listed}); the statement fails."))
+            return
+        ours, theirs = (self.o.types_of(self.r.table(t), t) for t in (child, parent))
+        for column in need:
+            if refused_ddl.differ(self, ours.get(column), theirs.get(column)):
+                self.fails("COLUMNS_DIFFER", msg(f"{column} kolonunun tipi {child} üzerinde {ours[column]}, {parent} üzerinde {theirs[column]}; ifade hata verir.",
+                                                 f"The column {column} is {ours[column]} in {child} and {theirs[column]} in {parent}; the statement fails."))
+                return
+        refused_ddl.same_not_null(self, child, parent, need)
+        self._parent_checks(child, parent)
+
+    def _parent_checks(self, child: str, parent: str) -> None:
+        """The child has to have the parent's CHECK constraints, with the same names."""
+        ours, theirs = self.table(child), self.table(parent)
+        if ours is None or theirs is None or ours.definitions_incomplete or theirs.definitions_incomplete or self.o.opaque \
+                or {child, parent} & {*self.o.constraints, *self.o.unnamed_constraints} or any(t in {child, parent} for t, _ in self.gone):
+            return
+        here = {c.name for c in ours.constraints if c.type == "c"}
+        lost = [c.name for c in theirs.constraints if c.type == "c" and c.name not in here and "NO INHERIT" not in (c.definition or "")]
+        if lost:
+            self.fails("COLUMNS_DIFFER", msg(f"{child} üzerinde {parent} tablosunun {', '.join(lost)} CHECK kısıtı yok; ifade hata verir.",
+                                             f"{child} does not have the CHECK constraint {', '.join(lost)} of {parent}; the statement fails."))
 
     def _children(self, name: str) -> list[str]:
         return [n for n in family(self.r, name)[1:] if n not in self.o.dropped and n not in self.o.detached]
@@ -845,6 +880,19 @@ class _Check:
                            msg(f"{what} {found.type} tipinden {sub.details['type']} tipine kendiliğinden dönüşmez; ifade hata verir ({fix}).",
                                f"{what} is not converted from {found.type} to {sub.details['type']} automatically; the statement fails ({fix})."))
 
+    def _new_value(self, d: dict[str, Any]) -> bool:
+        """Whether ADD COLUMN gives the rows a value: PostgreSQL then treats the row type as if the table was rewritten, also
+        when it only notes the value in the catalog (measured)."""
+        if d.get("generated") or d.get("identity"):
+            return True
+        domain = self.r.domain(d.get("type") or "")
+        if domain is not None and domain.domain_default not in (None, "NULL"):
+            return True
+        value = _expression(d["default"]) if d.get("default") else None
+        while isinstance(value, ast.TypeCast):
+            value = value.arg
+        return value is not None and not (isinstance(value, ast.A_Const) and value.isnull)
+
     def _row_type_used(self, name: str) -> None:
         """A table is not rewritten while a column of another table has its row type."""
         users = [r for r in (Reached(e, True) for e in self.o.edges if e.on == name and e.on_kind == "row type") if r.dependency.kind == "column"]
@@ -942,7 +990,8 @@ class _Check:
         self._columns_exist(name, [*(d.get("columns") or []), *functions.column_refs(expression)], added)
         if expression is not None:
             types = self.o.types_of(table, name)
-            refused_queries.table_expressions(self, name, [(x, types.get(x)) for x in self.columns(name) or ()], [t.val for t in expression.targetList])
+            refused_queries.table_expressions(self, name, [(x, types.get(x)) for x in self.columns(name) or ()], [t.val for t in expression.targetList],
+                                              kind, condition=kind == "CHECK")
         if kind == "PRIMARY":
             self._second_primary_key(name, subs)
         if kind == "NOTNULL" and sub.target and table is not None and name not in self.o.columns:
@@ -1083,13 +1132,14 @@ class _Check:
         if not isinstance(node, ast.AlterEnumStmt):
             return
         name = self.r.type_name(".".join(p.sval for p in node.typeName))
-        found = next((t for t in self.r.snapshot.types if f"{t.schema}.{t.name}" == name and t.kind == "enum"), None)
-        if found is None or name in self.o.dropped_types | self.o.created_types | self.o.altered_enums:
+        refused_ddl.too_long(self, [node.newVal])
+        labels = refused_ddl.labels_of(self.o, self.r, name)
+        if labels is None:
             return
         for label in (node.oldVal, node.newValNeighbor):
-            if label is not None and label not in found.enum_labels:
+            if label is not None and label not in labels:
                 self.missing(msg(f"'{label}' etiketi", f"label '{label}'"), name)
-        if node.newVal in found.enum_labels and not node.skipIfNewValExists:
+        if node.newVal in labels and not node.skipIfNewValExists:
             self.exists(f"{name} '{node.newVal}'")
 
     def alter_composite(self) -> None:
