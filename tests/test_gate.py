@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import contextlib
+import dataclasses
 import json
 import time
 
@@ -10,6 +11,7 @@ import psycopg
 import pytest
 from typer.testing import CliRunner
 
+from preflight import gate
 from preflight.analyzers.pipeline import analyze_script
 from preflight.cli import EXIT_INPUT_ERROR, EXIT_RISK, app
 from preflight.gate import check_gate
@@ -53,6 +55,38 @@ def test_long_reader_blocks_an_access_exclusive_migration(admin_dsn, snapshot):
         assert blocker.session.state == "idle in transaction"
         assert blocker.session.application_name == "report-job" and blocker.session.xact_age >= 0.1   # the lock timeout of _gate
     assert _gate(admin_dsn, snapshot, ALTER).verdict == "go"
+
+
+def test_a_server_clock_that_is_set_back_does_not_hide_a_blocker(admin_dsn, snapshot, monkeypatch):
+    real = gate._activity
+
+    def set_back(conn):
+        sessions, source = real(conn)
+        return {pid: dataclasses.replace(s, xact_age=-1.0) for pid, s in sessions.items()}, source
+
+    monkeypatch.setattr(gate, "_activity", set_back)
+    with open_reader(admin_dsn) as pid:
+        report = _gate(admin_dsn, snapshot, ALTER)
+        assert report.verdict == "wait" and [b.pid for b in report.blockers] == [pid]
+        assert report.blockers[0].session.xact_age >= 0.1
+        # not seen for as long as the lock timeout: nothing says that it holds the lock that long
+        assert _gate(admin_dsn, snapshot, ALTER, lock_timeout_s=30).verdict == "go"
+
+
+def test_short_transactions_of_one_session_are_no_blocker(admin_dsn, snapshot, monkeypatch):
+    """Seen in every sample, but each time in another transaction."""
+    with psycopg.connect(admin_dsn) as conn:
+        def next_transaction(_seconds):
+            conn.rollback()
+            conn.execute("SELECT 1 FROM shop.users LIMIT 1")
+
+        real = gate._activity
+        monkeypatch.setattr(gate, "_activity", lambda c: (
+            {pid: dataclasses.replace(s, xact_age=0.01) for pid, s in real(c)[0].items()}, "pg_stat_activity"))
+        next_transaction(0)
+        monkeypatch.setattr(gate.time, "sleep", next_transaction)
+        assert _gate(admin_dsn, snapshot, ALTER, lock_timeout_s=0.0001).verdict == "wait"      # 0.01 s is longer than that
+        assert _gate(admin_dsn, snapshot, ALTER, lock_timeout_s=0.02).verdict == "go"
 
 
 def test_a_statement_that_fails_is_named(admin_dsn, snapshot):

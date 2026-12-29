@@ -104,6 +104,11 @@ class ScriptObjects:
         self.created_types: set[str] = set()
         self.dropped_types: set[str] = set()
         self.altered_enums: set[str] = set()
+        self.enum_labels: dict[str, tuple[str, ...]] = {}   # of the enums the script creates or changes
+        self.new_labels: dict[tuple[str, str], bool] = {}   # (enum, label) of ADD VALUE -> in a transaction block that is still open
+        self.special: dict[tuple[str, str], tuple[str | None, str | None]] = {}     # (table, column) -> generated, identity: see state_of
+        self.sequences_altered: set[str] = set()
+        self.operators_created: set[str] = set()            # names of operators; "cast", "extension"
         self.dropped_schemas: set[str] = set()              # also renamed ones
         self.publications_changed: set[str] = set()
         self.functions_created: set[str] = set()            # bare names
@@ -222,10 +227,13 @@ class ScriptObjects:
 
     def note(self, stmt: Any, resolver: "Resolver") -> None:
         """Called after a statement was analyzed."""
+        from preflight.analyzers import refused_ddl
+
         ddl = stmt.ddl
         node = parse_sql(stmt.sql)[0].stmt
         self._note_names(node, resolver)
         self._note_event_trigger(node, resolver)
+        refused_ddl.note(self, node, resolver)
         if stmt.statement_type in _OPAQUE or functions.may_write(stmt.functions_called, resolver, resolver.functions_in_script):
             self.opaque = True
         self._note_calls(stmt, resolver)
@@ -326,6 +334,7 @@ class ScriptObjects:
                 self.created_types.discard(old)
                 self.created_types.add(new)
                 self.dropped_types.discard(new)
+                self.enum_labels.pop(old, None)
             elif kind == kinds.OBJECT_PUBLICATION:
                 self.publications_changed |= {node.object.sval, node.newname}
             elif kind in {kinds.OBJECT_FUNCTION, kinds.OBJECT_PROCEDURE, kinds.OBJECT_ROUTINE, kinds.OBJECT_AGGREGATE}:
@@ -359,6 +368,7 @@ class ScriptObjects:
         vars(self).update({name: copy.copy(value) for name, value in state.items()})
 
     def committed(self) -> None:
+        self.new_labels = {}
         self.temporary = {name: False for name, on_commit_drop in self.temporary.items() if not on_commit_drop}
 
     def _forget(self, reached: Iterable[Reached], resolver: "Resolver") -> None:
@@ -486,9 +496,11 @@ class ScriptObjects:
 
     def _describe(self, stmt: Any, name: str, resolver: "Resolver") -> None:
         """The columns of a new table or view with their types, and the key and bound of a partitioned table."""
-        from preflight.analyzers import refused_queries
+        from preflight.analyzers import refused_ddl, refused_queries
 
         self.types.pop(name, None)
+        self.special = {k: v for k, v in self.special.items() if k[0] != name}
+        self.not_null_unknown.discard(name)
         self.bounds.pop(name, None)
         self.partition_keys.pop(name, None)
         self.empties = {k: v for k, v in self.empties.items() if k[0] != name}
@@ -498,6 +510,9 @@ class ScriptObjects:
             if output is not None and None not in (named := [c for c, _ in output]):
                 self.columns[name] = named
                 self.types[name] = dict(output)
+                if isinstance(node, ast.SelectStmt) or getattr(node, "objtype", None) == enums.ObjectType.OBJECT_TABLE:
+                    self.empties |= {(name, c): (False, False) for c in named}
+                    self.special |= {(name, c): (None, None) for c in named}
         elif isinstance(node, ast.CreateStmt):
             if node.partspec is not None:
                 self.partition_keys[name] = stored(node.partspec).removeprefix("PARTITION BY ")
@@ -510,7 +525,9 @@ class ScriptObjects:
             self.types[name] = {c.colname: stored(c.typeName) for c in columns}
             keys = {k.sval for e in node.tableElts or () if isinstance(e, ast.Constraint) and e.contype == enums.ConstrType.CONSTR_PRIMARY
                     for k in e.keys or ()}
+            keys |= {k.sval for e in node.tableElts or () if isinstance(e, ast.Constraint) and e.contype == enums.ConstrType.CONSTR_NOTNULL for k in e.keys or ()}
             self.empties |= {(name, c.colname): emptiness(c, resolver, c.colname in keys) for c in columns}
+            refused_ddl.note_columns(self, name, node, resolver)
 
     def _trigger(self, node: ast.CreateTrigStmt, sql: str, resolver: "Resolver") -> Trigger:
         known = {f"{f.schema}.{f.name}": f for f in resolver.snapshot.functions or ()}
@@ -540,6 +557,8 @@ class ScriptObjects:
             for name in family(resolver, old):
                 current = self.columns_of(resolver.table(name), name)
                 self.types[name] = {to if c == column else c: t for c, t in self.types_of(resolver.table(name), name).items()}
+                state = self.state_of(resolver, name, column)
+                self.special = {k: v for k, v in self.special.items() if k != (name, column)} | ({(name, to): state} if state is not None else {})
                 self.empties = {(t, to) if (t, c) == (name, column) else (t, c): v for (t, c), v in self.empties.items()}
                 if (name, column) not in self.empties and (known := self.emptiness_of(resolver, name, column)) is not None:
                     self.empties[name, to] = known
@@ -573,6 +592,8 @@ class ScriptObjects:
         table = resolver.table(old)
         for c in table.columns if table is not None and old not in self.created else ():
             self.empties.setdefault((old, c.name), self.emptiness_of(resolver, old, c.name) or (False, False))
+        states = {c: self.state_of(resolver, old, c) for c in current or ()}
+        self.special = {k: v for k, v in self.special.items() if k[0] not in {old, new}} | {(new, c): v for c, v in states.items() if v is not None}
         self.empties = {(new if t == old else t, c): v for (t, c), v in self.empties.items()}
         self.not_null_unknown = {new if t == old else t for t in self.not_null_unknown}
         self.types = {**{t: v for t, v in self.types.items() if t != old}, new: types}
@@ -672,6 +693,14 @@ class ScriptObjects:
         domain = resolver.domain(found.type)
         return found.not_null or (domain is not None and domain.domain_not_null), bool(found.has_default or found.default or found.identity or found.generated
                                     or (domain is not None and domain.domain_default))
+
+    def state_of(self, resolver: "Resolver", name: str, column: str) -> tuple[str | None, str | None] | None:
+        """(generated, identity) of a column at this point of the script, as pg_attribute has them; None: not known."""
+        if (name, column) in self.special:
+            return self.special[name, column]
+        table = resolver.table(name) if name not in self.created and name not in self.dropped else None
+        found = next((c for c in table.columns if c.name == column), None) if table is not None else None
+        return (found.generated or None, found.identity or None) if found is not None else None
 
     def _note_column(self, sub: Any, tables: list[str], resolver: "Resolver") -> None:
         raw, column, d = sub.raw_type, sub.target, sub.details

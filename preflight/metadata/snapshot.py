@@ -566,7 +566,10 @@ def _names(conn: psycopg.Connection, schemas: list[str] | None) -> dict[str, Any
                      WHERE p.prokind IN ('a', 'p') ORDER BY 1) AS other_functions,
                EXISTS (SELECT 1 FROM pg_operator WHERE oid >= 16384 AND oprleft < 16384 AND oprright < 16384
                        AND oprname IN ('=', '<>', '<', '>', '<=', '>=', '~~', '!~~', '~~*', '!~~*', '~', '!~', '~*', '!~*'))
-                 OR EXISTS (SELECT 1 FROM pg_cast WHERE oid >= 16384 AND castsource < 16384 AND casttarget < 16384) AS own_operators
+                 OR EXISTS (SELECT 1 FROM pg_cast WHERE oid >= 16384 AND castsource < 16384 AND casttarget < 16384) AS own_operators,
+               EXISTS (SELECT 1 FROM pg_operator WHERE oid >= 16384 AND oprleft < 16384 AND oprright < 16384
+                       AND oprname IN ('+', '-', '*', '/', '%%', '||')
+                       AND NOT (oprname = '%%' AND oprleft = 'text'::regtype)) AS own_arithmetic   -- pg_trgm: never judged
         """, {})[0]
     return {**row, "policies": {p["relation"]: p["names"] for p in policies}}
 

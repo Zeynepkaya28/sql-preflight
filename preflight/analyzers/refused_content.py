@@ -103,15 +103,15 @@ def _update(c: "_Check", node: Any) -> None:
 def _only_default(c: "_Check", name: str, given: list[str], operation: str, overriding: bool = False) -> None:
     """https://www.postgresql.org/docs/18/ddl-generated-columns.html, ddl-identity-columns.html"""
     table = c.table(name)
-    if table is None or name in c.o.columns or table.rules or c.o.opaque:
+    if (table is not None and table.rules) or c.o.opaque or any(on == name for on, _ in c.o.rules):
         return
-    for column in table.columns:
-        always = column.generated or (column.identity == "a" and not overriding)
-        if always and column.name in given and (name, column.name) not in c.o.altered:
-            what = msg("üretilen bir kolon", "is a generated column") if column.generated else msg(
+    for column in dict.fromkeys(given):
+        generated, identity = c.o.state_of(c.r, name, column) or (None, None)
+        if generated or (identity == "a" and not overriding):
+            what = msg("üretilen bir kolon", "is a generated column") if generated else msg(
                 "GENERATED ALWAYS bir identity kolonu", "is an identity column defined as GENERATED ALWAYS")
-            c.fails("COLUMN_STATE", msg(f"{name}.{column.name} {what}; {operation} ona yalnızca DEFAULT verebilir, ifade hata verir.",
-                                        f"{name}.{column.name} {what}; {operation} can only give it DEFAULT, the statement fails."))
+            c.fails("COLUMN_STATE", msg(f"{name}.{column} {what}; {operation} ona yalnızca DEFAULT verebilir, ifade hata verir.",
+                                        f"{name}.{column} {what}; {operation} can only give it DEFAULT, the statement fails."))
 
 
 def _on_conflict(c: "_Check", name: str, clause: Any) -> None:
@@ -160,7 +160,7 @@ def _create_table(c: "_Check", node: Any) -> None:
     for k, column in constraints:
         if k.contype == enums.ConstrType.CONSTR_DEFAULT and column is not None:
             refused_queries.default(c, f"{name}.{column}", dict(types).get(column), k.raw_expr, stored_now=False)
-    refused_queries.table_expressions(c, name, types, [k.raw_expr for k, _ in constraints if k.contype == enums.ConstrType.CONSTR_CHECK])
+    refused_queries.table_expressions(c, name, types, [k.raw_expr for k, _ in constraints if k.contype == enums.ConstrType.CONSTR_CHECK], "CHECK", condition=True)
     # LIKE, INHERITS, OF and PARTITION OF bring columns that are not listed here
     closed = not node.inhRelations and node.ofTypename is None and not any(isinstance(e, ast.TableLikeClause) for e in elements)
     keys = node.partspec.partParams if node.partspec is not None else ()

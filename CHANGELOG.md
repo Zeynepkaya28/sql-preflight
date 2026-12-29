@@ -1,5 +1,33 @@
 # Changelog
 
+## Unreleased
+
+**Take a new snapshot.** With an older one a missing operator (`text + integer`) is only a warning, because it does not say whether the database has such an operator of its own.
+
+### Added
+
+More statements that PostgreSQL refuses are reported as errors before you run them. 700 measured statements were added to the comparison with PostgreSQL 18:
+
+- **Queries whose parts do not go together**: a column that is neither grouped nor aggregated (`NOT_GROUPED`), aggregates and window functions in `WHERE`, `ON`, `GROUP BY` or `SET`
+  (`NOT_ALLOWED_HERE`), `DISTINCT` with another `ORDER BY` (`ORDER_BY_DISTINCT`), and `FOR UPDATE` where it is not allowed (`NOT_LOCKABLE`).
+- **Conditions that are not boolean, and types that do not go together** in `+ - * / % ||`, `CASE`, `COALESCE`, `sum()` and `avg()` (`TYPE_MISMATCH`).
+- **Generated and identity columns**: combinations that are not allowed, expressions that are not `IMMUTABLE` or read another generated column, keys and indexes on `VIRTUAL` columns
+  (`COLUMN_STATE`, `NOT_IMMUTABLE`).
+- **A new enum value used in the transaction that adds it** (`NEW_ENUM_VALUE`): an error inside `BEGIN`, a warning without it. Duplicate and too long labels are errors too.
+- **Sequence options** that contradict each other (`INVALID_OPTION`), and `INSERT` into a new partitioned table without partitions (`NO_PARTITION`).
+- **`INHERITS` and `ATTACH PARTITION`**: missing `CHECK` constraints and different types are compared, also for tables that the script creates or changes (`COLUMNS_DIFFER`).
+
+### Changed
+
+- **`preflight ci` and `preflight gate` can fail on a statement they let pass before**, because it is now known that PostgreSQL refuses it.
+
+### Fixed
+
+- `preflight gate` could say "go" while a transaction held a conflicting lock, if the server's clock was set back at that moment: the transaction then looked too young. How long the gate
+  itself sees the same transaction with the lock now counts too.
+- `ADD COLUMN` with a `DEFAULT` that does not rewrite the table was not reported as refused when a column of another table has the row type of the table.
+- The lock on a sequence that the script puts in a `DEFAULT`, or copies with `LIKE ... INCLUDING DEFAULTS`, was missing from a later `INSERT`.
+
 ## 0.4.54
 
 **Take a new snapshot for the new errors.** Older snapshots still work; they lack the names of roles, types, tablespaces and policies and the columns of views, and nothing is reported about those.

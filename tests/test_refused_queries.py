@@ -90,7 +90,7 @@ def test_the_views_postgres_ships_with_have_no_errors_and_the_right_columns(db):
 ])
 def test_an_older_snapshot_without_the_names_reports_nothing_about_them(snap, sql, code):
     data = snap.to_dict()
-    for name in ("roles", "tablespaces", "type_names", "other_functions", "policies", "own_operators"):
+    for name in ("roles", "tablespaces", "type_names", "other_functions", "policies", "own_operators", "own_arithmetic"):
         data.pop(name, None)
     for view in data["views"]:
         view.pop("columns", None)

@@ -14,6 +14,8 @@ import json
 import re
 from typing import TYPE_CHECKING, Any, NamedTuple
 
+from preflight.parser.models import TableRef
+
 if TYPE_CHECKING:
     from preflight.analyzers.resolver import Resolver
 
@@ -28,6 +30,7 @@ _GROUPS = {
 _SERIAL = {"serial": "integer", "serial4": "integer", "bigserial": "bigint", "serial8": "bigint", "smallserial": "smallint", "serial2": "smallint"}
 COMPARISONS = {"=", "<>", "<", ">", "<=", ">="}
 PATTERNS = {"~~", "!~~", "~~*", "!~~*", "~", "!~", "~*", "!~*"}
+ARITHMETIC = {"+", "-", "*", "/", "%", "||"}
 _DATE_WORDS = {"now", "today", "tomorrow", "yesterday", "epoch", "infinity", "-infinity", "+infinity"}
 _DIGITS = r"\d(_?\d)*"
 _INTEGER = re.compile(rf"[+-]?({_DIGITS}|0[xX](_?[0-9a-fA-F])+|0[oO](_?[0-7])+|0[bB](_?[01])+)")
@@ -68,17 +71,20 @@ def describe(text: str | None, resolver: "Resolver") -> Type | None:
     found = resolver._user_type(text)
     if found is None:
         return None
-    name = f"{found.schema}.{found.name}"
-    if name in resolver.objects.dropped_types:
+    objects = resolver.objects
+    name = f"{found.schema}.{found.name}" if found.schema else resolver.new_name(TableRef(found.name))
+    if name in objects.dropped_types:
         return None
-    if found.kind == "enum":
-        changed = name in resolver.objects.altered_enums or name in resolver.objects.created_types
-        return Type(f"enum:{name}", name, labels=None if changed else tuple(found.enum_labels))
+    if found.kind == "enum" or name in objects.enum_labels:
+        changed = name in objects.altered_enums or name in objects.created_types
+        return Type(f"enum:{name}", name, labels=objects.enum_labels.get(name) if changed else tuple(found.enum_labels))
     return describe(found.base_type, resolver) if found.kind == "domain" else None
 
 
 def of_constant(c: Constant) -> Type | None:
-    return {"integer": Type("number", "integer"), "number": Type("number", "numeric"), "boolean": Type("boolean", "boolean")}.get(c.kind)
+    if c.kind == "integer":         # "... presumed to be type integer if its value fits ..., otherwise ... bigint ..., otherwise ... numeric"
+        return Type("number", next((n for n in ("integer", "bigint") if -(1 << INTEGERS[n]) <= c.value < 1 << INTEGERS[n]), "numeric"))
+    return {"number": Type("number", "numeric"), "boolean": Type("boolean", "boolean")}.get(c.kind)
 
 
 def comparable(left: Type, right: Type) -> bool:
@@ -92,6 +98,44 @@ def assignable(source: Type, target: Type) -> bool:
     if source.group == target.group or target.group == "string":
         return True
     return {source.group, target.group} == {"json", "jsonb"}
+
+
+def category(t: Type) -> str:
+    """pg_type.typcategory: types of different categories never have a common type."""
+    return t.group if t.group in {"string", "number", "boolean", "date", "array"} else "enum" if t.group.startswith("enum:") else "other"
+
+
+def computable(op: str, types: list[Type]) -> bool:
+    """Whether the operator exists for one value (a sign) or two; True also when that is not judged."""
+    groups = [t.group for t in types]
+    if not set(groups) <= {"string", "number", "boolean", "date", "uuid"}:
+        return True
+    if op == "||":
+        return "string" in groups
+    if op == "%" and "string" in groups:
+        return True         # pg_trgm has one
+    if len(types) == 1:
+        return groups == ["number"]
+    if groups == ["number", "number"]:
+        return True
+    if "date" not in groups or set(groups) & {"string", "boolean", "uuid"} or op not in "+-":
+        return False
+    if groups == ["date", "date"]:
+        return op == "-"
+    # only a date takes whole days: date + integer, integer + date, date - integer
+    dates, numbers = (next(t for t in types if t.group == g) for g in ("date", "number"))
+    return dates.name == "date" and numbers.name in INTEGERS and INTEGERS[numbers.name] <= 31 and (op == "+" or groups[0] == "date")
+
+
+def taken_as(op: str, t: Type, first: bool) -> bool:
+    """Whether a quoted constant next to a value of the type is read as that type (typeconv-oper.html): a number always, a
+    date only in "date - '...'"."""
+    return op != "||" and (t.group == "number" or (t.group == "date" and op == "-" and first))
+
+
+def like_interval(value: str) -> bool:
+    return re.fullmatch(r"\s*[+-]?\d+(\.\d+)?\s*(microsecond|millisecond|second|sec|minute|min|hour|day|week|month|mon|year|decade)s?\b.*",
+                        value, re.IGNORECASE) is not None
 
 
 def matches_patterns(t: Type) -> bool:
@@ -137,7 +181,7 @@ def _bad_date(text: str) -> bool:
         return not any(word in _DATE_WORDS for word in text.lower().split())
     found = _ISO_DATE.match(text)
     if found is None:
-        return False
+        return like_interval(text)
     year, month, day, hour, minute = (int(x) if x else 0 for x in found.groups())
     try:
         dt.date(year or 4, month, day)
