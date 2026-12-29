@@ -15,6 +15,7 @@ from typing import TYPE_CHECKING, Any, Iterator
 
 from pglast import ast, enums
 
+from preflight.analyzers import refused_calls
 from preflight.i18n import msg
 
 if TYPE_CHECKING:
@@ -99,6 +100,10 @@ class _Shape:
             if isinstance(n, ast.FuncCall) and n.over is not None:
                 self.fails("NOT_ALLOWED_HERE", f"{clause} içinde pencere fonksiyonu ({n.funcname[-1].sval}) kullanılamaz",
                            f"{clause} cannot have a window function ({n.funcname[-1].sval})")
+                return
+            if isinstance(n, ast.FuncCall) and clause != "GROUP BY" and refused_calls.returns_set(self.q, n):
+                self.fails("NOT_ALLOWED_HERE", f"{clause} içinde küme döndüren bir fonksiyon ({n.funcname[-1].sval}) kullanılamaz",
+                           f"{clause} cannot have a function that returns a set ({n.funcname[-1].sval})")
                 return
             if clause != "HAVING" and self.aggregate(n):
                 hint = clause in {"WHERE", "JOIN ... ON"}

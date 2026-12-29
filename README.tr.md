@@ -271,7 +271,7 @@ içerir. Örnekler:
   içinde çalıştırılıp `pg_locks` ile karşılaştırılıyor (`tests/test_lock_catalog.py`). Her
   kuralın kaynağı raporda yer alır: `pg_locks` (ölçüldü), `docs` (transaction içinde
   çalışamayan `CONCURRENTLY` / `VACUUM` gibi ifadeler için dokümantasyon) veya `default`
-  (ölçülmemiş `ALTER TABLE` alt komutları için belgelenmiş ACCESS EXCLUSIVE varsayımı). Ayrıca 2.500 ifade ve kısa betik, hem kilitler
+  (ölçülmemiş `ALTER TABLE` alt komutları için belgelenmiş ACCESS EXCLUSIVE varsayımı). Ayrıca 3.000 ifade ve kısa betik, hem kilitler
   hem PostgreSQL'in reddettikleri için aynı şekilde çalıştırılıyor (`tests/test_against_postgres.py`); kalan farklar nedenleriyle orada listeli.
 - **`CASCADE`'in neleri düşürdüğü** ve `CASCADE` yazılmadığında `DROP`'u neyin engellediği: view'lar, materialized view'lar, FK'ler, kolonlar ve varsayılan
   değerler, fonksiyonlar, publication'lar. Snapshot bunları `pg_depend`'den okur; betiğin oluşturduğu, adını değiştirdiği ve düşürdüğü nesneler izlenir.
@@ -280,12 +280,13 @@ içerir. Örnekler:
   kullandığı kolon, benzersiz anahtarı olmayan FK, `INSERT`'te fazla ya da eksik değer, olmayan bir rol, tip, fonksiyon, tablespace ya da policy,
   başka bir bölümünkiyle çakışan bölüm sınırı, birleştirilen tablo ve view'ların hiçbirinde olmayan kolon, `INSERT`'te atlanan `NOT NULL` kolon, kolonun tipinde olmayan
   sabit (`'2025-02-30'`), aralarında operatör olmayan tiplerin karşılaştırılması (`text = integer`), ne gruplanan ne de
-  aggregate içinde olan kolon, boolean olmayan koşul, ifadesi `IMMUTABLE` olmayan generated kolon, eklendiği transaction içinde kullanılan yeni enum değeri, ... Etkisi bilinmeyen bir ifadeden (`DO`, `CALL`, volatile fonksiyon) sonra
+  aggregate içinde olan kolon, boolean olmayan koşul, ifadesi `IMMUTABLE` olmayan generated kolon, eklendiği transaction içinde kullanılan yeni enum değeri,
+  bu tipler için var olmayan bir fonksiyon, dönüşüm ya da operatör (`upper(5)`), erişim yönteminin kolonun tipi için operatör sınıfı olmayan indeks, olmayan bir depolama parametresi, ... Etkisi bilinmeyen bir ifadeden (`DO`, `CALL`, volatile fonksiyon) sonra
   bu yalnızca uyarıdır. Hata olmaması ifadenin başarılı olacağı anlamına gelmez. Denetlenmeyenler: satırlara bağlı her şey (yinelenen değerler, `NULL`'lar, FK değerleri),
-  yetkiler, yanlış argümanla çağrılan fonksiyonlar, fonksiyon sonuçlarının ve onları çağıran alt sorguların tipleri, collation adları, bileşik tiplerin alanları, bir view'ın altındaki `NOT NULL`
+  yetkiler, fonksiyonların gövdeleri, eklentilerin fonksiyonları, adlandırılmış argümanlı çağrılar, prosedürler, collation adları, bileşik tiplerin alanları, bir view'ın altındaki `NOT NULL`
   kolonlar ve metin bölüm sınırlarının sırası. 0.4.54'ten önceki snapshot'larda rollerin, tiplerin, aggregate'lerin, tablespace'lerin ve policy'lerin adları ile view'ların
-  kolonları yoktur; bunlar hakkında bir şey bildirilmez. 0.4.55'ten önceki snapshot'larda `text + integer` gibi olmayan bir operatör
-  yalnızca uyarıdır. Yeni bir snapshot alın.
+  kolonları yoktur; bunlar hakkında bir şey bildirilmez. 0.4.56'dan önceki snapshot'larda birbirine uymayan tipler
+  (`TYPE_MISMATCH`) yalnızca uyarıdır. Yeni bir snapshot alın.
 - **Betiğin hata vermeden bozduğu fonksiyonlar** (`FUNCTION_BREAKS`): PostgreSQL, metin olarak yazılmış bir gövdenin neleri kullandığını izlemez. Bir tabloyu,
   kolonu, sequence'i veya fonksiyonu düşürmek ya da adını değiştirmek başarılı olur, fonksiyon ise bir sonraki çağrısında hata verir. Rapor bu fonksiyonları ve onları
   trigger olarak çağıran tabloları adlandırır. Tam okunamayan bir gövde (dinamik SQL, başka diller) o adı içeriyorsa bildirilir (`FUNCTION_MAY_BREAK`).

@@ -724,7 +724,7 @@ class LockAnalyzer:
                 report.warn("LOCKS_UNKNOWN", msg("CREATE TABLE AS EXECUTE: hazırlanmış sorgunun okuduğu tablolar belirlenmiyor.",
                                                  "CREATE TABLE AS EXECUTE: the tables the prepared query reads are not determined."), incomplete=True)
             for ref in stmt.tables_read:
-                locks.add(q(ref), STATEMENT_LOCKS["SELECT"], op)
+                locks.add(q(ref), STATEMENT_LOCKS["SELECT FOR" if stmt.row_locking else "SELECT"], op)
                 if runs:
                     self._to_rows(ref, STATEMENT_LOCKS["SELECT"], op, locks, report)
                     self.through_view(ref, STATEMENT_LOCKS["SELECT"], op, locks, report)
@@ -1597,7 +1597,7 @@ class LockAnalyzer:
                             f"Constraint {name} is not in the snapshot. The lock on the table it references and the time to "
                             "verify the foreign key are missing from this report."), incomplete=True)
             return False
-        if fk.enforced == enforced:
+        if self.resolver.objects.enforced.get((target, name), fk.enforced) == enforced:
             return False
         rule = STATEMENT_LOCKS["ADD FOREIGN KEY" if enforced else "FK_DROP_REFERENCED"]
         reason = msg(f"ALTER CONSTRAINT {name}: referans verilen tablo", f"ALTER CONSTRAINT {name}: referenced table")

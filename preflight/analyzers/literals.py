@@ -27,7 +27,7 @@ _GROUPS = {
     **dict.fromkeys(["boolean", "bool"], "boolean"), "uuid": "uuid", "bytea": "bytea", "json": "json", "jsonb": "jsonb",
     **dict.fromkeys(["date", "timestamp", "timestamp without time zone", "timestamptz", "timestamp with time zone"], "date"),
 }
-_SERIAL = {"serial": "integer", "serial4": "integer", "bigserial": "bigint", "serial8": "bigint", "smallserial": "smallint", "serial2": "smallint"}
+SERIAL = {"serial": "integer", "serial4": "integer", "bigserial": "bigint", "serial8": "bigint", "smallserial": "smallint", "serial2": "smallint"}
 COMPARISONS = {"=", "<>", "<", ">", "<=", ">="}
 PATTERNS = {"~~", "!~~", "~~*", "!~~*", "~", "!~", "~*", "!~*"}
 ARITHMETIC = {"+", "-", "*", "/", "%", "||"}
@@ -66,7 +66,7 @@ def describe(text: str | None, resolver: "Resolver") -> Type | None:
         length = int(inside) if inside.strip().isdigit() else None
         plain = f"{head.strip()} {tail.strip()}".strip()
     if (group := _GROUPS.get(plain.lower())) is not None and '"' not in plain:
-        name = _SERIAL.get(plain.lower(), plain.lower())
+        name = SERIAL.get(plain.lower(), plain.lower())
         return Type(group, name, length if name in {"varchar", "character varying"} else None)
     found = resolver._user_type(text)
     if found is None:

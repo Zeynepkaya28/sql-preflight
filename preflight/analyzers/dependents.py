@@ -89,10 +89,13 @@ class ScriptObjects:
         self.index_tables: dict[str, str] = {}              # the script's indexes -> their tables
         self.foreign_keys: dict[tuple[str, str], tuple[str, ...]] = {}      # the script's: (table, name) -> columns
         self.not_enforced: set[tuple[str, str]] = set()
+        self.enforced: dict[tuple[str, str], bool] = {}     # foreign keys after ALTER CONSTRAINT ... [NOT] ENFORCED
         self.constraints: dict[str, set[str]] = {}          # the named ones the script added
         self.renamed_constraints: dict[tuple[str, str], str] = {}           # (table, name now) -> its name in the snapshot
         self.unnamed_constraints: set[str] = set()          # tables that got constraints whose names are not given
         self.keys_added: set[str] = set()                   # tables that got a primary key, unique constraint or index
+        self.unique_keys: dict[str, list[frozenset[str]] | None] = {}      # the script's: table -> the columns of each; None: not certain
+        self.new_indexes: dict[str, Any] = {}               # the script's: name -> its CREATE INDEX
         self.persistence_changed: set[str] = set()          # SET LOGGED / UNLOGGED
         self.altered: set[tuple[str, str]] = set()          # columns whose default, NOT NULL or identity changed
         self.named: dict[tuple[str, str, str], bool] = {}   # triggers and rules: (kind, table, name) -> created / dropped
@@ -112,6 +115,8 @@ class ScriptObjects:
         self.dropped_schemas: set[str] = set()              # also renamed ones
         self.publications_changed: set[str] = set()
         self.functions_created: set[str] = set()            # bare names
+        self.new_functions: list[tuple[str, Any]] = []      # "schema.name" and the CREATE FUNCTION of each
+        self.other_functions_created: set[str] = set()      # bare names of aggregates, and of functions that got another name or schema
         self.functions_gone: set[str] = set()               # of the snapshot; not one of several with the same name
         self.functions_moved: set[str] = set()              # the same, renamed or in another schema now
         self.functions_changed = False                      # functions were dropped or altered: which ones is not followed
@@ -314,10 +319,12 @@ class ScriptObjects:
             self.functions_created.add(node.funcname[-1].sval)
             given = {o.defname: o.arg for o in node.options or ()}
             name = resolver.new_name(TableRef.parse(".".join(p.sval for p in node.funcname)))
+            self.new_functions.append((name, node))
             self.bodies[name] = (given["language"].sval if "language" in given else "sql",
                                  "".join(s.sval for s in given.get("as") or () if isinstance(s, ast.String)))
         elif isinstance(node, ast.DefineStmt) and node.kind == kinds.OBJECT_AGGREGATE:
             self.functions_created.add(node.defnames[-1].sval)
+            self.other_functions_created.add(node.defnames[-1].sval)
         elif isinstance(node, ast.CreatePolicyStmt):
             self.named["POLICY", resolver.relation(TableRef(node.table.relname, node.table.schemaname))[0], node.policy_name] = True
         elif isinstance(node, ast.CreateSchemaStmt):
@@ -340,6 +347,7 @@ class ScriptObjects:
             elif kind in {kinds.OBJECT_FUNCTION, kinds.OBJECT_PROCEDURE, kinds.OBJECT_ROUTINE, kinds.OBJECT_AGGREGATE}:
                 self.functions_changed = True
                 self.functions_created.add(node.newname if renamed else node.object.objname[-1].sval)
+                self.other_functions_created.add(node.newname if renamed else node.object.objname[-1].sval)
             elif kind in {kinds.OBJECT_ROLE, kinds.OBJECT_TABLESPACE}:
                 into = self.roles_changed if kind == kinds.OBJECT_ROLE else self.tablespaces_changed
                 into |= {node.subname: False, node.newname: True}
@@ -633,6 +641,8 @@ class ScriptObjects:
                     self.not_enforced.add((target, sub.target or ""))
             if sub.raw_type == "AT_DropConstraint":
                 self._drop_foreign_key(target, sub.target)
+            if sub.raw_type == "AT_AlterConstraint" and sub.details.get("enforced") is not None:
+                self.enforced[target, sub.details["constraint"]] = sub.details["enforced"]
             if sub.raw_type == "AT_SetNotNull" or sub.details.get("constraints"):
                 self.unnamed_constraints.add(target)
             if sub.raw_type in {"AT_SetLogged", "AT_SetUnLogged"}:

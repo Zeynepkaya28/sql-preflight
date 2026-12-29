@@ -1,5 +1,35 @@
 # Changelog
 
+## Unreleased
+
+**Take a new snapshot.** With an older one every `TYPE_MISMATCH` is only a warning, because older snapshots do not say whether the database has casts to its enums (see "Fixed").
+
+### Added
+
+More statements that PostgreSQL refuses are reported as errors before you run them. 510 measured statements were added to the comparison with PostgreSQL 18, and about 30,000 random calls,
+operators, casts and indexes were compared once. The tool now knows PostgreSQL 18's own functions, operators, casts and operator classes.
+
+- **Functions called with the wrong arguments** (`upper(5)`, `round(float8, int)`, `max(boolean)`), also functions of the database and of the script, and quoted constants that are not a value of
+  the argument's type. What a function returns is now known too, so `lower(t) = 5` and `extract(year FROM ts) = 'x'` are found.
+- **Casts, operators and assignments that do not exist**, for all of PostgreSQL's types instead of the common ones (`ts::int`, `json * 2`, a `text[]` for an enum array).
+- **Indexes and keys**: a type without an operator class for the access method (`NO_OPERATOR_CLASS`), options, sort orders, `INCLUDE` and `UNIQUE` that the method does not have
+  (`NOT_SUPPORTED`), unknown or invalid storage parameters (`WRONG_OPTION`), `WITHOUT OVERLAPS`, partition keys, and `USING INDEX` with an unsuitable index that the script made.
+- **Other statements**: privileges an object does not have in `GRANT`, `COMMENT ON` something of another kind or that is not there, and parts that do not go together in `CREATE STATISTICS`,
+  `RULE`, `TRIGGER` (`WHEN`, transition tables), `FUNCTION` and `PUBLICATION`; `CREATE OR REPLACE VIEW` that changes the type of a column; `ON CONFLICT` without a matching key on a table
+  the script creates.
+
+### Changed
+
+- **`preflight ci` and `preflight gate` can fail on a statement they let pass before**, because it is now known that PostgreSQL refuses it.
+
+### Fixed
+
+- With a cast of your own to an enum (`CREATE CAST (varchar AS status) ... AS IMPLICIT`), `UPDATE t SET status = some_varchar` was reported as an error although PostgreSQL runs it. It is now a
+  warning.
+- A generated column or index with `timestamptz::text` or `date_trunc('day', timestamptz)` was not reported as not `IMMUTABLE`.
+- Locks missing from the report: SHARE ROW EXCLUSIVE on the referenced table when a script makes a foreign key `ENFORCED` again after `NOT ENFORCED`; ACCESS SHARE on the tables of two new indexes in
+  `ALTER INDEX ... ATTACH PARTITION`; ROW SHARE instead of ACCESS SHARE for `CREATE VIEW ... FOR UPDATE`.
+
 ## 0.4.55
 
 **Take a new snapshot.** With an older one a missing operator (`text + integer`) is only a warning, because it does not say whether the database has such an operator of its own.

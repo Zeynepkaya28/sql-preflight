@@ -1,11 +1,10 @@
-"""About 2,500 statements and short scripts, run on PostgreSQL 18 and compared with the report:
+"""About 3,000 statements and short scripts, run on PostgreSQL 18 and compared with the report:
 
 - a statement that PostgreSQL refuses is reported as one that fails, and no other statement is;
 - every lock PostgreSQL takes on a table, view or sequence is in the report.
 
-The schema is in fixtures/against_postgres.sql, the statements in fixtures/against_postgres.txt
-and fixtures/refused_queries.txt, one script per line. What the
-report leaves out on purpose is listed here with the reason, and a line that no longer needs its entry fails too.
+The schema is in fixtures/against_postgres.sql, the statements in fixtures/against_postgres.txt,
+refused_queries.txt and calls_and_options.txt, one script per line. What the report leaves out on purpose is listed here with the reason, and a line that no longer needs its entry fails too.
 """
 
 from __future__ import annotations
@@ -25,14 +24,18 @@ from preflight.gate import unchecked_statements
 from preflight.metadata.snapshot import take_snapshot
 from preflight.parser import parse
 
-STATEMENTS = [line for name in ("against_postgres.txt", "refused_queries.txt") for line in (FIXTURES / name).read_text(encoding="utf-8").splitlines()]
+STATEMENTS = [line for name in ("against_postgres.txt", "refused_queries.txt", "calls_and_options.txt") for line in (FIXTURES / name).read_text(encoding="utf-8").splitlines()]
 RELATIONS = "SELECT c.oid, n.nspname || '.' || c.relname, c.relkind::text FROM pg_class c JOIN pg_namespace n ON n.oid = c.relnamespace " \
             "WHERE n.nspname IN ('g', 'g2')"
 
 DATA = "whether it fails depends on the rows"
-TYPES = "the type of the expression is not worked out: a function, a subquery, UNION with a constant, or a value made with +"
+TYPES = "the type of the expression is not worked out: UNION with a constant, or a value made with +"
 ATTRIBUTES = "attributes of composite types and rows are not checked"
-ARGUMENTS = "only the names of functions are checked, not their arguments or what they return"
+ARGUMENTS = "what the functions of a trigger, an aggregate, an operator or an extension take and return is not checked"
+BODY = "the shadow database checks the body of a function"
+SCRIPT = "what the script made of it earlier is not followed this far"
+VALUES = "what a constant argument means to the function is not checked"
+PROCEDURE = "procedures are not checked"
 VIEW = "the NOT NULL columns under a view are not checked"
 UNKNOWN = "the name is not in the snapshot: the report says so and the gate does not let it pass"
 ONE_TRANSACTION = "without BEGIN it depends on how the script is run: the report warns (NEW_ENUM_VALUE)"
@@ -44,10 +47,10 @@ NOT_REPORTED = {
     "SELECT currval('s_id_seq')": "depends on the session",
     "CLUSTER p": "the snapshot does not say which index a table was clustered on",
     "ALTER TABLE lone OF comp": "the columns are not compared with the type",
-    "ALTER TABLE lone ALTER a SET STORAGE EXTERNAL": "the storage a type allows is not checked",
     "ALTER PUBLICATION gpub ADD TABLE pubt": "the snapshot does not say how a table came into a publication",
     "CREATE TABLE z(a int REFERENCES z(a))": "a foreign key of a new table to itself is not checked",
     "CREATE EXTENSION plpgsql": "the snapshot leaves plpgsql out",
+    "ALTER TABLE p SET (timescaledb.compress)": "the parameter may belong to an installed extension: the report warns (test_refused_calls.py)",
     "DROP VIEW vj; ALTER TABLE f ALTER y TYPE bigint; CREATE VIEW vj AS SELECT p.id,f.y FROM p JOIN f ON f.p_id=p.id; ALTER TABLE f ALTER y TYPE numeric": MAYBE,
     "MERGE INTO lone l USING f ON false WHEN NOT MATCHED THEN INSERT(b) VALUES(1)": DATA,
     "CREATE TABLE z(a money DEFAULT 'x')": "constants are read only for the common types",
@@ -68,8 +71,8 @@ NOT_REPORTED = {
     "CREATE TABLE n(a text) PARTITION BY RANGE(a); CREATE TABLE n1 PARTITION OF n FOR VALUES FROM ('a') TO ('m'); CREATE TABLE n2 PARTITION OF n FOR VALUES FROM ('b') TO ('z')":
         "the order of texts depends on the collation",
     "DECLARE cu CURSOR FOR SELECT id FROM p; UPDATE p SET t='x' WHERE CURRENT OF cu": "depends on the session",
-    **dict.fromkeys(["INSERT INTO lone(a,b) SELECT 'x',1 UNION SELECT 'y',2", "SELECT * FROM p WHERE t = (SELECT max(id) FROM p)", "SELECT 1 UNION SELECT 'x'",
-                     "SELECT id FROM p UNION SELECT 'x'", "SELECT * FROM p WHERE lower(t)=5", "SELECT NULL UNION SELECT NULL UNION SELECT 1",
+    **dict.fromkeys(["INSERT INTO lone(a,b) SELECT 'x',1 UNION SELECT 'y',2", "SELECT 1 UNION SELECT 'x'",
+                     "SELECT id FROM p UNION SELECT 'x'", "SELECT NULL UNION SELECT NULL UNION SELECT 1",
                      "CREATE TABLE z PARTITION OF q FOR VALUES FROM (10+90) TO (300)"], TYPES),
     **dict.fromkeys(["SELECT (c).nope FROM p LIMIT 1", "SELECT (p).nope FROM p LIMIT 1"], ATTRIBUTES),
     **dict.fromkeys(["CREATE TRIGGER zt AFTER INSERT ON p FOR EACH ROW EXECUTE FUNCTION sqlf()", "CREATE AGGREGATE zz(int)(sfunc=nosuch, stype=int)",
@@ -89,9 +92,9 @@ NOT_REPORTED = {
     **dict.fromkeys(["ALTER TABLE p ADD COLUMN id2 bigint; UPDATE p SET id2=id WHERE id<10; ALTER TABLE p ALTER id2 SET NOT NULL", "ALTER TABLE p ADD COLUMN x int NOT NULL",
                      "ALTER TABLE s ALTER id DROP DEFAULT; DROP SEQUENCE s_id_seq; ALTER TABLE s ALTER id ADD GENERATED BY DEFAULT AS IDENTITY; INSERT INTO s(a) VALUES(1)",
                      "SELECT (SELECT max(o.id) FROM f) FROM p o", "SELECT id/0 FROM p LIMIT 1", "ALTER SEQUENCE s_id_seq MAXVALUE 10"], DATA),
-    **dict.fromkeys(["SELECT 1/0", "SELECT id FROM p WHERE ts > now() - '30 dayz'::interval", "SELECT id FROM p WHERE extract(year FROM ts)='x'",
+    **dict.fromkeys(["SELECT 1/0", "SELECT id FROM p WHERE ts > now() - '30 dayz'::interval",
                      "SELECT id FROM p WHERE extract(nosuch FROM ts)=1"], "what a function, an interval or a division by a constant 0 gives is not worked out"),
-    **dict.fromkeys(["SELECT coalesce(ARRAY[1], 5)", "SELECT e||e FROM p", "SELECT ts::date+'1 day' FROM p LIMIT 1", "SELECT '1 day'-ts FROM p", "SELECT sum('5')",
+    **dict.fromkeys(["SELECT array_append(ARRAY[1],'x') FROM p", "SELECT ts::date+'1 day' FROM p LIMIT 1", "SELECT '1 day'-ts FROM p", "SELECT sum('5')",
                      "CREATE TYPE zz AS ENUM('a'); ALTER TYPE zz RENAME TO zy; SELECT 'b'::zy"], TYPES),
     **dict.fromkeys(["SELECT id FROM p WHERE t COLLATE \"nosuch\" = 'x'", 'SELECT id FROM p ORDER BY t COLLATE "nosuch"', 'CREATE TABLE z(a text COLLATE "nosuch")',
                      'CREATE INDEX ON p(t COLLATE "nosuch")', "SELECT p.* FROM p TABLESAMPLE nosuch(1)"], "the snapshot has no list of collations and sampling methods"),
@@ -99,14 +102,44 @@ NOT_REPORTED = {
                     "GROUP BY of a whole row, or of a column with the same name in another table"),
     **dict.fromkeys(["SELECT p.id FROM p LEFT JOIN f ON f.p_id=p.id WHERE p.id>5 FOR UPDATE LIMIT 1", "SELECT p.id FROM p LEFT JOIN (SELECT p_id FROM f) f ON f.p_id=p.id FOR UPDATE",
                      "SELECT id FROM (SELECT DISTINCT id FROM p) s FOR UPDATE"], "FOR UPDATE is not followed into subqueries, nor what a WHERE leaves of an outer join"),
-    **dict.fromkeys(["CREATE TABLE z(a timestamptz, b text GENERATED ALWAYS AS (a::text) STORED)",
-                     "CREATE TABLE z(a timestamptz, b timestamptz GENERATED ALWAYS AS (date_trunc('day',a)) STORED)"],
-                    "whether a cast or one overload of a function is IMMUTABLE is not worked out"),
     **dict.fromkeys(["CREATE TABLE z(a serial, b int); CREATE TABLE zc(a int, b int); ALTER TABLE zc INHERIT z", "CREATE TABLE z(d dom NOT NULL); CREATE TABLE zc(d dom); ALTER TABLE zc INHERIT z",
                      "CREATE TABLE z(a int CHECK (a>0)); CREATE TABLE zc(a int); ALTER TABLE zc INHERIT z", "ALTER TABLE a2 NO INHERIT a1; ALTER TABLE a2 INHERIT a1; ALTER TABLE a2 INHERIT a1"],
                     "constraints and children of a parent that the script creates or changes"),
-    **dict.fromkeys(["CREATE DOMAIN zd AS int CHECK (VALUE)", "CREATE DOMAIN zd AS int CHECK (VALUE>0) DEFAULT (SELECT 1)", "INSERT INTO lone(a) VALUES(max(1))",
-                     "CREATE TRIGGER zt BEFORE UPDATE ON lone FOR EACH ROW WHEN (NEW.a) EXECUTE FUNCTION trf()"], "expressions of domains and triggers, and aggregates in VALUES"),
+    **dict.fromkeys(["CREATE DOMAIN zd AS int CHECK (VALUE)", "CREATE DOMAIN zd AS int CHECK (VALUE>0) DEFAULT (SELECT 1)", "INSERT INTO lone(a) VALUES(max(1))"],
+                    "expressions of domains, and aggregates in VALUES"),
+    **dict.fromkeys(["SELECT date_trunc('nosuch', ts) FROM p",
+                     'SELECT json_build_object(1) FROM p',
+                     "SELECT nextval('nosuch_seq')",
+                     'SELECT nextval(5)',
+                     "SELECT pg_total_relation_size('nosuch')",
+                     "SELECT to_tsvector('nosuch', t) FROM p"], VALUES),
+    **dict.fromkeys(["SELECT lag(id, 1, 'x') OVER (ORDER BY id) FROM p",
+                     "SELECT array_position(y, 'zz') FROM ucc"], TYPES),
+    **dict.fromkeys(['SELECT gen_random_uuid(1)',
+                     "SELECT digest(id, 'sha256') FROM p"], ARGUMENTS),
+    **dict.fromkeys(['SELECT tkf(f) FROM f'], ATTRIBUTES),
+    **dict.fromkeys(['SELECT make_interval(dayz => 5)'], "calls with named arguments are not checked"),
+    **dict.fromkeys(['UPDATE p SET u = length(t), t = upper(t)',
+                     'CREATE UNIQUE INDEX zi ON p(lower(t)); ALTER TABLE p ADD CONSTRAINT zc UNIQUE USING INDEX zi'], DATA),
+    **dict.fromkeys(['CREATE TABLE z(id int4range, v tstzrange, PRIMARY KEY(id, v WITHOUT OVERLAPS)); CREATE TABLE z2(id int4range, v tstzrange, FOREIGN KEY(id, v) REFERENCES z(id, v))',
+                     'ALTER TABLE lone ADD CONSTRAINT zc CHECK (b>0) NOT ENFORCED; ALTER TABLE lone VALIDATE CONSTRAINT zc',
+                     'CREATE VIEW z AS SELECT 1 AS a; CREATE OR REPLACE VIEW z AS SELECT 1 AS b',
+                     "CREATE FUNCTION zf(a int) RETURNS int LANGUAGE sql AS 'SELECT a'; CREATE FUNCTION zf(a text) RETURNS int LANGUAGE sql AS 'SELECT 1'; DROP FUNCTION zf",
+                     "CREATE FUNCTION zf(a int) RETURNS int LANGUAGE sql AS 'SELECT a'; DROP FUNCTION zf(int); SELECT zf(1)",
+                     'ALTER TRIGGER tg ON tr RENAME TO tg2; DROP TRIGGER tg ON tr',
+                     'CREATE INDEX zi ON ONLY m0(b); CREATE INDEX z1 ON ONLY m1(c); ALTER INDEX zi ATTACH PARTITION z1',
+                     'CREATE TABLE z(a int NOT NULL, b int, PRIMARY KEY(b)); ALTER TABLE q ATTACH PARTITION z FOR VALUES FROM (300) TO (400)'], SCRIPT),
+    **dict.fromkeys(['CREATE VIEW z AS SELECT count(*) FROM p WITH CHECK OPTION'], "whether a new view can be written to is not worked out"),
+    **dict.fromkeys(["ALTER VIEW vw ALTER COLUMN nope SET DEFAULT 'x'"], "the columns of a view in ALTER VIEW are not checked"),
+    **dict.fromkeys(["CREATE FUNCTION zf() RETURNS int LANGUAGE sql AS 'SELECT ''x'''",
+                     "CREATE FUNCTION zf() RETURNS int LANGUAGE sql AS 'SELECT nope FROM p'",
+                     "CREATE FUNCTION zf() RETURNS int LANGUAGE sql AS 'SELECT count(*) FROM nosuch'",
+                     'CREATE FUNCTION zf() RETURNS int LANGUAGE sql BEGIN ATOMIC SELECT nope FROM p; END',
+                     "CREATE FUNCTION zf() RETURNS int LANGUAGE plpgsql AS 'BEGIN RETRUN 1; END'"], BODY),
+    **dict.fromkeys(["CREATE PROCEDURE zp(a int) LANGUAGE sql AS 'INSERT INTO g.lone VALUES(a)'; CALL zp()",
+                     "CREATE PROCEDURE zp(a int) LANGUAGE sql AS 'INSERT INTO g.lone VALUES(a)'; SELECT zp(1)",
+                     'CALL sqlf()'], PROCEDURE),
+    **dict.fromkeys(['DROP STATISTICS nosuch'], "the snapshot has no list of extended statistics"),
     "CREATE TABLE z(LIKE lone, a int)": "a column that LIKE brings too",
     "CREATE SEQUENCE zs MAXVALUE 100; ALTER SEQUENCE zs RESTART 200": "the limits of a sequence that the script creates are not kept",
     "CREATE TABLE z() INHERITS(nosuch)": UNKNOWN,

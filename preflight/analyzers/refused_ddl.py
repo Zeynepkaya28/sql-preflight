@@ -3,8 +3,8 @@ uses another one or a function that is not IMMUTABLE, a key on a virtual column,
 parent, the labels of an enum.
 
 Part of refused.py, with the same limits. Measured on PostgreSQL 18 (tests/test_against_postgres.py).
-Not covered: names of collations, options of storage and access methods, whether a cast in a generated column is IMMUTABLE,
-and the value a sequence has reached.
+Indexes, keys and storage are in refused_index.py, GRANT, COMMENT and other objects in refused_options.py. Not covered: names of
+collations and the value a sequence has reached.
 https://www.postgresql.org/docs/18/sql-createsequence.html, sql-altersequence.html, ddl-generated-columns.html, ddl-inherit.html
 """
 
@@ -281,8 +281,7 @@ def _generation(c: "_Check", table: str, column: str, type_name: str | None, exp
         _fails(c, "COLUMN_STATE", f"{where} başka bir üretilen kolonu ({used[0]}) kullanamaz" if used[0] != column else f"{where} kendisini kullanamaz",
                f"{where} cannot use a generated column ({used[0]})" if used[0] != column else f"{where} cannot use itself")
         return
-    c._immutable([expression], None, where)
-    refused_queries.generated(c, where, table, type_name, expression, types)
+    c._immutable([expression], None, where, refused_queries.generated(c, where, table, type_name, expression, types))
     if kind == "v":
         if c.r._user_type(type_name or "") is not None:
             _fails(c, "COLUMN_STATE", f"{where}: VIRTUAL üretilen kolon, kullanıcı tanımlı bir tipte ({type_name}) olamaz; STORED yazın",
@@ -391,6 +390,7 @@ def _no_partition(c: "_Check", node: Any) -> None:
 
 def note(o: "ScriptObjects", node: Any, resolver: "Resolver") -> None:
     """Called after a statement was analyzed: generated and identity columns, enum labels and sequences as it leaves them."""
+    _note_keys(o, node, resolver)
     if isinstance(node, ast.CreateEnumStmt):
         o.enum_labels[resolver.new_name(TableRef.parse(".".join(p.sval for p in node.typeName)))] = tuple(v.sval for v in node.vals or ())
     elif isinstance(node, ast.AlterEnumStmt):
@@ -403,8 +403,57 @@ def note(o: "ScriptObjects", node: Any, resolver: "Resolver") -> None:
         o.operators_created.add("cast")
     elif isinstance(node, ast.CreateExtensionStmt):
         o.operators_created.add("extension")
+    elif isinstance(node, ast.CreateOpClassStmt):
+        o.operators_created.add("class")
     elif isinstance(node, ast.AlterTableStmt) and node.objtype == enums.ObjectType.OBJECT_TABLE:
         _note_alter(o, node, resolver)
+
+
+def _note_keys(o: "ScriptObjects", node: Any, resolver: "Resolver") -> None:
+    """The unique constraints and indexes that the script makes."""
+    keys = {_CONSTR.CONSTR_PRIMARY, _CONSTR.CONSTR_UNIQUE}
+
+    def add(name: str, columns: Iterable[str] | None) -> None:
+        if o.unique_keys.setdefault(name, []) is not None:
+            o.unique_keys[name] = None if columns is None else [*o.unique_keys[name], frozenset(columns)]
+
+    def of_column(name: str, e: Any) -> None:
+        for k in e.constraints or ():
+            if k.contype in keys:
+                add(name, [e.colname])
+
+    def of_table(name: str, k: Any) -> None:
+        if k.contype in keys and not k.deferrable:
+            add(name, [x.sval for x in k.keys or ()] if not k.indexname and not k.without_overlaps else None)
+
+    if isinstance(node, ast.CreateStmt):
+        name, elements = _name(resolver, node.relation), node.tableElts or ()
+        closed = not node.inhRelations and node.ofTypename is None and not any(isinstance(e, ast.TableLikeClause) for e in elements)
+        if node.if_not_exists and name not in o.created:
+            return
+        o.unique_keys[name] = [] if closed else None
+        for e in elements:
+            if isinstance(e, (ast.ColumnDef, ast.Constraint)):
+                (of_column if isinstance(e, ast.ColumnDef) else of_table)(name, e)
+    elif isinstance(node, ast.IndexStmt):
+        name = _name(resolver, node.relation)
+        if node.idxname:
+            o.new_indexes[f"{name.rpartition('.')[0]}.{node.idxname}"] = node
+        if node.unique and node.whereClause is None and all(e.name for e in node.indexParams):
+            add(name, [e.name for e in node.indexParams])
+    elif isinstance(node, ast.AlterTableStmt):
+        name = _name(resolver, node.relation)
+        for k in node.cmds:
+            if k.subtype == _AT.AT_AddColumn:
+                of_column(name, k.def_)
+            elif k.subtype == _AT.AT_AddConstraint:
+                of_table(name, k.def_)
+            elif k.subtype in {_AT.AT_DropColumn, _AT.AT_DropConstraint, _AT.AT_AlterConstraint}:
+                o.unique_keys[name] = None
+    elif isinstance(node, ast.DropStmt) or (isinstance(node, ast.RenameStmt) and node.relation is not None):
+        o.unique_keys = dict.fromkeys(o.unique_keys)        # what is left of them is not followed
+        if isinstance(node, ast.RenameStmt) and node.renameType == enums.ObjectType.OBJECT_TABLE:
+            o.unique_keys[f"{_name(resolver, node.relation).rpartition('.')[0]}.{node.newname}"] = None
 
 
 def _note_label(o: "ScriptObjects", node: Any, resolver: "Resolver") -> None:

@@ -1,0 +1,508 @@
+SELECT length(5)
+SELECT length(id) FROM p
+SELECT upper(id) FROM p
+SELECT lower(ts) FROM p
+SELECT substring(id,1,2) FROM p
+SELECT substr(t) FROM p
+SELECT round(t) FROM p
+SELECT round(f.x::float8, 2) FROM f
+SELECT round(n, 2) FROM p
+SELECT abs(t) FROM p
+SELECT concat(id, t, ts) FROM p
+SELECT concat_ws(5, id, t) FROM p
+SELECT replace(t, 'a') FROM p
+SELECT replace(id, '1', '2') FROM p
+SELECT split_part(t, ',', '1') FROM p
+SELECT split_part(t, ',', u) FROM p
+SELECT split_part(t, u, 1) FROM p
+SELECT to_char(ts) FROM p
+SELECT to_char(ts, 'YYYY') FROM p
+SELECT to_char(id, '999') FROM p
+SELECT to_char(t, '999') FROM p
+SELECT to_date(ts, 'YYYY') FROM p
+SELECT date_trunc(ts, 'day') FROM p
+SELECT date_trunc('day', t) FROM p
+SELECT date_trunc('nosuch', ts) FROM p
+SELECT date_part('year', t) FROM p
+SELECT age(id) FROM p
+SELECT age(ts) FROM p
+SELECT age(ts, ts) FROM p
+SELECT array_length(id, 1) FROM p
+SELECT array_length(y, 1) FROM ucc
+SELECT cardinality(t) FROM p
+SELECT unnest(id) FROM p
+SELECT unnest(y) FROM ucc
+SELECT array_agg(id, t) FROM p
+SELECT string_agg(t) FROM p
+SELECT string_agg(id, ',') FROM p
+SELECT string_agg(t, ',') FROM p
+SELECT max(e) FROM p
+SELECT max(c) FROM p
+SELECT min(true)
+SELECT bool_or(id) FROM p
+SELECT bool_and(id > 0) FROM p
+SELECT every(t) FROM p
+SELECT count(id, t) FROM p
+SELECT count(DISTINCT id, t) FROM p
+SELECT jsonb_agg(id) FROM p
+SELECT json_build_object(1) FROM p
+SELECT jsonb_build_object('a', id, 'b', t) FROM p
+SELECT jsonb_set('{}', 'a', '1')
+SELECT jsonb_set('{}', '{a}', '1')
+SELECT jsonb_array_elements(t) FROM p
+SELECT jsonb_array_length(t) FROM p
+SELECT row_number() FROM p
+SELECT row_number(id) OVER () FROM p
+SELECT rank() OVER (ORDER BY id) FROM p
+SELECT lag(id) OVER (ORDER BY id), lead(id, 1, 0) OVER (ORDER BY id) FROM p
+SELECT lag(id, 1, 'x') OVER (ORDER BY id) FROM p
+SELECT ntile('a') OVER (ORDER BY id) FROM p
+SELECT generate_series(1, 'x')
+SELECT generate_series(1, 10, 2)
+SELECT generate_series('2025-01-01', '2025-02-01', interval '1 day')
+SELECT generate_series('2025-01-01'::date, '2025-02-01'::date)
+SELECT nextval('nosuch_seq')
+SELECT nextval(5)
+SELECT setval('s_id_seq', 'x')
+SELECT now(1)
+SELECT random(1)
+SELECT random(1, 10)
+SELECT gen_random_uuid(1)
+SELECT uuidv7(), uuidv4()
+SELECT md5(id) FROM p
+SELECT md5(t) FROM p
+SELECT greatest(id, t) FROM p
+SELECT nullif(id, t) FROM p
+SELECT position('a' IN id) FROM p
+SELECT trim(id) FROM p
+SELECT trim(both 'x' FROM t) FROM p
+SELECT overlay(t placing 'x' from 1) FROM p
+SELECT regexp_replace(t, 'a') FROM p
+SELECT regexp_replace(t, 'a', 'b', 'g') FROM p
+SELECT regexp_replace(id, 'a', 'b') FROM p
+SELECT mod(t, 2) FROM p
+SELECT mod(id, 2), power(id, 2), sqrt(id) FROM p
+SELECT ceil(t) FROM p
+SELECT g2.fo(id) FROM p
+SELECT g2.fo(id, 1) FROM p
+SELECT g2.fo(ts) FROM p
+SELECT g2.fo(NULL)
+SELECT g2.fo('x')
+SELECT ckf(t) FROM p
+SELECT ckf('5')
+SELECT ckf(5::bigint)
+SELECT ckf(5::smallint)
+SELECT ckf()
+SELECT tkf(p) FROM p
+SELECT tkf(f) FROM f
+SELECT sqlf(1)
+SELECT percentile_cont(0.5) WITHIN GROUP (ORDER BY t) FROM p
+SELECT percentile_cont(0.5) FROM p
+SELECT mode() WITHIN GROUP (ORDER BY t) FROM p
+SELECT repeat(t, 'x') FROM p
+SELECT lpad(id, 5, '0') FROM p
+SELECT lpad(id::text, 5, '0') FROM p
+SELECT left(id, 2) FROM p
+SELECT array_append(y, 'a') FROM ucc
+SELECT array_append(y, 5) FROM ucc
+SELECT array_position(y, 'zz') FROM ucc
+SELECT to_timestamp(t) FROM p
+SELECT to_timestamp(id) FROM p
+SELECT to_timestamp('5')
+SELECT make_date(2025, 1)
+SELECT make_date(2025, 1, 1)
+SELECT make_interval(days => 5)
+SELECT make_interval(dayz => 5)
+SELECT encode(t, 'hex') FROM p
+SELECT encode(t::bytea, 'hex') FROM p
+SELECT digest(id, 'sha256') FROM p
+SELECT pg_size_pretty(pg_total_relation_size('p'))
+SELECT pg_total_relation_size('nosuch')
+SELECT format('%s', id) FROM p
+SELECT format(id, 1) FROM p
+SELECT starts_with(id, 'x') FROM p
+SELECT ascii(id) FROM p
+SELECT chr(t) FROM p
+SELECT isfinite(id) FROM p
+SELECT justify_days(ts) FROM p
+SELECT to_tsvector(id) FROM p
+SELECT to_tsvector('english', t) FROM p
+SELECT to_tsvector('nosuch', t) FROM p
+SELECT similarity(t, 'x') FROM p
+SELECT width_bucket(id, 1, 10, 5) FROM p
+UPDATE p SET t = upper(u)
+UPDATE p SET u = length(t), t = upper(t)
+UPDATE p SET t = length(t)
+UPDATE p SET u = upper(t)
+INSERT INTO lone(a) SELECT upper(t) FROM p
+INSERT INTO lone(a) SELECT length(t) FROM p
+INSERT INTO lone(a) SELECT count(*) FROM p
+CREATE INDEX ON p(lower(id))
+CREATE INDEX ON p(lower(t), upper(v))
+CREATE INDEX ON p(coalesce(t, 1))
+CREATE INDEX ON p(date_trunc('day', ts))
+CREATE INDEX ON p(abs(t))
+ALTER TABLE p ADD CHECK (length(u) > 0)
+ALTER TABLE p ADD CHECK (length(t) > 0)
+ALTER TABLE lone ADD COLUMN x text DEFAULT upper(5)
+ALTER TABLE lone ADD COLUMN x text DEFAULT upper('5')
+ALTER TABLE lone ADD COLUMN x int GENERATED ALWAYS AS (length(a)) STORED
+CREATE VIEW z AS SELECT upper(id) FROM p
+SELECT * FROM p WHERE lower(t) = 5
+SELECT * FROM p WHERE length(t) = 'x'
+SELECT * FROM p WHERE length(t) = '5'
+SELECT * FROM p WHERE length(t) > t
+SELECT * FROM p WHERE date_trunc('day', ts) = 5
+SELECT * FROM p WHERE lower(u) = 'x'
+SELECT * FROM p WHERE coalesce(u, 0) = 'x'
+SELECT * FROM p WHERE (SELECT max(x) FROM f) = t
+SELECT * FROM p WHERE now() - ts > 5
+SELECT * FROM p WHERE extract(year FROM ts) = 2025
+CREATE TABLE z(id bigserial PRIMARY KEY, name varchar(100) NOT NULL UNIQUE, created_at timestamptz NOT NULL DEFAULT now()); CREATE INDEX z_c ON z(created_at DESC); INSERT INTO z(name) VALUES('a') ON CONFLICT (name) DO UPDATE SET name = EXCLUDED.name RETURNING id
+CREATE TABLE z(id int, a int); INSERT INTO z VALUES(1,2) ON CONFLICT (id) DO NOTHING
+CREATE TABLE z(id int, a int, UNIQUE(id,a)); INSERT INTO z VALUES(1,2) ON CONFLICT (a,id) DO NOTHING
+CREATE TABLE z(id int, a int, UNIQUE(id,a)); INSERT INTO z VALUES(1,2) ON CONFLICT (a) DO NOTHING
+CREATE TABLE z(id int, a int); CREATE UNIQUE INDEX zi ON z(lower(a::text)); INSERT INTO z VALUES(1,2) ON CONFLICT (lower(a::text)) DO NOTHING
+CREATE TABLE z(id int, a int); CREATE UNIQUE INDEX zi ON z(id) WHERE a>0; INSERT INTO z VALUES(1,2) ON CONFLICT (id) DO NOTHING
+CREATE TABLE z(id int, a int); CREATE UNIQUE INDEX zi ON z(id) WHERE a>0; INSERT INTO z VALUES(1,2) ON CONFLICT (id) WHERE a>0 DO NOTHING
+INSERT INTO p(id,t) VALUES(1,'a') ON CONFLICT (id) DO UPDATE SET t = EXCLUDED.nope
+INSERT INTO p(id,t) VALUES(1,'a') ON CONFLICT (id) DO UPDATE SET t = t
+INSERT INTO p(id,t) VALUES(1,'a') ON CONFLICT (id) DO UPDATE SET t = p.t || EXCLUDED.t WHERE p.u > 1
+INSERT INTO p(id,t) VALUES(1,'a') ON CONFLICT DO UPDATE SET t = 'x'
+INSERT INTO p(id,t) VALUES(1,'a') ON CONFLICT ON CONSTRAINT p_pkey DO NOTHING
+INSERT INTO p(id,t) VALUES(1,'a') ON CONFLICT ON CONSTRAINT nosuch DO NOTHING
+INSERT INTO p(id,t) VALUES(1,'a') ON CONFLICT ON CONSTRAINT p_t DO NOTHING
+INSERT INTO dfk(a) VALUES(1) ON CONFLICT (a) DO NOTHING
+UPDATE p SET t='x' WHERE id=1 RETURNING OLD.t, NEW.t
+UPDATE p SET t='x' WHERE id=1 RETURNING OLD.nope
+DELETE FROM p WHERE id=1 RETURNING OLD.*, NEW.id
+INSERT INTO lone(a) VALUES(1) RETURNING WITH (OLD AS o, NEW AS n) o.a, n.a
+CREATE TABLE z(id int4range, v tstzrange, PRIMARY KEY(id, v WITHOUT OVERLAPS))
+CREATE TABLE z(id int, v tstzrange, PRIMARY KEY(id, v WITHOUT OVERLAPS))
+CREATE TABLE z(id int4range, v int, PRIMARY KEY(id, v WITHOUT OVERLAPS))
+CREATE TABLE z(id int4range, v tstzrange, PRIMARY KEY(v WITHOUT OVERLAPS))
+CREATE TABLE z(id int4range, v tstzrange, PRIMARY KEY(id, v WITHOUT OVERLAPS)); CREATE TABLE z2(id int4range, v tstzrange, FOREIGN KEY(id, PERIOD v) REFERENCES z(id, PERIOD v))
+CREATE TABLE z(id int4range, v tstzrange, PRIMARY KEY(id, v WITHOUT OVERLAPS)); CREATE TABLE z2(id int4range, v tstzrange, FOREIGN KEY(id, v) REFERENCES z(id, v))
+ALTER TABLE lone ADD CONSTRAINT zc CHECK (b>0) NOT ENFORCED
+ALTER TABLE lone ADD CONSTRAINT zc CHECK (b>0) NOT ENFORCED; ALTER TABLE lone VALIDATE CONSTRAINT zc
+ALTER TABLE f ADD CONSTRAINT zc FOREIGN KEY(x) REFERENCES p NOT ENFORCED
+ALTER TABLE f ALTER CONSTRAINT f_fk NOT ENFORCED; ALTER TABLE f ALTER CONSTRAINT f_fk ENFORCED
+ALTER TABLE lone ALTER CONSTRAINT lone_ck NOT ENFORCED
+ALTER TABLE f ALTER CONSTRAINT f_fk DEFERRABLE INITIALLY DEFERRED
+ALTER TABLE f ALTER CONSTRAINT nosuch DEFERRABLE
+ALTER TABLE p ALTER CONSTRAINT p_pkey DEFERRABLE
+ALTER TABLE f ADD CONSTRAINT zc FOREIGN KEY(x) REFERENCES p NOT VALID; ALTER TABLE f VALIDATE CONSTRAINT zc
+ALTER TABLE p VALIDATE CONSTRAINT p_pkey
+CREATE UNIQUE INDEX zi ON lone(a); ALTER TABLE lone ADD CONSTRAINT zc PRIMARY KEY USING INDEX zi
+CREATE UNIQUE INDEX zi ON lone(a) WHERE a>0; ALTER TABLE lone ADD CONSTRAINT zc UNIQUE USING INDEX zi
+CREATE UNIQUE INDEX zi ON lone(a DESC); ALTER TABLE lone ADD CONSTRAINT zc UNIQUE USING INDEX zi
+CREATE UNIQUE INDEX zi ON p(lower(t)); ALTER TABLE p ADD CONSTRAINT zc UNIQUE USING INDEX zi
+CREATE INDEX zi ON lone(a); ALTER TABLE lone ADD CONSTRAINT zc UNIQUE USING INDEX zi
+CREATE UNIQUE INDEX zi ON lone(a); ALTER TABLE f ADD CONSTRAINT zc UNIQUE USING INDEX zi
+ALTER TABLE lone ADD CONSTRAINT zc UNIQUE USING INDEX nosuch
+CREATE OR REPLACE VIEW vw AS SELECT id::bigint,t FROM p
+CREATE OR REPLACE VIEW vw AS SELECT id,t AS tt FROM p
+CREATE OR REPLACE VIEW p AS SELECT 1
+CREATE OR REPLACE VIEW mv AS SELECT 1
+CREATE VIEW z AS SELECT id,t,id FROM p
+CREATE VIEW z(a,b) AS SELECT id FROM p
+CREATE VIEW z(a) AS SELECT id,t FROM p; SELECT a,t FROM z
+CREATE VIEW z AS SELECT 1 AS a; CREATE OR REPLACE VIEW z AS SELECT 1 AS b
+CREATE VIEW z AS SELECT id FROM p WITH CHECK OPTION
+CREATE VIEW z AS SELECT count(*) FROM p WITH CHECK OPTION
+CREATE VIEW z WITH (security_invoker=true) AS SELECT id FROM p
+CREATE VIEW z WITH (nosuch=true) AS SELECT id FROM p
+CREATE VIEW z AS SELECT * FROM p FOR UPDATE
+CREATE TEMP VIEW z AS SELECT id FROM p; SELECT id FROM z
+ALTER VIEW vw RENAME TO vw2; SELECT * FROM vw2
+ALTER VIEW vw ALTER COLUMN t SET DEFAULT 'x'
+ALTER VIEW vw ALTER COLUMN nope SET DEFAULT 'x'
+ALTER VIEW vw SET (security_barrier=true)
+ALTER TABLE vw RENAME TO vwx
+ALTER TABLE vw ADD COLUMN x int
+CREATE FUNCTION zf(a int) RETURNS int LANGUAGE sql AS 'SELECT a'; CREATE FUNCTION zf(a int) RETURNS int LANGUAGE sql AS 'SELECT a'
+CREATE FUNCTION zf(a int) RETURNS int LANGUAGE sql AS 'SELECT a'; CREATE OR REPLACE FUNCTION zf(a int) RETURNS text LANGUAGE sql AS 'SELECT 1'
+CREATE FUNCTION zf(a int) RETURNS int LANGUAGE sql AS 'SELECT a'; CREATE OR REPLACE FUNCTION zf(b int) RETURNS int LANGUAGE sql AS 'SELECT 1'
+CREATE FUNCTION zf(a int) RETURNS int LANGUAGE sql AS 'SELECT a'; CREATE FUNCTION zf(a text) RETURNS int LANGUAGE sql AS 'SELECT 1'; DROP FUNCTION zf
+CREATE FUNCTION zf(a int) RETURNS int LANGUAGE sql AS 'SELECT a'; SELECT zf('x')
+CREATE FUNCTION zf(a int) RETURNS int LANGUAGE sql AS 'SELECT a'; SELECT zf(1,2)
+CREATE FUNCTION zf(a int) RETURNS int LANGUAGE sql AS 'SELECT a'; SELECT zf(t) FROM p
+CREATE FUNCTION zf(a int, b int DEFAULT 5) RETURNS int LANGUAGE sql AS 'SELECT a'; SELECT zf(1), zf(1,2), zf(b=>1,a=>2)
+CREATE FUNCTION zf(a int DEFAULT 5, b int) RETURNS int LANGUAGE sql AS 'SELECT a'
+CREATE FUNCTION zf(VARIADIC a int[]) RETURNS int LANGUAGE sql AS 'SELECT 1'; SELECT zf(1,2,3), zf(VARIADIC ARRAY[1,2])
+CREATE FUNCTION zf(a int) RETURNS int LANGUAGE sql AS 'SELECT a'; DROP FUNCTION zf(text)
+CREATE FUNCTION zf(a int) RETURNS int LANGUAGE sql AS 'SELECT a'; DROP FUNCTION zf(int); SELECT zf(1)
+CREATE OR REPLACE FUNCTION trf() RETURNS int LANGUAGE sql AS 'SELECT 1'
+CREATE OR REPLACE FUNCTION sqlf() RETURNS bigint LANGUAGE sql AS 'SELECT 1::bigint'
+CREATE FUNCTION zf() RETURNS int LANGUAGE sql AS 'SELECT ''x'''
+CREATE FUNCTION zf() RETURNS int LANGUAGE sql AS 'SELECT nope FROM p'
+CREATE FUNCTION zf() RETURNS int LANGUAGE sql AS 'SELECT count(*) FROM nosuch'
+CREATE FUNCTION zf() RETURNS int LANGUAGE sql AS 'SELECT count(*)::int FROM p'
+CREATE FUNCTION zf() RETURNS int LANGUAGE sql BEGIN ATOMIC SELECT nope FROM p; END
+CREATE FUNCTION zf() RETURNS int LANGUAGE plpgsql AS 'BEGIN RETURN nope FROM p; END'
+CREATE FUNCTION zf() RETURNS int LANGUAGE plpgsql AS 'BEGIN RETRUN 1; END'
+CREATE FUNCTION zf() RETURNS int AS 'SELECT 1'
+CREATE FUNCTION zf() LANGUAGE sql AS 'SELECT 1'
+CREATE PROCEDURE zp(a int) LANGUAGE sql AS 'INSERT INTO g.lone VALUES(a)'; CALL zp(1)
+CREATE PROCEDURE zp(a int) LANGUAGE sql AS 'INSERT INTO g.lone VALUES(a)'; CALL zp()
+CREATE PROCEDURE zp(a int) LANGUAGE sql AS 'INSERT INTO g.lone VALUES(a)'; SELECT zp(1)
+CALL sqlf()
+CREATE TRIGGER z BEFORE INSERT ON vw FOR EACH ROW EXECUTE FUNCTION trf()
+CREATE TRIGGER z INSTEAD OF INSERT ON vw FOR EACH ROW EXECUTE FUNCTION trf()
+CREATE TRIGGER z INSTEAD OF INSERT ON p FOR EACH ROW EXECUTE FUNCTION trf()
+CREATE TRIGGER z INSTEAD OF INSERT ON vw FOR EACH STATEMENT EXECUTE FUNCTION trf()
+CREATE TRIGGER z AFTER UPDATE OF nope ON p FOR EACH ROW EXECUTE FUNCTION trf()
+CREATE TRIGGER z AFTER UPDATE OF t ON p FOR EACH ROW WHEN (OLD.t IS DISTINCT FROM NEW.t) EXECUTE FUNCTION trf()
+CREATE TRIGGER z AFTER INSERT ON p FOR EACH ROW WHEN (OLD.t = 'x') EXECUTE FUNCTION trf()
+CREATE TRIGGER z AFTER DELETE ON p FOR EACH ROW WHEN (NEW.t = 'x') EXECUTE FUNCTION trf()
+CREATE TRIGGER z AFTER INSERT ON p FOR EACH STATEMENT WHEN (NEW.t = 'x') EXECUTE FUNCTION trf()
+CREATE TRIGGER z AFTER INSERT ON p FOR EACH ROW WHEN (NEW.nope = 'x') EXECUTE FUNCTION trf()
+CREATE TRIGGER z BEFORE TRUNCATE ON p FOR EACH ROW EXECUTE FUNCTION trf()
+CREATE TRIGGER z AFTER UPDATE ON p REFERENCING OLD TABLE AS o NEW TABLE AS n FOR EACH STATEMENT EXECUTE FUNCTION trf()
+CREATE TRIGGER z BEFORE UPDATE ON p REFERENCING OLD TABLE AS o FOR EACH STATEMENT EXECUTE FUNCTION trf()
+CREATE TRIGGER z AFTER INSERT ON p REFERENCING OLD TABLE AS o FOR EACH STATEMENT EXECUTE FUNCTION trf()
+CREATE TRIGGER z AFTER INSERT OR UPDATE ON p REFERENCING NEW TABLE AS n FOR EACH STATEMENT EXECUTE FUNCTION trf()
+CREATE CONSTRAINT TRIGGER z AFTER INSERT ON p DEFERRABLE INITIALLY DEFERRED FOR EACH ROW EXECUTE FUNCTION trf()
+CREATE TRIGGER z AFTER INSERT ON q REFERENCING NEW TABLE AS n FOR EACH ROW EXECUTE FUNCTION trf()
+CREATE TRIGGER z AFTER INSERT ON mv FOR EACH ROW EXECUTE FUNCTION trf()
+ALTER TRIGGER tg ON tr RENAME TO tg2; DROP TRIGGER tg ON tr
+ALTER TABLE tr DISABLE TRIGGER nosuch
+ALTER TABLE tr DISABLE TRIGGER tg; ALTER TABLE tr ENABLE ALWAYS TRIGGER tg
+CREATE TRIGGER z AFTER INSERT ON p FOR EACH ROW EXECUTE FUNCTION trf(1,'a')
+CREATE INDEX ON p USING gin(t)
+CREATE INDEX ON p USING gin(id)
+CREATE INDEX ON p USING gin(to_tsvector('english', t))
+CREATE INDEX ON p USING gin(to_tsvector(t))
+CREATE INDEX ON p USING gist(id)
+CREATE INDEX ON p USING gist(t)
+CREATE INDEX ON p USING brin(ts)
+CREATE INDEX ON p USING hash(t)
+CREATE INDEX ON p USING hash(t,id)
+CREATE UNIQUE INDEX ON p USING hash(id)
+CREATE UNIQUE INDEX ON p USING gin(t)
+CREATE INDEX ON p USING spgist(t)
+CREATE INDEX ON p USING spgist(id)
+CREATE INDEX ON p USING nosuch(id)
+CREATE INDEX ON p(c)
+CREATE INDEX ON p(t text_pattern_ops)
+CREATE INDEX ON p(id text_pattern_ops)
+CREATE INDEX ON p(t nosuch_ops)
+CREATE INDEX ON p(t varchar_pattern_ops)
+CREATE INDEX ON p USING gin(t gin_trgm_ops)
+CREATE INDEX ON p(id) INCLUDE (t)
+CREATE INDEX ON p(id) INCLUDE (nope)
+CREATE INDEX ON p(id) INCLUDE (lower(t))
+CREATE INDEX ON p USING hash(id) INCLUDE (t)
+CREATE INDEX ON p USING gin(t) INCLUDE (id)
+CREATE INDEX ON p USING brin(id) INCLUDE (t)
+CREATE INDEX ON p USING hash(id DESC)
+CREATE INDEX ON p USING brin(id DESC)
+CREATE INDEX ON p(id) WITH (fillfactor=70)
+CREATE INDEX ON p(id) WITH (fillfactor=5)
+CREATE INDEX ON p(id) WITH (nosuch=5)
+CREATE INDEX ON p USING brin(id) WITH (pages_per_range=32)
+CREATE INDEX ON p USING brin(id) WITH (fillfactor=70)
+CREATE INDEX ON p(xmin)
+CREATE INDEX ON p(tableoid)
+CREATE INDEX ON p(ctid)
+CREATE INDEX ON p(id,id)
+CREATE INDEX ON p(id) WHERE count(*)>1
+CREATE INDEX ON p(id) WHERE id IN (SELECT a FROM lone)
+CREATE INDEX ON p(id) WHERE ts > now()
+CREATE INDEX ON p(p)
+CREATE INDEX ON p((p IS NOT NULL))
+CREATE INDEX ON p(random())
+CREATE INDEX ON p((id+1))
+CREATE INDEX ON p((id+t))
+CREATE INDEX ON p((t::date))
+CREATE INDEX ON p((id::text))
+CREATE INDEX ON p((ts::text))
+CREATE INDEX ON p((e::text))
+CREATE INDEX ON p(generate_series(1,id))
+CREATE UNIQUE INDEX ON p(id) NULLS NOT DISTINCT
+CREATE INDEX ON p(id) NULLS NOT DISTINCT
+ALTER INDEX p_t SET (nosuch=50)
+ALTER INDEX p_t ALTER COLUMN 1 SET STATISTICS 100
+ALTER INDEX p_t RENAME TO p_id2; DROP INDEX p_t
+ALTER INDEX m0_c ATTACH PARTITION p_t
+CREATE INDEX zi ON ONLY m0(b); CREATE INDEX z1 ON ONLY m1(b); ALTER INDEX zi ATTACH PARTITION z1
+CREATE INDEX zi ON ONLY m0(b); CREATE INDEX z1 ON ONLY m1(c); ALTER INDEX zi ATTACH PARTITION z1
+CREATE UNIQUE INDEX ON q(a,b)
+CREATE UNIQUE INDEX ON q((a+1))
+ALTER TABLE q ADD EXCLUDE USING gist(a WITH =)
+CREATE TABLE z(a int, b int) PARTITION BY RANGE(nope)
+CREATE TABLE z(a int, b int) PARTITION BY LIST(a,b)
+CREATE TABLE z(a int, b int) PARTITION BY RANGE((a+b))
+CREATE TABLE z(a int, b int, PRIMARY KEY(a)) PARTITION BY RANGE((a+b))
+CREATE TABLE z(a timestamptz) PARTITION BY RANGE(date_trunc('day',a))
+CREATE TABLE z(a json) PARTITION BY RANGE(a)
+CREATE TABLE z(a point) PARTITION BY HASH(a)
+CREATE TABLE z(a int) PARTITION BY HASH(a); CREATE TABLE z1 PARTITION OF z FOR VALUES WITH (MODULUS 4, REMAINDER 0); CREATE TABLE z2 PARTITION OF z FOR VALUES WITH (MODULUS 3, REMAINDER 0)
+CREATE TABLE z(a int) PARTITION BY HASH(a); CREATE TABLE z1 PARTITION OF z DEFAULT
+CREATE TABLE z(a int) PARTITION BY HASH(a); CREATE TABLE z1 PARTITION OF z FOR VALUES WITH (MODULUS 4, REMAINDER 4)
+CREATE TABLE z PARTITION OF lone FOR VALUES IN (1)
+CREATE TABLE z(a int); ALTER TABLE q ATTACH PARTITION z FOR VALUES FROM (300) TO (400)
+CREATE TABLE z(a int, b int, c int); ALTER TABLE q ATTACH PARTITION z FOR VALUES FROM (300) TO (400)
+CREATE TABLE z(b int, a int NOT NULL); ALTER TABLE q ATTACH PARTITION z FOR VALUES FROM (300) TO (400)
+CREATE TABLE z(a int NOT NULL, b int, PRIMARY KEY(b)); ALTER TABLE q ATTACH PARTITION z FOR VALUES FROM (300) TO (400)
+ALTER TABLE q ATTACH PARTITION q1 FOR VALUES FROM (300) TO (400)
+ALTER TABLE q DETACH PARTITION q1; ALTER TABLE q ATTACH PARTITION q1 FOR VALUES FROM (0) TO (50)
+ALTER TABLE q1 ADD COLUMN c int
+ALTER TABLE q1 RENAME b TO bb
+ALTER TABLE ONLY q ADD COLUMN c int
+ALTER TABLE q SET (fillfactor=50)
+ALTER TABLE q SET TABLESPACE pg_default
+ALTER TABLE q CLUSTER ON q_pkey
+ALTER TABLE a1 RENAME a TO aa
+ALTER TABLE a0 RENAME a TO aa
+ALTER TABLE ONLY a0 RENAME a TO aa
+ALTER TABLE ONLY a0 ADD COLUMN zz int
+ALTER TABLE a1 ALTER a TYPE bigint
+ALTER TABLE lone SET (fillfactor=50, autovacuum_enabled=false)
+ALTER TABLE lone SET (fillfactor=5)
+ALTER TABLE lone SET (nosuch=1)
+ALTER TABLE lone SET (toast.autovacuum_enabled=false)
+ALTER TABLE lone RESET (fillfactor)
+ALTER TABLE lone ALTER a SET STATISTICS 500
+ALTER TABLE lone ALTER a SET STATISTICS 50000
+ALTER TABLE lone ALTER a SET (n_distinct=5)
+ALTER TABLE p ALTER t SET COMPRESSION lz4
+ALTER TABLE p ALTER t SET COMPRESSION zstd
+ALTER TABLE p ALTER id SET COMPRESSION lz4
+CREATE STATISTICS z ON a FROM lone
+CREATE STATISTICS z (ndistinct) ON (a+b) FROM lone
+CREATE STATISTICS z (nosuch) ON a,b FROM lone
+CREATE STATISTICS z ON a,b FROM lone; ALTER STATISTICS z SET STATISTICS 100; DROP STATISTICS z
+DROP STATISTICS nosuch
+COMMENT ON COLUMN p.nope IS 'x'
+COMMENT ON TABLE vw IS 'x'
+COMMENT ON CONSTRAINT nosuch ON p IS 'x'
+COMMENT ON FUNCTION sqlf(int) IS 'x'
+COMMENT ON TRIGGER nosuch ON tr IS 'x'
+GRANT SELECT (nope) ON p TO postgres
+GRANT SELECT, INSERT ON p TO postgres
+GRANT EXECUTE ON p TO postgres
+GRANT EXECUTE ON FUNCTION sqlf(int) TO postgres
+GRANT USAGE ON SEQUENCE s_id_seq TO postgres
+GRANT USAGE ON SEQUENCE p TO postgres
+GRANT UPDATE ON SCHEMA g TO postgres
+CREATE RULE z AS ON SELECT TO lone DO INSTEAD SELECT * FROM p
+CREATE RULE z AS ON INSERT TO lone DO INSTEAD NOTHING
+CREATE RULE z AS ON INSERT TO lone DO ALSO INSERT INTO lg VALUES(NEW.nope)
+CREATE RULE z AS ON DELETE TO lone DO ALSO INSERT INTO lg VALUES(NEW.a)
+CREATE RULE z AS ON UPDATE TO lone WHERE OLD.a<>NEW.a DO ALSO INSERT INTO lg VALUES(OLD.a)
+CREATE PUBLICATION z FOR TABLE p, lone
+CREATE PUBLICATION z FOR TABLE vw
+CREATE PUBLICATION z FOR TABLE p(id), TABLES IN SCHEMA g
+CREATE PUBLICATION z FOR TABLE p(nope)
+CREATE PUBLICATION z FOR TABLE p WHERE (nope>1)
+CREATE PUBLICATION z FOR TABLE ul
+CREATE PUBLICATION z FOR TABLES IN SCHEMA g2
+CREATE PUBLICATION z FOR TABLE p WITH (publish='insert')
+CREATE PUBLICATION z FOR TABLE p WITH (publish='nosuch')
+CREATE SCHEMA g
+CREATE SCHEMA IF NOT EXISTS g; CREATE SCHEMA zs; CREATE TABLE zs.t(a int); DROP SCHEMA zs
+CREATE SCHEMA pg_zz
+CREATE SCHEMA zs CREATE TABLE t(a int) CREATE VIEW v AS SELECT a FROM t
+ALTER SCHEMA g2 RENAME TO g3; SELECT * FROM g3.other
+ALTER TABLE f SET SCHEMA g2; SELECT * FROM g2.f
+CREATE TABLE lone2 (LIKE lone); ALTER TABLE lone RENAME TO lone_old; ALTER TABLE lone2 RENAME TO lone; INSERT INTO lone(a) SELECT a FROM lone_old; DROP TABLE lone_old
+CREATE TABLE z(a xml); CREATE INDEX ON z(a)
+CREATE TABLE z(a oid); CREATE INDEX ON z USING brin(a int4_minmax_multi_ops)
+SELECT j::uuid FROM (SELECT '{}'::json AS j) s
+SELECT id::uuid FROM p
+SELECT ts::int FROM p
+SELECT d::boolean FROM p
+SELECT id::text::uuid, id::boolean, ts::date, t::numeric FROM p WHERE false
+SELECT ARRAY[1,2]::text[], ARRAY['1']::int[], '{1}'::int[]::bigint[]
+SELECT ARRAY[now()]::int[]
+SELECT '{}'::json * 2
+SELECT ARRAY[1] - 5
+SELECT int4range(1,5) + int4range(5,8), int4range(1,5) * int4range(2,3), '{"a":1}'::jsonb - 'a'
+SELECT inet '10.0.0.1' + 5, inet '10.0.0.9' - inet '10.0.0.1', point '(1,2)' + point '(3,4)', money '1' * 3
+SELECT inet '10.0.0.1' * 5
+SELECT int4range(1,5) = 5
+SELECT t ~~ ARRAY[1] FROM p
+CREATE TABLE z(a int[], b inet, c int4range); INSERT INTO z(a) SELECT id FROM p
+CREATE TABLE z(a int[], b inet, c int4range); INSERT INTO z(b) SELECT t FROM p
+CREATE TABLE z(a int[], b inet, c text, d bigint[]); INSERT INTO z SELECT ARRAY[1], '10.0.0.1'::cidr, int4range(1,2), ARRAY[1::smallint]
+CREATE VIEW z AS SELECT * FROM p FOR SHARE
+CREATE TABLE z(a en[], b int[], c text[], d varchar(5)[]); INSERT INTO z(a) VALUES(ARRAY['a'])
+CREATE TABLE z(a en[], b int[], c text[], d varchar(5)[]); INSERT INTO z(b) VALUES(ARRAY['1','2'])
+CREATE TABLE z(a en[], b int[], c text[], d varchar(5)[]); INSERT INTO z VALUES('{a}',ARRAY[1,2],ARRAY['1','2'],ARRAY['x']); INSERT INTO z(a,b) VALUES(ARRAY['a']::en[],ARRAY['1']::int[])
+CREATE TABLE z(a en[], b int[], c text[], d varchar(5)[]); SELECT b||ARRAY[1], c||ARRAY['x'], d||ARRAY['x'], b||5, c||'{y}', ARRAY[[1,2],[3,4]]||b, ARRAY[id,1] FROM z, lone, p
+CREATE TABLE z(a en[], b int[], c text[]); SELECT a||ARRAY['a'] FROM z
+SELECT 1 FROM p WHERE id = ANY(ARRAY[1,2]) AND t = ANY(ARRAY['a','b']) AND ARRAY[id] @> ARRAY[1] AND array_length(ARRAY[t],1) = 1
+SELECT array_append(ARRAY[1],'x') FROM p
+SELECT array_append(ARRAY[1],2), array_cat(ARRAY['a'],ARRAY['b']), unnest(ARRAY[now()]), array_agg(DISTINCT ARRAY[id]) FROM p GROUP BY 3
+CREATE TABLE z(a int) WITH (oids=false)
+CREATE TABLE z(a int) WITHOUT OIDS
+CREATE TABLE z(a int) WITH (toast.autovacuum_enabled=false, fillfactor='80', autovacuum_vacuum_scale_factor='0.01')
+ALTER TABLE p SET (autovacuum_enabled, fillfactor=70); ALTER TABLE p RESET (fillfactor, autovacuum_enabled)
+ALTER TABLE p SET (timescaledb.compress)
+CREATE INDEX ON p(id DESC NULLS LAST, t text_pattern_ops) WITH (fillfactor=90)
+CREATE INDEX ON p USING brin(ts) WITH (pages_per_range=32)
+CREATE INDEX ON p USING btree(v varchar_pattern_ops)
+CREATE INDEX ON p((lower(t))) INCLUDE (id)
+CREATE TABLE z(a jsonb); CREATE INDEX ON z USING gin(a jsonb_path_ops); CREATE INDEX ON z((a->>'x')); CREATE INDEX ON z(((a->>'x')::int)); CREATE INDEX ON z USING gin((a->'tags'))
+CREATE TABLE z(a jsonb); CREATE INDEX ON z(((a->>'x')::timestamptz))
+SELECT a.x::text, (a.x)::int FROM (SELECT '5'::varchar AS x) a
+SELECT date_part('year', ts), age(ts), to_char(ts,'YYYY'), extract(epoch from now()-ts)::int, ts at time zone 'utc' FROM p
+SELECT coalesce(sum(n),0), round(avg(n),2), count(*) FILTER (WHERE id>1), string_agg(t, ',' ORDER BY id), array_agg(id), json_agg(p), jsonb_object_agg(id,t) FROM p
+SELECT percentile_cont(0.5) WITHIN GROUP (ORDER BY id), mode() WITHIN GROUP (ORDER BY t) FROM p
+SELECT row_number() OVER (PARTITION BY e ORDER BY id), lag(id) OVER w, first_value(t) OVER w, sum(n) OVER w FROM p WINDOW w AS (ORDER BY id)
+SELECT concat(id, t, n), concat_ws('-', id, t), format('%s %s', id, t), left(t,3), substring(t from 1 for 2), trim(both ' ' from t), position('a' in t), replace(t,'a','b'), split_part(t,'a',1) FROM p
+SELECT greatest(id, 5), least(n, 1.5), nullif(t,''), abs(id), ceil(n), floor(n), trunc(n,1), mod(id,3), power(id,2), sqrt(id) FROM p
+SELECT g, g+1 FROM generate_series(1,5) g
+SELECT d::date FROM generate_series('2025-01-01'::date, '2025-02-01'::date, '1 day') d
+SELECT d FROM generate_series('2025-01-01'::timestamp, now()::timestamp, interval '1 month') d
+SELECT * FROM jsonb_array_elements('[1]'::jsonb) e WHERE (e.value)::int = 1
+SELECT * FROM regexp_split_to_table('a,b', ',') x WHERE x = 'a'
+SELECT array_length(string_to_array(t,','),1), unnest(string_to_array(t,',')), cardinality(ARRAY[id]) FROM p
+SELECT md5(t), encode(sha256(t::bytea),'hex'), length(t), char_length(t), octet_length(t), ascii(t), repeat(t,2), lpad(id::text,5,'0') FROM p
+SELECT id::numeric(10,2), id::varchar(5), t::char(3), '1'::int8, 1::bigint, 1.5::real FROM p
+SELECT id FROM p WHERE ts::date = current_date AND ts > now() - interval '1 day' AND ts BETWEEN '2025-01-01' AND now()
+SELECT id FROM p WHERE t ILIKE '%a%' OR t ~ '^a' OR t SIMILAR TO 'a%' OR id::text LIKE '1%'
+SELECT id FROM p WHERE (id, t) IN ((1,'a'),(2,'b')) OR id IN (SELECT p_id FROM f)
+SELECT id FROM p WHERE e = 'a' OR e::text = 'a' OR e IN ('a','b') OR e > 'a'
+UPDATE p SET ts = now(), n = n * 1.1, t = coalesce(t,'') || id WHERE id < 0
+UPDATE p SET ts = current_timestamp, t = to_char(now(),'YYYY'), n = id WHERE id < 0
+INSERT INTO lone(a,b) SELECT id, length(t) FROM p WHERE false
+ALTER TABLE p ALTER t TYPE int USING t::int
+ALTER TABLE lone ALTER a TYPE text USING a::text, ALTER b TYPE numeric USING b / 100.0
+ALTER TABLE lone ADD CHECK (a > 0 AND length(b::text) < 10), ADD CHECK (a = ANY (ARRAY[1,2,3]))
+ALTER TABLE p ADD CHECK (t = ANY (ARRAY['a'::text, 'b'::text]) AND v::text = ANY (ARRAY['a'::character varying, 'b'::character varying]::text[])) NOT VALID
+CREATE TABLE z(id uuid DEFAULT gen_random_uuid() PRIMARY KEY, a timestamptz DEFAULT now(), b jsonb DEFAULT '{}'::jsonb, c text[] DEFAULT '{}'::text[], d text[] DEFAULT ARRAY[]::text[], e int DEFAULT 0, f numeric(10,2) DEFAULT 0.00, g boolean DEFAULT false, h date DEFAULT CURRENT_DATE, i timestamp DEFAULT timezone('utc', now()), j bigint DEFAULT (extract(epoch from now())*1000)::bigint)
+CREATE TABLE z(a int, b int, c tsvector GENERATED ALWAYS AS (to_tsvector('english', coalesce(d,''))) STORED, d text, e text GENERATED ALWAYS AS (d || a::text) STORED, f numeric GENERATED ALWAYS AS (a * b * 1.2) STORED)
+CREATE TABLE z(a int, d text, c tsvector GENERATED ALWAYS AS (setweight(to_tsvector('english'::regconfig, coalesce(d,'')), 'A') || to_tsvector('simple', a::text)) STORED)
+CREATE INDEX ON p(date(ts)); CREATE INDEX ON p(date_trunc('day', ts)); CREATE INDEX ON p((ts::date)); CREATE INDEX ON p(extract(year FROM ts))
+CREATE FUNCTION zf(p_id int) RETURNS TABLE(a int, b text) LANGUAGE sql STABLE AS 'SELECT id, t FROM g.p WHERE id=p_id'; SELECT * FROM zf(1); SELECT a, b FROM zf(2) x
+CREATE FUNCTION zf(anyelement) RETURNS anyelement LANGUAGE sql AS 'SELECT $1'; SELECT zf(id), zf(t), zf(1.5) + 1 FROM p
+CREATE FUNCTION zf(a numeric) RETURNS numeric LANGUAGE sql AS 'SELECT a'; SELECT zf(id), zf(1), zf('5'), zf(1.5) FROM p
+CREATE FUNCTION zf(OUT a int, OUT b int) LANGUAGE sql AS 'SELECT 1,2'; SELECT * FROM zf(); SELECT (zf()).a
+CREATE FUNCTION zf(a int, b text DEFAULT 'x', c int DEFAULT 1) RETURNS void LANGUAGE sql AS 'SELECT 1'; SELECT zf(1), zf(1,'y'), zf(1,'y',2)
+CREATE FUNCTION zf() RETURNS trigger LANGUAGE plpgsql AS 'BEGIN NEW.b := 1; RETURN NEW; END'; CREATE TRIGGER zt BEFORE INSERT OR UPDATE ON lone FOR EACH ROW WHEN (NEW.a IS NOT NULL AND NEW.b > 0) EXECUTE FUNCTION zf()
+CREATE FUNCTION zf() RETURNS trigger LANGUAGE plpgsql AS 'BEGIN RETURN NULL; END'; CREATE TRIGGER zt AFTER UPDATE ON lone REFERENCING OLD TABLE AS o NEW TABLE AS n FOR EACH STATEMENT EXECUTE FUNCTION zf(); CREATE TRIGGER zu AFTER UPDATE ON lone FOR EACH ROW WHEN (OLD.* IS DISTINCT FROM NEW.*) EXECUTE FUNCTION zf()
+GRANT SELECT, INSERT, UPDATE, DELETE ON p TO CURRENT_USER; GRANT USAGE, SELECT ON SEQUENCE s_id_seq TO CURRENT_USER; GRANT ALL ON ALL TABLES IN SCHEMA g TO CURRENT_USER; GRANT USAGE ON SCHEMA g TO CURRENT_USER; GRANT USAGE ON s_id_seq TO CURRENT_USER
+GRANT ALL PRIVILEGES ON p TO CURRENT_USER; GRANT SELECT (id, t) ON p TO CURRENT_USER; GRANT EXECUTE ON FUNCTION sqlf() TO CURRENT_USER; ALTER DEFAULT PRIVILEGES IN SCHEMA g GRANT SELECT ON TABLES TO CURRENT_USER
+COMMENT ON TABLE p IS 'x'; COMMENT ON COLUMN p.id IS 'x'; COMMENT ON VIEW vw IS 'x'; COMMENT ON CONSTRAINT p_pkey ON p IS 'x'; COMMENT ON FUNCTION sqlf() IS 'x'; COMMENT ON SCHEMA g IS 'x'; COMMENT ON INDEX p_pkey IS 'x'; COMMENT ON TYPE en IS 'x'; COMMENT ON COLUMN vw.id IS 'x'
+CREATE STATISTICS z (dependencies, ndistinct) ON id, t FROM p; CREATE STATISTICS z2 ON lower(t) FROM p; CREATE STATISTICS z3 ON id, lower(t) FROM p
+CREATE OR REPLACE VIEW vw AS SELECT id, t, n FROM p; CREATE OR REPLACE VIEW vw AS SELECT p.id, p.t, p.n, now() AS x FROM p
+CREATE TABLE z(id int PRIMARY KEY, a int, UNIQUE(a, id)); INSERT INTO z VALUES(1,2) ON CONFLICT (id) DO UPDATE SET a = excluded.a; INSERT INTO z VALUES(1,2) ON CONFLICT (id, a) DO NOTHING; INSERT INTO z VALUES(1,2) ON CONFLICT DO NOTHING; INSERT INTO z VALUES(1,2) ON CONFLICT ON CONSTRAINT z_pkey DO NOTHING
+CREATE TABLE z(id int, a int); CREATE UNIQUE INDEX zi ON z(id) WHERE a > 0; INSERT INTO z VALUES(1,2) ON CONFLICT (id) WHERE a > 0 DO NOTHING
+CREATE TABLE z(id int PRIMARY KEY); ALTER TABLE z RENAME TO y; INSERT INTO y VALUES(1) ON CONFLICT (id) DO NOTHING
+CREATE TABLE z(id int GENERATED ALWAYS AS IDENTITY PRIMARY KEY, k text NOT NULL); ALTER TABLE z ADD CONSTRAINT zu UNIQUE (k); INSERT INTO z(k) VALUES('a') ON CONFLICT (k) DO UPDATE SET k = excluded.k RETURNING id
+CREATE TABLE z(LIKE p INCLUDING ALL); INSERT INTO z(id) VALUES(1) ON CONFLICT (id) DO NOTHING
+CREATE TABLE z(id int, a int); CREATE UNIQUE INDEX zi ON z(id); ALTER TABLE z ADD CONSTRAINT zc UNIQUE USING INDEX zi; INSERT INTO z VALUES(1,1) ON CONFLICT (id) DO NOTHING
+CREATE PUBLICATION zp FOR TABLE p (id, t) WHERE (id > 5) WITH (publish='insert, update'); ALTER PUBLICATION zp ADD TABLE f; ALTER PUBLICATION zp SET (publish_via_partition_root=true)
+CREATE RULE zr AS ON INSERT TO lone DO ALSO INSERT INTO f2(u) SELECT NEW.a WHERE false; CREATE RULE zr2 AS ON DELETE TO lone WHERE OLD.a > 5 DO INSTEAD NOTHING
+SELECT setval('s_id_seq', 5), nextval('s_id_seq'::regclass), setval(pg_get_serial_sequence('s','id'), coalesce((SELECT max(id) FROM s),1), false)
+SELECT jsonb_build_object('a', id, 'b', t), jsonb_set('{}', '{a}', to_jsonb(id)), '{"a":1}'::jsonb @> '{"a":1}', '{"a":1}'::jsonb ? 'a', '{"a":1}'::jsonb #>> '{a}', '{"a":1}'::json->'a' FROM p
+WITH x AS (SELECT id, row_number() OVER (ORDER BY id) AS rn FROM p) DELETE FROM lone USING x WHERE lone.a = x.rn AND x.rn > 100000
+WITH RECURSIVE r(n) AS (SELECT 1 UNION ALL SELECT n+1 FROM r WHERE n<5) SELECT sum(n), n::text||'x' FROM r GROUP BY n
+SELECT CASE WHEN id > 5 THEN 'a' ELSE t END || 'x', CASE id WHEN 1 THEN 1.5 ELSE id END * 2 FROM p
+SELECT now()::date - ts::date, now() - ts, ts + interval '1 day' * id, ts::date + id, (now()::date - '2025-01-01'), date '2025-01-01' + time '10:00' FROM p
+SELECT x.a, x.b FROM (VALUES (1,'a'),(2,'b')) x(a,b) WHERE x.a = 1 AND x.b = 'a'
+SELECT ARRAY(SELECT id FROM p), ARRAY[1,2,3] && ARRAY[3], id = ANY(ARRAY(SELECT 1)), ARRAY[t,v] FROM p
+SELECT t COLLATE "C", t < v, v = t, v||t, name 'a' = t, 'a'::"char" = 'a' FROM p
+SELECT B'101' & B'100', ~5, 5 # 3, 1 << 2, 5 & 3, 5 | 3, !! 'a'::tsquery, @ -5, |/ 25.0, -id, +id FROM p

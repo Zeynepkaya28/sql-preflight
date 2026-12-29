@@ -8,7 +8,7 @@ the columns of one of the tables are not known (a function in FROM, a table that
 about the names that could be its columns. Each rule was measured on PostgreSQL 18 (tests/test_refused_queries.py).
 https://www.postgresql.org/docs/18/sql-select.html, queries-table-expressions.html, sql-expressions.html
 
-Not covered: most functions with the wrong arguments, attributes of composite types, and the bodies of functions and rules.
+Calls and operators that do not fit their values are in refused_calls.py. Not covered: attributes of composite types, and the bodies of functions and rules.
 The shadow database finds those. How the parts of a query go together (GROUP BY, FOR UPDATE ...) is in refused_shape.py.
 """
 
@@ -22,7 +22,7 @@ from typing import TYPE_CHECKING, Any, Callable, Iterable
 from pglast import ast, enums
 from pglast.stream import RawStream
 
-from preflight.analyzers import literals, refused_shape
+from preflight.analyzers import catalog, literals, refused_calls, refused_shape
 from preflight.analyzers.literals import Constant
 from preflight.i18n import msg
 from preflight.parser.models import TableRef
@@ -92,9 +92,12 @@ class Queries:
         self.r, self.o = resolver, resolver.objects
         self._fails, self._possible, self.report_names = fails, possible, names
         self.said: set[str] = set()
+        self.not_immutable: list[str] = []          # functions and casts
         self.lost: dict[str, list[str]] = {}        # table -> columns it does not have
         snapshot = resolver.snapshot
-        self.own_operators = getattr(snapshot, "own_operators", None) is not False or "extension" in self.o.operators_created
+        # a snapshot from before 0.4.56 (no own_operator_classes) did not look at casts and operators of enums
+        self.own_operators = getattr(snapshot, "own_operators", None) is not False or "extension" in self.o.operators_created \
+            or getattr(snapshot, "own_operator_classes", None) is None
         self.own_arithmetic = getattr(snapshot, "own_arithmetic", None) is not False or self.own_operators
 
     # ----------------------------------------------------------------- reporting
@@ -277,9 +280,12 @@ class Queries:
         return [item], item.columns
 
     def _function(self, node: Any, before: _Level, ctes: dict) -> _Item:
-        self.walk(node.functions, before, ctes)
         call = node.functions[0][0] if node.functions else None
         name = call.funcname[-1].sval if isinstance(call, ast.FuncCall) else None
+        for function, *rest in node.functions or ():
+            # "unnest ( anyarray, anyarray [, ... ] )" is only allowed here (functions-array.html)
+            several = isinstance(function, ast.FuncCall) and function.funcname[-1].sval == "unnest" and len(function.args or ()) > 1
+            self.walk([function.args if several else function, *rest], before, ctes)
         alias = node.alias.aliasname if node.alias is not None else name
         if node.coldeflist:
             return _Item(alias, [(c.colname, RawStream()(c.typeName)) for c in node.coldeflist])
@@ -685,6 +691,8 @@ class Queries:
             return _SESSION_VALUES.get(node.op.name.removeprefix("SVFOP_").removesuffix("_N"))
         if isinstance(node, ast.FuncCall):
             return self._call(node, level, ctes)
+        if isinstance(node, ast.A_ArrayExpr):
+            return self._array([self.expression(x, level, ctes) for x in node.elements or ()])
         for attr in node:
             self.walk(getattr(node, attr), level, ctes)
         return "boolean" if isinstance(node, (ast.NullTest, ast.BooleanTest)) else None
@@ -694,14 +702,27 @@ class Queries:
         given = [self.expression(x, level, ctes) for x in node.args or ()]
         self.walk([node.agg_order, node.over], level, ctes)
         self.condition(node.agg_filter, level, ctes, "FILTER")
-        if self.own_function(name):
+        if node.agg_within_group:
+            given += [self.expression(s.node, level, ctes) for s in node.agg_order or ()]
+        if name in _NOW and not given and not self.own_function(name):
+            return "timestamp with time zone"
+        return refused_calls.check(self, node, given)
+
+    def _array(self, elements: list[str | Constant | None]) -> str | None:
+        """The type of ARRAY[...], when all elements have the same; quoted constants alone make a text[]."""
+        names = {self.typed(e) for e in elements}
+        if len(names) != 1 or (name := names.pop()) is None:
             return None
-        if name in {"sum", "avg"} and len(given) == 1 and given[0] is not None:
-            t = literals.of_constant(given[0]) if isinstance(given[0], Constant) else literals.describe(given[0], self.r)
-            if t is not None and (t.group in {"string", "boolean", "date", "uuid", "json", "jsonb"} or t.group.startswith("enum:")):
-                self.fails("TYPE_MISMATCH", msg(f"{name}({t.name}) diye bir fonksiyon yok; ifade hata verir. Değeri sayıya dönüştürün (::numeric).",
-                                                f"There is no function {name}({t.name}); the statement fails. Convert the value to a number (::numeric)."))
-        return "timestamp with time zone" if name in _NOW and not given else None
+        if name == catalog.QUOTED:
+            return "text[]" if any(e.kind == "string" for e in elements) else None
+        return catalog.shown(name) if catalog.element_of(name) is not None else f"{catalog.shown(name)}[]"
+
+    def typed(self, found: str | Constant | None) -> str | None:
+        """The type of a value under PostgreSQL's own name for it (catalog.py)."""
+        if isinstance(found, Constant):
+            t = literals.of_constant(found)
+            return catalog.QUOTED if t is None else catalog.type_of(t.name, self.r)
+        return catalog.type_of(found, self.r)
 
     def condition(self, node: Any, level: _Level, ctes: dict | None, where: str) -> None:
         """An expression that has to be true or false."""
@@ -709,7 +730,7 @@ class Queries:
         if found is None or (isinstance(found, Constant) and found.kind == "null"):
             return
         if isinstance(found, Constant) and found.kind == "string":
-            self._readable(found.value, "boolean")
+            self.readable(found.value, "boolean")
             return
         t = literals.of_constant(found) if isinstance(found, Constant) else literals.describe(found, self.r)
         if t is not None and t.group != "boolean":
@@ -736,7 +757,7 @@ class Queries:
         # of several number types the widest one reads the constants
         read_as = known[0][0] if same else "numeric" if known[0][1].group == "number" else None
         for constant in quoted if read_as else ():
-            if not self._readable(constant.value, read_as):
+            if not self.readable(constant.value, read_as):
                 return None
         return re.sub(r"\s*\(.*?\)", "", known[0][0]) if same else None
 
@@ -771,10 +792,21 @@ class Queries:
         found = self.expression(node.arg, level, ctes)
         name = RawStream()(node.typeName)
         if isinstance(found, Constant) and found.kind == "string":
-            self._readable(found.value, name)
+            self.readable(found.value, name)
+        source, target = self.typed(found), catalog.type_of(name, self.r)
+        if source is not None and target is not None and not catalog.castable(source, target):
+            if "cast" not in self.o.operators_created:
+                self.mismatch(msg(f"{catalog.shown(source)} tipinden {catalog.shown(target)} tipine dönüşüm yok", f"There is no cast from {catalog.shown(source)} to {catalog.shown(target)}"),
+                              msg("ifade hata verir.", "the statement fails."))
+        elif source is not None and target is not None and source != catalog.QUOTED and catalog.cast_volatility(source, target) != "i":
+            self.not_immutable.append(f"{catalog.shown(source)}::{catalog.shown(target)}")
         return name
 
-    def _readable(self, value: str, type_name: str | None, whole_range: bool = True) -> bool:
+    def table_expression(self, name: str, columns: Columns | None, expression: Any) -> str | Constant | None:
+        """The type of an expression over the columns of one table."""
+        return self.expression(expression, _Level([_Item(name.rpartition(".")[2], columns, name, True)]))
+
+    def readable(self, value: str, type_name: str | None, whole_range: bool = True) -> bool:
         t = literals.describe(type_name, self.r)
         if t is None or not literals.unreadable(value, t) or (not whole_range and literals.out_of_range(value, t)):
             if t is not None and (t.name, value) in self.o.new_labels:
@@ -856,23 +888,40 @@ class Queries:
             return None
         quoted = [isinstance(s, Constant) and s.kind == "string" for s in sides]
         types = [None if q else literals.of_constant(s) if isinstance(s, Constant) else literals.describe(s, self.r) for s, q in zip(sides, quoted)]
-        if all(quoted) or any(t is None and not q for t, q in zip(types, quoted)):
+        if all(quoted):
             return None
+        names = [self.typed(s) for s in sides]
+        if any(t is None and not q for t, q in zip(types, quoted)):
+            self._no_operator(op, sides, names, arithmetic=True)
+            return refused_calls.operator_result(op, names)
         shown = [s if isinstance(s, str) else t.name if t is not None else "" for s, t in zip(sides, types)]
         if any(quoted):
             at = quoted.index(False)
-            if literals.taken_as(op, types[at], first=at == 0) and not self._readable(sides[1 - at].value, shown[at], whole_range=False) \
+            if literals.taken_as(op, types[at], first=at == 0) and not self.readable(sides[1 - at].value, shown[at], whole_range=False) \
                     and types[at].group == "date" and literals.like_interval(sides[1 - at].value):
                 self.fails("INVALID_VALUE", msg(f"Tarihten çıkarılan tırnaklı sabit bir tarih sayılır; '{sides[1 - at].value}' için interval '{sides[1 - at].value}' yazın.",
                                                 f"A quoted constant subtracted from a date is read as a date; write interval '{sides[1 - at].value}'."))
-            return None
+                return None
+            self._no_operator(op, sides, names, arithmetic=True)
+            return refused_calls.operator_result(op, names)
         if op not in self.o.operators_created and "cast" not in self.o.operators_created and not literals.computable(op, types):
             text = f"{op} {shown[0]}" if alone else f"{shown[0]} {op} {shown[1]}"
             self.mismatch(msg(f"{text} diye bir operatör yok", f"There is no operator {text}"),
                           msg("ifade hata verir. Taraflardan birini açıkça dönüştürün (::tip).", "the statement fails. Convert one side explicitly (::type)."), arithmetic=True)
             return None
+        if any(t.group not in {"string", "number", "boolean", "date", "uuid"} for t in types):
+            self._no_operator(op, sides, names, arithmetic=True)
         same = {t.name for t in types}
-        return next(iter(same)) if len(same) == 1 and same <= set(literals.INTEGERS) else None
+        return next(iter(same)) if len(same) == 1 and same <= set(literals.INTEGERS) else refused_calls.operator_result(op, names)
+
+    def _no_operator(self, op: str, sides: list[Any], names: list[str | None], arithmetic: bool = False) -> None:
+        """For types that literals.py does not judge."""
+        if op in self.o.operators_created or "cast" in self.o.operators_created or refused_calls.operator_exists(op, names):
+            return
+        shown = [msg("tırnaklı bir sabit", "a quoted constant") if n == catalog.QUOTED else s if isinstance(s, str) else catalog.shown(n) for s, n in zip(sides, names)]
+        text = f"{op} {shown[0]}" if len(shown) == 1 else f"{shown[0]} {op} {shown[1]}"
+        self.mismatch(msg(f"{text} diye bir operatör yok", f"There is no operator {text}"),
+                      msg("ifade hata verir. Taraflardan birini açıkça dönüştürün (::tip).", "the statement fails. Convert one side explicitly (::type)."), arithmetic)
 
     def _rows(self, op: str, left: Any, right: Any, level: _Level, ctes: dict) -> None:
         """(a, b) = (1, 2) compares the columns one by one."""
@@ -892,6 +941,8 @@ class Queries:
             return
         types = [None if q else literals.of_constant(s) if isinstance(s, Constant) else literals.describe(s, self.r) for s, q in zip(sides, quoted)]
         if any(t is None and not q for t, q in zip(types, quoted)):
+            if op in literals.COMPARISONS | literals.PATTERNS:
+                self._no_operator(op, sides, [self.typed(s) for s in sides])
             return
         shown = [msg("tırnaklı bir sabit", "a quoted constant") if q else s if isinstance(s, str) else t.name for s, t, q in zip(sides, types, quoted)]
         no_operator = msg(f"{shown[0]} {op} {shown[1]} diye bir operatör yok", f"There is no operator {shown[0]} {op} {shown[1]}")
@@ -899,6 +950,8 @@ class Queries:
         if op in literals.PATTERNS:
             if any(t is not None and not literals.matches_patterns(t) for t in types):
                 self.mismatch(no_operator, cast)
+            else:
+                self._no_operator(op, sides, [self.typed(s) for s in sides])
         elif op in literals.COMPARISONS:
             known = next((t for t in types if t is not None))
             if any(quoted):
@@ -907,9 +960,11 @@ class Queries:
                 else:
                     constant = sides[quoted.index(True)]
                     other = sides[quoted.index(False)]
-                    self._readable(constant.value, other if isinstance(other, str) else known.name, whole_range)
+                    self.readable(constant.value, other if isinstance(other, str) else known.name, whole_range)
             elif not literals.comparable(*types):
                 self.mismatch(no_operator, cast)
+            else:
+                self._no_operator(op, sides, [self.typed(s) for s in sides])
 
     def assign(self, found: str | Constant | None, target: _Item, column: str, stored_now: bool = True) -> None:
         self.assign_type(found, target.type_of(column), f"{target.relation or target.name}.{column}", stored_now)
@@ -918,22 +973,24 @@ class Queries:
         """A value for a column. ``stored_now`` False: a default, which is converted to the column's length and range only
         when a row uses it."""
         t = literals.describe(type_name, self.r)
-        if t is None or found is None:
+        if found is None:
             return
         if isinstance(found, Constant):
-            if found.kind == "null":
+            if found.kind == "null" or (t is None and found.kind == "string"):
                 return
             if found.kind == "string":
-                if self._readable(found.value, type_name) and stored_now and literals.too_long(found.value, t):
+                if self.readable(found.value, type_name) and stored_now and literals.too_long(found.value, t):
                     self.fails("INVALID_VALUE", msg(f"{where} kolonuna {len(found.value)} karakterlik bir sabit veriliyor, tipi {type_name}; ifade hata verir.",
                                                     f"{where} is given a constant of {len(found.value)} characters and has the type {type_name}; the statement fails."))
                 return
-            if found.kind == "integer" and stored_now and literals.out_of_range(str(found.value), t):
+            if t is not None and found.kind == "integer" and stored_now and literals.out_of_range(str(found.value), t):
                 self.fails("INVALID_VALUE", msg(f"{found.value}, {where} kolonunun {type_name} tipine sığmıyor; ifade hata verir.",
                                                 f"{found.value} does not fit into the type {type_name} of {where}; the statement fails."))
                 return
         source = literals.of_constant(found) if isinstance(found, Constant) else literals.describe(found, self.r)
-        if source is not None and not literals.assignable(source, t):
+        one, other = self.typed(found), catalog.type_of(type_name, self.r)
+        judged = source is not None and t is not None and not literals.assignable(source, t)
+        if judged or (one is not None and other is not None and "cast" not in self.o.operators_created and not catalog.assignable(one, other)):
             shown = found if isinstance(found, str) else source.name
             self.mismatch(msg(f"{where} kolonunun tipi {type_name}, verilen değerinki {shown}; kendiliğinden dönüşmez",
                               f"{where} has the type {type_name} and is given a value of the type {shown}, which is not converted automatically"),
@@ -1000,16 +1057,18 @@ def calls(expression: Any) -> list[Any]:
     return [n for n in refused_shape.nodes(expression) if isinstance(n, ast.FuncCall)]
 
 
-def generated(c: "_Check", where: str, table: str, type_name: str | None, expression: Any, columns: Columns | None) -> None:
-    """GENERATED ALWAYS AS (...)."""
+def generated(c: "_Check", where: str, table: str, type_name: str | None, expression: Any, columns: Columns | None) -> list[str]:
+    """GENERATED ALWAYS AS (...). What in it is not IMMUTABLE."""
     queries = Queries(c.r, c.fails, c.report.warn, names=False)
-    found = queries.expression(expression, _Level([_Item(table.rpartition(".")[2], columns, table, True)]))
+    found = queries.table_expression(table, columns, expression)
     refused_shape.simple(queries, expression, msg("Üretilen bir kolon", "A generated column"))
     queries.assign_type(found, type_name, where, False)
+    return queries.not_immutable
 
 
-def table_expressions(c: "_Check", name: str, columns: Columns | None, expressions: Iterable[Any], what: str, condition: bool = False) -> None:
-    """The types in a CHECK constraint (``condition``), an index expression or predicate. Missing columns are found elsewhere."""
+def table_expressions(c: "_Check", name: str, columns: Columns | None, expressions: Iterable[Any], what: str, condition: bool = False) -> list[str]:
+    """The types in a CHECK constraint (``condition``), an index expression or predicate. Missing columns are found elsewhere.
+    What in them is not IMMUTABLE."""
     queries = Queries(c.r, c.fails, c.report.warn, names=False)
     level = _Level([_Item(name.rpartition(".")[2], columns, name, True)])
     for expression in expressions:
@@ -1018,6 +1077,15 @@ def table_expressions(c: "_Check", name: str, columns: Columns | None, expressio
         else:
             queries.expression(expression, level)
         refused_shape.simple(queries, expression, what[:1].upper() + what[1:])
+    return queries.not_immutable
+
+
+def trigger_condition(c: "_Check", name: str, expression: Any) -> None:
+    """The WHEN of a trigger. Missing columns are found elsewhere."""
+    queries = Queries(c.r, c.fails, c.report.warn, names=False)
+    columns = queries.describe(TableRef.parse(name))[0]
+    queries.condition(expression, _Level([_Item(row, columns, system=True) for row in ("old", "new")]), {}, "WHEN")
+    refused_shape.simple(queries, expression, "WHEN")
 
 
 def default(c: "_Check", where: str, type_name: str | None, expression: Any, stored_now: bool) -> None:
