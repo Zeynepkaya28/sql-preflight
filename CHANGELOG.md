@@ -1,6 +1,6 @@
 # Changelog
 
-## Unreleased
+## 0.4.56
 
 **Take a new snapshot.** With an older one every `TYPE_MISMATCH` is only a warning, because older snapshots do not say whether the database has casts to its enums (see "Fixed").
 
