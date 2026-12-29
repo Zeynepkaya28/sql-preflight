@@ -119,6 +119,9 @@ def _on_conflict(c: "_Check", name: str, clause: Any) -> None:
     columns/expressions are inferred (chosen) as arbiter indexes" (sql-insert.html)."""
     infer, table = clause.infer, c.table(name)
     if infer is None:
+        if clause.action == enums.OnConflictAction.ONCONFLICT_UPDATE:
+            c.fails("NOT_ALLOWED_HERE", msg("ON CONFLICT DO UPDATE hangi kolonlar ya da kısıt için olduğunu ister: ON CONFLICT (kolon); ifade hata verir.",
+                                            "ON CONFLICT DO UPDATE has to say which columns or constraint it is for: ON CONFLICT (column); the statement fails."))
         return
     if infer.conname:
         c._constraint_exists(name, infer.conname)
@@ -126,13 +129,21 @@ def _on_conflict(c: "_Check", name: str, clause: Any) -> None:
     columns = [e.name for e in infer.indexElems or ()]
     if None in columns:
         return
-    if not c._columns_exist(name, columns) or infer.whereClause is not None or table is None or table.definitions_incomplete \
-            or name in c.o.keys_added or name in c.o.columns:
+    if not c._columns_exist(name, columns) or infer.whereClause is not None:
+        return
+    added = c.o.unique_keys.get(name, [])
+    if table is None:
+        if name not in c.o.created or name in c.o.created_views or name not in c.o.unique_keys:
+            return
+    elif table.definitions_incomplete or name in c.o.columns or table.kind not in "rp":
+        return
+    if added is None or frozenset(columns) in added:
         return
     if not any(ix.is_unique and not ix.is_partial and set(ix.key_columns or ix.columns) == set(columns)
-               and c.taken(f"{table.schema}.{ix.name}") and not c._constraint_gone(name, ix.constraint or ix.name) for ix in table.indexes):
-        c.fails("NO_UNIQUE_KEY", msg(f"{name} ({', '.join(columns)}) üzerinde unique kısıt ya da indeks yok; ON CONFLICT hata verir.",
-                                     f"{name} ({', '.join(columns)}) has no unique constraint or index; ON CONFLICT fails."))
+               and c.taken(f"{table.schema}.{ix.name}") and not c._constraint_gone(name, ix.constraint or ix.name)
+               and not (ix.constraint and c._deferrable(table, ix.constraint)) for ix in (table.indexes if table is not None else ())):
+        c.fails("NO_UNIQUE_KEY", msg(f"{name} ({', '.join(columns)}) üzerinde (DEFERRABLE olmayan) unique kısıt ya da indeks yok; ON CONFLICT hata verir.",
+                                     f"{name} ({', '.join(columns)}) has no unique constraint (that is not DEFERRABLE) or index; ON CONFLICT fails."))
 
 
 # ----------------------------------------------------------------- CREATE TABLE

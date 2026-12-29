@@ -550,6 +550,8 @@ def _names(conn: psycopg.Connection, schemas: list[str] | None) -> dict[str, Any
     (https://www.postgresql.org/docs/18/view-pg-roles.html). Objects with an OID below 16384 are PostgreSQL's own
     (FirstNormalObjectId, src/include/access/transam.h)."""
     system = r"('pg_catalog', 'information_schema') AND n.nspname NOT LIKE 'pg\_toast%%' AND n.nspname NOT LIKE 'pg\_temp\_%%'"
+    # the types whose operators and casts are judged (literals.py): PostgreSQL's and enums
+    ours = "({0} < 16384 OR EXISTS (SELECT 1 FROM pg_type e WHERE e.oid = {0} AND e.typtype = 'e'))"
     policies = _fetch(conn, f"""
         SELECT n.nspname || '.' || c.relname AS relation, array_agg(p.polname::text ORDER BY p.polname) AS names
         FROM pg_policy p JOIN pg_class c ON c.oid = p.polrelid JOIN pg_namespace n ON n.oid = c.relnamespace
@@ -564,13 +566,18 @@ def _names(conn: psycopg.Connection, schemas: list[str] | None) -> dict[str, Any
                        AND (t.typtype <> 'c' OR n.nspname NOT IN {system}) ORDER BY 1) AS type_names,
                ARRAY(SELECT DISTINCT n.nspname || '.' || p.proname FROM pg_proc p JOIN pg_namespace n ON n.oid = p.pronamespace
                      WHERE p.prokind IN ('a', 'p') ORDER BY 1) AS other_functions,
-               EXISTS (SELECT 1 FROM pg_operator WHERE oid >= 16384 AND oprleft < 16384 AND oprright < 16384
+               EXISTS (SELECT 1 FROM pg_operator o WHERE o.oid >= 16384 AND {ours.format('o.oprleft')} AND {ours.format('o.oprright')}
                        AND oprname IN ('=', '<>', '<', '>', '<=', '>=', '~~', '!~~', '~~*', '!~~*', '~', '!~', '~*', '!~*'))
-                 OR EXISTS (SELECT 1 FROM pg_cast WHERE oid >= 16384 AND castsource < 16384 AND casttarget < 16384) AS own_operators,
-               EXISTS (SELECT 1 FROM pg_operator WHERE oid >= 16384 AND oprleft < 16384 AND oprright < 16384
+                 OR EXISTS (SELECT 1 FROM pg_cast c WHERE c.oid >= 16384 AND {ours.format('c.castsource')} AND {ours.format('c.casttarget')}) AS own_operators,
+               EXISTS (SELECT 1 FROM pg_operator o WHERE o.oid >= 16384 AND {ours.format('o.oprleft')} AND {ours.format('o.oprright')}
                        AND oprname IN ('+', '-', '*', '/', '%%', '||')
                        AND NOT (oprname = '%%' AND oprleft = 'text'::regtype)) AS own_arithmetic   -- pg_trgm: never judged
         """, {})[0]
+    row["own_operator_classes"] = [[o["method"], o["name"], o["type"], o["is_default"]] for o in _fetch(conn, """
+        SELECT a.amname::text AS method, n.nspname || '.' || o.opcname AS name, format_type(o.opcintype, NULL) AS type, o.opcdefault AS is_default
+        FROM pg_opclass o JOIN pg_am a ON a.oid = o.opcmethod JOIN pg_namespace n ON n.oid = o.opcnamespace
+        WHERE o.oid >= 16384 ORDER BY 1, 2
+        """, {})]
     return {**row, "policies": {p["relation"]: p["names"] for p in policies}}
 
 

@@ -149,9 +149,14 @@ class Resolver:
         return out
 
     @cached_property
+    def function_overloads(self) -> dict[str, dict[int | None, str]] | None:
+        """functions.volatility_index of the snapshot, worked out once."""
+        return functions.volatility_index(self.snapshot)
+
+    @cached_property
     def volatility_by_name(self) -> dict[str, dict[str, set[str]]] | None:
         """Function name -> {schema: the volatilities of its overloads}; None when the snapshot does not have them."""
-        index = functions.volatility_index(self.snapshot)
+        index = self.function_overloads
         if index is None:
             return None
         out: dict[str, dict[str, set[str]]] = {}

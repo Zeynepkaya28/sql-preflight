@@ -224,8 +224,10 @@ def _alter_index(a: "LockAnalyzer", stmt: ParsedStatement, locks: Any, report: "
             locks.add(name, STATEMENT_LOCKS["ATTACH INDEX (parent)"], sub.action)
             locks.add(resolver.relation(sub.target)[0], STATEMENT_LOCKS["ATTACH INDEX (partition)"], sub.action)
             for index in (ddl.object_name, sub.target):
-                if (found := resolver.index(index)) is not None:
-                    locks.add(found[0].qualified, STATEMENT_LOCKS["SELECT"], sub.action)
+                found = resolver.index(index)
+                table = found[0].qualified if found is not None else resolver.objects.index_tables.get(resolver.relation(index)[0])
+                if table is not None:
+                    locks.add(table, STATEMENT_LOCKS["SELECT"], sub.action)
             continue
         locks.add(name, alter_subcommand_lock(sub.raw_type, sub.details), sub.action)
         if sub.raw_type == "AT_SetTableSpace":

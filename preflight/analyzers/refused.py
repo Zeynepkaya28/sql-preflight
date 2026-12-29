@@ -6,8 +6,7 @@ is not known (a DO block, a volatile function, CREATE EXTENSION) a refusal is re
 
 The names in a statement are in refused_names.py, queries and types in refused_queries.py, how the parts of a query go
 together in refused_shape.py, sequences, generated columns, enums and parents in refused_ddl.py, partition bounds in
-refused_bounds.py. Not covered: most functions with the wrong arguments, function bodies (the shadow database finds those)
-and privileges.
+refused_bounds.py. Not covered: function bodies (the shadow database finds those) and privileges.
 https://www.postgresql.org/docs/18/sql-altertable.html, https://www.postgresql.org/docs/18/ddl-depend.html
 """
 
@@ -18,7 +17,7 @@ from typing import TYPE_CHECKING, Any, Iterable
 from pglast import ast, enums, parse_sql
 from pglast.parser import ParseError
 
-from preflight.analyzers import functions, refused_bounds, refused_content, refused_ddl, refused_names, refused_queries, view_writes
+from preflight.analyzers import catalog, functions, refused_bounds, refused_content, refused_ddl, refused_index, refused_names, refused_options, refused_queries, view_writes
 from preflight.analyzers.dependents import USES_COLUMN_TYPE, Reached, Root, column_roots, drop_roots, family, is_temporary, names
 from preflight.analyzers.lock_catalog import Work
 from preflight.i18n import msg
@@ -87,6 +86,8 @@ def check(a: "LockAnalyzer", stmt: ParsedStatement, report: "LockReport", work: 
     c.gone_relations()
     refused_content.check(c, node)
     refused_ddl.check(c, node)
+    refused_index.check(c, node)
+    refused_options.check(c, node)
     c.named_objects(node)
     if ddl is None:
         c.modifications()
@@ -250,15 +251,17 @@ class _Check:
         function with the same argument types (https://www.postgresql.org/docs/18/sql-createfunction.html)."""
         *schema, name = [p.sval for p in node.funcname]
         full = f"{schema[0]}.{name}" if schema else self.r.new_name(TableRef(name))
-        if name in self.o.functions_created or self.o.functions_changed:
+        if name in self.o.other_functions_created or self.o.functions_changed:
             return
-        for f in self.r.snapshot.functions or []:
-            if f"{f.schema}.{f.name}" != full:
-                continue
+        there = {}          # argument types -> the last CREATE FUNCTION
+        for text in (f.definition for f in self.r.snapshot.functions or [] if f"{f.schema}.{f.name}" == full):
             try:
-                old = parse_sql(f.definition)[0].stmt
+                old = parse_sql(text)[0].stmt
             except (ParseError, IndexError):
                 continue
+            there[tuple(_inputs(old))] = old
+        there |= {tuple(_inputs(old)): old for made, old in self.o.new_functions if made == full}
+        for old in there.values():
             if _inputs(old) != _inputs(node):
                 continue
             if not node.replace:
@@ -451,16 +454,17 @@ class _Check:
                             | {e.name for e in (*(node.indexParams or ()), *(node.indexIncludingParams or ())) if e.name})
         columns = self.columns(name)
         types = self.o.types_of(self.r.table(name), name)
-        refused_queries.table_expressions(self, name, [(x, types.get(x)) for x in columns] if columns is not None else None,
-                                          [e.expr for e in node.indexParams or ()], msg("indeks ifadesi", "an index expression"))
-        refused_queries.table_expressions(self, name, [(x, types.get(x)) for x in columns] if columns is not None else None,
-                                          [node.whereClause], msg("indeksin WHERE'i", "the WHERE of an index"), condition=True)
-        self._immutable([e.expr for e in node.indexParams or () if e.expr is not None], node.whereClause)
+        typed = [(x, types.get(x)) for x in columns] if columns is not None else None
+        lost = refused_queries.table_expressions(self, name, typed, [e.expr for e in node.indexParams or ()], msg("indeks ifadesi", "an index expression"))
+        lost += refused_queries.table_expressions(self, name, typed, [node.whereClause], msg("indeksin WHERE'i", "the WHERE of an index"), condition=True)
+        self._immutable([e.expr for e in node.indexParams or () if e.expr is not None], node.whereClause, extra=lost)
+        refused_index.create_index(self, node, name, typed)
         if o["unique"]:
             self._covers_partition_key(name, [c for c in o["columns"]], "UNIQUE INDEX")
 
-    def _immutable(self, expressions: list[Any], predicate: Any, column: str | None = None) -> None:
-        """``column``: the generated column the expression is for; without it, an index.
+    def _immutable(self, expressions: list[Any], predicate: Any, column: str | None = None, extra: Iterable[str] = (), partition: bool = False) -> None:
+        """``column``: the generated column (or ``partition`` key) the expression is for; without it, an index. ``extra``: what
+        refused_queries.py found.
         "All functions and operators used in an index definition must be “immutable”"
         (https://www.postgresql.org/docs/18/sql-createindex.html)."""
         found: list[str] = []
@@ -485,7 +489,11 @@ class _Check:
                     walk(getattr(n, attr))
 
         walk([*expressions, predicate])
-        if found and column is not None:
+        found += extra
+        if found and partition:
+            self.fails("NOT_IMMUTABLE", msg(f"{column} IMMUTABLE olmayan bir şey kullanıyor ({', '.join(dict.fromkeys(found))}); ifade hata verir.",
+                                            f"The {column} uses something that is not IMMUTABLE ({', '.join(dict.fromkeys(found))}); the statement fails."))
+        elif found and column is not None:
             self.fails("NOT_IMMUTABLE", msg(f"Üretilen kolon {column}, IMMUTABLE olmayan fonksiyon kullanıyor ({', '.join(dict.fromkeys(found))}); ifade hata verir.",
                                             f"The generated column {column} uses functions that are not IMMUTABLE ({', '.join(dict.fromkeys(found))}); the statement fails."))
         elif found:
@@ -521,7 +529,7 @@ class _Check:
     def replaces_view(self) -> None:
         """"CREATE OR REPLACE VIEW … must generate the same columns that were generated by the existing view query (that is,
         the same column names in the same order and with the same data types)"; new ones may only be added at the end
-        (https://www.postgresql.org/docs/18/sql-createview.html). The types are not compared here."""
+        (https://www.postgresql.org/docs/18/sql-createview.html)."""
         name = self.r.new_name(TableRef.parse(self.ddl.object_name))
         if self.kind(name) != "v" or name in self.a.views_in_script - {name}:
             return
@@ -533,8 +541,12 @@ class _Check:
         except (ParseError, IndexError):
             return
         node = parse_sql(self.stmt.sql)[0].stmt
-        new = [a.sval for a in node.aliases] if node.aliases else _output_names(node.query)
-        if old is None or new is None or new[:len(old)] == old:
+        new = [a.sval for a in node.aliases] if node.aliases else _output_names(node.query) or [n for n, _ in refused_queries.output(node, self.r) or [(None, None)]]
+        new = None if new is None or None in new else new
+        if old is None or new is None:
+            return
+        if new[:len(old)] == old:
+            self._view_types(name, view, node)
             return
         at = next(i for i, c in enumerate(old) if i >= len(new) or new[i] != c)
         what = msg(f"{old[at]} kolonu kayboluyor", f"the column {old[at]} goes away") if old[at] not in new else msg(
@@ -544,6 +556,17 @@ class _Check:
                        "DROP VIEW ve CREATE VIEW kullanın.",
                        f"CREATE OR REPLACE VIEW {name}: {what}. PostgreSQL only allows adding columns at the end; the statement fails. "
                        "Use DROP VIEW and CREATE VIEW."))
+
+    def _view_types(self, name: str, view: Any, node: Any) -> None:
+        for (column, old), (_, new) in zip(view.columns or (), refused_queries.output(node, self.r) or ()):
+            one, other = catalog.type_of(old, self.r), catalog.type_of(new, self.r)
+            if one is not None and other is not None and one != other:
+                self.fails("VIEW_COLUMNS_CHANGE",
+                           msg(f"CREATE OR REPLACE VIEW {name}: {column} kolonunun tipi değişiyor ({old}, yenisi {new}). PostgreSQL buna izin vermez; ifade hata verir. "
+                               "DROP VIEW ve CREATE VIEW kullanın.",
+                               f"CREATE OR REPLACE VIEW {name}: the type of the column {column} changes (from {old} to {new}). PostgreSQL does not allow it; the statement fails. "
+                               "Use DROP VIEW and CREATE VIEW."))
+                return
 
     def creates_trigger(self) -> None:
         node = parse_sql(self.stmt.sql)[0].stmt
@@ -1002,6 +1025,7 @@ class _Check:
         if kind in {"PRIMARY", "UNIQUE"}:
             refused_content._twice(self, d.get("columns") or [], name)
             if d.get("using_index"):
+                self._new_index(name, d["using_index"])
                 index = self._own_index(name, d["using_index"])
                 if index is not None and (not index.is_unique or index.is_partial or None in index.columns):
                     self.fails("INDEX_NOT_SUITABLE", msg(f"{index.name} indeksi düz bir unique indeks değil; ifade hata verir.",
@@ -1105,6 +1129,22 @@ class _Check:
         if full not in self.o.created and name not in self.o.unnamed_constraints:
             self.missing(msg(f"{bare} indeksi", f"index {bare}"), name)
         return None
+
+    def _new_index(self, table: str, index: str) -> None:
+        """ADD CONSTRAINT ... USING INDEX with an index that the script creates
+        (https://www.postgresql.org/docs/18/sql-altertable.html#SQL-ALTERTABLE-DESC-ADD-TABLE-CONSTRAINT-USING-INDEX)."""
+        full = f"{table.rpartition('.')[0]}.{index.rpartition('.')[2]}"
+        node = self.o.new_indexes.get(full)
+        if node is None or full not in self.o.created or full in self.o.dropped:
+            return
+        on = self.o.index_tables.get(full)
+        why = (msg(f"{on} tablosunun", f"belongs to {on}") if on not in {None, table} else msg("unique değil", "is not unique") if not node.unique else
+               msg("kısmi", "is partial") if node.whereClause is not None else
+               msg("bir ifade içeriyor", "has an expression") if any(e.expr is not None for e in node.indexParams) else
+               msg("varsayılan sıralamayı kullanmıyor", "does not have the default sort order") if any(int(e.ordering or 0) == 2 or int(e.nulls_ordering or 0) == 1 for e in node.indexParams)
+               else None)
+        if why is not None:
+            self.fails("INDEX_NOT_SUITABLE", msg(f"{full} indeksi {why}; kısıt için kullanılamaz, ifade hata verir.", f"The index {full} {why}; it cannot be used for the constraint, the statement fails."))
 
     def _replica_identity(self, name: str, definition: str) -> None:
         if "USING INDEX" not in definition.upper():
