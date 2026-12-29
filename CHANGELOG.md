@@ -1,6 +1,6 @@
 # Changelog
 
-## Unreleased
+## 0.4.55
 
 **Take a new snapshot.** With an older one a missing operator (`text + integer`) is only a warning, because it does not say whether the database has such an operator of its own.
 
