@@ -119,6 +119,7 @@ def _constraints(c: "_Check", table: str, constraints: Iterable[tuple[Any, str |
             _fails(c, "NOT_ALLOWED_HERE", f"{table}: INITIALLY DEFERRED bir kısıt NOT DEFERRABLE olamaz", f"{table}: a constraint that is INITIALLY DEFERRED cannot be NOT DEFERRABLE")
         if k.contype != _C.CONSTR_FOREIGN:
             continue
+        _period(c, table, k)
         own = [column] if column else [x.sval for x in k.fk_attrs or ()]
         lost = [x.sval for x in k.fk_del_set_cols or () if x.sval not in own]
         if lost:
@@ -128,6 +129,29 @@ def _constraints(c: "_Check", table: str, constraints: Iterable[tuple[Any, str |
         if parent.startswith("pg_temp.") != temporary and (parent.startswith("pg_temp.") or c.taken(parent)) and parent != table:
             _fails(c, "NOT_ALLOWED_HERE", f"{table} -> {parent}: geçici bir tablo ile kalıcı bir tablo arasında FK olamaz",
                    f"{table} -> {parent}: there can be no foreign key between a temporary and a permanent table")
+
+
+def _period(c: "_Check", table: str, k: Any) -> None:
+    """FOREIGN KEY (a, PERIOD b): https://www.postgresql.org/docs/18/sql-createtable.html#SQL-CREATETABLE-PARMS-REFERENCES"""
+    if bool(k.fk_with_period) != bool(k.pk_with_period) and k.pk_attrs:
+        _fails(c, "NOT_ALLOWED_HERE", f"{table}: PERIOD, FK'nin iki tarafında da yazılmalı", f"{table}: PERIOD has to be written on both sides of the foreign key")
+        return
+    if k.fk_with_period:
+        for clause, action in (("ON DELETE", k.fk_del_action), ("ON UPDATE", k.fk_upd_action)):
+            text = action if isinstance(action, str) else chr(action or 97)
+            if text not in {"a", "\x00"}:
+                _fails(c, "NOT_SUPPORTED", f"{table}: PERIOD içeren bir FK'de {clause} yalnızca NO ACTION olabilir", f"{table}: {clause} of a foreign key with PERIOD can only be NO ACTION")
+                return
+    parent = c.r.relation(TableRef(k.pktable.relname, k.pktable.schemaname))[0]
+    wanted = {x.sval for x in k.pk_attrs or ()}
+    keys = [own for n, own in c.o.owned.items() if own.table == parent and own.constraint and n not in c.o.unsure and (own.columns == wanted if wanted else own.primary)]
+    if len(keys) == 1 and keys[0].overlaps is not None and keys[0].overlaps != bool(k.fk_with_period):
+        if keys[0].overlaps:
+            _fails(c, "NOT_ALLOWED_HERE", f"{parent} üzerindeki {keys[0].constraint} WITHOUT OVERLAPS; FK'de son kolon PERIOD ile yazılmalı",
+                   f"{keys[0].constraint} on {parent} is WITHOUT OVERLAPS; the last column of the foreign key needs PERIOD")
+        else:
+            _fails(c, "NO_UNIQUE_KEY", f"{parent} üzerindeki {keys[0].constraint} WITHOUT OVERLAPS değil; PERIOD içeren bir FK ona başvuramaz",
+                   f"{keys[0].constraint} on {parent} is not WITHOUT OVERLAPS; a foreign key with PERIOD cannot reference it")
 
 
 def _misplaced(c: "_Check", table: str, e: Any) -> None:

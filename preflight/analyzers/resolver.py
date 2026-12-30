@@ -231,12 +231,13 @@ class Resolver:
         return None
 
     def table(self, ref: TableRef | str) -> Table | None:
+        """The snapshot's table; None also for one that the script made under the name of a table that it dropped or renamed: the
+        rows, indexes and foreign keys of the snapshot are not those of the new table."""
         if isinstance(ref, str):
             ref = TableRef.parse(ref)
-        if ref.schema:
-            return self._by_qualified.get(f"{ref.schema}.{ref.name}")
-        schema = self.schema_of(ref.name, lambda n: n in self._by_qualified or self._created(n))
-        return self._by_qualified.get(f"{schema}.{ref.name}")
+        schema = ref.schema or self.schema_of(ref.name, lambda n: n in self._by_qualified or self._created(n))
+        name = f"{schema}.{ref.name}"
+        return self._by_qualified.get(name) if name not in self.objects.fresh else None
 
     def qualified(self, ref: TableRef) -> str:
         t = self.table(ref)
@@ -578,12 +579,18 @@ class Resolver:
         ]
 
     def remaining_foreign_keys_referencing(self, table: Table, above: bool = False) -> list[ForeignKey]:
-        """The same, without those that an earlier statement of the script dropped, or whose table it dropped. ``above``:
+        """The same with those that the script added, and without those that an earlier statement of the script dropped, or whose table it dropped. ``above``:
         also those that point at a partitioned table that this one is a partition of; they are checked for its rows too."""
+        from preflight.analyzers.partitions import above as partitions_above
         from preflight.analyzers.partitions import referencing_foreign_keys
 
-        return [fk for fk in (referencing_foreign_keys(self, table) if above else self.foreign_keys_referencing(table)) if not {(f"{fk.schema}.{fk.table}", fk.name), (f"{fk.schema}.{fk.table}", "")}
-                & self.dropped_constraints and f"{fk.schema}.{fk.table}" not in self.objects.gone]
+        o = self.objects
+        there = [t.qualified for t in ([table, *partitions_above(self, table)] if above else [table])]
+        made = [fk for fk in o.script_keys.values() if f"{fk.ref_schema}.{fk.ref_table}" in there]
+        if table.qualified in o.fresh:          # another table that had the name
+            return made
+        return made + [fk for fk in (referencing_foreign_keys(self, table) if above else self.foreign_keys_referencing(table)) if not {(f"{fk.schema}.{fk.table}", fk.name), (f"{fk.schema}.{fk.table}", "")}
+                & self.dropped_constraints and f"{fk.schema}.{fk.table}" not in o.gone and (f"{fk.schema}.{fk.table}", fk.name) not in o.script_keys]
 
     def foreign_keys_from(self, table: Table) -> list[ForeignKey]:
         """FKs declared on ``table``."""

@@ -1,5 +1,31 @@
 # Changelog
 
+## Unreleased
+
+### Fixed
+
+- **A foreign key that the script changes had its old effect in the report.** After `DROP CONSTRAINT fk` and `ADD CONSTRAINT fk ... ON DELETE SET NULL`, a `DELETE` was still said to delete the rows of the
+  other table if that was what the old key did. Keys that the script adds were missing from the cascade altogether, also for `TRUNCATE ... CASCADE`.
+- **A table that the script drops or renames and makes again** (`DROP TABLE t; CREATE TABLE t ...`) was described with the rows, size and foreign keys of the old one.
+- **`DROP TABLE` of a table with a foreign key to a partitioned table** did not list the partitions, which PostgreSQL locks with ACCESS EXCLUSIVE.
+- Missing locks: the referenced table when rows are written to a table whose foreign key the script added, and the sequence in `CREATE TABLE ... AS SELECT nextval(...)`.
+- Valid scripts reported as errors: `WITH ... SELECT INTO` that writes through a view, `DROP FUNCTION IF EXISTS f(int)` followed by a call of `f()`, `DROP TABLE q` after `DROP TABLE` of one of its partitions
+  with `CASCADE`, `ALTER TABLE ONLY ... SET NOT NULL` on a column that is `NOT NULL` already.
+- Creating a view, default or policy that calls a function no longer turns the errors of the statements after it into warnings: the function does not run.
+
+### Added
+
+More statements that PostgreSQL refuses are reported before you run them. The comparison with PostgreSQL 18 now has 5,400 statements and scripts.
+
+- **Partitions** are followed through the script: their columns, constraints, identity columns and the names of their indexes. Changes that only the parent allows, `ATTACH PARTITION` of a table with an
+  identity column or without the generated column of the parent, `DETACH PARTITION` of something that is not a partition.
+- **Functions** that the script makes: `DROP FUNCTION` while a view, default, `CHECK`, index, trigger or policy uses it, a call after it was dropped or renamed, `SELECT` of a procedure.
+- Foreign keys with `PERIOD`, writes in `WITH` or `COPY` on a table with rules, `INSERT ... SELECT *` with the wrong number of columns, tables that a publication has already.
+
+### Changed
+
+- **`preflight ci` and `preflight gate` can fail on a statement they let pass before**, because it is now known that PostgreSQL refuses it.
+
 ## 0.4.59
 
 ### Fixed

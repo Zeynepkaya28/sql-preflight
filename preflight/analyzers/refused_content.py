@@ -14,7 +14,7 @@ from typing import TYPE_CHECKING, Any, Iterable
 from pglast import ast, enums
 from pglast.stream import RawStream
 
-from preflight.analyzers import functions, refused_bounds, refused_queries
+from preflight.analyzers import functions, refused_bounds, refused_ddl, refused_queries
 from preflight.analyzers.dependents import stored
 from preflight.i18n import msg
 from preflight.parser.models import TableRef
@@ -162,6 +162,17 @@ def _create_table(c: "_Check", node: Any) -> None:
             c.fails("WRONG_OBJECT_KIND", msg(f"{parent} bölümlenmiş bir tablo değil; bölümü olamaz, ifade hata verir.",
                                              f"{parent} is not a partitioned table; it cannot have partitions, the statement fails."))
         refused_bounds.check(c, name, parent, node.partbound)
+        there, known = c.columns(parent), c.o.types_of(c.r.table(parent), parent)
+        listed = [e for e in elements if isinstance(e, ast.ColumnDef)]
+        if there is not None and (lost := sorted({e.colname for e in listed} - set(there))):
+            c.missing(msg(f"{', '.join(lost)} kolonu", f"column {', '.join(lost)}"), parent)
+        for e in listed:
+            for k in e.constraints or ():
+                if k.contype == enums.ConstrType.CONSTR_DEFAULT:
+                    refused_queries.default(c, f"{name}.{e.colname}", known.get(e.colname), k.raw_expr, stored_now=False)
+        for k in [k for e in elements for k in ([e] if isinstance(e, ast.Constraint) else e.constraints or () if isinstance(e, ast.ColumnDef) else ())]:
+            if k.contype == enums.ConstrType.CONSTR_CHECK and k.conname:
+                refused_ddl.different_check(c, name, k.conname, RawStream()(k.raw_expr), [parent])
     constraints = [(e, None) for e in elements if isinstance(e, ast.Constraint)] + [
         (k, column) for column, e in columns.items() for k in e.constraints or ()]
     if sum(k.contype == enums.ConstrType.CONSTR_PRIMARY for k, _ in constraints) > 1:
@@ -169,7 +180,7 @@ def _create_table(c: "_Check", node: Any) -> None:
                                       f"{name} is given more than one primary key; the statement fails."))
     types = [(x, stored(e.typeName)) for x, e in columns.items() if e.typeName is not None]
     for k, column in constraints:
-        if k.contype == enums.ConstrType.CONSTR_DEFAULT and column is not None:
+        if k.contype == enums.ConstrType.CONSTR_DEFAULT and column is not None and node.partbound is None:
             refused_queries.default(c, f"{name}.{column}", dict(types).get(column), k.raw_expr, stored_now=False)
     refused_queries.table_expressions(c, name, types, [k.raw_expr for k, _ in constraints if k.contype == enums.ConstrType.CONSTR_CHECK], "CHECK", condition=True)
     # LIKE, INHERITS, OF and PARTITION OF bring columns that are not listed here

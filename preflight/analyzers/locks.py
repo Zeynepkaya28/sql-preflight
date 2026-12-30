@@ -36,7 +36,7 @@ from preflight.analyzers.lock_catalog import (
     blocked_operations,
     conflicts,
 )
-from preflight.analyzers import catalog_statements, dependents, event_triggers, functions, hidden_calls, inheritance, partitions, refused, view_writes
+from preflight.analyzers import catalog_statements, constraint_names, dependents, event_triggers, functions, hidden_calls, inheritance, partitions, refused, view_writes
 from preflight.analyzers.resolver import Resolver, TypeChange
 from preflight.analyzers.resources import ResourceEstimate, estimate_resources, fmt_bytes
 from preflight.common import Note, Severity
@@ -742,6 +742,9 @@ class LockAnalyzer:
                 if runs:
                     self._to_rows(ref, STATEMENT_LOCKS["SELECT"], op, locks, report)
                     self.through_view(ref, STATEMENT_LOCKS["SELECT"], op, locks, report)
+            if runs:
+                for sequence in functions.named_sequences(stmt.sql):
+                    locks.add(self.resolver.relation(sequence)[0], STATEMENT_LOCKS["SEQUENCE"], "nextval() / setval()")
             if stmt.modifications:          # WITH x AS (DELETE ... RETURNING ...)
                 self._dml(stmt, impact, locks, report)
             for ref in dependents.new_relations(stmt):
@@ -857,6 +860,7 @@ class LockAnalyzer:
                 self._above(table, m.operation, locks)
             if "INSERT" in m.events:
                 self._default_sequences(name, m.columns, locks)
+            self._script_foreign_keys(name, m, locks, report)
             if table is not None:
                 self._explicit_defaults(stmt, table, locks)
             # INSERT writes to the named table alone; its children are not even locked
@@ -895,6 +899,21 @@ class LockAnalyzer:
                                             f"The locks taken inside the called functions ({names}) are unknown."))
         work = Work.ROWS if stmt.modifications else Work.NONE
         return work, None, []
+
+    def _script_foreign_keys(self, name: str, m: Any, locks: _LockSet, report: LockReport) -> None:
+        """The foreign keys that the script added, on both sides."""
+        o = self.resolver.objects
+        for e in o.edges:
+            if e.kind != "constraint" or e.on_kind != "relation" or (e.relation, e.name) not in o.foreign_keys:
+                continue
+            known = o.table_constraints.get(e.relation, {}).get(e.name)
+            if known is not None and not known.enforced:
+                continue
+            columns = set(o.foreign_keys[e.relation, e.name])
+            if e.relation == name and ("INSERT" in m.events or ("UPDATE" in m.events and (m.columns is None or columns & set(m.columns)))):
+                self._foreign_key_lock(TableRef.parse(e.on), "FK_PARENT_CHECK", e.name, locks, report)
+            elif e.on == name and ("DELETE" in m.events or ("UPDATE" in m.events and (m.columns is None or e.on_part in m.columns))):
+                self._foreign_key_lock(TableRef.parse(e.relation), "FK_CHILD_ACTION", e.name, locks, report)
 
     def _trigger_locks(self, impact: ImpactReport, locks: _LockSet, report: LockReport) -> None:
         for trig in impact.triggers:
@@ -1287,18 +1306,23 @@ class LockAnalyzer:
             locks.add(self.resolver.qualified(ref), STATEMENT_LOCKS["DROP TABLE"], "DROP TABLE")
             self._to_partitions(TableRef(ref.name, ref.schema), STATEMENT_LOCKS["DROP TABLE"], "DROP TABLE", locks, report)
             objects = self.resolver.objects
-            for e in [e for e in objects.edges if e.kind == "constraint" and e.relation == self.resolver.qualified(ref)
+            # its partitions go with it, and so do their own foreign keys
+            going = {self.resolver.qualified(ref)} | constraint_names.partitions_below(objects, self.resolver.qualified(ref))
+            for e in [e for e in objects.edges if e.kind == "constraint" and e.relation in going
                       and (e.relation, e.name) in objects.foreign_keys and e.on not in dropped]:        # the script's
                 locks.add(e.on, STATEMENT_LOCKS["FK_DROP_REFERENCED"],
-                          msg(f"{e.name} FK'si kaldırılırken referans verilen tablo", f"referenced table while dropping FK {e.name}"))
+                          reason := msg(f"{e.name} FK'si kaldırılırken referans verilen tablo", f"referenced table while dropping FK {e.name}"))
+                self._to_partitions(TableRef.parse(e.on), STATEMENT_LOCKS["FK_DROP_REFERENCED"], reason, locks, report)
             table = self.resolver.table(ref)
             if table is None:
                 continue
-            for fk in self.resolver.foreign_keys_from(table):
+            for fk in [fk for t in map(self.resolver.table, sorted(going)) if t is not None for fk in self.resolver.foreign_keys_from(t)]:
                 parent = f"{fk.ref_schema}.{fk.ref_table}"
-                if parent not in dropped:
+                if parent not in dropped | going:
                     locks.add(parent, STATEMENT_LOCKS["FK_DROP_REFERENCED"],
-                              msg(f"{fk.name} FK'si kaldırılırken referans verilen tablo", f"referenced table while dropping FK {fk.name}"))
+                              reason := msg(f"{fk.name} FK'si kaldırılırken referans verilen tablo", f"referenced table while dropping FK {fk.name}"))
+                    # a foreign key to a partitioned table has a part for each partition (pg_locks on PostgreSQL 18)
+                    self._to_partitions(TableRef.parse(parent), STATEMENT_LOCKS["FK_DROP_REFERENCED"], reason, locks, report)
             if table.is_partition and table.parent and table.parent not in dropped:
                 parent_table = self.resolver.table(table.parent)
                 # "requires taking an ACCESS EXCLUSIVE lock on the parent table"

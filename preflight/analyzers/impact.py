@@ -867,6 +867,8 @@ f"affected rows are referenced{when}."),
                 if not stmt.ddl.options.get("if_exists"):
                     report.warn("TABLE_NOT_IN_SNAPSHOT", msg(f"{ref.qualified} snapshot'ta bulunamadı.", f"{ref.qualified} was not found in the snapshot."))
                 continue
+            if table.qualified in self.resolver.objects.fresh:
+                continue            # the script made it: the snapshot describes another table that had the name
             report.info(
                 "DROP_TABLE_ROWS",
                 msg(f"{table.qualified}: ~{max(table.reltuples, 0):,.0f} satır kalıcı olarak silinir.", f"{table.qualified}: ~{max(table.reltuples, 0):,.0f} rows are deleted permanently."),

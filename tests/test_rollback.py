@@ -458,7 +458,8 @@ def test_view_bodies_resolve_with_the_search_path_of_the_snapshot():
     from preflight.metadata.models import View
 
     def table(schema, name):
-        return SimpleNamespace(schema=schema, name=name, qualified=f"{schema}.{name}", indexes=[], constraints=[], definitions_incomplete=False, kind="r", populated=None)
+        return SimpleNamespace(schema=schema, name=name, qualified=f"{schema}.{name}", indexes=[], constraints=[], definitions_incomplete=False, kind="r", populated=None,
+                               is_partition=False, parent=None)
 
     snap = SimpleNamespace(
         foreign_keys=[],

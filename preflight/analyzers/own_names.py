@@ -10,7 +10,11 @@ same name, and the sequence of a new serial column looks like one that is not th
   and in generateSerialExtraStmts (src/backend/parser/parse_utilcmd.c): "table_column_idx", "_key", "_pkey", "_excl",
   "_seq", with a number when the name is taken. Measured on PostgreSQL 18 (tests/test_against_postgres.py).
 
-Not worked out: the names of the indexes that LIKE ... INCLUDING INDEXES and partitions get. The schema is then listed in
+- A partition gets an index for each one of its parent, named in the same way; one of its own with the same columns is used
+  instead (https://www.postgresql.org/docs/18/sql-createindex.html, ON ONLY; sql-altertable.html, ATTACH PARTITION).
+
+Not worked out: the names of the indexes that LIKE ... INCLUDING INDEXES makes, and whether an index that a partition has already
+is used for that of the parent. The schema is then listed in
 ``ScriptObjects.unnamed_in``, and an index that seems to be missing there is reported as possible, not certain.
 """
 
@@ -47,11 +51,17 @@ class Own:
     first: str | None = None                    # the name of the index in the snapshot
     deferrable: bool | None = None              # the constraint; None: not known
     primary: frozenset[str] = frozenset()       # the key columns, when it is the index of the primary key
+    of: str | None = None                       # the index of the parent that this one of a partition belongs to, when it is known
+    named: tuple[str, ...] | None = None        # the columns that a name chosen by PostgreSQL has
+    overlaps: bool | None = None                # WITHOUT OVERLAPS; None: not known
+    label: str | None = None                    # and its last part: pkey, key, excl, idx
 
 
 def of_snapshot(snapshot: Snapshot) -> dict[str, Own]:
+    written = {(t.qualified, c.name): c.definition for t in snapshot.tables for c in t.constraints}
     found = {f"{t.schema}.{i.name}": Own(t.qualified, "i", None if None in i.columns or i.is_partial else frozenset(i.columns), i.constraint, i.definition, inherited=i.is_inherited,
-                                           first=f"{t.schema}.{i.name}", primary=frozenset(i.key_columns or i.columns) - {None} if i.is_primary else frozenset())
+                                           first=f"{t.schema}.{i.name}", primary=frozenset(i.key_columns or i.columns) - {None} if i.is_primary else frozenset(),
+                                           overlaps="WITHOUT OVERLAPS" in text if (text := written.get((t.qualified, i.constraint))) else None)
              for t in snapshot.tables for i in t.indexes}
     return found | {f"{u.schema}.{u.name}": Own(f"{u.table_schema}.{u.table}", "S", frozenset({u.column}), identity=u.identity)
                     for u in snapshot.sequence_usage or () if (u.identity if u.owned is None else u.owned)}
@@ -112,10 +122,22 @@ def not_enforced(constraints: Iterable[Any]) -> set[int]:
     return found
 
 
-def below_unsure(o: "ScriptObjects", tables: Iterable[str]) -> None:
-    """An index of a partitioned table goes: which index of each partition goes with it is not in the snapshot."""
-    tables = set(tables)
-    o.unsure |= {name for name, own in o.owned.items() if own.table in tables and own.inherited}
+def below(o: "ScriptObjects", tables: Iterable[str], going: set[str]) -> set[str]:
+    """The indexes ``going`` of a partitioned table go: those of the partitions ``tables`` go with them. Which one it is, is not
+    in the snapshot."""
+    tables, out = set(tables), set()
+    todo = list(going)
+    while todo:
+        name = todo.pop()
+        found = {n for n, own in o.owned.items() if own.of == name} - out
+        out |= found
+        todo += found
+    _unsure(o, {t for t in tables if not any(own.table == t for n, own in o.owned.items() if n in out)})
+    return out
+
+
+def _unsure(o: "ScriptObjects", tables: set[str]) -> None:
+    o.unsure |= {name for name, own in o.owned.items() if own.table in tables and own.inherited and own.of is None}
 
 
 def _columns(definition: str | None) -> frozenset[str] | None:
@@ -213,7 +235,7 @@ def note(o: "ScriptObjects", node: Any, resolver: "Resolver", before: list[str] 
         if schema == "pg_temp":
             return
         elements = node.tableElts or ()
-        if node.partbound is not None or any(isinstance(e, ast.TableLikeClause) and e.options & (
+        if any(isinstance(e, ast.TableLikeClause) and e.options & (
                 _LIKE.CREATE_TABLE_LIKE_INDEXES | _LIKE.CREATE_TABLE_LIKE_IDENTITY) for e in elements):
             o.unnamed_in.add(schema)
         for e in elements:
@@ -221,21 +243,23 @@ def note(o: "ScriptObjects", node: Any, resolver: "Resolver", before: list[str] 
                 _sequence(o, resolver, name, e)
         _keys(o, resolver, name, [(k, e.colname if isinstance(e, ast.ColumnDef) else None) for e in elements for k in (
             (e.constraints or ()) if isinstance(e, ast.ColumnDef) else [e] if isinstance(e, ast.Constraint) else ())])
+        if node.partbound is not None:
+            _from_parent(o, resolver, name)
     elif isinstance(node, ast.IndexStmt):
         table = resolver.relation(TableRef(node.relation.relname, node.relation.schemaname))[0]
         schema, _, bare = table.rpartition(".")
         if schema == "pg_temp":
             return
-        if _partitioned(o, resolver, table) and node.relation.inh:
-            o.unnamed_in.add(schema)
         params = (*(node.indexParams or ()), *(node.indexIncludingParams or ()))
         if node.idxname and f"{schema}.{node.idxname}" in o.owned:
             return          # IF NOT EXISTS, or an error
         if any(e.expr is not None and _name_of(e.expr)[0] is None for e in params):
             o.unnamed_in.add(schema)
         name = f"{schema}.{node.idxname}" if node.idxname else _free(o, resolver, schema, bare, joined(_index_columns(params)), "idx", False)
-        _add(o, resolver, name, Own(table, "i", _used(node)))
+        _add(o, resolver, name, Own(table, "i", _used(node), named=tuple(_index_columns(params)), label="idx"))
         o.new_indexes[name] = node
+        if node.relation.inh:
+            _to_partitions(o, resolver, name)
     elif isinstance(node, ast.AlterTableStmt):
         _alter(o, node, resolver, before)
     elif isinstance(node, (ast.CreateSeqStmt, ast.AlterSeqStmt)):
@@ -246,11 +270,6 @@ def note(o: "ScriptObjects", node: Any, resolver: "Resolver", before: list[str] 
             if len(owner) > 1:
                 table = resolver.relation(TableRef(owner[-2], owner[-3] if len(owner) > 2 else None))[0]
                 o.owned[name] = Own(table, "S", frozenset({owner[-1]}))
-
-
-def _partitioned(o: "ScriptObjects", resolver: "Resolver", table: str) -> bool:
-    found = resolver.table(table) if table not in o.created else None
-    return table in o.partition_keys or (found is not None and found.kind == "p")
 
 
 def _add(o: "ScriptObjects", resolver: "Resolver", name: str, own: Own) -> None:
@@ -306,7 +325,8 @@ def _keys(o: "ScriptObjects", resolver: "Resolver", table: str, constraints: Ite
             seen.add(key)
         first = None if k.contype == _CONSTR.CONSTR_PRIMARY else joined([*named, *including])
         name = f"{schema}.{k.conname}" if k.conname else _free(o, resolver, schema, bare, first, _KEYS[k.contype], True)
-        _add(o, resolver, name, Own(table, "i", frozenset({*used, *including}), name.rpartition(".")[2], deferrable=id(k) in later,
+        _add(o, resolver, name, Own(table, "i", frozenset({*used, *including}), name.rpartition(".")[2], deferrable=id(k) in later, named=tuple([*named, *including]), label=_KEYS[k.contype],
+                                    overlaps=bool(k.without_overlaps),
                                     primary=frozenset(named) if k.contype == _CONSTR.CONSTR_PRIMARY else frozenset()))
 
 
@@ -333,12 +353,57 @@ def _alter(o: "ScriptObjects", node: Any, resolver: "Resolver", before: list[str
         elif k.subtype == _AT.AT_AddIdentity:
             _new_sequence(o, resolver, table, k.name, k.def_.options, True)
         elif k.subtype == _AT.AT_AttachPartition:
-            o.unnamed_in.add(resolver.relation(TableRef(k.def_.name.relname, k.def_.name.schemaname))[0].rpartition(".")[0])
-    if any(c.contype in _KEYS for c, _ in keys) and _partitioned(o, resolver, table):
-        o.unnamed_in.add(schema)
+            _from_parent(o, resolver, resolver.relation(TableRef(k.def_.name.relname, k.def_.name.schemaname))[0])
+        elif k.subtype in {_AT.AT_DetachPartition, _AT.AT_DetachPartitionFinalize}:
+            child = resolver.relation(TableRef(k.def_.name.relname, k.def_.name.schemaname))[0]
+            o.owned = {n: replace(own, inherited=False, of=None) if own.table == child else own for n, own in o.owned.items()}
     later = deferrable(k for k, _ in keys)
     for one in keys:            # each is a command of its own: two equal ones make two indexes
+        there = set(o.owned)
         _keys(o, resolver, table, [one], later)
+        for name in [n for n in o.owned if n not in there and o.owned[n].kind == "i"] if node.relation.inh else ():
+            _to_partitions(o, resolver, name)
+
+
+def _to_partitions(o: "ScriptObjects", resolver: "Resolver", index: str) -> None:
+    """CREATE INDEX and ADD CONSTRAINT on a partitioned table: every partition gets one."""
+    for child in [t for t, p in o.partition_of.items() if p == o.owned[index].table]:
+        _to_partition(o, resolver, index, child)
+
+
+def _from_parent(o: "ScriptObjects", resolver: "Resolver", child: str) -> None:
+    """A table becomes a partition."""
+    parent = o.partition_of.get(child)
+    for name in [n for n, own in o.owned.items() if own.table == parent and own.kind == "i"]:
+        _to_partition(o, resolver, name, child)
+
+
+def _to_partition(o: "ScriptObjects", resolver: "Resolver", index: str, child: str) -> None:
+    own, (schema, _, bare) = o.owned[index], child.rpartition(".")
+    own = _described(o, own)
+    mine = [x for x in o.owned.values() if x.table == child and x.kind == "i" and not x.inherited]
+    if own.named is None or index in o.unsure or any(x.columns is None or x.columns == own.columns for x in mine):
+        o.unnamed_in.add(schema)
+        o.unnamed_constraints.add(child)
+        return
+    constraint = own.constraint is not None
+    name = _free(o, resolver, schema, bare, None if own.label == "pkey" else joined(list(own.named)), own.label or "idx", constraint)
+    _add(o, resolver, name, Own(child, "i", own.columns, name.rpartition(".")[2] if constraint else None, own.definition, inherited=True,
+                                deferrable=own.deferrable, primary=own.primary, of=index, named=own.named, label=own.label))
+    _to_partitions(o, resolver, name)
+
+
+def _described(o: "ScriptObjects", own: Own) -> Own:
+    """An index of the snapshot with the parts of its name."""
+    if own.named is not None or own.definition is None:
+        return own
+    try:
+        node = parse_sql(own.definition)[0].stmt
+    except Exception:  # noqa: BLE001 - a definition the parser does not know
+        return own
+    params = (*(node.indexParams or ()), *(node.indexIncludingParams or ()))
+    label = "idx" if own.constraint is None else "pkey" if own.primary else "key" if node.unique else None      # EXCLUDE is not told apart
+    return replace(own, columns=_used(node), named=tuple(_index_columns(params)), label=label) if label is not None else own
 
 
 def moved(o: "ScriptObjects", resolver: "Resolver", old: str, new: str) -> None:
@@ -366,7 +431,9 @@ def _moved(o: "ScriptObjects", resolver: "Resolver", old: str, new: str) -> None
     o.index_tables.pop(old, None)
     if old in o.new_indexes:
         o.new_indexes[new] = o.new_indexes.pop(old)
+    for name in [n for n, x in o.owned.items() if x.of == old]:
+        o.owned[name] = replace(o.owned[name], of=new)
     _add(o, resolver, new, own)
 
 
-__all__ = ["Own", "below_unsure", "column_renamed", "constraints_in", "deferrable", "joined", "moved", "note", "object_name", "of_snapshot", "primary_key", "with_column", "with_constraint"]
+__all__ = ["Own", "below", "column_renamed", "constraints_in", "deferrable", "joined", "moved", "note", "object_name", "of_snapshot", "primary_key", "with_column", "with_constraint"]

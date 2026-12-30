@@ -19,7 +19,9 @@ from preflight.i18n import msg
 from preflight.parser.models import TableRef
 
 if TYPE_CHECKING:
+    from preflight.analyzers.dependents import ScriptObjects
     from preflight.analyzers.refused import _Check
+    from preflight.analyzers.resolver import Resolver
 
 _OBJ, _MODE, _PUB = enums.ObjectType, enums.FunctionParameterMode, enums.PublicationObjSpecType
 _KINDS = {"r": ("bir tablo", "a table"), "p": ("bir tablo", "a table"), "v": ("bir view", "a view"), "m": ("bir materialized view", "a materialized view"),
@@ -282,6 +284,16 @@ def _publication(c: "_Check", node: Any) -> None:
             if wrong:
                 _fails(c, "WRONG_OPTION", f"publish = '{wrong[0]}' geçersiz (olabilecekler: insert, update, delete, truncate)",
                        f"publish = '{wrong[0]}' is not valid (allowed: insert, update, delete, truncate)")
+    if isinstance(node, ast.AlterPublicationStmt) and node.pubname in c.o.publications and node.pubobjects:
+        every, tables = c.o.publications[node.pubname]
+        named = [_name(c, x.pubtable.relation) for x in node.pubobjects if x.pubtable is not None]
+        if every:
+            _fails(c, "NOT_ALLOWED_HERE", f"{node.pubname} FOR ALL TABLES; ona tablo eklenemez ve çıkarılamaz", f"{node.pubname} is FOR ALL TABLES; tables cannot be added to it or dropped from it")
+            return
+        if node.action == enums.AlterPublicationAction.AP_AddObjects and (twice := [n for n in named if n in tables]):
+            c.exists(msg(f"{node.pubname} publication'ında {twice[0]}", f"{twice[0]} in the publication {node.pubname}"))
+        if node.action == enums.AlterPublicationAction.AP_DropObjects and (lost := [n for n in named if n not in tables]):
+            c.missing(msg(f"{lost[0]} tablosu", f"table {lost[0]}"), node.pubname)
     if isinstance(node, ast.AlterPublicationStmt) and node.action == enums.AlterPublicationAction.AP_DropObjects:
         return
     objects = node.pubobjects or ()
@@ -304,4 +316,23 @@ def _publication(c: "_Check", node: Any) -> None:
             _fails(c, "NOT_ALLOWED_HERE", f"{name} için kolon listesi, TABLES IN SCHEMA olan bir publication'da verilemez", f"{name} cannot have a column list in a publication with TABLES IN SCHEMA")
 
 
-__all__ = ["check"]
+def note(o: "ScriptObjects", node: Any, resolver: "Resolver") -> None:
+    """The tables that a publication of the script names."""
+    if o.publications and o.dropped:
+        o.publications = {n: (every, tables - (o.dropped - o.created)) for n, (every, tables) in o.publications.items()}
+    if isinstance(node, (ast.CreatePublicationStmt, ast.AlterPublicationStmt)):
+        named = frozenset(resolver.relation(TableRef(x.pubtable.relation.relname, x.pubtable.relation.schemaname))[0] for x in node.pubobjects or () if x.pubtable is not None)
+        if isinstance(node, ast.CreatePublicationStmt):
+            o.publications[node.pubname] = bool(node.for_all_tables), named
+        elif node.pubname in o.publications and node.pubobjects:
+            every, tables = o.publications[node.pubname]
+            kinds = enums.AlterPublicationAction
+            o.publications[node.pubname] = every, tables | named if node.action == kinds.AP_AddObjects else tables - named if node.action == kinds.AP_DropObjects else named
+    elif isinstance(node, ast.DropStmt) and node.removeType == _OBJ.OBJECT_PUBLICATION:
+        for x in node.objects:
+            o.publications.pop(x.sval, None)
+    elif isinstance(node, ast.RenameStmt) and node.renameType == _OBJ.OBJECT_PUBLICATION and node.object.sval in o.publications:
+        o.publications[node.newname] = o.publications.pop(node.object.sval)
+
+
+__all__ = ["check", "note"]

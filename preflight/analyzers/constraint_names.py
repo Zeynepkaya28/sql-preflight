@@ -9,9 +9,12 @@ https://www.postgresql.org/docs/18/ddl-constraints.html
 A child has the CHECK and NOT NULL constraints of its parents, under their names unless it has its own NOT NULL on the
 column; it keeps them when it leaves the parent (https://www.postgresql.org/docs/18/ddl-inherit.html).
 
-Not followed, so that nothing is said to be missing there (``ScriptObjects.unnamed_constraints``): what a table gets from
-PARTITION OF and OF, what a partitioned table passes on, and foreign keys to partitioned tables, which have one more
-constraint for each partition.
+A partition also has the foreign keys of its parent, and what it shares with the parent is never its own: it goes when the
+parent drops it.
+
+Not followed, so that nothing is said to be missing there (``ScriptObjects.unnamed_constraints``): what a table gets from OF, a
+foreign key of a partition that ATTACH PARTITION or ADD FOREIGN KEY takes over, and foreign keys to partitioned tables, which
+have one more constraint for each partition.
 """
 
 from __future__ import annotations
@@ -23,7 +26,7 @@ from pglast import ast, enums
 from pglast.stream import RawStream
 
 from preflight.analyzers import functions, own_names
-from preflight.metadata.models import Snapshot
+from preflight.metadata.models import ForeignKey, Snapshot
 from preflight.parser.models import TableRef
 
 if TYPE_CHECKING:
@@ -47,12 +50,23 @@ class Named:
 
 
 def parents_of(o: "ScriptObjects", child: str) -> list[str]:
-    """INHERITS, not partitions."""
+    """INHERITS, or the table it is a partition of."""
+    if child in o.partition_of:
+        return [o.partition_of[child]]
     return [e.on for e in o.edges if e.kind == "table" and e.on_kind == "relation" and e.relation == child]
 
 
 def children_of(o: "ScriptObjects", parent: str) -> list[str]:
-    return [e.relation for e in o.edges if e.kind == "table" and e.on_kind == "relation" and e.on == parent and e.relation]
+    return [e.relation for e in o.edges if e.kind == "table" and e.on_kind == "relation" and e.on == parent and e.relation] + [
+        t for t, p in o.partition_of.items() if p == parent]
+
+
+def partitions_below(o: "ScriptObjects", table: str) -> set[str]:
+    """They are dropped with the table."""
+    found = [table]
+    for n in found:         # it grows
+        found += [t for t, p in o.partition_of.items() if p == n and t not in found]
+    return set(found[1:])
 
 
 def below(o: "ScriptObjects", table: str) -> list[str]:
@@ -65,11 +79,11 @@ def below(o: "ScriptObjects", table: str) -> list[str]:
 
 def of_snapshot(snapshot: Snapshot) -> dict[str, dict[str, Named]]:
     found = {t.qualified: {c.name: Named(c.type, _column_of(c.definition) if c.type == "n" else frozenset(), no_inherit="NO INHERIT" in (c.definition or ""),
-                                         enforced=c.enforced, valid=c.validated or "NOT VALID" not in (c.definition or ""))
+                                         inherited=not c.is_local, local=c.is_local, enforced=c.enforced, valid=c.validated or "NOT VALID" not in (c.definition or ""))
                            for c in t.constraints if c.type not in "puxf"} for t in snapshot.tables if not t.definitions_incomplete}
     for fk in snapshot.foreign_keys:
         if (of := found.get(f"{fk.schema}.{fk.table}")) is not None:
-            of[fk.name] = Named("f", frozenset(fk.columns), fk.deferrable)
+            of[fk.name] = Named("f", frozenset(fk.columns), fk.deferrable, enforced=fk.enforced, valid=fk.validated)
     return found
 
 
@@ -110,7 +124,7 @@ def note(o: "ScriptObjects", node: Any, resolver: "Resolver", before: list[str] 
         o.table_constraints[name] = {}
         elements = node.tableElts or ()
         o.unnamed_constraints.discard(name)
-        if node.partbound is not None or node.ofTypename is not None:
+        if node.ofTypename is not None:
             o.unnamed_constraints.add(name)
         for e in elements:
             if isinstance(e, ast.TableLikeClause):
@@ -118,7 +132,7 @@ def note(o: "ScriptObjects", node: Any, resolver: "Resolver", before: list[str] 
         columns = [e for e in elements if isinstance(e, ast.ColumnDef)]
         found = [(k, e.colname) for e in columns for k in e.constraints or ()] + [(e, None) for e in elements if isinstance(e, ast.Constraint)]
         _add(o, resolver, name, found, [e.colname for e in columns if _serial(e)])
-        for parent in parents_of(o, name) if node.partbound is None else ():
+        for parent in parents_of(o, name):
             _join(o, name, parent)
     elif isinstance(node, ast.CreateTableAsStmt) and node.objtype == enums.ObjectType.OBJECT_TABLE:
         _empty(o, resolver, node.into.rel)
@@ -151,22 +165,27 @@ def _serial(e: Any) -> bool:
     return e.typeName is not None and e.typeName.names[-1].sval in {"serial", "bigserial", "smallserial", "serial2", "serial4", "serial8"}
 
 
-def _join(o: "ScriptObjects", child: str, parent: str) -> None:
+def _join(o: "ScriptObjects", child: str, parent: str, attached: bool = False) -> None:
     if not known(o, parent):
         o.unnamed_constraints.add(child)
-    _inherit(o, child, o.table_constraints.get(parent, {}))
+    _inherit(o, child, o.table_constraints.get(parent, {}), attached)
 
 
-def _inherit(o: "ScriptObjects", child: str, given: dict[str, Named]) -> None:
+def _inherit(o: "ScriptObjects", child: str, given: dict[str, Named], attached: bool = False) -> None:
     """The constraints ``given`` of a parent reach a child, and its own children."""
     if child not in o.table_constraints:
         return
+    partition = child in o.partition_of
     for name, c in given.items():
-        if c.kind not in "cn" or c.no_inherit:
+        if c.kind not in ("cnf" if partition else "cn") or c.no_inherit:
             continue
         have = o.table_constraints[child]
-        own = name if c.kind == "c" else next((n for n, x in have.items() if x.kind == "n" and x.columns == c.columns), name)
-        now = replace(have[own], inherited=True) if own in have else replace(c, inherited=True, local=False)
+        if c.kind == "f" and (name in have or any(x.kind == "f" and x.columns == c.columns for x in have.values())):
+            o.unnamed_constraints.add(child)        # its own one may do for both
+            continue
+        own = name if c.kind != "n" else next((n for n, x in have.items() if x.kind == "n" and x.columns == c.columns), name)
+        now = replace(have[own], inherited=True, local=have[own].local and not (partition and (attached or c.kind == "c"))) if own in have \
+            else replace(c, inherited=True, local=False)
         o.table_constraints[child] = {**have, own: now}
         for further in children_of(o, child):
             _inherit(o, further, {own: now})
@@ -177,8 +196,8 @@ def leave(o: "ScriptObjects", table: str, gone: dict[str, Named], only: bool) ->
     for child in children_of(o, table):
         for name, c in gone.items():
             have = o.table_constraints.get(child, {})
-            own = name if c.kind == "c" else next((n for n, x in have.items() if x.kind == "n" and x.columns == c.columns), None)
-            if c.kind not in "cn" or own not in have or any(_has(o, p, name, c) for p in parents_of(o, child) if p != table):
+            own = name if c.kind != "n" else next((n for n, x in have.items() if x.kind == "n" and x.columns == c.columns), None)
+            if c.kind not in ("cnf" if child in o.partition_of else "cn") or own not in have or any(_has(o, p, name, c) for p in parents_of(o, child) if p != table):
                 continue
             if only or have[own].local:
                 o.table_constraints[child] = {**have, own: replace(have[own], inherited=False, local=True)}
@@ -189,7 +208,7 @@ def leave(o: "ScriptObjects", table: str, gone: dict[str, Named], only: bool) ->
 
 def _has(o: "ScriptObjects", table: str, name: str, c: Named) -> bool:
     have = o.table_constraints.get(table, {})
-    return name in have if c.kind == "c" else any(x.kind == "n" and x.columns == c.columns for x in have.values())
+    return name in have if c.kind != "n" else any(x.kind == "n" and x.columns == c.columns for x in have.values())
 
 
 def renamed(o: "ScriptObjects", table: str, was: str, now: str) -> None:
@@ -204,13 +223,10 @@ def renamed(o: "ScriptObjects", table: str, was: str, now: str) -> None:
 
 
 def _alter(o: "ScriptObjects", node: Any, resolver: "Resolver", before: list[str] | None) -> None:
-    from preflight.analyzers.dependents import family
-
     table = resolver.relation(TableRef(node.relation.relname, node.relation.schemaname))[0]
     if table not in o.table_constraints:
         return
     dropped = {k.name for k in node.cmds if k.subtype == _AT.AT_DropColumn}
-    partitions = {t for t in family(resolver, table)[1:] if not parents_of(o, t)}       # the others are followed
     for k in node.cmds:
         found: list[tuple[Any, str | None]] = []
         serial: list[str] = []
@@ -235,7 +251,11 @@ def _alter(o: "ScriptObjects", node: Any, resolver: "Resolver", before: list[str
         elif k.subtype == _AT.AT_AlterConstraint and k.def_.alterDeferrability and (was := o.table_constraints[table].get(k.def_.conname)) is not None:
             o.table_constraints[table] = {**o.table_constraints[table], k.def_.conname: replace(was, deferrable=k.def_.deferrable)}
         elif k.subtype in {_AT.AT_AttachPartition, _AT.AT_DetachPartition, _AT.AT_DetachPartitionFinalize}:
-            o.unnamed_constraints.add(resolver.relation(TableRef(k.def_.name.relname, k.def_.name.schemaname))[0])
+            child = resolver.relation(TableRef(k.def_.name.relname, k.def_.name.schemaname))[0]
+            if k.subtype == _AT.AT_AttachPartition:
+                _join(o, child, table, attached=True)
+            elif child in o.table_constraints:
+                o.table_constraints[child] = {n: replace(c, inherited=False, local=True) for n, c in o.table_constraints[child].items()}
         elif k.subtype in {_AT.AT_AddOf, _AT.AT_DropOf}:
             o.unnamed_constraints.add(table)
         elif k.subtype in {_AT.AT_AddInherit, _AT.AT_DropInherit}:
@@ -248,14 +268,14 @@ def _alter(o: "ScriptObjects", node: Any, resolver: "Resolver", before: list[str
                                               for n, c in o.table_constraints[table].items()}
         if k.subtype == _AT.AT_AlterConstraint and k.def_.alterEnforceability and (was := o.table_constraints[table].get(k.def_.conname)) is not None:
             o.table_constraints[table] = {**o.table_constraints[table], k.def_.conname: replace(was, enforced=k.def_.is_enforced, valid=k.def_.is_enforced)}
+            if (fk := o.script_keys.get((table, k.def_.conname))) is not None:
+                o.script_keys[table, k.def_.conname] = replace(fk, enforced=bool(k.def_.is_enforced), validated=bool(k.def_.is_enforced))
         if found or serial:
             there = o.table_constraints[table]
             _add(o, resolver, table, found, serial)
             new = {n: c for n, c in o.table_constraints[table].items() if n not in there}
             for child in children_of(o, table) if node.relation.inh else ():
                 _inherit(o, child, new)
-        if found or serial or k.subtype in {_AT.AT_DropNotNull, _AT.AT_DropConstraint, _AT.AT_DropColumn}:
-            o.unnamed_constraints |= partitions
 
 
 def _without(o: "ScriptObjects", table: str, going: Any) -> None:
@@ -272,12 +292,25 @@ def column_dropped(o: "ScriptObjects", table: str, column: str) -> None:
 
 
 def column_renamed(o: "ScriptObjects", table: str, column: str, to: str) -> None:
+    def now(columns: list[str], on: str) -> list[str]:
+        return [to if c == column and on == table else c for c in columns]
+
+    o.script_keys = {k: replace(fk, columns=now(fk.columns, k[0]), ref_columns=now(fk.ref_columns, f"{fk.ref_schema}.{fk.ref_table}")) for k, fk in o.script_keys.items()}
     if table in o.table_constraints:
         o.table_constraints[table] = {n: replace(c, columns=c.columns - {column} | {to}) if column in c.columns else c
                                       for n, c in o.table_constraints[table].items()}
 
 
 def moved(o: "ScriptObjects", old: str, new: str) -> None:
+    schema, _, bare = new.rpartition(".")
+    keys = {}
+    for (table, name), fk in o.script_keys.items():
+        if table == old:
+            fk = replace(fk, schema=schema, table=bare)
+        if f"{fk.ref_schema}.{fk.ref_table}" == old:
+            fk = replace(fk, ref_schema=schema, ref_table=bare)
+        keys[new if table == old else table, name] = fk
+    o.script_keys = keys
     if old in o.table_constraints:
         o.table_constraints[new] = o.table_constraints.pop(old)
     if old in o.unnamed_constraints:
@@ -293,13 +326,15 @@ def _add(o: "ScriptObjects", resolver: "Resolver", table: str, constraints: Iter
     schema, _, bare = table.rpartition(".")
     constraints = list(constraints)
     later, off = own_names.deferrable(k for k, _ in constraints), own_names.not_enforced(k for k, _ in constraints)
+    at_commit = {id(a) for (a, _), (b, _) in zip(constraints, constraints[1:]) if b.contype == _C.CONSTR_ATTR_DEFERRED}
     have = o.columns_of(resolver.table(table), table)
 
-    def put(name: str | None, second: str | None, label: str, made: Named) -> None:
+    def put(name: str | None, second: str | None, label: str, made: Named) -> str:
         name = name or free(o, resolver, schema, bare, second, label)
         if (there := o.table_constraints[table].get(name)) is not None and there.inherited:
             made = replace(made, inherited=True)
         o.table_constraints[table] = {**o.table_constraints[table], name: made}
+        return name
 
     for k, column in constraints:
         if k.contype == _C.CONSTR_CHECK:
@@ -328,8 +363,14 @@ def _add(o: "ScriptObjects", resolver: "Resolver", table: str, constraints: Iter
     for k, column in constraints:
         if k.contype == _C.CONSTR_FOREIGN:
             of = [column] if column else [x.sval for x in k.fk_attrs or ()]
-            put(k.conname, own_names.joined(of), "fkey", Named("f", frozenset(of), id(k) in later, enforced=id(k) not in off, valid=not k.skip_validation))
+            name = put(k.conname, own_names.joined(of), "fkey", Named("f", frozenset(of), id(k) in later, enforced=id(k) not in off, valid=not k.skip_validation))
             parent = resolver.relation(TableRef(k.pktable.relname, k.pktable.schemaname))[0]
+            key = own_names.primary_key(o, parent)
+            actions = {"r": "RESTRICT", "c": "CASCADE", "n": "SET NULL", "d": "SET DEFAULT"}
+            o.script_keys[table, name] = ForeignKey(
+                name, schema, bare, of, *parent.split(".", 1), [x.sval for x in k.pk_attrs or ()] or sorted(key.primary if key is not None else ()),
+                actions.get(str(k.fk_del_action), "NO ACTION"), actions.get(str(k.fk_upd_action), "NO ACTION"), id(k) in later,
+                bool(k.initdeferred) or id(k) in at_commit, not k.skip_validation, id(k) not in off, False, RawStream()(k), [x.sval for x in k.fk_del_set_cols or ()] or None, True)
             if parent in o.partition_keys or resolver.relation_kinds.get(parent) == "p":
                 o.unnamed_constraints.add(table)
 
@@ -338,4 +379,4 @@ def _has_not_null(o: "ScriptObjects", table: str, column: str) -> bool:
     return any(c.kind == "n" and column in c.columns for c in o.table_constraints[table].values())
 
 
-__all__ = ["Named", "below", "children_of", "column_dropped", "column_renamed", "free", "known", "leave", "moved", "names", "note", "of_snapshot", "parents_of", "renamed"]
+__all__ = ["Named", "below", "children_of", "column_dropped", "column_renamed", "free", "known", "leave", "moved", "names", "note", "of_snapshot", "parents_of", "partitions_below", "renamed"]
