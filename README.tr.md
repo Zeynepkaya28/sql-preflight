@@ -271,7 +271,7 @@ içerir. Örnekler:
   içinde çalıştırılıp `pg_locks` ile karşılaştırılıyor (`tests/test_lock_catalog.py`). Her
   kuralın kaynağı raporda yer alır: `pg_locks` (ölçüldü), `docs` (transaction içinde
   çalışamayan `CONCURRENTLY` / `VACUUM` gibi ifadeler için dokümantasyon) veya `default`
-  (ölçülmemiş `ALTER TABLE` alt komutları için belgelenmiş ACCESS EXCLUSIVE varsayımı). Ayrıca 5.400 ifade ve kısa betik, hem kilitler
+  (ölçülmemiş `ALTER TABLE` alt komutları için belgelenmiş ACCESS EXCLUSIVE varsayımı). Ayrıca 5.600 ifade ve kısa betik, hem kilitler
   hem PostgreSQL'in reddettikleri için aynı şekilde çalıştırılıyor (`tests/test_against_postgres.py`); kalan farklar nedenleriyle orada listeli.
 - **`CASCADE`'in neleri düşürdüğü** ve `CASCADE` yazılmadığında `DROP`'u neyin engellediği: view'lar, materialized view'lar, FK'ler, kolonlar ve varsayılan
   değerler, fonksiyonlar, publication'lar. Snapshot bunları `pg_depend`'den okur; betiğin oluşturduğu, adını değiştirdiği ve düşürdüğü nesneler izlenir.
@@ -297,7 +297,10 @@ içerir. Örnekler:
   Görülmeyenler: alanları artık uymayan bir değişkene `SELECT *` ve çalışma anında oluşturulan adlar.
 - **View üzerinden yazma**, alttaki tabloya kadar izlenir: satırları, trigger'ları, FK'leri ve kilitleri. View'ın `INSTEAD OF` trigger'ları ve rule'ları da izlenir;
   view'ın izin vermediği bir yazma hatadır (`VIEW_NOT_UPDATABLE`). 0.4.52'den önceki snapshot'larda gereken bilgi yoktur: yazma "belirlenemedi" kalır. Yeni bir
-  snapshot alın. Betiğin kendisinin oluşturduğu, değiştirdiği ya da adını değiştirdiği view'lar için de böyledir.
+  snapshot alın. Betiğin kendisinin oluşturduğu ya da değiştirdiği view'lar için de böyledir.
+- **Betiğin adını değiştirdiği ya da başka şemaya taşıdığı tablo**, raporda satırlarını, boyutunu, FK'lerini, trigger'larını, sequence'lerini ve publication'larını
+  yeni adıyla korur; canlıdaki `EXPLAIN` ise canlıdaki adı kullanır. İfadenin kullandığı ad canlıda başka bir tablonunsa
+  (`ALTER TABLE t RENAME TO t_old; ALTER TABLE t_new RENAME TO t`, `t_new`'i betik oluşturduysa) canlıya bir şey sorulmaz: satır sayısı "belirlenemedi" kalır.
 - **İfadenin adını anmadan çalıştırdığı fonksiyonlar**, okudukları ve yazdıkları tablolara kadar izlenir: kolon varsayılanları, `CHECK` kısıtları, domain'ler, üretilmiş
   kolonlar, indeks ifadeleri, bölümleme anahtarları ve trigger'ların `WHEN` koşulları ile bunların çağırdığı fonksiyonlar. Kilitleri "koşullu" işaretlenir. Okunamayan bir gövde
   (dinamik SQL, başka diller) ifadenin kilitlerini bilinmez yapar (`FUNCTION_LOCKS_UNKNOWN`); gate o zaman "geçebilirsiniz" demez. Eklentilerin ve C dilindeki
@@ -565,7 +568,7 @@ veriyi her bölümün indeksi oluşturulurken kontrol eder.
 - Sessizce geçmez: CHECK kısıtları, ifade ya da kısmi unique indeksler (analiz edilen script'teki ifadeleri canlıda
   çalıştırmak gerekirdi), kolon başına `COLLATE` ya da operatör sınıfı olan unique indeksler (eşitlikleri kolonun
   kendisinden farklı olabilir), `MATCH PARTIAL` ve snapshot'ta bulunmayan kolonlar `DATA_NOT_VERIFIED` 🟡 olarak
-  raporlanır; `EXCLUDE` kısıtları (operatörleri analiz edilen SQL'den gelir), diğer her kısıt türü, CHECK
+  raporlanır; betiğin adını değiştirdiği ya da yerine yenisini koyduğu tablolar, `EXCLUDE` kısıtları (operatörleri analiz edilen SQL'den gelir), diğer her kısıt türü, CHECK
   kısıtının ya da snapshot'ta olmayan (script'te daha önce eklenen) bir kısıtın `VALIDATE CONSTRAINT`'i
   ve domain'i kullanan bütün kolonları kontrol eden domain kısıtları (`NOT VALID` olmayan `ALTER DOMAIN ... ADD
   CONSTRAINT`, `VALIDATE CONSTRAINT`, `SET NOT NULL`) de öyle. Testler her cevabı PostgreSQL'in ifadeyle
@@ -709,7 +712,7 @@ preflight gate migrations/V42__add_column.sql --dsn-env PREFLIGHT_DSN && psql -f
   `DELETE` ve `MERGE`. Snapshot'ın kapsamadığı bir şemadaki alt tablo adıyla listelenir ve
   `INHERITANCE_CHILDREN_NOT_IN_SNAPSHOT` uyarısı verilir.
 - **Kilitleri bilinemeyen bir ifadeye asla "çalıştırılabilir" denmez.** `DO` blokları, `CALL`, volatile fonksiyonlar, dinamik SQL,
-  betiğin oluşturduğu, değiştirdiği ya da adını değiştirdiği bir view'a yazma, 0.4.51'den önceki bir snapshot'la `... CASCADE` düşürme ve benzerleri `? TAM KONTROL EDİLEMEDİ` sonucunu verir ve
+  betiğin oluşturduğu ya da değiştirdiği bir view'a yazma, 0.4.51'den önceki bir snapshot'la `... CASCADE` düşürme ve benzerleri `? TAM KONTROL EDİLEMEDİ` sonucunu verir ve
   nedeniyle listelenir. Bunlara kendiniz bakın, sonra `--allow-unknown` ile çalıştırın: bilinen kilitler yine denetlenir,
   ifadeler yine listelenir ve engel yoksa çıkış kodu 0 olur.
 - `STATEMENTS_FAIL`, rapora göre kilitlerden bağımsız olarak hata verecek ifadeleri adlandırır. Kararı değiştirmez.
@@ -755,7 +758,7 @@ Bu, aracın **canlıdan satır verisi okuduğu tek komuttur** (IDE modu istisnas
   (`ROLLBACK_EARLIER_CHANGE`). "Okuduğu" tablolar: hedef, FROM / USING / alt sorgulardaki tablolar, bir view'ın
   altındaki tablolar (view'ların view'ları dahil; view gövdesindeki adlar, `pg_get_viewdef` onları öyle yazdığı
   için snapshot'ı alan oturumun `search_path`'ine göre çözülür; ifadenin kendi adları betiğin `search_path`'ine göre çözülür ve hangi tablo olduğu
-  belli değilse plan `ROLLBACK_SEARCH_PATH` ile reddedilir) ve FK cascade ile ulaşılan alt tablolar.
+  belli değilse plan `ROLLBACK_SEARCH_PATH` ile, önceki bir ifade bu tablolardan birini düşürüyor ya da adını değiştiriyorsa `ROLLBACK_TABLE_REPLACED` ile reddedilir) ve FK cascade ile ulaşılan alt tablolar.
   "Değiştirdiği" tablolar: önceki ifadenin FK eylemleri, her biri alt tabloda yarattığı olayla: ON DELETE CASCADE
   orada siler, ON DELETE SET NULL / SET DEFAULT ve ON UPDATE eylemleri orada günceller ve bu güncelleme alt
   tabloya başvuran FK'lerin ON UPDATE eylemleriyle sürer. `TRUNCATE ... CASCADE`, FK eylemi ne olursa olsun

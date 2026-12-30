@@ -135,7 +135,7 @@ def _on_conflict(c: "_Check", name: str, clause: Any) -> None:
     if table is None:
         if name not in c.o.created or name in c.o.created_views or name not in c.o.unique_keys:
             return
-    elif table.definitions_incomplete or name in c.o.columns or table.kind not in "rp":
+    elif table.definitions_incomplete or c.o.columns_changed(name) or table.kind not in "rp":
         return
     if added is None or frozenset(columns) in added:
         return

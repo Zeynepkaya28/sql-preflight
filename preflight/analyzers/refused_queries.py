@@ -232,7 +232,7 @@ class Queries:
             return None, None, True
         name = self.r.relation(ref)[0]
         table = self.r.table(name)
-        if name not in self.o.columns and table is not None and (table.definitions_incomplete or not table.columns):
+        if not self.o.columns_changed(name) and table is not None and (table.definitions_incomplete or not table.columns):
             return None, name, True
         have = self.o.columns_of(table, name)
         types = self.o.types_of(table, name)

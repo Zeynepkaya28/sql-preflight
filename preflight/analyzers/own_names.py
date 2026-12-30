@@ -421,7 +421,9 @@ def moved(o: "ScriptObjects", resolver: "Resolver", old: str, new: str) -> None:
 
 def _moved(o: "ScriptObjects", resolver: "Resolver", old: str, new: str) -> None:
     """An index of a constraint has the constraint's name, and both change together."""
-    own = o.owned.pop(old)
+    if old == new:
+        return
+    own, mine = o.owned.pop(old), old in o.created and old not in o.names
     was, now = own.constraint, new.rpartition(".")[2]
     if was is not None and was != now:
         o.constraint_renamed(own.table, was, now)
@@ -434,6 +436,7 @@ def _moved(o: "ScriptObjects", resolver: "Resolver", old: str, new: str) -> None
     for name in [n for n, x in o.owned.items() if x.of == old]:
         o.owned[name] = replace(o.owned[name], of=new)
     _add(o, resolver, new, own)
+    o.note_name(old, new, mine)
 
 
 __all__ = ["Own", "below", "column_renamed", "constraints_in", "deferrable", "joined", "moved", "note", "object_name", "of_snapshot", "primary_key", "with_column", "with_constraint"]

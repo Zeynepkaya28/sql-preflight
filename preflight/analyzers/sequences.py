@@ -90,7 +90,7 @@ class SequenceAnalyzer:
                     self.widened_sequences.add(self._seq_name(s.ddl.object_name))
             path.follow(s)
         path.reset()
-        self.column_types: dict[tuple[str, str], str] = {}
+        self.column_types: dict[tuple[str | None, str], str] = {}
         self.reported: set[str] = set()
 
     def _seq_name(self, name: str | None) -> str:
@@ -115,14 +115,18 @@ class SequenceAnalyzer:
             notes += self._near_limit(table)
         return notes
 
+    def _feeding(self, table: str) -> list[SequenceUsage]:
+        """The sequences of the table's columns; the table may have another name now than in the snapshot."""
+        return self.by_table.get(self.resolver.on_production(table) or "", [])
+
     def _column_changes(self, stmt: ParsedStatement, table: str) -> list[Note]:
         notes: list[Note] = []
         for sub in stmt.ddl.subcommands:
             if sub.action != "ALTER COLUMN TYPE" or not sub.target:
                 continue
             new_type = _norm_type(sub.details.get("type"))
-            self.column_types[(table, sub.target)] = new_type
-            for u in self.by_table.get(table, []):
+            self.column_types[(self.resolver.on_production(table), sub.target)] = new_type
+            for u in self._feeding(table):
                 if u.column != sub.target or new_type != "bigint" or u.identity:
                     continue
                 if _norm_type(u.data_type) == "bigint" or u.qualified in self.widened_sequences:
@@ -142,7 +146,7 @@ class SequenceAnalyzer:
 
     def _near_limit(self, table: str) -> list[Note]:
         notes: list[Note] = []
-        for u in self.by_table.get(table, []):
+        for u in self._feeding(table):
             if u.qualified in self.reported:
                 continue
             if u.last_value is None:
@@ -158,7 +162,7 @@ class SequenceAnalyzer:
                 continue
             if u.increment <= 0:
                 continue
-            column_type = self.column_types.get((table, u.column))
+            column_type = self.column_types.get((self.resolver.on_production(table), u.column))
             if u.identity and column_type:
                 data_type = column_type           # an identity sequence follows the column type
             elif u.qualified in self.widened_sequences:

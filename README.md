@@ -260,7 +260,7 @@ Every entry in `notes` has a machine-readable `code` and a `message` in the sele
   PostgreSQL 18 and are compared with `pg_locks` (`tests/test_lock_catalog.py`). The report names the source of
   each rule: `pg_locks` (measured), `docs` (documentation, for statements that cannot run in a transaction such
   as `CONCURRENTLY` / `VACUUM`) or `default` (the documented ACCESS EXCLUSIVE assumption for unmeasured
-  `ALTER TABLE` subcommands). Another 5,400 statements and short scripts are run the same way for the locks and for what PostgreSQL
+  `ALTER TABLE` subcommands). Another 5,600 statements and short scripts are run the same way for the locks and for what PostgreSQL
   refuses (`tests/test_against_postgres.py`); the differences that remain are listed there with their reason.
 - **What a `CASCADE` drops**, and what blocks a `DROP` without it: views, materialized views, foreign keys, columns and defaults, functions, publications.
   The snapshot reads them from `pg_depend`, and objects the script creates, renames or drops are followed. A snapshot from before 0.4.51 does not
@@ -285,7 +285,10 @@ Every entry in `notes` has a machine-readable `code` and a `message` in the sele
   name (`FUNCTION_MAY_BREAK`). Not seen: `SELECT *` into a variable whose fields no longer fit, and names built at run time.
 - **Writes through a view** are followed to the table under it: its rows, triggers, foreign keys and locks. `INSTEAD OF` triggers and rules of the view
   are followed too, and a write that a view does not allow is an error (`VIEW_NOT_UPDATABLE`). A snapshot from before 0.4.52 does not have what
-  this needs: the write is then "not determined". Take a new one. The same goes for a view the script itself creates, changes or renames.
+  this needs: the write is then "not determined". Take a new one. The same goes for a view the script itself creates or changes.
+- **A table that the script renames or moves to another schema** keeps its rows, size, foreign keys, triggers, sequences and publications in the report,
+  under its new name; `EXPLAIN` on production uses the name that production has. If the statement uses a name that another table has on production
+  (`ALTER TABLE t RENAME TO t_old; ALTER TABLE t_new RENAME TO t`, where the script made `t_new`), nothing is asked of production: the row count is then "not determined".
 - **Functions that a statement runs without naming them** are followed to the tables they read and write: those in column defaults, `CHECK` constraints,
   domains, generated columns, index expressions, partition keys and `WHEN` conditions of triggers, and the functions those call. Their locks are marked "conditional".
   A body that cannot be read (dynamic SQL, other languages) makes the locks of the statement unknown (`FUNCTION_LOCKS_UNKNOWN`), so the gate does not
@@ -542,7 +545,7 @@ partition's index checks the data when it is built.
 - Never a silent pass: CHECK constraints, expression or partial unique indexes (they would run expressions from
   the analyzed script on production), unique indexes with a per-column `COLLATE` or operator class (their equality
   may differ from the column's own), `MATCH PARTIAL` and columns missing from the snapshot are reported as
-  `DATA_NOT_VERIFIED` 🟡, and so are `EXCLUDE` constraints (their operators come from the analyzed SQL), any other
+  `DATA_NOT_VERIFIED` 🟡, and so are tables that the script renames or replaces, `EXCLUDE` constraints (their operators come from the analyzed SQL), any other
   constraint type, `VALIDATE CONSTRAINT` of a CHECK constraint or of one the snapshot does not have
   (added earlier in the script), and domain constraints (`ALTER DOMAIN ... ADD CONSTRAINT` not `NOT VALID`,
   `VALIDATE CONSTRAINT`, `SET NOT NULL`), which check every column that uses the domain. Tests compare every
@@ -687,7 +690,7 @@ preflight gate migrations/V42__add_column.sql --dsn-env PREFLIGHT_DSN && psql -f
   `UPDATE`, `DELETE` and `MERGE` without `ONLY`. A child in a schema the snapshot does not cover is listed by name, with the
   warning `INHERITANCE_CHILDREN_NOT_IN_SNAPSHOT`.
 - **A statement whose locks cannot be known is never a "go".** `DO` blocks, `CALL`, volatile functions, dynamic SQL,
-  writes to a view that the script creates, changes or renames, a `... CASCADE` drop with a snapshot from before 0.4.51 and the like give `? NOT FULLY CHECKED` and are listed with
+  writes to a view that the script creates or changes, a `... CASCADE` drop with a snapshot from before 0.4.51 and the like give `? NOT FULLY CHECKED` and are listed with
   the reason. Check them yourself, then run with `--allow-unknown`: the known locks are still checked, the statements are
   still listed, and the exit code is 0 if nothing blocks.
 - `STATEMENTS_FAIL` names the statements that fail whatever the locks are, according to the report. It does not change the verdict.
@@ -733,7 +736,7 @@ This is the **only command that reads row data from production** (the IDE mode e
   (`ROLLBACK_EARLIER_CHANGE`). "Reads" covers the target, tables in FROM / USING / sub-selects, the tables under
   a view (views of views too; names in a view body are resolved with the `search_path` of the session that took
   the snapshot, as `pg_get_viewdef` wrote them; names in the statement itself with the script's own `search_path`, and the plan is refused with `ROLLBACK_SEARCH_PATH`
-  when it cannot be told which table is meant), and child tables reached through FK cascades. "Changes" covers
+  when it cannot be told which table is meant; it is refused with `ROLLBACK_TABLE_REPLACED` when an earlier statement drops or renames one of these tables), and child tables reached through FK cascades. "Changes" covers
   the FK actions of the earlier statement, each with the event it makes in the child: ON DELETE CASCADE deletes
   there, ON DELETE SET NULL / SET DEFAULT and the ON UPDATE actions update there, and that update follows the
   child's own referencing ON UPDATE actions. `TRUNCATE ... CASCADE` empties every referencing table whatever

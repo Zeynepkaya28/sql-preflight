@@ -92,9 +92,9 @@ def check(a: "LockAnalyzer", stmt: ParsedStatement, report: "LockReport", work: 
     refused_utility.check(c, node)
     refused_types.check(c, node)
     own_functions.check(c, node)
+    c.gone_relations(node)
     if stmt.statement_type == "EXPLAIN" and not stmt.modifications:
         return
-    c.gone_relations()
     refused_content.check(c, node)
     refused_ddl.check(c, node)
     refused_index.check(c, node)
@@ -163,7 +163,9 @@ class _Check:
     # ----------------------------------------------------------------- what is there
 
     def table(self, name: str) -> Table | None:
-        """The snapshot's description of a table that the script neither created nor dropped."""
+        """The snapshot's description of a table that the script neither created nor dropped; also under a new name."""
+        if name in self.o.names and name not in self.o.dropped:
+            return self.r.table(name)
         return None if name in self.o.created or name in self.o.dropped or name.startswith("pg_temp.") else self.r.table(name)
 
     def kind(self, name: str) -> str | None:
@@ -171,16 +173,19 @@ class _Check:
 
     def columns(self, name: str) -> list[str] | None:
         table = self.r.table(name)
-        if name not in self.o.columns and table is not None and (table.definitions_incomplete or not table.columns):
+        if not self.o.columns_changed(name) and table is not None and (table.definitions_incomplete or not table.columns):
             return None
         return self.o.columns_of(table, name)
 
     def taken(self, name: str) -> bool:
         return self.o.exists(name, self.r) and name not in self.o.unsure
 
-    def gone_relations(self) -> None:
+    def gone_relations(self, node: Any) -> None:
         """A table or view that an earlier statement dropped or renamed."""
         ddl = self.ddl
+        query = node.query if isinstance(node, ast.ExplainStmt) else node
+        into = query.into if isinstance(query, ast.CreateTableAsStmt) else query.intoClause if isinstance(query, ast.SelectStmt) else None
+        made = self.r.new_name(TableRef(into.rel.relname, into.rel.schemaname)) if into is not None else None      # what it makes
         if ddl is not None and (ddl.operation.startswith("CREATE ") or ddl.options.get("if_exists")):
             refs = [ref for ref in self.stmt.tables_read if ddl.operation != "CREATE SEQUENCE" or ref.qualified != ddl.object_name]
             if ddl.operation in {"CREATE INDEX", "CREATE TRIGGER", "CREATE POLICY", "CREATE RULE"} and ddl.target_table is not None:
@@ -188,7 +193,7 @@ class _Check:
         else:
             refs = [*self.stmt.tables_read, *self.stmt.tables_written, *([ddl.target_table] if ddl is not None and ddl.target_table else [])]
         for name in dict.fromkeys(self.r.relation(ref)[0] for ref in refs):
-            if name in self.o.dropped and name not in self.o.created:
+            if name in self.o.dropped and name not in self.o.created and name != made:
                 self.fails("DOES_NOT_EXIST", msg(f"{name} betiğin bu noktasında yok (düşürüldü ya da adı değişti); ifade hata verir.",
                                                  f"{name} is not there at this point of the script (dropped or renamed); the statement fails."))
 
@@ -1045,7 +1050,7 @@ class _Check:
         self._row_type_used(name)
         table = self.table(name)
         found = next((c for c in table.columns if c.name == column), None) if table is not None else None
-        if found is None or found.generated or name in self.o.columns or self.r.column_type(self.ddl.target_table, column) != found.type:
+        if found is None or found.generated or self.o.columns_changed(name) or self.r.column_type(self.ddl.target_table, column) != found.type:
             return
         old, new = _group(found.type), _group(sub.details.get("type"))
         if old and new and not _assignable(old, new) and (not sub.details.get("using") or (found.default and not found.identity)):
@@ -1259,7 +1264,14 @@ class _Check:
             self.fails("WRONG_OBJECT_KIND", msg(f"{name} {tr}; FK ona başvuramaz.", f"{name} is {en}; a foreign key cannot reference it."))
             return
         table = self.table(name)
-        if table is None or table.definitions_incomplete or name in self.o.keys_added or name in self.o.columns:
+        keys = self.o.unique_keys.get(name)
+        if table is None and name in self.o.created and name != child and columns and keys is not None and frozenset(columns) not in keys:
+            if self._columns_exist(name, columns):
+                self.fails("NO_UNIQUE_KEY",
+                           msg(f"{name} ({', '.join(columns)}) üzerinde (DEFERRABLE olmayan) unique kısıt ya da indeks yok; FK oluşturulamaz, ifade hata verir.",
+                               f"{name} ({', '.join(columns)}) has no unique constraint (that is not DEFERRABLE) or index; the foreign key cannot be created, the statement fails."))
+            return
+        if table is None or table.definitions_incomplete or name in self.o.keys_added or self.o.columns_changed(name):
             return
         if columns and not self._columns_exist(name, columns):
             return

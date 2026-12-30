@@ -1,5 +1,25 @@
 # Changelog
 
+## Unreleased
+
+### Added
+
+- **A table that the script renames or moves to another schema is followed.** After `ALTER TABLE t RENAME TO t_old` the report said that `t_old` is not in the snapshot: no rows, no duration, no cascade,
+  triggers, partitions or sequences. They are now the ones of `t`, also after `SET SCHEMA`, `ALTER SCHEMA ... RENAME` and swaps, and the same holds for views and materialized views. `EXPLAIN` on production
+  uses the name that production has.
+- The comparison with PostgreSQL 18 now has 5,600 statements and scripts.
+- A foreign key to a column without a unique key, `ON CONFLICT` without one and `REFRESH MATERIALIZED VIEW CONCURRENTLY` without a unique index are errors for renamed tables and for tables that the script makes, too.
+
+### Fixed
+
+- **After a swap (`t` → `t_old`, `t_new` → `t`), `t` was described with the rows, size and foreign keys of the old table**, and `EXPLAIN` measured the old one. If production has another table of the name that a statement
+  uses, the row count is now "not determined", with the reason.
+- **`preflight rollback` could back up the wrong table**: the one that has the name on production, although an earlier statement of the script drops or renames it. Such a statement is now refused
+  (`ROLLBACK_TABLE_REPLACED`). If a later statement renames or drops a table of the backup, the plan says so.
+- **`--verify-data` counted in the wrong table** in the same case, and could say that there are no duplicates although there are. The check is now `DATA_NOT_VERIFIED`.
+- `EXPLAIN` of a query on a table that the script dropped or renamed before was not reported.
+- `SELECT ... INTO t` and `EXPLAIN ANALYZE CREATE TABLE t AS ...` were errors after `t` was dropped or renamed.
+
 ## 0.4.60
 
 ### Fixed

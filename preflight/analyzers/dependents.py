@@ -19,7 +19,7 @@ from typing import TYPE_CHECKING, Any, Iterable, NamedTuple
 from pglast import ast, enums, parse_sql
 from pglast.stream import RawStream
 
-from preflight.analyzers import constraint_names, functions, own_names
+from preflight.analyzers import constraint_names, functions, own_names, renames
 from preflight.analyzers.session_state import Session
 from preflight.i18n import msg
 from preflight.metadata.models import Dependency, EventTrigger, ForeignKey, Rule, Snapshot, Table, Trigger, View
@@ -82,6 +82,7 @@ class ScriptObjects:
         self.known = captured is not None
         self.edges: list[Dependency] = list(captured or [])
         self.columns: dict[str, list[str] | None] = {}      # tables whose columns the script changed; None: unknown
+        self.kept_columns: dict[str, list[str]] = {}        # those of a renamed table, as long as only its name is another one
         self.created: set[str] = set()                      # relations: tables, views, indexes, sequences
         self.dropped: set[str] = set()                      # relations, also those that were renamed or moved
         self.gone: set[str] = set()                         # those of them that were really dropped
@@ -93,6 +94,7 @@ class ScriptObjects:
         self.checks: dict[tuple[str, str], frozenset[str]] = {}            # the script's named CHECKs: (table, name) -> columns
         self.foreign_keys: dict[tuple[str, str], tuple[str, ...]] = {}      # the script's: (table, name) -> columns
         self.script_keys: dict[tuple[str, str], ForeignKey] = {}            # the same, with what they reference and do
+        self.names: dict[str, str] = {}                     # relations with another name or schema -> their name in the snapshot
         self.fresh: set[str] = set()                        # tables that the script made: what the snapshot has under the name is another one
         self.not_enforced: set[tuple[str, str]] = set()
         self.enforced: dict[tuple[str, str], bool] = {}     # foreign keys after ALTER CONSTRAINT ... [NOT] ENFORCED
@@ -225,6 +227,10 @@ class ScriptObjects:
             view = self.views.get(name)
             return [c for c, _ in view.columns] if view is not None and view.columns is not None else None
         return [c.name for c in table.columns]
+
+    def columns_changed(self, name: str) -> bool:
+        """Whether the script changed the columns of the table, and not only its name."""
+        return name in self.columns and (name not in self.kept_columns or self.columns[name] is not self.kept_columns[name])
 
     def types_of(self, table: Table | None, name: str) -> dict[str, str | None]:
         """The type of each column whose type is known at this point of the script."""
@@ -574,7 +580,7 @@ class ScriptObjects:
                 referenced = list(going)
                 for name in referenced:         # it grows
                     referenced += [p for t, p in self.partition_of.items() if t == name and p not in referenced]
-                self.foreign_keys_gone([(f"{fk.schema}.{fk.table}", fk.name) for fk in resolver.snapshot.foreign_keys
+                self.foreign_keys_gone([(f"{fk.schema}.{fk.table}", fk.name) for fk in resolver.current.foreign_keys
                                         if f"{fk.ref_schema}.{fk.ref_table}" in set(referenced) - self.fresh], resolver)
                 self.foreign_keys_gone([k for k, fk in self.script_keys.items() if f"{fk.ref_schema}.{fk.ref_table}" in referenced], resolver)
                 self._forget(self.reach(roots, going), resolver)
@@ -761,6 +767,9 @@ class ScriptObjects:
                       else replace(e, on_part=now) if (e.on_kind, e.on, e.on_part) == ("constraint", table, was) else e for e in self.edges]
 
     def _move(self, old: str, new: str, resolver: "Resolver") -> None:
+        if old == new:          # SET SCHEMA to the one it is in
+            return
+        mine = old in self.created and old not in self.names
         current, types = self.columns_of(resolver.table(old), old), self.types_of(resolver.table(old), old)
         for partition, (parent, bound) in bounds_under(self, resolver, old).items():
             self.bounds[partition] = (new, bound)
@@ -794,12 +803,28 @@ class ScriptObjects:
         if old in self.created_views or resolver.relation_kinds.get(old) == "v":
             self.created_views.add(new)
         self.dropped.discard(new)
+        if table is not None and current is not None and not mine and not self.columns_changed(old):
+            self.kept_columns[new] = current
+        self.kept_columns.pop(old, None)
         self.columns.pop(old, None)
         self.columns[new] = current
         if old in self.local_columns:
             self.local_columns[new] = self.local_columns.pop(old)
+        self.gone.discard(new)
+        renames.moved((self.left_partitions, self.detached, self.not_enforced, self.enforced, self.truncated, self.keys_added,
+                       self.unique_keys, self.persistence_changed, self.altered, self.renamed_constraints, self.calls), old, new)
+        self.named |= {(kind, new, n): there for (kind, on, n), there in self.named.items() if on == old and kind != "POLICY"}
         constraint_names.moved(self, old, new)
         own_names.moved(self, resolver, old, new)
+        self.note_name(old, new, mine)
+        resolver.renamed(old, new)
+
+    def note_name(self, old: str, new: str, mine: bool) -> None:
+        """``old`` is called ``new`` now. ``mine``: the script made it, so the snapshot does not have it under any name."""
+        names = {now: was for now, was in self.names.items() if now not in {old, new}}
+        if not mine:
+            names[new] = self.names.get(old, old)       # also when it has its first name again
+        self.names = names
 
     def _alter(self, ddl: Any, resolver: "Resolver") -> None:
         from preflight.analyzers import refused_ddl
@@ -854,7 +879,7 @@ class ScriptObjects:
                         self.columns[name] = current
                         if sub.details.get("cascade"):
                             if name not in self.created:
-                                self.foreign_keys_gone([(f"{fk.schema}.{fk.table}", fk.name) for fk in resolver.snapshot.foreign_keys
+                                self.foreign_keys_gone([(f"{fk.schema}.{fk.table}", fk.name) for fk in resolver.current.foreign_keys
                                                         if f"{fk.ref_schema}.{fk.ref_table}" == name and sub.target in fk.ref_columns
                                                         and self.table_constraints.get(f"{fk.schema}.{fk.table}", {}).get(fk.name)], resolver)
                             self._forget(self.reach(column_roots(resolver, name, sub.target)), resolver)

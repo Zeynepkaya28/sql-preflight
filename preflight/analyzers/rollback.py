@@ -320,6 +320,7 @@ class RollbackBuilder:
         self.max_rows = max_rows
         self._script_triggers: set[str] = set()   # tables that get a trigger created / enabled by the script
         self._script_rules: dict[str, list[tuple[str, str, bool | None]]] = {}   # table -> rules the script creates
+        self._replaced: dict[str, int] = {}         # name -> the statement that drops or renames the table, or gives another one the name
         self._redefined: set[str] = set()         # functions created or replaced by the script
         # FK triggers that do not fire while the script runs. session_replication_role = replica
         # fires only REPLICA / ALWAYS triggers, never the FK ones
@@ -379,6 +380,14 @@ class RollbackBuilder:
                 self._remember_definitions(stmt)
         finally:
             self.conn.execute("ROLLBACK")
+        for plan in package.plans:      # the rollback script is run when the whole script has run
+            later = sorted({s.table for s in plan.sets if self._replaced.get(s.table, 0) > plan.statement_index})
+            if plan.supported and later:
+                plan.notes.append(Note("ROLLBACK_TABLE_REPLACED", msg(
+                    f"Betik daha sonra {', '.join(later)} tablosunu düşürüyor ya da adını değiştiriyor "
+                    f"(#{self._replaced[later[0]]}); geri alma betiği eski ada yazar. Önce o ifadeyi geri alın.",
+                    f"The script drops or renames {', '.join(later)} later (#{self._replaced[later[0]]}); the rollback script writes to the "
+                    "old name. Undo that statement first."), Severity.WARNING))
         package.notes.append(Note(
             "BACKUP_POINT_IN_TIME",
             msg("Yedek, betiğin oluşturulduğu andaki veriyi içerir. Yedek ile asıl ifadenin çalıştırılması arasında "
@@ -438,6 +447,8 @@ class RollbackBuilder:
         A trigger created or enabled (ENABLE [ALWAYS | REPLICA] TRIGGER, ALL, USER) by an earlier
         statement fires during the later statements and during the rollback script."""
         ddl = stmt.ddl
+        for name in self._names_changed(stmt):
+            self._replaced.setdefault(name, stmt.index)
         if ddl is not None and ddl.target_table is not None and (
                 ddl.operation == "CREATE TRIGGER" or any(s.raw_type in _ENABLE_TRIGGER for s in ddl.subcommands)):
             self._script_triggers.add(self.resolver.qualified(ddl.target_table))
@@ -461,6 +472,25 @@ class RollbackBuilder:
             if rule is not None:
                 ref, name, event, instead = rule
                 self._script_rules.setdefault(self.resolver.qualified(ref), []).append((name, event, instead))
+
+    def _names_changed(self, stmt: ParsedStatement) -> list[str]:
+        """The names of tables that stand for another table, or for none, after the statement."""
+        ddl, r = stmt.ddl, self.resolver
+        if ddl is None:
+            return []
+        if ddl.operation == "DROP TABLE":
+            return [r.qualified(ref) for ref in stmt.tables_written]
+        if ddl.object_type == "SCHEMA" and ddl.operation.endswith(" RENAME"):
+            node = parse_sql(stmt.sql)[0].stmt
+            inside = [t for t in r.snapshot.tables if t.schema in {node.subname, node.newname}]
+            return [n for t in inside for n in (f"{node.subname}.{t.name}", f"{node.newname}.{t.name}")]
+        if ddl.target_table is None or ddl.object_type not in {"TABLE", None} and not ddl.operation.endswith(" SET SCHEMA"):
+            return []
+        old = r.qualified(ddl.target_table)
+        schema, _, bare = old.rpartition(".")
+        if ddl.operation.endswith(" SET SCHEMA"):
+            return [old, f"{ddl.options['new_schema']}.{bare}"]
+        return [old, f"{schema}.{ddl.options['new_name']}"] if ddl.operation.endswith(" RENAME") else []
 
     def _rules(self, qualified: str) -> list[tuple[str, str, bool | None]]:
         """(name, event, instead) of the non-SELECT rules on the table, the snapshot's and those the
@@ -700,6 +730,14 @@ class RollbackBuilder:
                 f"{unsure}. Yanlış tablo yedeklenebileceği için betik üretilmedi; tabloyu şema adıyla yazın.",
                 f"{unsure}. No script was generated, because the wrong table could be backed up; write the table with "
                 "its schema."))
+        touched = self._tables_changed(stmt) | {self.resolver.qualified(t) for t in stmt.tables_read}
+        if other := sorted(t for t in touched if t in self._replaced):
+            return refuse("ROLLBACK_TABLE_REPLACED", msg(
+                f"{other[0]} betikte daha önce düşürülüyor ya da ad değiştiriyor (#{self._replaced[other[0]]}); canlıda bu adla başka bir "
+                "tablo olabilir. Yanlış tablo yedeklenebileceği için betik üretilmedi; önce o ifadeyi, sonra bunu ayrı ayrı çalıştırın.",
+                f"The script drops or renames {other[0]} earlier (#{self._replaced[other[0]]}); production may have another table of that "
+                "name. No script was generated, because the wrong table could be backed up; run that statement first, and this one "
+                "separately."))
         node = parse_sql(stmt.sql)[0].stmt
         table = self.resolver.table(TableRef(node.relation.relname, node.relation.schemaname))
         if table is None:

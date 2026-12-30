@@ -23,6 +23,7 @@ https://www.postgresql.org/docs/18/sql-explain.html
 
 from __future__ import annotations
 
+from preflight.analyzers import renames
 from preflight.i18n import msg
 
 import time
@@ -72,7 +73,8 @@ class LiveExplainSource:
     """Plain EXPLAIN over a connection created by ``connect_readonly``."""
 
     name = "explain"
-    # set for each statement by search_path.point_source
+    # these are set for each statement by search_path.point_source
+    resolver: Any = None                # what the script has renamed so far
     search_path: str | None = None      # None: the connection's own
     names_unsure: str | None = None     # why no estimate is possible
 
@@ -80,9 +82,17 @@ class LiveExplainSource:
         self.conn = conn
 
     def explain(self, sql: str, *, generic: bool) -> dict[str, Any]:
+        """Tables that the script has renamed by now have another name on production: the statement is explained with that
+        one, and the plan has the names of the script."""
         check_explainable(sql)
         if self.names_unsure is not None:
             raise EstimateError(self.names_unsure)
+        if self.resolver is not None:
+            sql, other = renames.for_production(sql, self.resolver)
+            if other is not None:
+                raise EstimateError(msg(
+                    f"{other} betikte yeniden oluşturuldu ya da ad değiştirdi; canlıda bu adla başka bir tablo var",
+                    f"the script made {other} again or renamed it; production has another table of that name"))
         options = "FORMAT JSON, VERBOSE" + (", GENERIC_PLAN" if generic else "")
         for attempt in range(EXPLAIN_LOCK_ATTEMPTS):
             if attempt:
@@ -93,6 +103,8 @@ class LiveExplainSource:
                     if self.search_path is not None:
                         self.conn.execute(f"SET LOCAL search_path = {self.search_path}")
                     row = self.conn.execute(f"EXPLAIN ({options}) {sql}").fetchone()
+                if self.resolver is not None:
+                    renames.from_production(row[0][0]["Plan"], self.resolver)
                 return row[0][0]
             except psycopg.errors.LockNotAvailable:
                 continue

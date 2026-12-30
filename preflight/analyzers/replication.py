@@ -62,6 +62,7 @@ class ReplicationAnalyzer:
         self.captured = snapshot.publications is not None
         self.publications: list[Publication] = snapshot.publications or []
         self.children: dict[str, list[str]] = {}
+        self.tables = {t.qualified: t for t in snapshot.tables}
         for t in snapshot.tables:
             if t.parent:
                 self.children.setdefault(t.parent, []).append(t.qualified)
@@ -69,13 +70,14 @@ class ReplicationAnalyzer:
         self.touched = False
 
     # ------------------------------------------------------------------ lookups
+    # by the names on production: a publication follows a table that the script renames
     def _related(self, name: str) -> set[str]:
         """The table, its ancestors (publish_via_partition_root lists the root) and its partitions."""
         out = {name}
-        t = self.resolver.table(name)
+        t = self.tables.get(name)
         while t is not None and t.parent:
             out.add(t.parent)
-            t = self.resolver.table(t.parent)
+            t = self.tables.get(t.parent)
         stack = [name]
         while stack:
             for c in self.children.get(stack.pop(), []):
@@ -90,7 +92,7 @@ class ReplicationAnalyzer:
 
     def _ident(self, name: str) -> _Identity | None:
         if name not in self.state:
-            t = self.resolver.table(name)
+            t = self.tables.get(name)
             if t is None:
                 return None
             self.state[name] = _identity(t)
@@ -111,18 +113,20 @@ class ReplicationAnalyzer:
             if self.resolver.is_created_in_script(m.table):
                 continue
             name = self.resolver.qualified(m.table)
+            there = self.resolver.on_production(name) or ""
             events = set(m.events) | {m.operation}
             for action, event in (("update", "UPDATE"), ("delete", "DELETE")):
                 if event not in events:
                     continue
-                pubs = self._pubs(name, action)
+                pubs = self._pubs(there, action)
                 if not pubs:
                     continue
                 self.touched = True
-                for leaf in self._leaves(name):
+                for leaf in self._leaves(there):
                     ident = self._ident(leaf)
                     if ident is None or ident.usable:
                         continue
+                    leaf = self.resolver.current.now(leaf)
                     names = ", ".join(p.name for p in pubs)
                     notes.append(Note(
                         "REPLICA_IDENTITY_MISSING",
@@ -135,7 +139,7 @@ class ReplicationAnalyzer:
                             "row matches. Add a primary key or set REPLICA IDENTITY USING INDEX / FULL first."),
                         Severity.ERROR))
                     break
-            if m.operation == "TRUNCATE" and self._pubs(name, "truncate"):
+            if m.operation == "TRUNCATE" and self._pubs(there, "truncate"):
                 self.touched = True
                 notes.append(Note(
                     "TRUNCATE_REPLICATED",
@@ -156,7 +160,7 @@ class ReplicationAnalyzer:
                 if found is None:
                     continue
                 table, index = found
-                ident = self._ident(table.qualified)
+                ident = self._ident(self.resolver.on_production(table.qualified) or "")
                 if ident is not None and ident.index == index.name:
                     before = ident.usable
                     ident.index = None
@@ -165,10 +169,11 @@ class ReplicationAnalyzer:
         if ddl.target_table is None or self.resolver.is_created_in_script(ddl.target_table):
             return notes
         name = self.resolver.qualified(ddl.target_table)
-        if not self._pubs(name):
+        there = self.resolver.on_production(name) or ""
+        if not self._pubs(there):
             return notes
         self.touched = True
-        ident = self._ident(name)
+        ident = self._ident(there)
         if ddl.operation == "ALTER TABLE RENAME":
             notes.append(self._schema_change(name, msg("yeniden adlandırma", "rename")))
             return notes
@@ -212,7 +217,7 @@ class ReplicationAnalyzer:
         return notes
 
     def _lost(self, name: str, ident: _Identity, before: bool, what: str) -> list[Note]:
-        if not before or ident.usable or not (self._pubs(name, "update") or self._pubs(name, "delete")):
+        if not before or ident.usable or not (self._pubs(there := self.resolver.on_production(name) or "", "update") or self._pubs(there, "delete")):
             return []
         names = ", ".join(p.name for p in self._pubs(name))
         return [Note(

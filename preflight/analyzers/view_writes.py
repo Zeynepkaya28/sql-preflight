@@ -87,14 +87,14 @@ def resolve(resolver: "Resolver", target: TableRef | str, operation: str, events
             width: int | None = None) -> ViewWrite | None:
     """None when ``target`` is not a view. ``width``: the number of values of an INSERT without a column list."""
     name = resolver.relation(target)[0]
-    views = {v.qualified: v for v in resolver.snapshot.views}
+    views = {v.qualified: v for v in resolver.current.views}
     objects = resolver.objects
     if name not in views and not (name in objects.created_views and name in objects.created):
         return None
     # INSERT ... ON CONFLICT DO UPDATE is an INSERT to the view's triggers and rules
     wanted = list(events) if operation == "MERGE" else [operation]
     out = ViewWrite(operation, list(events), [], columns=columns)
-    inner = type(resolver)(resolver.snapshot, None)     # pg_get_viewdef wrote the names for the snapshot's own search_path
+    inner = resolver.for_stored()       # pg_get_viewdef wrote the names for the snapshot's own search_path
     only = False
     while name in views or name in objects.created_views:
         out.views.append(name)
@@ -184,7 +184,7 @@ def resolve(resolver: "Resolver", target: TableRef | str, operation: str, events
 
 def _not_known(name: str, view: View | None, resolver: "Resolver") -> str | None:
     objects = resolver.objects
-    changed = name in objects.created or any(on == name for _, on, _ in objects.named)
+    changed = (name in objects.created and name not in objects.names) or any(on == name for _, on, _ in objects.named)
     if view is None or changed:
         return msg(f"{name} view'ı betikte oluşturuluyor ya da değişiyor; hangi tablolara yazıldığı belirlenemedi.",
                    f"The view {name} is created or changed in the script; which tables are written to could not be determined.")
