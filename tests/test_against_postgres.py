@@ -24,7 +24,7 @@ from preflight.gate import unchecked_statements
 from preflight.metadata.snapshot import take_snapshot
 from preflight.parser import parse
 
-STATEMENTS = [line for name in ("against_postgres.txt", "refused_queries.txt", "calls_and_options.txt", "scripts_that_follow.txt") for line in (FIXTURES / name).read_text(encoding="utf-8").splitlines()]
+STATEMENTS = [line for name in ("against_postgres.txt", "refused_queries.txt", "calls_and_options.txt", "scripts_that_follow.txt", "sessions_and_options.txt") for line in (FIXTURES / name).read_text(encoding="utf-8").splitlines()]
 RELATIONS = "SELECT c.oid, n.nspname || '.' || c.relname, c.relkind::text FROM pg_class c JOIN pg_namespace n ON n.oid = c.relnamespace " \
             "WHERE n.nspname IN ('g', 'g2')"
 
@@ -40,7 +40,48 @@ VIEW = "the NOT NULL columns under a view are not checked"
 UNKNOWN = "the name is not in the snapshot: the report says so and the gate does not let it pass"
 ONE_TRANSACTION = "without BEGIN it depends on how the script is run: the report warns (NEW_ENUM_VALUE)"
 MAYBE = "which of the joined tables a column of the view belongs to is not worked out: the report warns that the statement may fail"
+SESSION = "the session, or the tool that runs the script, may have it: the report warns that the statement may fail"
+ONE_BLOCK = "it only fails when the script runs in one transaction: with a BEGIN in the script see test_refused_session.py"
+SERVER = "the snapshot does not have the languages, encodings and files of the server"
+INHERITED = "the constraints of a table that the script gives a parent, or whose parent the script changes, are not followed"
 NOT_REPORTED = {
+    **dict.fromkeys(["FETCH nosuch", "DECLARE c CURSOR FOR SELECT id FROM p; FETCH d", "UPDATE p SET t='x' WHERE CURRENT OF nosuch", "CLOSE nosuch", "MOVE nosuch",
+                     "EXECUTE nosuch", "DEALLOCATE nosuch", "CREATE TABLE z AS EXECUTE nosuch", "EXPLAIN EXECUTE nosuch", "SAVEPOINT a; ROLLBACK TO b",
+                     "SAVEPOINT a; RELEASE b", 'SAVEPOINT "A"; ROLLBACK TO a', "ROLLBACK TO nosuch", "RELEASE nosuch"], SESSION),
+    **dict.fromkeys(["DECLARE c CURSOR WITH HOLD FOR SELECT * FROM lone; ALTER TABLE lone ADD c int",
+                     "DECLARE c CURSOR FOR SELECT a FROM q; ALTER TABLE q1 ADD CONSTRAINT k CHECK(b>0)",
+                     "DECLARE c CURSOR FOR SELECT a FROM q1; ALTER TABLE q ADD c int",
+                     "DECLARE c CURSOR FOR SELECT a FROM ih; ALTER TABLE ih1 ADD c int",
+                     "DECLARE c CURSOR FOR SELECT a FROM ih1; ALTER TABLE ih ADD c int",
+                     "DECLARE c CURSOR FOR SELECT id FROM vw; ALTER TABLE p ADD z int",
+                     "DECLARE c CURSOR FOR SELECT (SELECT count(*) FROM lone) FROM p; ALTER TABLE lone ADD z int",
+                     "DECLARE c CURSOR FOR SELECT id FROM p WHERE EXISTS(SELECT 1 FROM lone); ALTER TABLE lone ADD z int",
+                     "DECLARE c CURSOR FOR SELECT * FROM ih; ALTER TABLE ih1 NO INHERIT ih",
+                     "DECLARE c CURSOR FOR SELECT * FROM lone UNION ALL SELECT 1,2; ALTER TABLE lone ADD c int",
+                     "DECLARE c CURSOR FOR SELECT * FROM (SELECT * FROM lone) x; ALTER TABLE lone ADD c int"],
+                    "the plan of the cursor may leave the table out, or it is read through a view: the report warns, except for a view"),
+    "ALTER TABLE nn DROP COLUMN a; SET CONSTRAINTS nn_b DEFERRED": "which columns a CHECK of the snapshot reads is not known: it may have gone with the column",
+    "CREATE TABLE y(a int, b int) INHERITS(ih); ALTER TABLE ih INHERIT y": SCRIPT,
+    "ALTER TABLE lone ALTER b SET NOT NULL; ALTER TABLE lone ALTER b DROP NOT NULL; ALTER TABLE lone ALTER b ADD GENERATED ALWAYS AS IDENTITY": SCRIPT,
+    "CREATE TABLE y(a int); ALTER TABLE y ALTER a ADD GENERATED ALWAYS AS IDENTITY": SCRIPT,
+    **dict.fromkeys(["RESET nosuch", "SHOW nosuch", "SHOW lc_collate", "EXPLAIN (NOSUCH) SELECT 1"], "an extension can add settings and options of its own: the report warns"),
+    **dict.fromkeys(["SET TRANSACTION ISOLATION LEVEL SERIALIZABLE", "SELECT 1; SET TRANSACTION ISOLATION LEVEL SERIALIZABLE",
+                     "SET TRANSACTION READ ONLY; INSERT INTO lone(a) VALUES(1)", "SET TRANSACTION READ ONLY; CREATE TABLE z(a int)",
+                     "SET TRANSACTION READ ONLY; SELECT id FROM p FOR UPDATE", "SET TRANSACTION READ ONLY; CREATE TEMP TABLE z(a int)",
+                     "SET TRANSACTION READ ONLY; SELECT nextval('s_id_seq')", "SELECT 1; SET TRANSACTION READ ONLY; SET TRANSACTION READ WRITE",
+                     "SET transaction_read_only = on; INSERT INTO lone(a) VALUES(1)"], ONE_BLOCK),
+    **dict.fromkeys(["COPY p TO STDOUT WITH (ENCODING 'nosuch')", "DO LANGUAGE nosuch 'x'", "LOAD 'nosuch'"], SERVER),
+    **dict.fromkeys(["CREATE TABLE z() INHERITS(nn); ALTER TABLE z DROP CONSTRAINT nn_b", "ALTER TABLE q ADD CONSTRAINT k CHECK(b>0); ALTER TABLE q1 DROP CONSTRAINT k",
+                     "CREATE TABLE z PARTITION OF q FOR VALUES FROM (300) TO (400); ALTER TABLE z DROP CONSTRAINT nosuch",
+                     "ALTER TABLE ih ADD CONSTRAINT k CHECK(b>0); ALTER TABLE ih1 ADD CONSTRAINT k CHECK(b>1)",
+                     "ALTER TABLE ih ALTER a SET NOT NULL; ALTER TABLE ih1 ALTER a DROP NOT NULL"], INHERITED),
+    "CREATE TABLE z(a int REFERENCES q); ALTER TABLE z DROP CONSTRAINT z_a_fkey1": "PostgreSQL gives a foreign key to a partitioned table more constraints, whose names are not followed",
+    "CREATE CONSTRAINT TRIGGER ct AFTER INSERT ON lone FOR EACH ROW EXECUTE FUNCTION trf(); ALTER TABLE lone DROP CONSTRAINT ct": "the constraint of a constraint trigger is not followed",
+    "CREATE TABLE z(id serial); DROP SEQUENCE z_id_seq CASCADE; INSERT INTO z DEFAULT VALUES": "the NOT NULL columns of a new table are not checked in INSERT",
+    "PREPARE s1 AS UPDATE p SET t=$1 WHERE id=$2; EXECUTE s1('x', 'y')": "only the types that PREPARE lists are compared with the values",
+    "PREPARE s1 AS SELECT * FROM lone; ALTER TABLE lone ADD COLUMN c int; EXECUTE s1": "whether the result of a prepared statement changed is not checked",
+    "EXPLAIN SELECT id FROM p WHERE id=$1": "a parameter without PREPARE stands for a value that the application gives",
+    "EXPLAIN CREATE TABLE p AS SELECT 1 AS a": "what EXPLAIN would create is not checked",
     "CREATE UNIQUE INDEX ON p(t)": DATA,
     "UPDATE p SET id=999999 WHERE id=2999": DATA,
     "INSERT INTO p(id) VALUES(1) ON CONFLICT(u) DO UPDATE SET t='z'": DATA,
@@ -69,7 +110,6 @@ NOT_REPORTED = {
         "the foreign key to the parent also holds a partition that the script creates",
     "CREATE TABLE n(a text) PARTITION BY RANGE(a); CREATE TABLE n1 PARTITION OF n FOR VALUES FROM ('a') TO ('m'); CREATE TABLE n2 PARTITION OF n FOR VALUES FROM ('b') TO ('z')":
         "the order of texts depends on the collation",
-    "DECLARE cu CURSOR FOR SELECT id FROM p; UPDATE p SET t='x' WHERE CURRENT OF cu": "depends on the session",
     **dict.fromkeys(["INSERT INTO lone(a,b) SELECT 'x',1 UNION SELECT 'y',2", "SELECT 1 UNION SELECT 'x'",
                      "SELECT id FROM p UNION SELECT 'x'", "SELECT NULL UNION SELECT NULL UNION SELECT 1",
                      "CREATE TABLE z PARTITION OF q FOR VALUES FROM (10+90) TO (300)"], TYPES),
@@ -170,7 +210,7 @@ def _held(conn) -> set[tuple[int, str]]:
 
 def _run(dsn: str, script: str) -> tuple[int | None, str, dict[str, int]]:
     """(the index of the statement that fails, its error, the locks the last statement adds)."""
-    with psycopg.connect(dsn, options="-c search_path=g") as conn:
+    with psycopg.connect(dsn, options="-c search_path=g", prepare_threshold=None) as conn:     # it would run DEALLOCATE ALL after DDL
         relations = {oid: (name, kind) for oid, name, kind in conn.execute(RELATIONS)}
         before: set[tuple[int, str]] = set()
         for i, stmt in enumerate(parse(script).statements):

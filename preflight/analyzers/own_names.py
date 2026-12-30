@@ -22,7 +22,7 @@ from typing import TYPE_CHECKING, Any, Iterable
 from pglast import ast, enums, parse_sql
 
 from preflight.analyzers import functions
-from preflight.metadata.models import Snapshot
+from preflight.metadata.models import Dependency, Snapshot
 from preflight.parser.models import TableRef
 
 if TYPE_CHECKING:
@@ -45,11 +45,13 @@ class Own:
     identity: bool = False                      # the sequence of an identity column
     inherited: bool = False                     # the index of a partition that belongs to one of the parent
     first: str | None = None                    # the name of the index in the snapshot
+    deferrable: bool | None = None              # the constraint; None: not known
+    primary: frozenset[str] = frozenset()       # the key columns, when it is the index of the primary key
 
 
 def of_snapshot(snapshot: Snapshot) -> dict[str, Own]:
     found = {f"{t.schema}.{i.name}": Own(t.qualified, "i", None if None in i.columns or i.is_partial else frozenset(i.columns), i.constraint, i.definition, inherited=i.is_inherited,
-                                           first=f"{t.schema}.{i.name}")
+                                           first=f"{t.schema}.{i.name}", primary=frozenset(i.key_columns or i.columns) - {None} if i.is_primary else frozenset())
              for t in snapshot.tables for i in t.indexes}
     return found | {f"{u.schema}.{u.name}": Own(f"{u.table_schema}.{u.table}", "S", frozenset({u.column}), identity=u.identity)
                     for u in snapshot.sequence_usage or () if (u.identity if u.owned is None else u.owned)}
@@ -73,11 +75,28 @@ def column_renamed(o: "ScriptObjects", table: str, column: str, to: str) -> None
     for name, own in list(o.owned.items()):
         columns = own.columns if own.columns is not None else _columns(own.definition) if own.table == table else None
         if own.table == table and columns is not None and column in columns:
-            o.owned[name] = replace(own, columns=columns - {column} | {to})
+            o.owned[name] = replace(own, columns=columns - {column} | {to}, primary=own.primary - {column} | {to} if column in own.primary else own.primary)
 
 
 def with_constraint(o: "ScriptObjects", table: str, constraint: str) -> set[str]:
     return {name for name, own in o.owned.items() if own.table == table and own.constraint == constraint}
+
+
+def primary_key(o: "ScriptObjects", table: str) -> Own | None:
+    return next((own for name, own in o.owned.items() if own.table == table and own.primary and name not in o.unsure), None)
+
+
+def deferrable(constraints: Iterable[Any]) -> set[int]:
+    """The id of each constraint that is DEFERRABLE. Next to a column, the word is an element of its own that follows it."""
+    found, last = set(), None
+    for k in constraints:
+        if k.contype == _CONSTR.CONSTR_ATTR_DEFERRABLE and last is not None or k.contype == _CONSTR.CONSTR_ATTR_DEFERRED and last is not None:
+            found.add(id(last))
+        elif k.contype not in {_CONSTR.CONSTR_ATTR_NOT_DEFERRABLE, _CONSTR.CONSTR_ATTR_IMMEDIATE}:
+            last = k
+            if k.deferrable:
+                found.add(id(k))
+    return found
 
 
 def below_unsure(o: "ScriptObjects", tables: Iterable[str]) -> None:
@@ -120,7 +139,7 @@ def object_name(first: str, second: str | None, label: str) -> str:
 def _free(o: "ScriptObjects", resolver: "Resolver", schema: str, first: str, second: str | None, label: str, constraint: bool) -> str:
     """ChooseRelationName: a number is added while the name is taken; one of a constraint must not be that of another."""
     composite = {f"{t.schema}.{t.name}" for t in resolver.snapshot.types if t.kind == "composite"} - o.dropped_types
-    others = _constraints(o, resolver, schema) if constraint else set()
+    others = constraints_in(o, resolver, schema) if constraint else set()
     if f"{schema}.{object_name(first, second, label)}" in o.created_types:
         o.unnamed_in.add(schema)            # a composite type takes the name, an enum or a domain does not
     n = 0
@@ -131,13 +150,13 @@ def _free(o: "ScriptObjects", resolver: "Resolver", schema: str, first: str, sec
         n += 1
 
 
-def _constraints(o: "ScriptObjects", resolver: "Resolver", schema: str) -> set[str]:
-    snap, gone, start = resolver.snapshot, resolver.dropped_constraints, f"{schema}."
-    there = {(t.qualified, c.name) for t in snap.tables if t.schema == schema for c in t.constraints}
-    there |= {(f"{f.schema}.{f.table}", f.name) for f in snap.foreign_keys if f.schema == schema}
-    there = {(t, c) for t, c in there if t not in o.dropped and t not in o.created and (t, c) not in gone and (t, "") not in gone}
-    there |= {(t, c) for t, names in o.constraints.items() if t.startswith(start) and t not in o.dropped for c in names if (t, c) not in gone}
-    return {c for _, c in there} | {own.constraint for own in o.owned.values() if own.constraint and own.table.startswith(start)}
+def constraints_in(o: "ScriptObjects", resolver: "Resolver", schema: str) -> set[str]:
+    """The names of the constraints in a schema."""
+    start, gone = f"{schema}.", resolver.dropped_constraints
+    found = {c for t, names in o.table_constraints.items() if t.startswith(start) for c in names}
+    found |= {c for t, names in o.constraints.items() if t.startswith(start) and t not in o.dropped and t not in o.table_constraints
+              for c in names if (t, c) not in gone}
+    return found | {own.constraint for own in o.owned.values() if own.constraint and own.table.startswith(start)}
 
 
 def _index_columns(params: Iterable[Any]) -> list[str]:
@@ -158,7 +177,7 @@ def _index_columns(params: Iterable[Any]) -> list[str]:
     return out
 
 
-def _joined(columns: list[str]) -> str:
+def joined(columns: list[str]) -> str:
     """ChooseIndexNameAddition."""
     text = ""
     for c in columns:
@@ -201,7 +220,7 @@ def note(o: "ScriptObjects", node: Any, resolver: "Resolver", before: list[str] 
             return          # IF NOT EXISTS, or an error
         if any(e.expr is not None and _name_of(e.expr)[0] is None for e in params):
             o.unnamed_in.add(schema)
-        name = f"{schema}.{node.idxname}" if node.idxname else _free(o, resolver, schema, bare, _joined(_index_columns(params)), "idx", False)
+        name = f"{schema}.{node.idxname}" if node.idxname else _free(o, resolver, schema, bare, joined(_index_columns(params)), "idx", False)
         _add(o, resolver, name, Own(table, "i", _used(node)))
         o.new_indexes[name] = node
     elif isinstance(node, ast.AlterTableStmt):
@@ -243,17 +262,22 @@ def _new_sequence(o: "ScriptObjects", resolver: "Resolver", table: str, column: 
     given = next(([p.sval for p in x.arg] for x in options or () if x.defname == "sequence_name"), None)
     name = f"{given[-2] if len(given) > 1 else schema}.{given[-1]}" if given else _free(o, resolver, schema, bare, column, "seq", False)
     _add(o, resolver, name, Own(table, "S", frozenset({column}), identity=identity))
+    if not identity:
+        o.edges.append(Dependency("default", column, table, "relation", name))
 
 
-def _keys(o: "ScriptObjects", resolver: "Resolver", table: str, constraints: Iterable[tuple[Any, str | None]]) -> None:
+def _keys(o: "ScriptObjects", resolver: "Resolver", table: str, constraints: Iterable[tuple[Any, str | None]], later: set[int] | None = None) -> None:
     """The indexes of primary keys, unique and exclusion constraints; that of the primary key is made first."""
     schema, _, bare = table.rpartition(".")
+    constraints = list(constraints)
+    later = later if later is not None else deferrable(k for k, _ in constraints)
     seen: set[tuple] = set()
     for k, column in sorted((x for x in constraints if x[0].contype in _KEYS), key=lambda x: x[0].contype != _CONSTR.CONSTR_PRIMARY):
         if k.indexname:
             old = f"{schema}.{k.indexname}"
             if (own := o.owned.get(old)) is not None:
-                o.owned[old] = replace(own, constraint=k.conname or k.indexname)
+                o.owned[old] = replace(own, constraint=k.conname or k.indexname, deferrable=id(k) in later,
+                                       primary=own.columns or frozenset() if k.contype == _CONSTR.CONSTR_PRIMARY else frozenset())
                 if k.conname and k.conname != k.indexname:
                     _moved(o, resolver, old, f"{schema}.{k.conname}")
             continue
@@ -267,9 +291,10 @@ def _keys(o: "ScriptObjects", resolver: "Resolver", table: str, constraints: Ite
             if (key := (tuple(named), tuple(including))) in seen:       # one index does for both
                 continue
             seen.add(key)
-        first = None if k.contype == _CONSTR.CONSTR_PRIMARY else _joined([*named, *including])
+        first = None if k.contype == _CONSTR.CONSTR_PRIMARY else joined([*named, *including])
         name = f"{schema}.{k.conname}" if k.conname else _free(o, resolver, schema, bare, first, _KEYS[k.contype], True)
-        _add(o, resolver, name, Own(table, "i", frozenset({*used, *including}), name.rpartition(".")[2]))
+        _add(o, resolver, name, Own(table, "i", frozenset({*used, *including}), name.rpartition(".")[2], deferrable=id(k) in later,
+                                    primary=frozenset(named) if k.contype == _CONSTR.CONSTR_PRIMARY else frozenset()))
 
 
 def _alter(o: "ScriptObjects", node: Any, resolver: "Resolver", before: list[str] | None) -> None:
@@ -298,8 +323,9 @@ def _alter(o: "ScriptObjects", node: Any, resolver: "Resolver", before: list[str
             o.unnamed_in.add(resolver.relation(TableRef(k.def_.name.relname, k.def_.name.schemaname))[0].rpartition(".")[0])
     if any(c.contype in _KEYS for c, _ in keys) and _partitioned(o, resolver, table):
         o.unnamed_in.add(schema)
+    later = deferrable(k for k, _ in keys)
     for one in keys:            # each is a command of its own: two equal ones make two indexes
-        _keys(o, resolver, table, [one])
+        _keys(o, resolver, table, [one], later)
 
 
 def moved(o: "ScriptObjects", resolver: "Resolver", old: str, new: str) -> None:
@@ -330,4 +356,4 @@ def _moved(o: "ScriptObjects", resolver: "Resolver", old: str, new: str) -> None
     _add(o, resolver, new, own)
 
 
-__all__ = ["Own", "below_unsure", "column_renamed", "moved", "note", "object_name", "of_snapshot", "with_column", "with_constraint"]
+__all__ = ["Own", "below_unsure", "column_renamed", "constraints_in", "deferrable", "joined", "moved", "note", "object_name", "of_snapshot", "primary_key", "with_column", "with_constraint"]

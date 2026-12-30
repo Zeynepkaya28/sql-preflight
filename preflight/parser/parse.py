@@ -959,7 +959,7 @@ def _describe(stmt: ast.Node) -> tuple[str, StatementCategory, DdlInfo | None, l
 
     if isinstance(stmt, ast.ExplainStmt):
         analyze = any(
-            isinstance(o, ast.DefElem) and o.defname == "analyze" and (o.arg is None or _deparse(o.arg) != "false")
+            isinstance(o, ast.DefElem) and o.defname == "analyze" and (o.arg is None or _deparse(o.arg).strip("'").lower() not in {"false", "off", "0"})
             for o in stmt.options or ()
         )
         if analyze:

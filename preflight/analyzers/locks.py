@@ -297,8 +297,6 @@ class LockAnalyzer:
         it replaces the rule-based estimate used for the lock duration. ``rebuilt``: the existing
         indexes it rebuilt there. ``effects``: everything that was measured there."""
         if stmt.category is StatementCategory.TRANSACTION or stmt.statement_type in {"SET", "RESET", "SHOW"}:
-            if stmt.statement_type not in {"SET", "RESET"}:
-                return None
             setting = LockReport(held_until="transaction" if ctx.in_transaction else "statement")
             refused.check_setting(self, stmt, setting)
             return setting if setting.notes else None
@@ -436,6 +434,19 @@ class LockAnalyzer:
         for where, effects in hidden_calls.follow(r, sources):
             self._effects(effects, where, locks, report)
 
+    def _copied_defaults(self, stmt: ParsedStatement, locks: "_LockSet") -> None:
+        """INHERITS, PARTITION OF and LIKE ... INCLUDING DEFAULTS read the sequences that the copied defaults name."""
+        node = _parse_sql(stmt.sql)[0].stmt
+        if not isinstance(node, _ast.CreateStmt):
+            return
+        sources = [*(node.inhRelations or ()), *(e.relation for e in node.tableElts or () if isinstance(e, _ast.TableLikeClause)
+                                                 and e.options & _enums.TableLikeOption.CREATE_TABLE_LIKE_DEFAULTS)]
+        names = {self.resolver.relation(TableRef(s.relname, s.schemaname))[0] for s in sources}
+        objects = self.resolver.objects
+        for sequence in sorted({e.on for e in objects.edges if e.kind == "default" and e.relation in names and e.on_kind == "relation"
+                                and objects.kind_of(e.on, self.resolver) == "S"}):
+            locks.add(sequence, STATEMENT_LOCKS["CREATE TABLE LIKE"], msg("kopyalanan varsayılan değer onu kullanıyor", "a copied default uses it"))
+
     def _missing_tables(self, stmt: ParsedStatement, locks: _LockSet, report: LockReport) -> None:
         """A table that neither the snapshot nor the script has: its foreign keys, partitions, children, triggers and
         size are not known, so neither is what else the statement locks, nor for how long."""
@@ -452,7 +463,8 @@ class LockAnalyzer:
             refs += [TableRef.parse(name) for name in named]
         for ref in refs:
             name, exists = r.relation(ref)
-            if exists or r.is_created_in_script(ref) or name in r.indexes_in_script or name in self.views_in_script or name not in locks.locks:
+            if exists or r.is_created_in_script(ref) or name in r.indexes_in_script or name in self.views_in_script or name not in locks.locks \
+                    or (name in r.objects.created and r.objects.kind_of(name, r) == "S"):
                 continue
             why = r.why_unsure(ref)
             if why is not None:
@@ -692,6 +704,7 @@ class LockAnalyzer:
             partition_parents = set(ddl.options.get("partition_of") or [])
             inherited = set(ddl.options.get("inherits") or []) - set(ddl.options.get("references") or [])
             like = set(ddl.options.get("like") or []) - set(ddl.options.get("references") or [])
+            self._copied_defaults(stmt, locks)
             for ref in stmt.tables_read + [r for r in stmt.tables_written if r.qualified in partition_parents]:
                 if ref.qualified in partition_parents:
                     locks.add(q(ref), STATEMENT_LOCKS["CREATE TABLE PARTITION OF"], "CREATE TABLE ... PARTITION OF")

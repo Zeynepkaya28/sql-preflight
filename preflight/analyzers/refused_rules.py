@@ -141,12 +141,15 @@ def _names(c: "_Check", table: str, constraints: list[tuple[Any, str | None]]) -
 
 
 def setting(c: "_Check", node: Any) -> None:
-    """SET name = value and RESET name."""
-    if not isinstance(node, ast.VariableSetStmt) or not node.name or "." in node.name:
+    """SET name = value, RESET name and SHOW name."""
+    if not isinstance(node, (ast.VariableSetStmt, ast.VariableShowStmt)) or not node.name or "." in node.name:
         return
     known = catalog.setting(node.name)
     kinds = enums.VariableSetKind
-    if node.kind not in {kinds.VAR_SET_VALUE, kinds.VAR_SET_DEFAULT, kinds.VAR_RESET, kinds.VAR_SET_CURRENT}:
+    if isinstance(node, ast.VariableShowStmt):
+        if known is not None or node.name.lower() == "all":
+            return
+    elif node.kind not in {kinds.VAR_SET_VALUE, kinds.VAR_SET_DEFAULT, kinds.VAR_RESET, kinds.VAR_SET_CURRENT}:
         return
     if known is None and node.name.lower() in _NOT_LISTED:
         return

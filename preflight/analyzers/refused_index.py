@@ -15,7 +15,7 @@ from typing import TYPE_CHECKING, Any, Iterable
 from pglast import ast, enums
 from pglast.stream import RawStream
 
-from preflight.analyzers import catalog, refused_queries, refused_shape
+from preflight.analyzers import catalog, own_names, refused_queries, refused_shape
 from preflight.i18n import msg
 from preflight.parser.models import TableRef
 
@@ -101,11 +101,10 @@ def create_index(c: "_Check", node: Any, name: str, columns: "refused_queries.Co
     operator_classes(c, method, keys, name, columns)
 
 
-def _alter_constraint(c: "_Check", name: str, constraint: str) -> None:
+def _alter_constraint(c: "_Check", name: str, constraint: str, k: Any) -> None:
     """PostgreSQL 18 can change whether a foreign key is enforced, not whether a CHECK is."""
-    table = c.table(name)
-    found = next((k for k in table.constraints if k.name == constraint), None) if table is not None else None
-    if found is not None and found.type == "c" and not c._constraint_gone(name, constraint):
+    found = c.o.table_constraints.get(name, {}).get(constraint)
+    if found is not None and (found.kind == "c" or (found.kind == "n" and (k.alterDeferrability or k.alterEnforceability))):
         _fails(c, "WRONG_OBJECT_KIND", f"{constraint} bir FOREIGN KEY değil; ALTER CONSTRAINT onu değiştiremez", f"{constraint} is not a foreign key; ALTER CONSTRAINT cannot change it")
 
 
@@ -345,14 +344,14 @@ def _alter(c: "_Check", node: Any) -> None:
         elif k.subtype in {_AT.AT_AlterConstraint, _AT.AT_ValidateConstraint}:
             _of_index(c, name, k)
             if k.subtype == _AT.AT_AlterConstraint:
-                _alter_constraint(c, name, k.def_.conname)
+                _alter_constraint(c, name, k.def_.conname, k.def_)
 
 
 def _of_index(c: "_Check", name: str, k: Any) -> None:
     """ALTER CONSTRAINT and VALIDATE CONSTRAINT on a primary key, unique or exclusion constraint."""
-    table, validate = c.table(name), k.subtype == _AT.AT_ValidateConstraint
+    validate = k.subtype == _AT.AT_ValidateConstraint
     constraint = k.name if validate else k.def_.conname
-    if table is None or not any(ix.constraint == constraint for ix in table.indexes) or c._constraint_gone(name, constraint):
+    if not own_names.with_constraint(c.o, name, constraint) - c.o.unsure:
         return
     if validate:
         _fails(c, "WRONG_OBJECT_KIND", f"{constraint} bir indeks kısıtı; VALIDATE CONSTRAINT yalnızca FOREIGN KEY, CHECK ve NOT NULL içindir",

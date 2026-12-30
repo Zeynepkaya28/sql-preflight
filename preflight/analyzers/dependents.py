@@ -19,7 +19,8 @@ from typing import TYPE_CHECKING, Any, Iterable, NamedTuple
 from pglast import ast, enums, parse_sql
 from pglast.stream import RawStream
 
-from preflight.analyzers import functions, own_names
+from preflight.analyzers import constraint_names, functions, own_names
+from preflight.analyzers.session_state import Session
 from preflight.i18n import msg
 from preflight.metadata.models import Dependency, EventTrigger, Rule, Snapshot, Table, Trigger, View
 from preflight.parser.models import TableRef
@@ -32,6 +33,7 @@ VIEWS = {"view", "materialized view"}
 USES_COLUMN_TYPE = VIEWS | {"rule", "policy", "trigger", "generated column", "publication", "function"}
 # statements after which the snapshot may no longer describe what is there: their code is not read
 _OPAQUE = {"DO", "CALL", "EXECUTE", "CREATE EXTENSION", "ALTER EXTENSION", "DROP EXTENSION", "IMPORT FOREIGN SCHEMA"}
+_KIND_MADE = {"CREATE SEQUENCE": "S", "CREATE VIEW": "v", "CREATE OR REPLACE VIEW": "v", "CREATE MATERIALIZED VIEW": "m", "CREATE FOREIGN TABLE": "f"}
 _ANY = "*"          # a dependency of a view the script creates: which columns it uses is only known by their names
 _EVERY = "**"       # the same for a view on one table only: a column with that name is certainly that table's
 
@@ -85,7 +87,7 @@ class ScriptObjects:
         self.gone: set[str] = set()                         # those of them that were really dropped
         self.left_partitions: set[str] = set()              # DETACH PARTITION, and not attached again
         self.detached: set[str] = set()                     # tables that left their parent, or joined another
-        self.made: dict[str, str] = {}                      # views (v) and materialized views (m) of the script, and what it renamed
+        self.made: dict[str, str] = {}                      # pg_class.relkind of what the script created or renamed
         self.created_views: set[str] = set()                # views the script creates or renames
         self.index_tables: dict[str, str] = {}              # the script's indexes -> their tables
         self.checks: dict[tuple[str, str], frozenset[str]] = {}            # the script's named CHECKs: (table, name) -> columns
@@ -94,7 +96,10 @@ class ScriptObjects:
         self.enforced: dict[tuple[str, str], bool] = {}     # foreign keys after ALTER CONSTRAINT ... [NOT] ENFORCED
         self.constraints: dict[str, set[str]] = {}          # the named ones the script added
         self.renamed_constraints: dict[tuple[str, str], str] = {}           # (table, name now) -> its name in the snapshot
-        self.unnamed_constraints: set[str] = set()          # tables that got constraints whose names are not given
+        self.unnamed_constraints: set[str] = set()          # tables that have constraints whose names are not known
+        self.table_constraints = constraint_names.of_snapshot(snapshot)     # table -> name -> what it is; not those with an index
+        self.session = Session()                            # cursors, prepared statements, the mode of the transaction
+        self.truncated: set[str] = set()
         self.keys_added: set[str] = set()                   # tables that got a primary key, unique constraint or index
         self.unique_keys: dict[str, list[frozenset[str]] | None] = {}      # the script's: table -> the columns of each; None: not certain
         self.new_indexes: dict[str, Any] = {}               # the script's: name -> its CREATE INDEX
@@ -253,6 +258,8 @@ class ScriptObjects:
             before = self.columns_of(resolver.table(table), table)
         self._note(stmt, node, resolver)
         own_names.note(self, node, resolver, before)
+        constraint_names.note(self, node, resolver, before)
+        self.session = self.session.after(node, stmt, resolver)
 
     def _note(self, stmt: Any, node: Any, resolver: "Resolver") -> None:
         from preflight.analyzers import refused_ddl
@@ -261,6 +268,7 @@ class ScriptObjects:
         self._note_names(node, resolver)
         self._note_event_trigger(node, resolver)
         refused_ddl.note(self, node, resolver)
+        self.truncated |= {resolver.relation(m.table)[0] for m in stmt.modifications if m.operation == "TRUNCATE"}
         if stmt.statement_type in _OPAQUE or functions.may_write(stmt.functions_called, resolver, resolver.functions_in_script):
             self.opaque = True
         self._note_calls(stmt, resolver)
@@ -409,9 +417,12 @@ class ScriptObjects:
         return {name: copy.copy(value) for name, value in vars(self).items()}
 
     def restore(self, state: dict[str, Any]) -> None:
+        now = self.session
         vars(self).update({name: copy.copy(value) for name, value in state.items()})
+        self.session = self.session.rolled_back(now)
 
     def committed(self) -> None:
+        self.session = self.session.committed()
         self.new_labels = {}
         self.temporary = {name: False for name, on_commit_drop in self.temporary.items() if not on_commit_drop}
 
@@ -425,6 +436,8 @@ class ScriptObjects:
         self._remove(relations, gone)
         self.functions_gone |= self._only([name.partition("(")[0] for kind, _, name in gone if kind == "function"], resolver)
         for r in reached:
+            if r.dependency.kind == "default" and (known := self.emptiness_of(resolver, r.dependency.relation, r.dependency.name)) is not None:
+                self.empties[r.dependency.relation, r.dependency.name] = known[0], False
             if r.dependency.kind in {"column", "generated column"}:
                 name = r.dependency.relation
                 self.columns.setdefault(name, self.columns_of(resolver.table(name), name))
@@ -443,6 +456,8 @@ class ScriptObjects:
                       and (e.kind, e.relation, e.name) not in objects]
         for name in relations:
             self.columns.pop(name, None)
+            self.table_constraints.pop(name, None)
+            self.unnamed_constraints.discard(name)
             for own in (self.triggers, self.rules):
                 for key in [k for k in own if k[0] == name]:
                     del own[key]
@@ -454,6 +469,7 @@ class ScriptObjects:
         self._remove(going)
         for key in [k for found in (self.foreign_keys, self.checks) for k, columns in found.items() if k[0] == table and column in columns]:
             self._drop_constraint(*key)
+        constraint_names.column_dropped(self, table, column)
         if (left := self.columns.get(table)) is not None:
             self.columns[table] = [c for c in left if c != column]
         self.edges = [e for e in self.edges if not (e.relation == table and e.name == column and e.kind in {
@@ -465,7 +481,8 @@ class ScriptObjects:
             return
         columns = tuple(c for c in columns if c)
         # the name PostgreSQL gives: https://www.postgresql.org/docs/18/sql-createtable.html
-        name = name or "_".join([child.rpartition(".")[2], *columns, "fkey"])
+        name = name or constraint_names.free(self, resolver, *child.rsplit(".", 1), own_names.joined(columns), "fkey",
+                                             {e.name for e in self.edges if e.kind == "constraint" and e.relation == child})
         table = resolver.table(on)
         key = next((ix for ix in table.indexes if ix.is_primary), None) if table is not None else None
         referenced = list(referenced) or list((key.key_columns or key.columns) if key is not None else [])
@@ -475,6 +492,8 @@ class ScriptObjects:
     def _drop_constraint(self, table: str, name: str) -> None:
         self._drop_foreign_key(table, name)
         self.checks.pop((table, name), None)
+        if name in self.table_constraints.get(table, ()):
+            self.table_constraints[table] = {n: c for n, c in self.table_constraints[table].items() if n != name}
         if name in self.constraints.get(table, ()):
             self.constraints[table] = self.constraints[table] - {name}
 
@@ -555,8 +574,8 @@ class ScriptObjects:
             self.created.add(name)
             self.dropped.discard(name)
             self.unsure.discard(name)
-            self.made.pop(name, None)
-            self.columns[name] = options.get("columns")
+            self.made[name] = _KIND_MADE.get(op, "r")
+            self.columns[name] = options.get("columns") if op != "CREATE SEQUENCE" else ["last_value", "log_cnt", "is_called"]
             self._describe(stmt, name, resolver)
             for key, columns, parent, referenced in options.get("foreign_keys") or []:
                 self._add_foreign_key(resolver, name, key, columns, parent, referenced)
@@ -564,7 +583,6 @@ class ScriptObjects:
                 self.created_views.add(name)
             if "VIEW" in op:
                 kind = "materialized view" if "MATERIALIZED" in op else "view"
-                self.made[name] = "m" if "MATERIALIZED" in op else "v"
                 self._mentions[name] = _mentioned(stmt.sql)
                 under = list(dict.fromkeys(resolver.relation(t)[0] for t in stmt.tables_read))
                 self.edges += [Dependency(kind, ref.name, name, "relation", t, _EVERY if len(under) == 1 else _ANY) for t in under]
@@ -631,6 +649,7 @@ class ScriptObjects:
                 self.view_columns = {**self.view_columns, old: {**names, was: to}}
             for name in family(resolver, old):
                 own_names.column_renamed(self, name, column, to)
+                constraint_names.column_renamed(self, name, column, to)
                 for found in (self.foreign_keys, self.checks):
                     for key in [k for k, columns in found.items() if k[0] == name and column in columns]:
                         found[key] = type(found[key])(to if c == column else c for c in found[key])
@@ -660,11 +679,13 @@ class ScriptObjects:
     def kind_of(self, name: str, resolver: "Resolver") -> str | None:
         """pg_class.relkind at this point of the script; None when it is not there or not known."""
         if name in self.created:
-            return self.owned[name].kind if name in self.owned else self.made.get(name)
+            return self.owned[name].kind if name in self.owned else "p" if name in self.partition_keys else self.made.get(name)
         return None if name in self.dropped else resolver.relation_kinds.get(name)
 
     def constraint_renamed(self, table: str, was: str, now: str) -> None:
         self.constraints[table] = self.constraints.get(table, set()) - {was} | {now}
+        if was in self.table_constraints.get(table, ()):
+            self.table_constraints[table] = {now if n == was else n: c for n, c in self.table_constraints[table].items()}
         self.renamed_constraints[table, now] = self.renamed_constraints.pop((table, was), was)
         if (table, was) in self.foreign_keys:
             self.foreign_keys[table, now] = self.foreign_keys.pop((table, was))
@@ -698,7 +719,7 @@ class ScriptObjects:
         policies = (getattr(resolver.snapshot, "policies", None) or {}).get(old, ()) if old not in self.created else ()
         self.named |= {("POLICY", new, n): self.has_named("POLICY", old, n, set(policies))
                        for n in {*policies, *(n for kind, on, n in self.named if (kind, on) == ("POLICY", old))}}
-        if (kind := self.made.pop(old, None) if old in self.created else resolver.relation_kinds.get(old)) in {"v", "m"}:
+        if (kind := self.made.pop(old, None) if old in self.created else resolver.relation_kinds.get(old)) is not None:
             self.made[new] = kind
         self.created.discard(old)
         self.created.add(new)
@@ -707,6 +728,7 @@ class ScriptObjects:
         self.dropped.discard(new)
         self.columns.pop(old, None)
         self.columns[new] = current
+        constraint_names.moved(self, old, new)
         own_names.moved(self, resolver, old, new)
 
     def _alter(self, ddl: Any, resolver: "Resolver") -> None:
@@ -737,11 +759,9 @@ class ScriptObjects:
                 self._remove({n for n in own_names.with_column(self, target, sub.target) if self.owned[n].identity})
             if sub.raw_type == "AT_AlterConstraint" and sub.details.get("enforced") is not None:
                 self.enforced[target, sub.details["constraint"]] = sub.details["enforced"]
-            if sub.raw_type == "AT_SetNotNull" or sub.details.get("constraints"):
-                self.unnamed_constraints.add(target)
             if sub.raw_type in {"AT_SetLogged", "AT_SetUnLogged"}:
                 self.persistence_changed.add(target)
-            self.altered.add((target, sub.target))
+            self.altered |= {(name, sub.target) for name in every}
             if sub.raw_type == "AT_ColumnDefault":
                 self.edges = [e for e in self.edges if (e.kind, e.relation, e.name) != ("default", target, sub.target)]
             if sub.raw_type in {"AT_ColumnDefault", "AT_AddColumn"} and sub.details.get("default"):
@@ -757,13 +777,15 @@ class ScriptObjects:
                     else:
                         self.columns[name] = current
                         if sub.details.get("cascade"):
+                            if name not in self.created:
+                                self.foreign_keys_gone([(f"{fk.schema}.{fk.table}", fk.name) for fk in resolver.snapshot.foreign_keys
+                                                        if f"{fk.ref_schema}.{fk.ref_table}" == name and sub.target in fk.ref_columns
+                                                        and self.table_constraints.get(f"{fk.schema}.{fk.table}", {}).get(fk.name)], resolver)
                             self._forget(self.reach(column_roots(resolver, name, sub.target)), resolver)
                         self._drop_column(name, sub.target)
             elif sub.raw_type == "AT_DropConstraint" and sub.details.get("cascade"):
                 self._forget(self.reach([Root("constraint", target, sub.target)]), resolver)
-            elif sub.raw_type == "AT_AddConstraint" and not sub.target:
-                self.unnamed_constraints.add(target)
-            elif sub.raw_type == "AT_AddConstraint":
+            elif sub.raw_type == "AT_AddConstraint" and sub.target:
                 self.constraints[target] = self.constraints.get(target, set()) | {sub.target}
                 resolver.dropped_constraints.discard((target, sub.target))
                 if sub.details.get("constraint_type") == "CHECK" and sub.details.get("expression"):

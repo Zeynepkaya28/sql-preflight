@@ -17,7 +17,7 @@ from typing import TYPE_CHECKING, Any, Iterable
 from pglast import ast, enums, parse_sql
 from pglast.parser import ParseError
 
-from preflight.analyzers import catalog, functions, own_names, refused_bounds, refused_content, refused_ddl, refused_index, refused_names, refused_options, refused_queries, refused_rules, view_writes
+from preflight.analyzers import catalog, constraint_names, functions, own_names, refused_bounds, refused_content, refused_ddl, refused_index, refused_names, refused_options, refused_queries, refused_rules, refused_session, refused_utility, view_writes
 from preflight.analyzers.dependents import USES_COLUMN_TYPE, Reached, Root, column_roots, drop_roots, family, is_temporary, names
 from preflight.analyzers.lock_catalog import Work
 from preflight.i18n import msg
@@ -70,10 +70,14 @@ _RANK = {"numeric": 1, "decimal": 1, "real": 2, "float4": 2, "double precision":
 
 
 def check_setting(a: "LockAnalyzer", stmt: ParsedStatement, report: "LockReport") -> None:
-    """SET ROLE, SET SESSION AUTHORIZATION and SET default_tablespace name something that has to be there."""
+    """SET, RESET and SHOW, and the statements about the transaction."""
     c, node = _Check(a, stmt, report, frozenset()), parse_sql(stmt.sql)[0].stmt
+    if isinstance(node, ast.TransactionStmt):
+        refused_session.savepoint(c, node)
+        return
     refused_names.check(c, node)
     refused_rules.setting(c, node)
+    refused_session.setting(c, node)
 
 
 def check(a: "LockAnalyzer", stmt: ParsedStatement, report: "LockReport", work: Work, gone: frozenset[tuple[str, str]]) -> None:
@@ -83,6 +87,8 @@ def check(a: "LockAnalyzer", stmt: ParsedStatement, report: "LockReport", work: 
     node = parse_sql(stmt.sql)[0].stmt
     refused_queries.check(c, node)
     refused_names.check(c, node)
+    refused_session.check(c, node)
+    refused_utility.check(c, node)
     if stmt.statement_type == "EXPLAIN" and not stmt.modifications:
         return
     c.gone_relations()
@@ -217,7 +223,11 @@ class _Check:
                     tr, en = _KIND_NAMES[kind]
                     self.fails("WRONG_OBJECT_KIND", msg(f"{name} {tr}; LOCK TABLE hata verir.", f"{name} is {en}; LOCK TABLE fails."))
         elif isinstance(node, ast.AlterSeqStmt) and not node.missing_ok:
-            self._not_there(self.r.relation(TableRef(node.sequence.relname, node.sequence.schemaname))[0])
+            name = self.r.relation(TableRef(node.sequence.relname, node.sequence.schemaname))[0]
+            self._not_there(name)
+            if (kind := self.kind(name)) not in {"S", None}:
+                tr, en = _KIND_NAMES.get(kind, ("başka bir nesne", "something else"))
+                self.fails("WRONG_OBJECT_KIND", msg(f"{name} {tr}; ALTER SEQUENCE hata verir.", f"{name} is {en}; ALTER SEQUENCE fails."))
         elif isinstance(node, ast.AlterFunctionStmt) or (isinstance(node, (ast.RenameStmt, ast.DropStmt)) and not node.missing_ok):
             self._functions_there(node)
 
@@ -305,6 +315,13 @@ class _Check:
                     self.fails("WRONG_OBJECT_KIND", msg(f"{name} {tr}; {ddl.operation} hata verir.", f"{name} is {en}; {ddl.operation} fails."))
                 elif kind in {"INDEX", "SEQUENCE", "VIEW", "MATERIALIZED VIEW"} and not if_exists:
                     self._not_there(name)
+                own = self.o.owned.get(name)
+                if kind == "SEQUENCE" and own is not None and own.identity and name not in self.o.unsure:
+                    self.fails("DEPENDENTS_EXIST", msg(f"{name}, {own.table} tablosundaki bir identity kolonunun sequence'i; tek başına düşürülemez (CASCADE ile de), ifade hata verir.",
+                                                       f"{name} is the sequence of an identity column of {own.table}; it cannot be dropped on its own, not even with CASCADE, the statement fails."))
+        if kind in {"TYPE", "DOMAIN"}:
+            for obj in ddl.options["objects"]:
+                self._row_type(self.r.relation(obj.replace('"', ""))[0], ddl.operation)
         if kind in {"TYPE", "DOMAIN"} and not if_exists:
             for obj in ddl.options["objects"]:
                 ref = TableRef.parse(obj.replace('"', ""))
@@ -319,6 +336,14 @@ class _Check:
             self._drop_index()
         elif not cascade:
             self._dependents(ddl.operation, *drop_roots(self.stmt, self.r))
+
+    def _row_type(self, name: str, operation: str) -> None:
+        """Every table and view has a type of the same name, which only changes with it."""
+        kind = self.kind(name)
+        if kind in {"r", "p", "v", "m", "f"} and not any(f"{t.schema}.{t.name}" == name for t in self.r.snapshot.types):
+            tr, en = _KIND_NAMES[kind]
+            self.fails("WRONG_OBJECT_KIND", msg(f"{name} {tr}; {operation} onun satır tipine uygulanamaz, ifade hata verir.",
+                                                f"{name} is {en}; {operation} cannot be used on its row type, the statement fails."))
 
     def _captured(self, name: str) -> bool:
         """Whether a name that is not in the snapshot is really missing: its schema was read."""
@@ -615,6 +640,9 @@ class _Check:
                                                     "An INSTEAD OF trigger has to be FOR EACH ROW, without a column list or a WHEN condition; the statement fails."))
         found = self.table(name)
         if found is None:
+            if instead and kind in {"r", "p"}:
+                self.fails("WRONG_OBJECT_KIND", msg(f"{name} bir tablo; INSTEAD OF trigger yalnızca view'larda olur.",
+                                                    f"{name} is a table; only views can have INSTEAD OF triggers."))
             return
         if not node.replace and self.o.has_named("TRIGGER", name, node.trigname, {t.name for t in found.triggers}):
             self.exists(msg(f"{name} üzerinde {node.trigname} trigger'ı", f"The trigger {node.trigname} on {name}"))
@@ -668,8 +696,9 @@ class _Check:
         ddl = self.ddl
         name = self.r.relation(ddl.target_table)[0]
         subs, kind = ddl.subcommands, self.kind(name)
-        if kind in {"v", "m"}:
-            wrong = [s.action for s in subs if s.raw_type in _TABLES_ONLY or s.raw_type in (_NOT_A_VIEW if kind == "v" else {"AT_ColumnDefault"})]
+        if kind in {"v", "m", "S", "i"}:
+            other = _NOT_A_VIEW if kind == "v" else {"AT_ColumnDefault"} if kind in "mi" else {"AT_ColumnDefault", *_NOT_A_VIEW} - {"AT_SetOptions", "AT_ResetOptions"}
+            wrong = [s.action for s in subs if s.raw_type in (_TABLES_ONLY - ({"AT_SetLogged", "AT_SetUnLogged"} if kind == "S" else set())) or s.raw_type in other]
             if wrong:
                 tr, en = _KIND_NAMES[kind]
                 self.fails("WRONG_OBJECT_KIND", msg(f"{name} {tr}; {wrong[0]} hata verir.", f"{name} is {en}; {wrong[0]} fails."))
@@ -757,16 +786,13 @@ class _Check:
                                                  f"The child table {child} already has the column {column} with another type ({old}); the statement fails."))
 
     def _not_null_needed(self, name: str, constraint: str, subs: list[Any]) -> None:
-        table = self.table(name)
-        found = next((c for c in table.constraints if c.name == constraint and c.type == "n"), None) if table is not None else None
-        if found is None or not found.definition or name in self.o.columns or self.o.opaque:
+        found = self.o.table_constraints.get(name, {}).get(constraint)
+        if found is None or found.kind != "n" or len(found.columns) != 1:
             return
-        column = found.definition.removeprefix("NOT NULL ").split(" NO INHERIT")[0].strip().strip('"')
+        column = next(iter(found.columns))
         drops = {s.target for s in subs if s.raw_type in {"AT_DropConstraint", "AT_DropColumn", "AT_DropIdentity"}}
-        key = next((ix for ix in table.indexes if ix.is_primary and column in (ix.key_columns or ix.columns)), None)
-        identity = any(c.name == column and c.identity for c in table.columns) and (name, column) not in self.o.altered
-        if column not in drops and (identity or (key is not None and key.constraint not in drops
-                                                 and not self._constraint_gone(name, key.constraint or key.name))):
+        key, identity = own_names.primary_key(self.o, name), bool((self.o.state_of(self.r, name, column) or (None, None))[1])
+        if column not in drops and (identity or (key is not None and column in key.primary and key.constraint not in drops)):
             why = msg("identity kolonu", "is an identity column") if identity else msg("primary key'in parçası", "is in the primary key")
             self.fails("COLUMN_STATE", msg(f"{name}.{column} {why}; NOT NULL kısıtı düşürülemez, ifade hata verir.",
                                            f"{name}.{column} {why}; its NOT NULL constraint cannot be dropped, the statement fails."))
@@ -781,6 +807,10 @@ class _Check:
             self.fails("WRONG_OBJECT_KIND", msg(f"{name} bölümlenmiş bir tablo değil; ifade hata verir.", f"{name} is not a partitioned table; the statement fails."))
             return
         table, above = self.table(child), self.table(parent)
+        if raw == "AT_AddInherit" and (child == parent or parent in self._children(child)):
+            self.fails("NOT_ALLOWED_HERE", msg(f"{parent} zaten {child} tablosunun altında; miras döngü oluşturamaz, ifade hata verir.",
+                                               f"{parent} is already below {child}; inheritance cannot be circular, the statement fails."))
+            return
         if child in self.o.created | self.o.detached and raw in {"AT_AttachPartition", "AT_AddInherit"}:
             self._same_columns(child, parent, "Partition" in raw)
         if table is None or above is None or child in self.o.detached:
@@ -962,6 +992,7 @@ class _Check:
             self._only(name)
         found = next((c for c in table.columns if c.name == column), None) if table is not None else None
         if found is None or name in self.o.columns or (name, column) in self.o.altered or self.o.opaque:
+            self._state_now(name, column, sub, subs)
             return
         others = {s.raw_type for s in subs if s.target == column and s is not sub}
         bad = None
@@ -969,7 +1000,9 @@ class _Check:
             bad = msg("bir identity kolonu", "is an identity column")
         elif raw == "AT_ColumnDefault" and found.generated and "AT_DropExpression" not in others:
             bad = msg("üretilen bir kolon", "is a generated column")
-        elif raw == "AT_AddIdentity" and not found.not_null and "AT_SetNotNull" not in others:
+        elif raw == "AT_AddIdentity" and not found.not_null and "AT_SetNotNull" not in others and not any(
+                k.kind == "n" and column in k.columns for k in self.o.table_constraints.get(name, {}).values()) and not (
+                (key := own_names.primary_key(self.o, name)) is not None and column in key.primary):
             bad = msg("NOT NULL değil", "is not declared NOT NULL")
         elif raw == "AT_AddIdentity" and found.has_default and "AT_ColumnDefault" not in others:
             bad = msg("zaten bir varsayılan değere sahip", "already has a default value")
@@ -987,6 +1020,20 @@ class _Check:
         if bad:
             self.fails("COLUMN_STATE", msg(f"{name}.{column} {bad}; {sub.action} hata verir.", f"{name}.{column} {bad}; {sub.action} fails."))
 
+    def _state_now(self, name: str, column: str, sub: Any, subs: list[Any]) -> None:
+        """The same for a column that the script made or changed: only what it is known to be at this point."""
+        raw, others = sub.raw_type, {s.raw_type for s in subs if s.target == column and s is not sub}
+        generated, identity = self.o.state_of(self.r, name, column) or (None, None)
+        key, bad = own_names.primary_key(self.o, name), None
+        if identity and raw in {"AT_DropNotNull", "AT_ColumnDefault", "AT_AddIdentity"} and "AT_DropIdentity" not in others:
+            bad = msg("bir identity kolonu", "is an identity column")
+        elif generated and raw == "AT_ColumnDefault" and "AT_DropExpression" not in others:
+            bad = msg("üretilen bir kolon", "is a generated column")
+        elif raw == "AT_DropNotNull" and key is not None and column in key.primary and key.constraint not in {s.target for s in subs if s.raw_type == "AT_DropConstraint"}:
+            bad = msg("primary key'in parçası", "is in the primary key")
+        if bad:
+            self.fails("COLUMN_STATE", msg(f"{name}.{column} {bad}; {sub.action} hata verir.", f"{name}.{column} {bad}; {sub.action} fails."))
+
     # ----------------------------------------------------------------- constraints
 
     def _constraint_gone(self, table: str, name: str) -> bool:
@@ -994,19 +1041,10 @@ class _Check:
 
     def _constraint_names(self, table: str) -> set[str]:
         """The names that are known at this point of the script."""
-        found, own = self.table(table), self.o.constraints.get(table, set())
-        if found is None:
-            return own
-        there = {c.name for c in found.constraints} | {ix.constraint for ix in found.indexes if ix.constraint} | {
-            fk.name for fk in self.r.snapshot.foreign_keys if f"{fk.schema}.{fk.table}" == table}
-        renamed = {was for (t, _), was in self.o.renamed_constraints.items() if t == table}
-        return {name for name in there - renamed if not self._constraint_gone(table, name)} | own
+        return constraint_names.names(self.o, table)
 
     def _constraint_exists(self, table: str, name: str | None) -> bool:
-        found = self.table(table)
-        if found is None or found.definitions_incomplete or table in self.o.unnamed_constraints or name is None:
-            return True
-        if name in self._constraint_names(table):
+        if name is None or not constraint_names.known(self.o, table) or name in self._constraint_names(table):
             return True
         self.missing(msg(f"{name} kısıtı", f"constraint {name}"), table)
         return False
@@ -1024,24 +1062,21 @@ class _Check:
                                             f"The constraint {name} on {table} is inherited from {parent}; it cannot be dropped on its own, the statement fails."))
 
     def _second_primary_key(self, name: str, subs: list[Any]) -> None:
-        table = self.table(name)
-        key = next((ix for ix in table.indexes if ix.is_primary), None) if table is not None else None
-        drops = {s.target for s in subs if s.raw_type == "AT_DropConstraint"} | {s.target for s in subs if s.raw_type == "AT_DropColumn"}
-        if key is None or self._constraint_gone(name, key.constraint or key.name) or key.constraint in drops or set(key.columns) & drops:
+        key = own_names.primary_key(self.o, name)
+        drops = {s.target for s in subs if s.raw_type in {"AT_DropConstraint", "AT_DropColumn"}}
+        if key is None or key.constraint in drops or key.primary & drops:
             return
-        if name in self.o.columns and not set(key.columns) <= set(self.o.columns[name] or key.columns):
-            return              # the script dropped one of its columns, and the key with it
-        self.fails("ALREADY_EXISTS", msg(f"{name} tablosunun zaten bir primary key'i var ({key.constraint or key.name}); ifade hata verir.",
-                                         f"{name} already has a primary key ({key.constraint or key.name}); the statement fails."))
+        self.fails("ALREADY_EXISTS", msg(f"{name} tablosunun zaten bir primary key'i var ({key.constraint}); ifade hata verir.",
+                                         f"{name} already has a primary key ({key.constraint}); the statement fails."))
 
     def _add_constraint(self, name: str, sub: Any, added: list[str], subs: list[Any], only: bool) -> None:
         d, table = sub.details, self.table(name)
         kind = d["constraint_type"]
         drops = {s.target for s in subs if s.raw_type == "AT_DropConstraint"}
-        if sub.target and sub.target not in drops and table is not None and not table.definitions_incomplete:
-            same = kind == "NOTNULL" and any(c.name == sub.target and c.type == "n" and (c.definition or "").replace('"', "").startswith(
-                f"NOT NULL {(d.get('columns') or [''])[0]}") for c in table.constraints)       # it is there already: nothing to do
-            if sub.target in self.o.constraints.get(name, ()) or (not same and sub.target in self._constraint_names(name)):
+        if sub.target and sub.target not in drops:
+            have = self.o.table_constraints.get(name, {}).get(sub.target)
+            same = kind == "NOTNULL" and have is not None and have.kind == "n" and set(d.get("columns") or ()) == have.columns     # nothing to do
+            if not same and sub.target in self._constraint_names(name):
                 self.exists(msg(f"{name} üzerinde {sub.target} kısıtı", f"The constraint {sub.target} on {name}"))
                 return
             schema = name.rpartition(".")[0]
@@ -1056,10 +1091,10 @@ class _Check:
                                               kind, condition=kind == "CHECK")
         if kind == "PRIMARY":
             self._second_primary_key(name, subs)
-        if kind == "NOTNULL" and sub.target and table is not None and name not in self.o.columns:
+        if kind == "NOTNULL" and sub.target:
             column = (d.get("columns") or [None])[0]
-            old = next((c.name for c in table.constraints if c.type == "n" and c.definition in {f"NOT NULL {column}", f'NOT NULL "{column}"'}), None)
-            if old not in {None, sub.target} and old not in drops and not self._constraint_gone(name, old) and (name, column) not in self.o.altered:
+            old = next((n for n, c in self.o.table_constraints.get(name, {}).items() if c.kind == "n" and column in c.columns), None)
+            if old not in {None, sub.target} and old not in drops and "AT_DropNotNull" not in {s.raw_type for s in subs if s.target == column}:
                 self.exists(msg(f"{name}.{column} üzerinde başka adla bir NOT NULL kısıtı ({old})", f"A NOT NULL constraint with another name ({old}) on {name}.{column}"))
         if kind in {"PRIMARY", "UNIQUE"}:
             refused_content._twice(self, d.get("columns") or [], name)
@@ -1138,6 +1173,9 @@ class _Check:
 
     def _persistence(self, name: str, logged: bool) -> None:
         table = self.table(name)
+        if name in self.o.partition_keys and name in self.o.created:
+            self.fails("PERSISTENCE", msg(f"{name} bölümlenmiş; SET LOGGED / UNLOGGED yapılamaz, ifade hata verir.",
+                                          f"{name} is partitioned; SET LOGGED / UNLOGGED is not possible, the statement fails."))
         if table is None or name in self.o.persistence_changed:
             return
         if table.kind == "p":
@@ -1223,6 +1261,7 @@ class _Check:
             self.exists(f"{name} '{node.newVal}'")
 
     def alter_composite(self) -> None:
+        self._row_type(self.r.relation(self.ddl.object_name)[0], "ALTER TYPE")
         for sub in self.ddl.subcommands:
             users = self._direct([Root("type", self.r.type_name(self.ddl.object_name))])
             if sub.raw_type == "AT_AlterColumnType":
@@ -1271,7 +1310,7 @@ class _Check:
             if m.operation == "MERGE" and table is not None and any(self.o.has_named("RULE", name, r.name, {r.name}) for r in table.rules):
                 self.fails("WRONG_OBJECT_KIND", msg(f"{name} üzerinde rule var; MERGE rule'u olan bir tabloda çalışmaz, ifade hata verir.",
                                                     f"{name} has rules; MERGE does not work on a table with rules, the statement fails."))
-            if kind == "m" or (m.operation == "TRUNCATE" and kind in {"v", "S", "i"}):
+            if kind in {"m", "S"} or (m.operation == "TRUNCATE" and kind in {"v", "i"}):
                 tr, en = _KIND_NAMES[kind]
                 self.fails("WRONG_OBJECT_KIND", msg(f"{name} {tr}; {m.operation} hata verir.", f"{name} is {en}; {m.operation} fails."))
             elif m.operation == "TRUNCATE":
