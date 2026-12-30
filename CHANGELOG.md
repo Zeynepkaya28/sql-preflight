@@ -1,6 +1,6 @@
 # Changelog
 
-## Unreleased
+## 0.4.61
 
 ### Added
 
@@ -19,6 +19,11 @@
 - **`--verify-data` counted in the wrong table** in the same case, and could say that there are no duplicates although there are. The check is now `DATA_NOT_VERIFIED`.
 - `EXPLAIN` of a query on a table that the script dropped or renamed before was not reported.
 - `SELECT ... INTO t` and `EXPLAIN ANALYZE CREATE TABLE t AS ...` were errors after `t` was dropped or renamed.
+
+### Changed
+
+- **`preflight ci` and `preflight gate` can fail on a statement they let pass before**, because it is now known that PostgreSQL refuses it. `preflight rollback` refuses some scripts it accepted before
+  (`ROLLBACK_TABLE_REPLACED`).
 
 ## 0.4.60
 
