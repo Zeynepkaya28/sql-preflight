@@ -1,6 +1,6 @@
 """PostgreSQL 18's own functions, operators, casts and operator classes, and which of them a call can reach.
 
-catalog18.json holds the rows of pg_type, pg_proc, pg_operator, pg_cast and pg_opclass that every PostgreSQL 18 database has.
+catalog18.json holds the rows of pg_type, pg_proc, pg_operator, pg_cast, pg_opclass and pg_settings that every PostgreSQL 18 database has.
 tests/test_catalog.py writes it from a server and checks that it still says the same.
 
 Only one question is answered: is there any function (operator, operator class) that takes these types? "No" is certain.
@@ -11,6 +11,7 @@ https://www.postgresql.org/docs/18/typeconv-func.html, https://www.postgresql.or
 from __future__ import annotations
 
 import json
+from difflib import get_close_matches
 from functools import cache
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, NamedTuple
@@ -43,6 +44,30 @@ class Signature(NamedTuple):
     variadic: bool
     defaults: int
     volatility: str
+
+
+class Setting(NamedTuple):
+    kind: str                   # pg_settings.vartype: bool, enum, integer, real, string
+    unit: str | None
+    low: float
+    high: float
+    context: str
+    values: tuple[str, ...]
+
+
+@cache
+def _settings() -> dict[str, Setting]:
+    return {name.lower(): Setting(kind, unit, float(low or 0), float(high or 0), context, tuple(values or ()))
+            for name, kind, unit, low, high, context, values in _data()["settings"]}
+
+
+def setting(name: str) -> Setting | None:
+    """Names of settings are not case-sensitive (https://www.postgresql.org/docs/18/config-setting.html)."""
+    return _settings().get(name.lower())
+
+
+def settings_like(name: str) -> str | None:
+    return next(iter(get_close_matches(name.lower(), _settings(), 1, 0.8)), None)
 
 
 @cache

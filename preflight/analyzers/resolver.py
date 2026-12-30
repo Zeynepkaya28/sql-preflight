@@ -181,12 +181,15 @@ class Resolver:
     def _first(self, path: list[str], name: str, exists: Callable[[str], bool]) -> str | None:
         # a temporary table hides one of the same name, unless search_path names pg_temp after its schema
         # https://www.postgresql.org/docs/18/runtime-config-client.html#GUC-SEARCH-PATH
+        gone = None     # one that the script dropped is passed over, and still named when nothing else is found
         for schema in path if "pg_temp" in path else ["pg_temp", *path]:
-            if exists(f"{schema}.{name}"):
-                return schema
+            if exists(full := f"{schema}.{name}"):
+                if full not in self.objects.dropped or full in self.objects.created:
+                    return schema
+                gone = gone or schema
             if schema in self.uncovered:
                 return None
-        return None
+        return gone
 
     def new_name(self, ref: TableRef) -> str:
         """The name of a relation that a statement creates: in the first schema of search_path that is there."""
@@ -258,8 +261,7 @@ class Resolver:
 
     def owned_sequences(self, table: str, column: str | None = None) -> list[str]:
         """The sequences of identity and serial columns: they are dropped with the table or the column."""
-        return [f"{u.schema}.{u.name}" for u in self.snapshot.sequence_usage or []
-                if f"{u.table_schema}.{u.table}" == table and column in (None, u.column) and (u.identity if u.owned is None else u.owned)]
+        return [name for name, own in self.objects.owned.items() if own.kind == "S" and own.table == table and (column is None or column in own.columns)]
 
     def type_name(self, name: str) -> str:
         """The qualified name of a type, along search_path."""
@@ -448,12 +450,13 @@ class Resolver:
         return bool(self._marks)
 
     def transaction(self, stmt: Any) -> None:
-        """Called for BEGIN, COMMIT, ROLLBACK and savepoints: what the script changed since is taken back with them."""
+        """Called for BEGIN, COMMIT, ROLLBACK and savepoints: what the script changed since is taken back with them. A
+        savepoint needs a transaction block; without a BEGIN, the tool that runs the script has opened one."""
         kind = stmt.statement_type
         name = getattr(parse_sql(stmt.sql)[0].stmt, "savepoint_name", None)
         if kind in {"BEGIN", "START"} and not self._marks:
             self.objects.committed()        # what came before was not in a block
-        if (kind in {"BEGIN", "START"} and not self._marks) or (kind == "SAVEPOINT" and self._marks):
+        if (kind in {"BEGIN", "START"} and not self._marks) or kind == "SAVEPOINT":
             self._marks.append((name if kind == "SAVEPOINT" else None, [copy(c) for c in self.tracked], self.objects.state()))
         elif kind in {"ROLLBACK", "ROLLBACK TO", "RELEASE"} and self._marks:
             at = 0 if kind == "ROLLBACK" else next((i for i in range(len(self._marks) - 1, -1, -1) if self._marks[i][0] == name), None)

@@ -297,7 +297,7 @@ class LockAnalyzer:
         it replaces the rule-based estimate used for the lock duration. ``rebuilt``: the existing
         indexes it rebuilt there. ``effects``: everything that was measured there."""
         if stmt.category is StatementCategory.TRANSACTION or stmt.statement_type in {"SET", "RESET", "SHOW"}:
-            if stmt.statement_type != "SET":
+            if stmt.statement_type not in {"SET", "RESET"}:
                 return None
             setting = LockReport(held_until="transaction" if ctx.in_transaction else "statement")
             refused.check_setting(self, stmt, setting)
@@ -559,9 +559,10 @@ class LockAnalyzer:
         if op == "DROP INDEX":
             key = "DROP INDEX CONCURRENTLY" if ddl.options.get("concurrent") else "DROP INDEX"
             for name in ddl.options.get("objects", []):
-                found = self.resolver.index(name)
-                if found is None and self.resolver.relation(name)[0] in self.resolver.indexes_in_script:
-                    if (table := self.resolver.objects.index_tables.get(self.resolver.relation(name)[0])) is not None:
+                found, full = self.resolver.index(name), self.resolver.relation(name)[0]
+                table = self.resolver.objects.index_tables.get(full)        # the script made it, or gave it this name
+                if table is not None or (found is None and full in self.resolver.indexes_in_script):
+                    if table is not None:
                         locks.add(table, STATEMENT_LOCKS[key], f"{key} {name}")
                         self._to_partitions(TableRef.parse(table), STATEMENT_LOCKS[key], f"{key} {name}", locks, report)
                     continue
@@ -748,8 +749,12 @@ class LockAnalyzer:
             if ddl.target_table is not None:
                 table = self.resolver.table(ddl.target_table)
                 # ALTER INDEX also accepts a table's name, and then locks it as ALTER TABLE does
-                light = ddl.operation == "ALTER INDEX RENAME" and table is None
+                light = ddl.operation == "ALTER INDEX RENAME" and table is None and self.resolver.objects.kind_of(
+                    self.resolver.relation(ddl.target_table)[0], self.resolver) in {None, "i"}
                 locks.add(self.resolver.relation(ddl.target_table)[0], STATEMENT_LOCKS["RENAME INDEX" if light else key], ddl.operation)
+                if key == "SET SCHEMA":         # they go along (measured)
+                    for sequence in self.resolver.owned_sequences(self.resolver.relation(ddl.target_table)[0]):
+                        locks.add(sequence, STATEMENT_LOCKS["OWNED SEQUENCE"], ddl.operation)
                 if key == "RENAME" and ddl.object_type == "TRIGGER":
                     self._to_partitions(ddl.target_table, STATEMENT_LOCKS[key], ddl.operation, locks, report)
                 if key == "RENAME" and (ddl.object_type == "COLUMN" or (    # renamed in every partition and child too
@@ -1266,6 +1271,11 @@ class LockAnalyzer:
         for ref in refs:
             locks.add(self.resolver.qualified(ref), STATEMENT_LOCKS["DROP TABLE"], "DROP TABLE")
             self._to_partitions(TableRef(ref.name, ref.schema), STATEMENT_LOCKS["DROP TABLE"], "DROP TABLE", locks, report)
+            objects = self.resolver.objects
+            for e in [e for e in objects.edges if e.kind == "constraint" and e.relation == self.resolver.qualified(ref)
+                      and (e.relation, e.name) in objects.foreign_keys and e.on not in dropped]:        # the script's
+                locks.add(e.on, STATEMENT_LOCKS["FK_DROP_REFERENCED"],
+                          msg(f"{e.name} FK'si kaldırılırken referans verilen tablo", f"referenced table while dropping FK {e.name}"))
             table = self.resolver.table(ref)
             if table is None:
                 continue
@@ -1373,6 +1383,11 @@ class LockAnalyzer:
                     reason = msg(f"{fk.name} FK'si kaldırılırken referans verilen tablo", f"referenced table while dropping FK {fk.name}")
                     locks.add(fk.parent, STATEMENT_LOCKS["FK_DROP_REFERENCED"], reason)
                     self._to_partitions(TableRef.parse(fk.parent), STATEMENT_LOCKS["FK_DROP_REFERENCED"], reason, locks, report)
+            if sub.raw_type == "AT_DropConstraint" and (target, sub.target) in self.resolver.objects.foreign_keys:       # the script's
+                for parent in dict.fromkeys(e.on for e in self.resolver.objects.edges if (e.kind, e.relation, e.name) == ("constraint", target, sub.target)):
+                    reason = msg(f"{sub.target} FK'si kaldırılırken referans verilen tablo", f"referenced table while dropping FK {sub.target}")
+                    locks.add(parent, STATEMENT_LOCKS["FK_DROP_REFERENCED"], reason)
+                    self._to_partitions(TableRef.parse(parent), STATEMENT_LOCKS["FK_DROP_REFERENCED"], reason, locks, report)
             enforcing = sub.raw_type == "AT_AlterConstraint" and self._alter_enforced(sub, target, table, locks, report)
             if sub.raw_type == "AT_AddInherit" and sub.details.get("parent"):
                 locks.add(self.resolver.qualified(TableRef.parse(sub.details["parent"])), STATEMENT_LOCKS["INHERIT (parent)"],
@@ -1391,7 +1406,10 @@ class LockAnalyzer:
                 if sub.raw_type == "AT_AlterColumnType" or sub.details.get("cascade"):
                     others += [(fk.name, fk.schema, fk.table) for t in family for fk in self.resolver.foreign_keys_referencing(t)
                                if sub.target in fk.ref_columns]
-                if sub.raw_type == "AT_DropColumn":
+                if sub.raw_type == "AT_DropColumn":         # the script's own foreign keys
+                    objects = self.resolver.objects
+                    others += [(e.name, *e.on.split(".", 1)) for e in objects.edges if e.kind == "constraint" and e.relation == target
+                               and sub.target in objects.foreign_keys.get((target, e.name), ())]
                     self.resolver.dropped_constraints |= {(f"{fk.schema}.{fk.table}", fk.name) for t in family for fk in (
                         *(k for k in self.resolver.foreign_keys_from(t) if sub.target in k.columns),
                         *(k for k in self.resolver.foreign_keys_referencing(t) if sub.target in k.ref_columns))}
@@ -1454,7 +1472,8 @@ class LockAnalyzer:
         if columns is None and not any(c.name == sub.target and c.type in {"p", "u"} for c in table.constraints):
             return
         if sub.details.get("cascade") and not self._dependents_unknown(report):
-            self._drop_dependents(self.resolver.objects.reach([dependents.Root("constraint", table.qualified, sub.target)]), locks, report)
+            now = next((new for (on, new), was in self.resolver.objects.renamed_constraints.items() if (on, was) == (table.qualified, sub.target)), sub.target)
+            self._drop_dependents(self.resolver.objects.reach([dependents.Root("constraint", table.qualified, now)]), locks, report)
         # the snapshot does not say which of two keys on the same columns a foreign key depends on; the columns are
         # unknown when the table was locked while the snapshot was taken
         sure = columns is not None and columns not in keys.values()
@@ -1485,6 +1504,7 @@ class LockAnalyzer:
             reason = msg(f"CASCADE: {name} düşürülür", f"CASCADE: {name} is dropped")
             locks.add(child, STATEMENT_LOCKS["DROP TABLE"], reason, conditional=not sure)
             self._to_partitions(TableRef.parse(child), STATEMENT_LOCKS["DROP TABLE"], reason, locks, report)
+        self.resolver.objects.foreign_keys_gone(fks, self.resolver, sure)
 
     def _fk_gone(self, child: str, name: str) -> bool:
         """Whether the script dropped the foreign key earlier."""

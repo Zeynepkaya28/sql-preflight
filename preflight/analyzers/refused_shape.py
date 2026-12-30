@@ -11,6 +11,7 @@ https://www.postgresql.org/docs/18/sql-select.html#SQL-FOR-UPDATE-SHARE
 
 from __future__ import annotations
 
+import re
 from typing import TYPE_CHECKING, Any, Iterator
 
 from pglast import ast, enums
@@ -28,6 +29,8 @@ _AGGREGATES = set("""
     jsonb_object_agg jsonb_object_agg_strict jsonb_object_agg_unique jsonb_object_agg_unique_strict max min range_agg
     range_intersect_agg regr_avgx regr_avgy regr_count regr_intercept regr_r2 regr_slope regr_sxx regr_sxy regr_syy stddev
     stddev_pop stddev_samp string_agg sum var_pop var_samp variance xmlagg""".split())
+# FRAMEOPTION_* in src/include/nodes/parsenodes.h: NONDEFAULT, RANGE, GROUPS, and the four with an offset
+_FRAME_GIVEN, _FRAME_RANGE, _FRAME_GROUPS, _FRAME_OFFSET = 0x1, 0x2, 0x8, 0x7800
 _LEFT, _RIGHT, _FULL = enums.JoinType.JOIN_LEFT, enums.JoinType.JOIN_RIGHT, enums.JoinType.JOIN_FULL
 
 
@@ -151,6 +154,7 @@ def check(q: "Queries", node: Any, level: "_Level") -> None:
     order = [x.node for x in node.sortClause or ()]
     s.nested([targets, node.havingClause, order])
     _windows(s, node, [targets, order])
+    _limit(s, node)
     aggregates = any(s.aggregate(n) for n in nodes([targets, node.havingClause, order]))
     if aggregates or node.groupClause or node.havingClause is not None:
         _grouped(s, node)
@@ -165,6 +169,36 @@ def _windows(s: _Shape, node: Any, where: Any) -> None:
         name = over.refname or (over.name if over in used else None)
         if name and name not in there:
             s.fails("DOES_NOT_EXIST", f"Sorguda {name} adlı bir pencere (WINDOW) yok", f"The query has no window {name} (WINDOW)")
+    defined = {w.name: w for w in node.windowClause or ()}
+    for over in [*(o for o in used if o.name is None), *(node.windowClause or ())]:
+        base, order = defined.get(over.refname) if over.refname else None, over.orderClause
+        if base is not None:
+            if over.partitionClause or (order and base.orderClause):
+                what = "PARTITION BY" if over.partitionClause else "ORDER BY"
+                s.fails("NOT_ALLOWED_HERE", f"{over.refname} penceresinin {what}'ı değiştirilemez", f"The {what} of the window {over.refname} cannot be overridden")
+                continue
+            if base.frameOptions & _FRAME_GIVEN:
+                s.fails("NOT_ALLOWED_HERE", f"{over.refname} penceresinin bir çerçevesi (ROWS, RANGE, GROUPS) var; başka bir pencere ondan türetilemez",
+                        f"The window {over.refname} has a frame (ROWS, RANGE, GROUPS); no other window can be built on it")
+                continue
+            if base.refname:
+                continue
+            order = order or base.orderClause
+        if over.frameOptions & _FRAME_RANGE and over.frameOptions & _FRAME_OFFSET and len(order or ()) != 1:
+            s.fails("NOT_ALLOWED_HERE", "RANGE ... PRECEDING/FOLLOWING bir değerle kullanılınca ORDER BY'da tam bir kolon olmalı",
+                    "RANGE with a distance before PRECEDING or FOLLOWING needs exactly one ORDER BY column")
+        elif over.frameOptions & _FRAME_GROUPS and not order:
+            s.fails("NOT_ALLOWED_HERE", "GROUPS çerçevesi ORDER BY ister", "A GROUPS frame needs an ORDER BY")
+
+
+def _limit(s: _Shape, node: Any) -> None:
+    for clause, value in (("LIMIT", node.limitCount), ("OFFSET", node.limitOffset)):
+        if any(s.own(n) is not None for n in nodes(value)):
+            s.fails("NOT_ALLOWED_HERE", f"{clause} içinde sorgunun bir kolonu kullanılamaz", f"{clause} cannot have a column of the query")
+        elif isinstance(value, ast.A_Const) and isinstance(value.val, ast.String) and re.fullmatch(r"\s*[+-]?\d[\d_]*\s*|\s*0[xXoObB]\w+\s*", value.val.sval) is None:
+            s.fails("INVALID_VALUE", f"{clause} bir sayı ister; '{value.val.sval}' sayı değil", f"{clause} takes a number; '{value.val.sval}' is not one")
+    if node.limitOption == enums.LimitOption.LIMIT_OPTION_WITH_TIES and not node.sortClause:
+        s.fails("NOT_ALLOWED_HERE", "WITH TIES ORDER BY ister", "WITH TIES needs an ORDER BY")
 
 
 # ----------------------------------------------------------------- GROUP BY
