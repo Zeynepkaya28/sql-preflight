@@ -200,6 +200,7 @@ class Table:
     partition_key: str | None = None     # PARTITION BY ... (partitioned tables)
     partition_bound: str | None = None   # FOR VALUES ... (partitions)
     view_definition: str | None = None   # materialized views
+    populated: bool | None = None        # materialized views: False after WITH NO DATA. None: not captured
     last_analyze: str | None = None
     last_autoanalyze: str | None = None
     n_live_tup: int | None = None
@@ -266,6 +267,7 @@ class UserType:
     domain_not_null: bool = False
     domain_default: str | None = None
     domain_constraints: list[str] = field(default_factory=list)
+    domain_constraint_names: list[list[str]] | None = None  # [name, c(heck) or n(ot null)]. None: not captured
     attributes: list[list[str]] = field(default_factory=list)  # composite: [name, type]
 
 

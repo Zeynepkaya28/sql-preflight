@@ -76,6 +76,8 @@ def _create_table(c: "_Check", node: Any) -> None:
     for e in columns:
         _column(c, name, e)
     constraints = [(k, e.colname) for e in columns for k in e.constraints or ()] + [(e, None) for e in elements if isinstance(e, ast.Constraint)]
+    for e in columns:
+        _misplaced(c, name, e)
     _constraints(c, name, constraints, temporary)
     _names(c, name, constraints)
     if node.partspec is not None:
@@ -126,6 +128,18 @@ def _constraints(c: "_Check", table: str, constraints: Iterable[tuple[Any, str |
         if parent.startswith("pg_temp.") != temporary and (parent.startswith("pg_temp.") or c.taken(parent)) and parent != table:
             _fails(c, "NOT_ALLOWED_HERE", f"{table} -> {parent}: geçici bir tablo ile kalıcı bir tablo arasında FK olamaz",
                    f"{table} -> {parent}: there can be no foreign key between a temporary and a permanent table")
+
+
+def _misplaced(c: "_Check", table: str, e: Any) -> None:
+    """[NOT] ENFORCED belongs to the constraint before it, and only CHECK and REFERENCES take it."""
+    before = None
+    for k in e.constraints or ():
+        if k.contype in {_C.CONSTR_ATTR_ENFORCED, _C.CONSTR_ATTR_NOT_ENFORCED}:
+            if before not in {_C.CONSTR_CHECK, _C.CONSTR_FOREIGN}:
+                _fails(c, "NOT_ALLOWED_HERE", f"{table}.{e.colname}: [NOT] ENFORCED yalnızca CHECK ve REFERENCES'tan sonra yazılabilir", f"{table}.{e.colname}: [NOT] ENFORCED can only follow CHECK and REFERENCES")
+                return
+        elif not k.contype.name.startswith("CONSTR_ATTR"):
+            before = k.contype
 
 
 def _names(c: "_Check", table: str, constraints: list[tuple[Any, str | None]]) -> None:

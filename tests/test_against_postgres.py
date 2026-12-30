@@ -1,10 +1,11 @@
-"""About 3,000 statements and short scripts, run on PostgreSQL 18 and compared with the report:
+"""About 5,100 statements and short scripts, run on PostgreSQL 18 and compared with the report:
 
 - a statement that PostgreSQL refuses is reported as one that fails, and no other statement is;
 - every lock PostgreSQL takes on a table, view or sequence is in the report.
 
 The schema is in fixtures/against_postgres.sql, the statements in fixtures/against_postgres.txt,
-refused_queries.txt and calls_and_options.txt, one script per line. What the report leaves out on purpose is listed here with the reason, and a line that no longer needs its entry fails too.
+refused_queries.txt, calls_and_options.txt, scripts_that_follow.txt, sessions_and_options.txt and types_and_inheritance.txt, one script
+per line. What the report leaves out on purpose is listed here with the reason, and a line that no longer needs its entry fails too.
 """
 
 from __future__ import annotations
@@ -24,13 +25,13 @@ from preflight.gate import unchecked_statements
 from preflight.metadata.snapshot import take_snapshot
 from preflight.parser import parse
 
-STATEMENTS = [line for name in ("against_postgres.txt", "refused_queries.txt", "calls_and_options.txt", "scripts_that_follow.txt", "sessions_and_options.txt") for line in (FIXTURES / name).read_text(encoding="utf-8").splitlines()]
+STATEMENTS = [line for name in ("against_postgres.txt", "refused_queries.txt", "calls_and_options.txt", "scripts_that_follow.txt", "sessions_and_options.txt",
+                                                 "types_and_inheritance.txt") for line in (FIXTURES / name).read_text(encoding="utf-8").splitlines()]
 RELATIONS = "SELECT c.oid, n.nspname || '.' || c.relname, c.relkind::text FROM pg_class c JOIN pg_namespace n ON n.oid = c.relnamespace " \
             "WHERE n.nspname IN ('g', 'g2')"
 
 DATA = "whether it fails depends on the rows"
 TYPES = "the type of the expression is not worked out: UNION with a constant, or a value made with +"
-ATTRIBUTES = "attributes of composite types and rows are not checked"
 ARGUMENTS = "what the functions of a trigger, an aggregate, an operator or an extension take and return is not checked"
 BODY = "the shadow database checks the body of a function"
 SCRIPT = "what the script made of it earlier is not followed this far"
@@ -43,8 +44,47 @@ MAYBE = "which of the joined tables a column of the view belongs to is not worke
 SESSION = "the session, or the tool that runs the script, may have it: the report warns that the statement may fail"
 ONE_BLOCK = "it only fails when the script runs in one transaction: with a BEGIN in the script see test_refused_session.py"
 SERVER = "the snapshot does not have the languages, encodings and files of the server"
-INHERITED = "the constraints of a table that the script gives a parent, or whose parent the script changes, are not followed"
+INHERITED = "the constraints that partitions get from their parent are not followed"
 NOT_REPORTED = {
+    **dict.fromkeys(["DECLARE c CURSOR FOR SELECT id FROM vw; DROP TABLE p CASCADE",
+                     "DECLARE c CURSOR FOR SELECT id FROM vw; TRUNCATE p CASCADE",
+                     "DECLARE c CURSOR FOR SELECT id FROM vj; ALTER TABLE f ADD z int",
+                     "CREATE VIEW zv AS SELECT a FROM lone; DECLARE c CURSOR FOR SELECT a FROM zv; ALTER TABLE lone ADD z int",
+                     "DECLARE c CURSOR FOR SELECT a FROM va2; ALTER TABLE a2 ADD z int",
+                     "DECLARE c CURSOR FOR SELECT a FROM va2; ALTER TABLE a0 ADD z int",
+                     "DECLARE c CURSOR FOR SELECT a FROM upv; TRUNCATE lone"], "the plan of the cursor may leave the table out, or it is read through a view: the report warns"),
+    **dict.fromkeys(["CREATE MATERIALIZED VIEW m2 AS SELECT 1 AS a WITH NO DATA; CREATE VIEW v2 AS SELECT * FROM m2; SELECT * FROM v2"], "whether the query really reads what is under the view is not worked out: the report warns"),
+    **dict.fromkeys(["SELECT * FROM p TABLESAMPLE nosuch(1)",
+                     "CREATE TABLE z(a int) USING nosuch",
+                     "ALTER TABLE lone SET ACCESS METHOD nosuch",
+                     "CREATE MATERIALIZED VIEW z USING nosuch AS SELECT 1 AS a",
+                     "CREATE EXTENSION btree_gist; CREATE TABLE z(a int, b int, PRIMARY KEY(a, b WITHOUT OVERLAPS))"], "an extension could have added it: the report warns"),
+    **dict.fromkeys(["CREATE EXTENSION btree_gist; CREATE TABLE z(a int, b int4range, PRIMARY KEY(a, b WITHOUT OVERLAPS)); CREATE TABLE y(a int, b int4range, FOREIGN KEY(a, b) REFERENCES z)",
+                     "CREATE EXTENSION btree_gist; CREATE TABLE z(a int, b int4range, PRIMARY KEY(a, b WITHOUT OVERLAPS)); CREATE TABLE y(a int, b int4range, FOREIGN KEY(a, PERIOD b) REFERENCES z ON DELETE CASCADE)"], "foreign keys with PERIOD are not checked"),
+    **dict.fromkeys(["CREATE FOREIGN TABLE z(a int) SERVER nosuch",
+                     "CREATE FOREIGN TABLE z(LIKE p) SERVER nosuch",
+                     "CREATE ACCESS METHOD m2 TYPE TABLE HANDLER nosuch"], "foreign servers and access methods are not in the snapshot: the report says that the statement is not analyzed"),
+    **dict.fromkeys(["CREATE DOMAIN d2 AS int; CREATE FUNCTION zf(d2) RETURNS int LANGUAGE sql AS 'SELECT 1'; DROP DOMAIN d2",
+                     "CREATE MATERIALIZED VIEW m2 AS SELECT 1 AS a; CREATE UNIQUE INDEX k ON m2(a); DROP INDEX k; REFRESH MATERIALIZED VIEW CONCURRENTLY m2"], SCRIPT),
+    **dict.fromkeys(["SELECT * FROM p TABLESAMPLE system(200)",
+                     'SELECT JSON_VALUE(\'{"a":1}\'::jsonb, \'$..a\')',
+                     "SELECT EXISTS (SELECT 1 LIMIT -1)"], VALUES),
+    **dict.fromkeys(["SELECT JSON_VALUE(t, '$') FROM p LIMIT 1",
+                     "MERGE INTO lone USING f ON a=x WHEN NOT MATCHED THEN INSERT DEFAULT VALUES"], DATA),
+    **dict.fromkeys(["WITH RECURSIVE a(n) AS (SELECT 1 UNION ALL SELECT n+1 FROM a WHERE n<3) CYCLE n SET n USING q SELECT * FROM a",
+                     "WITH RECURSIVE a AS (SELECT 1 AS n UNION ALL SELECT n FROM (SELECT count(*)::int AS n FROM a) x WHERE n<0) SELECT * FROM a",
+                     "SELECT count(DISTINCT id ORDER BY id+1) FROM p",
+                     "SELECT GROUPING(t) FROM p GROUP BY 1"], "the shape of this query is not worked out"),
+    **dict.fromkeys(["SELECT sum(id) OVER (ORDER BY id RANGE BETWEEN 1.5 PRECEDING AND CURRENT ROW) FROM p LIMIT 1",
+                     "SELECT b'1' IS JSON",
+                     "UPDATE p SET c=ROW(1,'a','b')",
+                     "INSERT INTO ucc(x.e) VALUES ('zz')",
+                     "SELECT (pg_control_system()).nope"], TYPES),
+    **dict.fromkeys(["SELECT * FROM unnest(ARRAY[1]) AS x(a int)",
+                     "SELECT * FROM json_populate_record(NULL::comp,'{}') AS x(a int)",
+                     "SELECT * FROM pg_get_keywords() AS x(a int)",
+                     "SELECT * FROM jsonb_each('{}') AS x(a text, b jsonb)"], "what a function in FROM returns is only known when it is one plain type"),
+    **dict.fromkeys(["WITH b AS (SELECT * FROM a), a AS (SELECT 1 AS n) SELECT * FROM b"], UNKNOWN),
     **dict.fromkeys(["FETCH nosuch", "DECLARE c CURSOR FOR SELECT id FROM p; FETCH d", "UPDATE p SET t='x' WHERE CURRENT OF nosuch", "CLOSE nosuch", "MOVE nosuch",
                      "EXECUTE nosuch", "DEALLOCATE nosuch", "CREATE TABLE z AS EXECUTE nosuch", "EXPLAIN EXECUTE nosuch", "SAVEPOINT a; ROLLBACK TO b",
                      "SAVEPOINT a; RELEASE b", 'SAVEPOINT "A"; ROLLBACK TO a', "ROLLBACK TO nosuch", "RELEASE nosuch"], SESSION),
@@ -61,7 +101,6 @@ NOT_REPORTED = {
                      "DECLARE c CURSOR FOR SELECT * FROM (SELECT * FROM lone) x; ALTER TABLE lone ADD c int"],
                     "the plan of the cursor may leave the table out, or it is read through a view: the report warns, except for a view"),
     "ALTER TABLE nn DROP COLUMN a; SET CONSTRAINTS nn_b DEFERRED": "which columns a CHECK of the snapshot reads is not known: it may have gone with the column",
-    "CREATE TABLE y(a int, b int) INHERITS(ih); ALTER TABLE ih INHERIT y": SCRIPT,
     "ALTER TABLE lone ALTER b SET NOT NULL; ALTER TABLE lone ALTER b DROP NOT NULL; ALTER TABLE lone ALTER b ADD GENERATED ALWAYS AS IDENTITY": SCRIPT,
     "CREATE TABLE y(a int); ALTER TABLE y ALTER a ADD GENERATED ALWAYS AS IDENTITY": SCRIPT,
     **dict.fromkeys(["RESET nosuch", "SHOW nosuch", "SHOW lc_collate", "EXPLAIN (NOSUCH) SELECT 1"], "an extension can add settings and options of its own: the report warns"),
@@ -71,10 +110,8 @@ NOT_REPORTED = {
                      "SET TRANSACTION READ ONLY; SELECT nextval('s_id_seq')", "SELECT 1; SET TRANSACTION READ ONLY; SET TRANSACTION READ WRITE",
                      "SET transaction_read_only = on; INSERT INTO lone(a) VALUES(1)"], ONE_BLOCK),
     **dict.fromkeys(["COPY p TO STDOUT WITH (ENCODING 'nosuch')", "DO LANGUAGE nosuch 'x'", "LOAD 'nosuch'"], SERVER),
-    **dict.fromkeys(["CREATE TABLE z() INHERITS(nn); ALTER TABLE z DROP CONSTRAINT nn_b", "ALTER TABLE q ADD CONSTRAINT k CHECK(b>0); ALTER TABLE q1 DROP CONSTRAINT k",
-                     "CREATE TABLE z PARTITION OF q FOR VALUES FROM (300) TO (400); ALTER TABLE z DROP CONSTRAINT nosuch",
-                     "ALTER TABLE ih ADD CONSTRAINT k CHECK(b>0); ALTER TABLE ih1 ADD CONSTRAINT k CHECK(b>1)",
-                     "ALTER TABLE ih ALTER a SET NOT NULL; ALTER TABLE ih1 ALTER a DROP NOT NULL"], INHERITED),
+    **dict.fromkeys(["ALTER TABLE q ADD CONSTRAINT k CHECK(b>0); ALTER TABLE q1 DROP CONSTRAINT k",
+                     "CREATE TABLE z PARTITION OF q FOR VALUES FROM (300) TO (400); ALTER TABLE z DROP CONSTRAINT nosuch"], INHERITED),
     "CREATE TABLE z(a int REFERENCES q); ALTER TABLE z DROP CONSTRAINT z_a_fkey1": "PostgreSQL gives a foreign key to a partitioned table more constraints, whose names are not followed",
     "CREATE CONSTRAINT TRIGGER ct AFTER INSERT ON lone FOR EACH ROW EXECUTE FUNCTION trf(); ALTER TABLE lone DROP CONSTRAINT ct": "the constraint of a constraint trigger is not followed",
     "CREATE TABLE z(id serial); DROP SEQUENCE z_id_seq CASCADE; INSERT INTO z DEFAULT VALUES": "the NOT NULL columns of a new table are not checked in INSERT",
@@ -113,7 +150,6 @@ NOT_REPORTED = {
     **dict.fromkeys(["INSERT INTO lone(a,b) SELECT 'x',1 UNION SELECT 'y',2", "SELECT 1 UNION SELECT 'x'",
                      "SELECT id FROM p UNION SELECT 'x'", "SELECT NULL UNION SELECT NULL UNION SELECT 1",
                      "CREATE TABLE z PARTITION OF q FOR VALUES FROM (10+90) TO (300)"], TYPES),
-    **dict.fromkeys(["SELECT (c).nope FROM p LIMIT 1", "SELECT (p).nope FROM p LIMIT 1"], ATTRIBUTES),
     **dict.fromkeys(["CREATE TRIGGER zt AFTER INSERT ON p FOR EACH ROW EXECUTE FUNCTION sqlf()", "CREATE AGGREGATE zz(int)(sfunc=nosuch, stype=int)",
                      "CREATE OPERATOR = (leftarg=text,rightarg=int,function=int4eq)", "SELECT lower(e::text), md5(t), digest(t,'md5') FROM p LIMIT 1",
                      "SELECT crypt('a',gen_salt('md5'))"], ARGUMENTS),
@@ -141,10 +177,9 @@ NOT_REPORTED = {
                     "GROUP BY of a whole row, or of a column with the same name in another table"),
     **dict.fromkeys(["SELECT p.id FROM p LEFT JOIN f ON f.p_id=p.id WHERE p.id>5 FOR UPDATE LIMIT 1", "SELECT p.id FROM p LEFT JOIN (SELECT p_id FROM f) f ON f.p_id=p.id FOR UPDATE",
                      "SELECT id FROM (SELECT DISTINCT id FROM p) s FOR UPDATE"], "FOR UPDATE is not followed into subqueries, nor what a WHERE leaves of an outer join"),
-    **dict.fromkeys(["CREATE TABLE z(a serial, b int); CREATE TABLE zc(a int, b int); ALTER TABLE zc INHERIT z", "CREATE TABLE z(d dom NOT NULL); CREATE TABLE zc(d dom); ALTER TABLE zc INHERIT z",
-                     "CREATE TABLE z(a int CHECK (a>0)); CREATE TABLE zc(a int); ALTER TABLE zc INHERIT z", "ALTER TABLE a2 NO INHERIT a1; ALTER TABLE a2 INHERIT a1; ALTER TABLE a2 INHERIT a1"],
+    **dict.fromkeys(["CREATE TABLE z(a serial, b int); CREATE TABLE zc(a int, b int); ALTER TABLE zc INHERIT z", "CREATE TABLE z(d dom NOT NULL); CREATE TABLE zc(d dom); ALTER TABLE zc INHERIT z"],
                     "constraints and children of a parent that the script creates or changes"),
-    **dict.fromkeys(["CREATE DOMAIN zd AS int CHECK (VALUE)", "CREATE DOMAIN zd AS int CHECK (VALUE>0) DEFAULT (SELECT 1)", "INSERT INTO lone(a) VALUES(max(1))"],
+    **dict.fromkeys(["CREATE DOMAIN zd AS int CHECK (VALUE)", "INSERT INTO lone(a) VALUES(max(1))"],
                     "expressions of domains, and aggregates in VALUES"),
     **dict.fromkeys(["SELECT date_trunc('nosuch', ts) FROM p",
                      'SELECT json_build_object(1) FROM p',
@@ -156,12 +191,11 @@ NOT_REPORTED = {
                      "SELECT array_position(y, 'zz') FROM ucc"], TYPES),
     **dict.fromkeys(['SELECT gen_random_uuid(1)',
                      "SELECT digest(id, 'sha256') FROM p"], ARGUMENTS),
-    **dict.fromkeys(['SELECT tkf(f) FROM f'], ATTRIBUTES),
+    **dict.fromkeys(['SELECT tkf(f) FROM f'], ARGUMENTS),
     **dict.fromkeys(['SELECT make_interval(dayz => 5)'], "calls with named arguments are not checked"),
     **dict.fromkeys(['UPDATE p SET u = length(t), t = upper(t)',
                      'CREATE UNIQUE INDEX zi ON p(lower(t)); ALTER TABLE p ADD CONSTRAINT zc UNIQUE USING INDEX zi'], DATA),
     **dict.fromkeys(['CREATE TABLE z(id int4range, v tstzrange, PRIMARY KEY(id, v WITHOUT OVERLAPS)); CREATE TABLE z2(id int4range, v tstzrange, FOREIGN KEY(id, v) REFERENCES z(id, v))',
-                     'ALTER TABLE lone ADD CONSTRAINT zc CHECK (b>0) NOT ENFORCED; ALTER TABLE lone VALIDATE CONSTRAINT zc',
                      "CREATE FUNCTION zf(a int) RETURNS int LANGUAGE sql AS 'SELECT a'; CREATE FUNCTION zf(a text) RETURNS int LANGUAGE sql AS 'SELECT 1'; DROP FUNCTION zf",
                      "CREATE FUNCTION zf(a int) RETURNS int LANGUAGE sql AS 'SELECT a'; DROP FUNCTION zf(int); SELECT zf(1)",
                      'CREATE INDEX zi ON ONLY m0(b); CREATE INDEX z1 ON ONLY m1(c); ALTER INDEX zi ATTACH PARTITION z1',

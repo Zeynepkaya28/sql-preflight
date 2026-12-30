@@ -99,6 +99,19 @@ def deferrable(constraints: Iterable[Any]) -> set[int]:
     return found
 
 
+def not_enforced(constraints: Iterable[Any]) -> set[int]:
+    """The id of each constraint that is NOT ENFORCED, written the same way."""
+    found, last = set(), None
+    for k in constraints:
+        if k.contype == _CONSTR.CONSTR_ATTR_NOT_ENFORCED and last is not None:
+            found.add(id(last))
+        elif not k.contype.name.startswith("CONSTR_ATTR"):
+            last = k
+            if k.contype in {_CONSTR.CONSTR_CHECK, _CONSTR.CONSTR_FOREIGN} and not k.is_enforced:
+                found.add(id(k))
+    return found
+
+
 def below_unsure(o: "ScriptObjects", tables: Iterable[str]) -> None:
     """An index of a partitioned table goes: which index of each partition goes with it is not in the snapshot."""
     tables = set(tables)

@@ -22,7 +22,7 @@ from typing import TYPE_CHECKING, Any, Callable, Iterable
 from pglast import ast, enums
 from pglast.stream import RawStream
 
-from preflight.analyzers import catalog, literals, refused_calls, refused_shape
+from preflight.analyzers import catalog, literals, refused_calls, refused_clauses, refused_shape
 from preflight.analyzers.literals import Constant
 from preflight.i18n import msg
 from preflight.parser.models import TableRef
@@ -92,6 +92,8 @@ class Queries:
         self.r, self.o = resolver, resolver.objects
         self._fails, self._possible, self.report_names = fails, possible, names
         self.said: set[str] = set()
+        self.top: Any = None                        # the WITH of the statement itself: only that one may write
+        self.merging = False                        # in the RETURNING of a MERGE
         self.silent: set[str] = set()               # WITH names of statements without RETURNING
         self.not_immutable: list[str] = []          # functions and casts
         self.lost: dict[str, list[str]] = {}        # table -> columns it does not have
@@ -267,7 +269,9 @@ class Queries:
 
     def from_item(self, node: Any, before: _Level, ctes: dict) -> tuple[list[_Item], Columns | None]:
         if isinstance(node, ast.RangeTableSample):
-            return self.from_item(node.relation, before, ctes)
+            items, columns = self.from_item(node.relation, before, ctes)
+            refused_clauses.sample(self, node, items[0])
+            return items, columns
         if isinstance(node, ast.RangeVar):
             item = self.table(node, ctes)
         elif isinstance(node, ast.RangeSubselect):
@@ -281,6 +285,12 @@ class Queries:
             return self._join(node, before, ctes)
         else:                                   # XMLTABLE, JSON_TABLE
             alias = getattr(node, "alias", None)
+            if isinstance(node, ast.JsonTable):
+                refused_clauses.json_input(self, self.expression(getattr(node.context_item, "raw_expr", None), before, ctes), "JSON_TABLE")
+                twice = [n for n, k in Counter(n for n, _ in _json_columns(node.columns)).items() if k > 1]
+                if twice:
+                    self.fails("NAMED_TWICE", msg(f"JSON_TABLE: {twice[0]} kolonu birden fazla kez yazılmış; ifade hata verir.",
+                                                  f"JSON_TABLE: the column {twice[0]} is named more than once; the statement fails."))
             named = _json_columns(node.columns) if isinstance(node, ast.JsonTable) else [
                 (c.colname, "integer" if c.for_ordinality else RawStream()(c.typeName)) for c in node.columns or ()] if isinstance(node, ast.RangeTableFunc) else None
             item = self._renamed(_Item(alias.aliasname if alias is not None else None, named), alias)
@@ -288,6 +298,7 @@ class Queries:
 
     def _function(self, node: Any, before: _Level, ctes: dict) -> _Item:
         call = node.functions[0][0] if node.functions else None
+        refused_clauses.function(self, node)
         name = call.funcname[-1].sval if isinstance(call, ast.FuncCall) else None
         for function, *rest in node.functions or ():
             # "unnest ( anyarray, anyarray [, ... ] )" is only allowed here (functions-array.html)
@@ -303,7 +314,9 @@ class Queries:
 
     def _join(self, node: Any, before: _Level, ctes: dict) -> tuple[list[_Item], Columns | None]:
         left, left_star = self.from_item(node.larg, before, ctes)
-        right, right_star = self.from_item(node.rarg, _Level([*before.items, *left], before.parent), ctes)
+        # "it is an error for LATERAL to refer to" the side that a RIGHT or FULL JOIN fills with NULLs (sql-select.html)
+        seen = [replace(i, out_of_reach=True) for i in left] if node.jointype in {enums.JoinType.JOIN_RIGHT, enums.JoinType.JOIN_FULL} else left
+        right, right_star = self.from_item(node.rarg, _Level([*before.items, *seen], before.parent), ctes)
         self._twice(left, right)
         using = [n.sval for n in node.usingClause or ()]
         if node.isNatural:
@@ -374,11 +387,13 @@ class Queries:
                 return columns if columns is None or not names else [(n, t) for n, (_, t) in zip(names, columns)] + columns[len(names):]
 
             q = cte.ctequery
+            refused_clauses.with_item(self, clause, cte, ctes, clause is not self.top)
             if clause.recursive and isinstance(q, ast.SelectStmt) and q.larg is not None:
-                columns = self._set_operation(q, parent, ctes, lambda left, name=cte.ctename, f=named: {name: f(left)})
+                columns = self._set_operation(q, parent, ctes, lambda left, name=cte.ctename, f=named: {name: f(left)}, cte.ctename)
             else:
                 columns = self.query(q, parent, ctes)
             columns = named(columns)
+            refused_clauses.search_and_cycle(self, cte, columns)
             if columns is not None and cte.search_clause is not None:
                 columns = [*columns, (cte.search_clause.search_seq_column, None)]
             if columns is not None and cte.cycle_clause is not None:
@@ -389,10 +404,14 @@ class Queries:
                 self.silent.add(cte.ctename)
         return ctes
 
-    def _set_operation(self, node: Any, parent: _Level | None, ctes: dict, bind: Callable | None = None) -> Columns | None:
+    def _set_operation(self, node: Any, parent: _Level | None, ctes: dict, bind: Callable | None = None, recursive: str | None = None) -> Columns | None:
         ctes = self._with(node.withClause, parent, ctes)
         left = self.query(node.larg, parent, ctes)
         right = self.query(node.rarg, parent, {**ctes, **bind(left)} if bind is not None else ctes)
+        if recursive is not None:
+            refused_clauses.recursive_types(self, recursive, left, right)
+            if node.rarg.larg is None:
+                refused_clauses.aggregate_in_recursion(refused_shape._Shape(self, _Level([], parent)), node.rarg, recursive)
         what = node.op.name.removeprefix("SETOP_")
         if left is not None and right is not None and len(left) != len(right):
             self.fails("COLUMN_COUNT", msg(f"{what} iki tarafında farklı sayıda kolon var ({len(left)} ve {len(right)}); ifade hata verir.",
@@ -427,9 +446,13 @@ class Queries:
             if len(widths) > 1:
                 self.fails("COLUMN_COUNT", msg("VALUES satırlarının uzunlukları farklı; ifade hata verir.", "The rows of VALUES differ in length; the statement fails."))
                 return None
-            self.walk(node.valuesLists, parent or _Level([]), ctes)
-            return [(f"column{i + 1}", None) for i in range(widths.pop())]
+            rows = [[self.expression(x, parent or _Level([]), ctes) for x in row] for row in node.valuesLists]
+            if any(isinstance(x, ast.SetToDefault) for row in node.valuesLists for x in row):
+                self._default_here()
+            return [(f"column{i + 1}", self._values([row[i] for row in rows])) for i in range(widths.pop())]
         level, star = self.from_clause(node.fromClause, parent, ctes)
+        if not node.fromClause and any(isinstance(t.val, ast.ColumnRef) and len(t.val.fields) == 1 and isinstance(t.val.fields[0], ast.A_Star) for t in node.targetList or ()):
+            self.fails("NOT_ALLOWED_HERE", msg("FROM olmadan SELECT * yazılamaz; ifade hata verir.", "SELECT * needs a FROM; the statement fails."))
         out = self._targets(node.targetList, level, star, ctes)
         names = {n for n, _ in out or [(None, None)]}
         self.condition(node.whereClause, level, ctes, "WHERE")
@@ -444,6 +467,15 @@ class Queries:
                 self._item(_Level(level.items), relation.relname, None)
         refused_shape.check(self, node, level)
         return out
+
+    def _default_here(self) -> None:
+        self.fails("NOT_ALLOWED_HERE", msg("DEFAULT yalnızca INSERT'in VALUES listesinde ve UPDATE'in SET'inde yazılabilir; ifade hata verir.",
+                                           "DEFAULT is only allowed in the VALUES of an INSERT and the SET of an UPDATE; the statement fails."))
+
+    def _values(self, found: list[str | Constant | None]) -> str | None:
+        """The type of a column of VALUES; quoted constants alone make a text."""
+        quoted = [isinstance(f, Constant) and f.kind in {"string", "null"} for f in found]
+        return "text" if all(quoted) and any(f.kind == "string" for f in found) else self.common("VALUES", found)
 
     def _output_or_input(self, item: Any, names: set[str | None], level: _Level, ctes: dict, out: Columns | None, clause: str) -> None:
         """"… an output column name … or … an input-column name" (sql-select.html), but only as a name of its own."""
@@ -478,6 +510,8 @@ class Queries:
                 self.walk(value.arg, level, ctes)
                 out = None
                 continue
+            if isinstance(value, ast.SetToDefault):
+                self._default_here()
             found = self.expression(value, level, ctes)
             if out is not None:
                 kept = found if isinstance(found, str) else {"integer": "integer", "boolean": "boolean"}.get(found.kind) if found is not None else None
@@ -496,7 +530,10 @@ class Queries:
         taken = {i.name for i in items}
         level = _Level([*items, *(_Item(n, target.columns, system=True, qualified_only=True) for n in rows.values() if n not in taken)])
         star = None if any(i.columns is None for i in items) else [c for i in items for c in i.columns]
-        return self._targets(clause.exprs, level, star, ctes)
+        self.merging = isinstance(node, ast.MergeStmt)
+        out = self._targets(clause.exprs, level, star, ctes)
+        self.merging = False
+        return out
 
     def _insert(self, node: Any, parent: _Level | None, ctes: dict) -> Columns | None:
         ctes = self._with(node.withClause, parent, ctes)
@@ -506,6 +543,8 @@ class Queries:
         for t in node.cols or ():
             if t.indirection and target.certain and t.name not in target.names():
                 self.missing(t.name, target.source or target.name)
+            elif t.indirection:
+                refused_clauses.assigned_field(self, target, t)
         plain = len(given) == len(node.cols or ())
         into = given if node.cols else [n for n, _ in columns] if columns is not None else None
         source = node.selectStmt
@@ -603,6 +642,8 @@ class Queries:
                 self.assign(found, target, t.name)
             elif target.certain and target.columns is not None and t.name not in target.names():
                 self.missing(t.name, target.source or target.name)      # SET table.column: the table must not be named here
+            else:
+                refused_clauses.assigned_field(self, target, t, found)
 
     def _update(self, node: Any, parent: _Level | None, ctes: dict) -> Columns | None:
         ctes = self._with(node.withClause, parent, ctes)
@@ -636,6 +677,7 @@ class Queries:
         target = self.table(node.relation, {})
         source = self._beside(target, [node.sourceRelation], ctes).items[1:]
         both = _Level([target, *source])
+        refused_clauses.merge_order(self, node)
         self.expression(node.joinCondition, both, ctes)        # PostgreSQL 18 does not insist on a boolean here
         for when in node.mergeWhenClauses or ():
             seen = when.matchKind.name
@@ -652,6 +694,9 @@ class Queries:
                 self.fails("COLUMN_COUNT", msg(f"MERGE ... INSERT {len(when.targetList)} kolon sayıyor ama {len(when.values)} değer veriyor; ifade hata verir.",
                                                f"MERGE ... INSERT names {len(when.targetList)} columns and gives {len(when.values)} values; the statement fails."))
             into = [t.name for t in when.targetList or ()] or [n for n, _ in target.columns or ()]
+            if (when.targetList or target.certain) and len(when.values or ()) > len(into):
+                self.fails("COLUMN_COUNT", msg(f"MERGE ... INSERT {len(when.values)} değer veriyor ama {len(into)} kolon var; ifade hata verir.",
+                                               f"MERGE ... INSERT gives {len(when.values)} values for {len(into)} columns; the statement fails."))
             nulls, defaults = set(), set()
             for column, value in zip(into, when.values or ()):
                 found = self.expression(value, level, ctes)
@@ -716,6 +761,24 @@ class Queries:
             return _SESSION_VALUES.get(node.op.name.removeprefix("SVFOP_").removesuffix("_N"))
         if isinstance(node, ast.FuncCall):
             return self._call(node, level, ctes)
+        if isinstance(node, ast.A_Indirection):
+            whole = isinstance(node.arg, ast.ColumnRef) and len(node.arg.fields) == 1 and any(
+                i.name == getattr(node.arg.fields[0], "sval", None) for at in level.chain() for i in at.items)
+            found = self.expression(node.arg, level, ctes)
+            self.walk([x for x in node.indirection if not isinstance(x, ast.String)], level, ctes)
+            return refused_clauses.indirection(self, node, level, None if whole and found is None else found)
+        if isinstance(node, ast.MergeSupportFunc):
+            if not self.merging:
+                self.fails("NOT_ALLOWED_HERE", msg("merge_action() yalnızca bir MERGE'ün RETURNING'inde kullanılabilir; ifade hata verir.",
+                                                   "merge_action() can only be used in the RETURNING of a MERGE; the statement fails."))
+            return "text"
+        if isinstance(node, ast.JsonIsPredicate):
+            refused_clauses.json_input(self, self.expression(node.expr, level, ctes), "IS JSON")
+            return "boolean"
+        if isinstance(node, ast.JsonFuncExpr):
+            refused_clauses.json_input(self, self.expression(getattr(node.context_item, "raw_expr", None), level, ctes), node.op.name.removesuffix("_OP"))
+            self.walk([node.passing, node.on_empty, node.on_error], level, ctes)
+            return None
         if isinstance(node, ast.A_ArrayExpr):
             return self._array([self.expression(x, level, ctes) for x in node.elements or ()])
         for attr in node:
@@ -729,6 +792,7 @@ class Queries:
         self.condition(node.agg_filter, level, ctes, "FILTER")
         if node.agg_within_group:
             given += [self.expression(s.node, level, ctes) for s in node.agg_order or ()]
+        refused_clauses.call(self, node, given)
         if name in _NOW and not given and not self.own_function(name):
             return "timestamp with time zone"
         return refused_calls.check(self, node, given)
@@ -816,6 +880,7 @@ class Queries:
     def _cast(self, node: Any, level: _Level, ctes: dict) -> str | None:
         found = self.expression(node.arg, level, ctes)
         name = RawStream()(node.typeName)
+        refused_clauses.row_cast(self, node, name)
         if isinstance(found, Constant) and found.kind == "string":
             self.readable(found.value, name)
         source, target = self.typed(found), catalog.type_of(name, self.r)
@@ -1050,7 +1115,11 @@ def check(c: "_Check", node: Any) -> None:
     queries = Queries(c.r, c.fails, c.report.warn)
     query = _query_of(node)
     if query is not None:
+        stored = isinstance(node, (ast.ViewStmt, ast.DeclareCursorStmt)) or getattr(node, "objtype", None) == enums.ObjectType.OBJECT_MATVIEW
+        queries.top = query.withClause if not stored else None
         found = queries.query(query, None, {})
+        if node is query and isinstance(node, ast.SelectStmt):
+            refused_clauses.run(queries, node)
         queries.finish()
         if isinstance(node, (ast.ViewStmt, ast.CreateTableAsStmt)) or getattr(query, "intoClause", None) is not None:
             _names_of_new_relation(c, node, found)

@@ -184,6 +184,8 @@ def _functions(c: "_Check", node: Any, nodes: list[Any]) -> None:
             continue
         if ".".join(name) in full if len(name) == 2 else name[0] in bare:
             continue
+        if name[0] == "information_schema" and len(name) == 2:
+            continue            # the snapshot does not have them
         if len(name) == 2 and c.o.functions_changed and name[1] in bare:
             continue            # moved to another schema, perhaps
         if short and len(name) == 1 and (name[0] in _type_names(c) or name[0] in _column_names(c)):

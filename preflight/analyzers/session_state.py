@@ -30,7 +30,7 @@ _NO_SNAPSHOT = (ast.TransactionStmt, ast.LockStmt, ast.VariableSetStmt, ast.Vari
 class Cursor:
     number: int                             # of the statement that declares it
     options: int
-    tables: frozenset[str] | None           # that it reads; None: also views, or functions
+    tables: frozenset[str] | None           # that it reads, also through views; None: not all known
     used: bool = False                      # by FETCH or MOVE
     reads: str | None = None                # the table that its plan certainly has: the only one, without a WHERE that could rule it out
     held: bool = False                      # its transaction has been committed: the rows are stored, the tables are free
@@ -56,12 +56,18 @@ class Session:
 
     def after(self, node: Any, stmt: Any, resolver: "Resolver") -> "Session":
         """Called when a statement that is not BEGIN, COMMIT or the like has been analyzed."""
+        from preflight.analyzers.refused_types import under_views
+
         out = self
         if isinstance(node, ast.DeclareCursorStmt):
             names = {resolver.relation(t)[0] for t in stmt.tables_read}
+            direct = set(names)
+            for n in direct:            # a view is replaced by what it reads
+                if resolver.objects.kind_of(n, resolver) == "v" and (below := under_views(resolver.objects, n)):
+                    names = names - {n} | {b for b in below if resolver.objects.kind_of(b, resolver) != "v"}
             plain = names and all(resolver.objects.kind_of(n, resolver) in {"r", "p", "m"} for n in names)
             query = node.query
-            only = plain and len(names) == 1 and isinstance(query, ast.SelectStmt) and len(query.fromClause or ()) == 1 \
+            only = plain and len(names) == 1 and names == direct and isinstance(query, ast.SelectStmt) and len(query.fromClause or ()) == 1 \
                 and isinstance(query.fromClause[0], ast.RangeVar) and not query.whereClause and not query.havingClause and not query.withClause
             out = replace(out, cursors={**out.cursors, node.portalname: Cursor(stmt.index, node.options, frozenset(names) if plain else None,
                                                                               reads=min(names) if only else None)})
