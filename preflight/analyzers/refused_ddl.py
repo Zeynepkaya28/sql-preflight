@@ -475,10 +475,8 @@ def _note_keys(o: "ScriptObjects", node: Any, resolver: "Resolver") -> None:
                 of_table(name, k.def_)
             elif k.subtype in {_AT.AT_DropColumn, _AT.AT_DropConstraint, _AT.AT_AlterConstraint}:
                 o.unique_keys[name] = None
-    elif isinstance(node, ast.DropStmt) or (isinstance(node, ast.RenameStmt) and node.relation is not None):
+    elif isinstance(node, ast.DropStmt) or (isinstance(node, ast.RenameStmt) and node.renameType == enums.ObjectType.OBJECT_COLUMN):
         o.unique_keys = dict.fromkeys(o.unique_keys)        # what is left of them is not followed
-        if isinstance(node, ast.RenameStmt) and node.renameType == enums.ObjectType.OBJECT_TABLE:
-            o.unique_keys[f"{_name(resolver, node.relation).rpartition('.')[0]}.{node.newname}"] = None
 
 
 def _note_label(o: "ScriptObjects", node: Any, resolver: "Resolver") -> None:

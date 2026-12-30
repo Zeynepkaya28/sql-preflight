@@ -26,9 +26,10 @@ from preflight.metadata.snapshot import take_snapshot
 from preflight.parser import parse
 
 STATEMENTS = [line for name in ("against_postgres.txt", "refused_queries.txt", "calls_and_options.txt", "scripts_that_follow.txt", "sessions_and_options.txt",
-                                                 "types_and_inheritance.txt", "writes_partitions_functions.txt") for line in (FIXTURES / name).read_text(encoding="utf-8").splitlines()]
+                                                 "types_and_inheritance.txt", "writes_partitions_functions.txt", "renamed_tables.txt") for line in (FIXTURES / name).read_text(encoding="utf-8").splitlines()]
 RELATIONS = "SELECT c.oid, n.nspname || '.' || c.relname, c.relkind::text FROM pg_class c JOIN pg_namespace n ON n.oid = c.relnamespace " \
             "WHERE n.nspname IN ('g', 'g2')"
+RELATIONS_NOW = RELATIONS.split("WHERE")[0] + "WHERE c.oid = ANY(%s::oid[])"        # the script can rename the schema too
 
 DATA = "whether it fails depends on the rows"
 TYPES = "the type of the expression is not worked out: UNION with a constant, or a value made with +"
@@ -253,6 +254,8 @@ def _run(dsn: str, script: str) -> tuple[int | None, str, dict[str, int]]:
         relations = {oid: (name, kind) for oid, name, kind in conn.execute(RELATIONS)}
         before: set[tuple[int, str]] = set()
         for i, stmt in enumerate(parse(script).statements):
+            if i:       # by the names that the relations have when the last statement starts
+                relations |= {oid: (name, kind) for oid, name, kind in conn.execute(RELATIONS_NOW, [list(relations)])}
             before = _held(conn) if i else set()
             try:
                 if stmt.sql.startswith("COPY"):

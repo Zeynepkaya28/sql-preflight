@@ -239,6 +239,7 @@ def point_source(source: Any, resolver: Any, stmt: Any, given: bool = False) -> 
         moved = given or tuple(resolver.search_path) != resolver.start_path
         source.search_path = quoted(resolver.search_path) if moved else None
         source.names_unsure = why
+        source.resolver = resolver
     return why
 
 

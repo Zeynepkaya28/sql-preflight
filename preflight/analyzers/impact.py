@@ -446,7 +446,7 @@ class ImpactAnalyzer:
         columns = [c.sval for c in parse_sql(stmt.sql)[0].stmt.attlist or ()] or None
         for ref in stmt.tables_written:
             name = self.resolver.relation(ref)[0]
-            target = self.resolver.table(ref) or next((v for v in self.resolver.snapshot.views if v.qualified == name and name not in objects.gone), None)
+            target = self.resolver.table(ref) or next((v for v in self.resolver.current.views if v.qualified == name and name not in objects.gone), None)
             if target is None and name in objects.created - objects.created_views:
                 target = View(name.rpartition(".")[0], name.rpartition(".")[2], None)
             if target is not None:

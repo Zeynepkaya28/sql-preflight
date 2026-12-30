@@ -11,10 +11,11 @@ from typing import Any, Callable
 from pglast import parse_sql
 from pglast.parser import ParseError
 
-from preflight.analyzers import functions
+from preflight.analyzers import functions, renames
 from preflight.analyzers.dependents import ScriptObjects
 from preflight.analyzers.session_state import Session
 from preflight.analyzers.lock_catalog import Work, volatile_calls
+from preflight.analyzers.renames import Now
 from preflight.i18n import msg
 from preflight.metadata.models import Column, Constraint, ForeignKey, Index, Snapshot, Table, UserType
 from preflight.parser.models import TableRef
@@ -110,10 +111,6 @@ class Resolver:
         self.unknown_path: int | None = None            # the statement that set a path that is not known
         self.uncovered: frozenset[str] = frozenset()    # schemas of the path that the snapshot does not describe
         self.schemas_in_script: set[str] = set()
-        self._by_qualified = {t.qualified: t for t in snapshot.tables}
-        self._by_name: dict[str, list[Table]] = {}
-        for t in snapshot.tables:
-            self._by_name.setdefault(t.name, []).append(t)
         self.created_in_script: set[str] = set()
         # tables whose columns an earlier statement changed (type, add, drop, rename) or that it
         # dropped: the snapshot's column types no longer describe them
@@ -126,10 +123,44 @@ class Resolver:
         self.functions_in_script: set[str] = set()      # bare names; the snapshot does not describe them
         self.dropped_constraints: set[tuple[str, str]] = set()      # (table, constraint)
         self.objects = ScriptObjects(snapshot)
+        self._current: Now | None = None
+        self._script: Resolver | None = None            # see for_stored
         # what a ROLLBACK takes back; LockAnalyzer adds its own. Changed in place: the files of one CI run share them
         self.tracked: list[Any] = []
         self.track()
         self._marks: list[tuple[str | None, list[Any], dict[str, Any]]] = []       # BEGIN (None) and the savepoints
+
+    @property
+    def current(self) -> Now:
+        """The snapshot's tables, foreign keys and sequences with the names they have at this point of the script."""
+        if self._current is None or self._current.names != self.objects.names:
+            self._current = Now(self.snapshot, self.objects.names)
+        return self._current
+
+    @property
+    def tables(self) -> list[Table]:
+        return self.current.tables
+
+    def on_production(self, name: str) -> str | None:
+        """The name that production has for a relation; None for one that the script made under the name of another one."""
+        if name in self.objects.fresh:
+            return None if name in self.relation_kinds else name
+        return self.objects.names.get(name, name)
+
+    def kind(self, name: str) -> str | None:
+        """pg_class.relkind of a relation of the snapshot, by the name it has now."""
+        return self.relation_kinds.get(self.objects.names.get(name, name))
+
+    def for_stored(self) -> "Resolver":
+        """Resolves the names in the queries of views and in rules of the snapshot, which are those the relations had when it
+        was taken (see ``stored``), to the ones they have now: a view follows a table that is renamed."""
+        out = Resolver(self.snapshot, None)
+        out._script = self
+        return out
+
+    def renamed(self, old: str, new: str) -> None:
+        """What is kept by name goes along. Called by ScriptObjects."""
+        renames.moved(self.tracked, old, new)
 
     def covers(self, schema: str) -> bool:
         """Whether the snapshot describes the schema. One without any object looks the same as one that was left out
@@ -204,7 +235,7 @@ class Resolver:
         return f"{first}.{ref.name}"
 
     def _known(self, qualified: str) -> bool:
-        return qualified in self._relations or self._created(qualified)
+        return qualified in self._relations or qualified in self.objects.names or self._created(qualified)
 
     def _created(self, qualified: str) -> bool:
         if qualified.startswith("pg_temp."):
@@ -231,13 +262,16 @@ class Resolver:
         return None
 
     def table(self, ref: TableRef | str) -> Table | None:
-        """The snapshot's table; None also for one that the script made under the name of a table that it dropped or renamed: the
+        """The snapshot's table, by the name it has now; None also for one that the script made under the name of a table that it dropped or renamed: the
         rows, indexes and foreign keys of the snapshot are not those of the new table."""
         if isinstance(ref, str):
             ref = TableRef.parse(ref)
-        schema = ref.schema or self.schema_of(ref.name, lambda n: n in self._by_qualified or self._created(n))
+        if self._script is not None:
+            return self._script.table(self.relation(ref)[0])
+        tables = self.current.by_name
+        schema = ref.schema or self.schema_of(ref.name, lambda n: n in tables or self._created(n))
         name = f"{schema}.{ref.name}"
-        return self._by_qualified.get(name) if name not in self.objects.fresh else None
+        return tables.get(name) if name not in self.objects.fresh else None
 
     def qualified(self, ref: TableRef) -> str:
         t = self.table(ref)
@@ -277,8 +311,8 @@ class Resolver:
         if isinstance(ref, str):
             ref = TableRef.parse(ref)
         schema = ref.schema or self.schema_of(ref.name, self._known)
-        if f"{schema}.{ref.name}" in self._relations:
-            return f"{schema}.{ref.name}", True
+        if (name := f"{schema}.{ref.name}") in self._relations or name in self.objects.names:
+            return name if self._script is None else self._script.current.now(name), True
         return self.qualified(ref), False
 
     def domain(self, type_name: str) -> UserType | None:
@@ -500,7 +534,7 @@ class Resolver:
         self._note_type(ddl)
         refs = []
         if ddl.operation.startswith("ALTER") and ddl.target_table is not None and (
-                ddl.operation.endswith(" RENAME") or ddl.operation.endswith(" SET SCHEMA")
+                (ddl.operation.endswith(" RENAME") and ddl.object_type == "COLUMN")
                 or any(s.raw_type in {"AT_AlterColumnType", "AT_AddColumn", "AT_DropColumn"} for s in ddl.subcommands)):
             refs.append(ddl.target_table)
         if ddl.operation == "DROP TABLE":
@@ -527,13 +561,13 @@ class Resolver:
         """Find an index by (optionally qualified) name; returns (owner table, index)."""
         if isinstance(ref, str):
             ref = TableRef.parse(ref)
-        found = {f"{t.schema}.{i.name}": (t, i) for t in reversed(self.snapshot.tables) for i in reversed(t.indexes)}
+        found = {f"{t.schema}.{i.name}": (t, i) for t in reversed(self.tables) for i in reversed(t.indexes)}
         return found.get(f"{ref.schema or self.schema_of(ref.name, found.__contains__)}.{ref.name}")
 
     def partitions(self, table: Table) -> list[Table]:
         """Direct partitions of a partitioned table, without those the script detached or dropped."""
         gone = self.objects.left_partitions | self.objects.gone
-        return [t for t in self.snapshot.tables if t.parent == table.qualified and t.qualified not in gone]
+        return [t for t in self.tables if t.parent == table.qualified and t.qualified not in gone]
 
     def descendants(self, table: Table) -> list[Table]:
         """All partitions below a partitioned table, at every level (only those in the snapshot)."""
@@ -574,7 +608,7 @@ class Resolver:
     def foreign_keys_referencing(self, table: Table) -> list[ForeignKey]:
         """FKs in other (or the same) tables that point at ``table``."""
         return [
-            fk for fk in self.snapshot.foreign_keys
+            fk for fk in self.current.foreign_keys
             if fk.ref_schema == table.schema and fk.ref_table == table.name and not fk.is_inherited
         ]
 
@@ -595,6 +629,6 @@ class Resolver:
     def foreign_keys_from(self, table: Table) -> list[ForeignKey]:
         """FKs declared on ``table``."""
         return [
-            fk for fk in self.snapshot.foreign_keys
+            fk for fk in self.current.foreign_keys
             if fk.schema == table.schema and fk.table == table.name and not fk.is_inherited
         ]

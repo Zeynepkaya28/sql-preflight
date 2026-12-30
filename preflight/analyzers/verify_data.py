@@ -55,7 +55,7 @@ from __future__ import annotations
 
 import re
 import time
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 
 import psycopg
 from pglast import ast, parse_sql
@@ -141,6 +141,9 @@ class DataVerifier:
     def __call__(self, stmt: ParsedStatement, resolver) -> list[Note]:
         notes: list[Note] = self._domain_notes(stmt)
         for check in self._checks(stmt, resolver):
+            renamed = [t.qualified for t in (check.table, check.parent) if t is not None and resolver.on_production(t.qualified) != t.qualified]
+            if renamed and not check.no_check and not check.unsupported:       # production has it under another name, or another one under this
+                check = replace(check, unsupported=msg(f"{renamed[0]} betikte ad değiştirdi", f"the script renamed {renamed[0]}"))
             notes.append(self._run(stmt, check))
         self._remember_changes(stmt, resolver)
         return notes

@@ -72,8 +72,9 @@ def of_indexes(resolver: "Resolver", table: Table, only: str | None = None) -> l
 
 
 def of_statistics(resolver: "Resolver", table: Table) -> list[Source]:
+    name = resolver.on_production(table.qualified) or ""
     return [Source(msg(f"{s.name} istatistiği", f"statistics {s.name}"), calls) for s in resolver.snapshot.extended_statistics
-            if s.table in (table.qualified, table.name) and (calls := functions.calls_in(s.definition))]
+            if s.table in (name, name.rpartition(".")[2]) and (calls := functions.calls_in(s.definition))]
 
 
 def of_partition_key(table: Table) -> list[Source]:

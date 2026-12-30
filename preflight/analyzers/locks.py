@@ -609,7 +609,7 @@ class LockAnalyzer:
                     if key == "REINDEX":
                         locks.add(f"{table.schema}.{found[1].name}", STATEMENT_LOCKS["REINDEX (index)"], "REINDEX INDEX")
             elif ddl.object_type in {"SCHEMA", "DATABASE"}:     # one table after the other, each in its own transaction
-                every = [t for t in self.resolver.snapshot.tables if t.kind in {"r", "m"}
+                every = [t for t in self.resolver.tables if t.kind in {"r", "m"}
                          and (ddl.object_type == "DATABASE" or t.schema == ddl.object_name)]
                 for t in every:
                     locks.add(t.qualified, STATEMENT_LOCKS[key], f"{key} {ddl.object_type}")
@@ -964,7 +964,7 @@ class LockAnalyzer:
                 if fk.enforced and (columns is None or set(fk.columns) & set(columns)):
                     self._foreign_key_lock(TableRef(fk.ref_table, fk.ref_schema), "FK_PARENT_CHECK", fk.name, locks, report)
             return
-        view = next((v for v in self.resolver.snapshot.views if v.qualified == name), None)
+        view = next((v for v in self.resolver.current.views if v.qualified == name), None)
         objects = self.resolver.objects
         if name in objects.created_views or view is not None and view.triggers is None:
             report.warn("LOCKS_UNKNOWN", msg(f"{name} view'ının INSTEAD OF trigger'ları bilinmiyor (view betikte oluşturuldu ya da snapshot eski); "
@@ -972,7 +972,7 @@ class LockAnalyzer:
                                              f"The INSTEAD OF triggers of the view {name} are not known (the script creates the view, or the snapshot is "
                                              "old); the tables they write to are locked too."), incomplete=True)
         elif (view is not None and not any(t.timing == "INSTEAD OF" and "INSERT" in t.events for t in objects.triggers_of(view))
-              or view is None and self.resolver.relation_kinds.get(name) == "m" and name not in objects.created):
+              or view is None and self.resolver.kind(name) == "m" and (name not in objects.created or name in objects.names)):
             report.error("COPY_NOT_A_TABLE", msg(f"{name} bir view; COPY ... FROM ona yalnızca bir INSTEAD OF INSERT trigger'ı varsa yazabilir. İfade hata verir.",
                                                  f"{name} is a view; COPY ... FROM can only write to it if it has an INSTEAD OF INSERT trigger. The statement fails."))
 
@@ -997,7 +997,7 @@ class LockAnalyzer:
             if w.unknown is not None:
                 report.warn("LOCKS_UNKNOWN", w.unknown + msg(" O tablolar da kilitlenir.", " Those tables are locked too."), incomplete=True)
             return
-        inner = Resolver(self.resolver.snapshot, None)      # as in through_view
+        inner = self.resolver.for_stored()      # as in through_view
         for name in dict.fromkeys(inner.relation(t)[0] for t in w.reads):
             ref, under = TableRef.parse(name), f"{reason} ({w.views[-1]})"
             locks.add(name, read, under, conditional=conditional)
@@ -1065,19 +1065,19 @@ class LockAnalyzer:
     def _default_sequences(self, table: str, columns: list[str] | None, locks: _LockSet) -> None:
         """The sequences that an INSERT takes the values of the columns it does not name from. ``columns``: None when they
         are not known."""
-        for u in self.resolver.snapshot.sequence_usage or []:
+        for u in self.resolver.current.sequence_usage or []:
             if f"{u.table_schema}.{u.table}" == table and (columns is None or u.column not in columns):
                 locks.add(f"{u.schema}.{u.name}", STATEMENT_LOCKS["SEQUENCE"],
                           msg(f"{u.column} kolonunun varsayılan değeri", f"default of the column {u.column}"), conditional=columns is None)
         for e in self.resolver.objects.edges:       # also the defaults that the script sets or copies with LIKE
-            if (e.kind, e.relation) == ("default", table) and self.resolver.relation_kinds.get(e.on) == "S" and e.on not in self.resolver.objects.created \
+            if (e.kind, e.relation) == ("default", table) and self.resolver.kind(e.on) == "S" and (e.on not in self.resolver.objects.created or e.on in self.resolver.objects.names) \
                     and (columns is None or e.name not in columns):
                 locks.add(e.on, STATEMENT_LOCKS["SEQUENCE"], msg(f"{e.name} kolonunun varsayılan değeri", f"default of the column {e.name}"),
                           conditional=columns is None)
 
     def _is_view(self, ref: TableRef) -> bool:
         name = self.resolver.relation(ref)[0]
-        return name in self.views_in_script or any(f"{v.schema}.{v.name}" == name for v in self.resolver.snapshot.views)
+        return name in self.views_in_script or any(f"{v.schema}.{v.name}" == name for v in self.resolver.current.views)
 
     def _creates(self, stmt: ParsedStatement, ref: TableRef) -> str | None:
         """Remember the relation the statement creates, unless IF NOT EXISTS finds it or only this session has it."""
@@ -1103,7 +1103,7 @@ class LockAnalyzer:
             if rule.event not in events:
                 continue
             # a rule of the script has the names as they are written, the snapshot's as in through_view
-            inner = self.resolver if (table.qualified, rule.name) in objects.rules else Resolver(self.resolver.snapshot, None)
+            inner = self.resolver if (table.qualified, rule.name) in objects.rules else self.resolver.for_stored()
             parsed = parse(rule.definition) if rule.definition else None
             if parsed is None or not parsed.ok:
                 report.warn("LOCKS_UNKNOWN",
@@ -1180,10 +1180,10 @@ class LockAnalyzer:
         (https://www.postgresql.org/docs/18/sql-lock.html) and passes over materialized views."""
         from preflight.parser import parse
 
-        views = {f"{v.schema}.{v.name}": v for v in self.resolver.snapshot.views}
+        views = {f"{v.schema}.{v.name}": v for v in self.resolver.current.views}
         # pg_get_viewdef leaves out a schema that the search_path of the snapshot's session finds
         # https://www.postgresql.org/docs/18/functions-info.html
-        inner = Resolver(self.resolver.snapshot, None)
+        inner = self.resolver.for_stored()
         todo, seen = [self.resolver.relation(ref)[0]], set()
         while todo:
             name = todo.pop()
@@ -1203,7 +1203,7 @@ class LockAnalyzer:
                 self._stable_functions(parsed.statements[0].functions_called, locks, report, inner)
             for under in parsed.statements[0].tables_read:
                 table = inner.relation(under)[0]
-                if not runs and self.resolver.relation_kinds.get(table) in {"m", "f", "S"}:
+                if not runs and self.resolver.kind(table) in {"m", "f", "S"}:
                     continue
                 locks.add(table, rule, f"{reason} ({name})", conditional=conditional)
                 self._to_rows(TableRef(table.rpartition(".")[2], table.rpartition(".")[0], under.only), rule, reason, locks, report, conditional, pruned=runs)
@@ -1216,7 +1216,7 @@ class LockAnalyzer:
         rule, resolver, query = STATEMENT_LOCKS["SELECT"], self.resolver, self.script_queries.get(name)
         table = resolver.table(name)
         if query is None:
-            resolver = Resolver(self.resolver.snapshot, None)       # as in through_view
+            resolver = self.resolver.for_stored()       # as in through_view
             parsed = parse(table.view_definition) if table is not None and table.view_definition else None
             query = parsed.statements[0] if parsed is not None and parsed.ok else None
         if query is None:
@@ -1464,7 +1464,7 @@ class LockAnalyzer:
                 self._drop_dependents(self.resolver.objects.reach(roots), locks, report)
             if sub.raw_type in _SEQUENCE_LOCKS:
                 for sequence in self.resolver.owned_sequences(target, sub.target):
-                    identity = any(u.identity and f"{u.schema}.{u.name}" == sequence for u in self.resolver.snapshot.sequence_usage or [])
+                    identity = any(u.identity and f"{u.schema}.{u.name}" == sequence for u in self.resolver.current.sequence_usage or [])
                     key = _SEQUENCE_LOCKS[sub.raw_type] if sub.raw_type != "AT_AlterColumnType" or identity else "SELECT"
                     locks.add(sequence, STATEMENT_LOCKS[key], f"{sub.action} {sub.target}")
             if sub.raw_type in {"AT_SetLogged", "AT_SetUnLogged"} and not self.resolver.work_details(ddl.target_table, sub).get("unchanged"):
@@ -1811,7 +1811,7 @@ class LockAnalyzer:
         for part in parts:
             locks.add(part.qualified, rule, msg(f"{reason}: {table.qualified} bölümü", f"{reason}: partition of {table.qualified}"),
                       conditional=conditional, may_be_pruned=may_be_pruned)
-        if not parts and not any(t.parent == table.qualified for t in self.resolver.snapshot.tables):    # else: the script detached or dropped them
+        if not parts and not any(t.parent == table.qualified for t in self.resolver.tables):    # else: the script detached or dropped them
             report.warn("PARTITIONS_NOT_IN_SNAPSHOT",
                         msg(f"{table.qualified} bölümlü bir tablo ama bölümleri snapshot'ta yok; bölümlerin alacağı "
                             "kilitler listelenemedi (snapshot'ı bölümlerin şemalarıyla birlikte alın).",
