@@ -44,7 +44,7 @@ jobs:
           fi
 
       # the SAME commit as in preflight-snapshot.yml: one version takes the snapshot and analyzes it
-      - uses: Zeynepkaya28/sql-preflight@789b53f77e5a11bd1cd2b2f639fbdaffa9220dc7
+      - uses: Zeynepkaya28/sql-preflight@3a1e1da94831b923ae72776ab7efecf0607c2993
         id: preflight
         with:
           snapshot: ${{ steps.snapshot.outputs.path }}
