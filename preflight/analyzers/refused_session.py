@@ -135,10 +135,19 @@ def _in_use(c: "_Check", node: Any) -> None:
         named = list(node.relations)
     elif isinstance(node, (ast.IndexStmt, ast.ClusterStmt, ast.RefreshMatViewStmt)) and node.relation is not None:
         named = [node.relation]
+    elif isinstance(node, ast.DropStmt) and node.removeType == kinds.OBJECT_SCHEMA and node.behavior == enums.DropBehavior.DROP_CASCADE:
+        going = {o.sval for o in node.objects}
+        named = [ast.RangeVar(relname=t.partition(".")[2], schemaname=t.partition(".")[0]) for t in sorted({
+            t for cursor in c.o.session.cursors.values() for t in cursor.tables or ()}) if t.partition(".")[0] in going]
     else:
         return
-    for relation in named:
-        target = c.r.relation(TableRef(relation.relname, relation.schemaname))[0]
+    targets = [c.r.relation(TableRef(relation.relname, relation.schemaname))[0] for relation in named]
+    if isinstance(node, ast.AlterTableStmt):        # DROP CONSTRAINT also changes the table that a foreign key references
+        going = {k.name for k in node.cmds if k.subtype == enums.AlterTableType.AT_DropConstraint}
+        targets += [e.on for e in c.o.edges if e.kind == "constraint" and e.relation == targets[0] and e.name in going and e.on_kind == "relation"]
+        targets += [f"{fk.ref_schema}.{fk.ref_table}" for fk in c.r.snapshot.foreign_keys if f"{fk.schema}.{fk.table}" == targets[0]
+                    and fk.name in going and targets[0] not in c.o.created]
+    for target in dict.fromkeys(targets):
         for name, cursor in c.o.session.cursors.items():
             if cursor.held or cursor.tables is None or not (
                     any(target in family(c.r, table) for table in cursor.tables) or cursor.tables & set(family(c.r, target))):

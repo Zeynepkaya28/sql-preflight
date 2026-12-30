@@ -271,7 +271,7 @@ içerir. Örnekler:
   içinde çalıştırılıp `pg_locks` ile karşılaştırılıyor (`tests/test_lock_catalog.py`). Her
   kuralın kaynağı raporda yer alır: `pg_locks` (ölçüldü), `docs` (transaction içinde
   çalışamayan `CONCURRENTLY` / `VACUUM` gibi ifadeler için dokümantasyon) veya `default`
-  (ölçülmemiş `ALTER TABLE` alt komutları için belgelenmiş ACCESS EXCLUSIVE varsayımı). Ayrıca 4.400 ifade ve kısa betik, hem kilitler
+  (ölçülmemiş `ALTER TABLE` alt komutları için belgelenmiş ACCESS EXCLUSIVE varsayımı). Ayrıca 5.100 ifade ve kısa betik, hem kilitler
   hem PostgreSQL'in reddettikleri için aynı şekilde çalıştırılıyor (`tests/test_against_postgres.py`); kalan farklar nedenleriyle orada listeli.
 - **`CASCADE`'in neleri düşürdüğü** ve `CASCADE` yazılmadığında `DROP`'u neyin engellediği: view'lar, materialized view'lar, FK'ler, kolonlar ve varsayılan
   değerler, fonksiyonlar, publication'lar. Snapshot bunları `pg_depend`'den okur; betiğin oluşturduğu, adını değiştirdiği ve düşürdüğü nesneler izlenir.
@@ -283,9 +283,11 @@ içerir. Örnekler:
   aggregate içinde olan kolon, boolean olmayan koşul, ifadesi `IMMUTABLE` olmayan generated kolon, eklendiği transaction içinde kullanılan yeni enum değeri,
   bu tipler için var olmayan bir fonksiyon, dönüşüm ya da operatör (`upper(5)`), erişim yönteminin kolonun tipi için operatör sınıfı olmayan indeks, olmayan bir depolama parametresi,
   bir ayara alamayacağı bir değer verilmesi (`SET lock_timeout = '5sec'`), `COPY` ya da `VACUUM`'da olmayan bir seçenek,
-  `EXECUTE`'a yanlış sayıda değer verilmesi, bitmiş bir savepoint ya da cursor, açık bir cursor'ın okuduğu tablonun değiştirilmesi, `READ ONLY` transaction içinde yazma, ... Etkisi bilinmeyen bir ifadeden (`DO`, `CALL`, volatile fonksiyon) sonra
+  `EXECUTE`'a yanlış sayıda değer verilmesi, bitmiş bir savepoint ya da cursor, açık bir cursor'ın okuduğu tablonun değiştirilmesi, `READ ONLY` transaction içinde yazma,
+  miras alınan bir kolonun ya da kısıtın değiştirilmesi, unique indeksi olmayan bir materialized view için `REFRESH ... CONCURRENTLY`, `WITH NO DATA` ile oluşturulmuş bir
+  materialized view'ın okunması, betikteki bir tablonun kullandığı tipin düşürülmesi, ... Etkisi bilinmeyen bir ifadeden (`DO`, `CALL`, volatile fonksiyon) sonra
   bu yalnızca uyarıdır. Hata olmaması ifadenin başarılı olacağı anlamına gelmez. Denetlenmeyenler: satırlara bağlı her şey (yinelenen değerler, `NULL`'lar, FK değerleri),
-  yetkiler, fonksiyonların gövdeleri, eklentilerin fonksiyonları, adlandırılmış argümanlı çağrılar, prosedürler, collation, dil ve encoding adları, betiğin oluşturduğu bir tablonun miras aldığı kısıtlar, bileşik tiplerin alanları, bir view'ın altındaki `NOT NULL`
+  yetkiler, fonksiyonların gövdeleri, eklentilerin fonksiyonları, adlandırılmış argümanlı çağrılar, prosedürler, collation, dil, encoding ve foreign server adları, jsonpath'lerin içeriği, bir view'ın altındaki `NOT NULL`
   kolonlar, değeri metin olan ayarlar ve metin bölüm sınırlarının sırası. 0.4.54'ten önceki snapshot'larda rollerin, tiplerin, aggregate'lerin, tablespace'lerin ve policy'lerin adları ile view'ların
   kolonları yoktur; bunlar hakkında bir şey bildirilmez. 0.4.56'dan önceki snapshot'larda birbirine uymayan tipler
   (`TYPE_MISMATCH`) yalnızca uyarıdır. Yeni bir snapshot alın.

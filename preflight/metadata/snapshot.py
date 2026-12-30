@@ -199,6 +199,7 @@ def _tables(conn: psycopg.Connection, schemas: list[str] | None, version_num: in
                c.relname AS name,
                c.relkind AS kind,
                c.relpersistence AS persistence,
+               CASE WHEN c.relkind = 'm' THEN c.relispopulated END AS populated,
                c.reltuples,
                c.relpages,
                c.relallvisible,
@@ -634,6 +635,8 @@ def _types(conn: psycopg.Connection, schemas: list[str] | None) -> list[dict[str
                t.typdefault AS domain_default,
                ARRAY(SELECT pg_get_constraintdef(con.oid) FROM pg_constraint con
                      WHERE con.contypid = t.oid AND con.contype = 'c' ORDER BY con.oid) AS domain_constraints,
+               CASE WHEN t.typtype = 'd' THEN ARRAY(SELECT ARRAY[con.conname::text, con.contype::text] FROM pg_constraint con
+                     WHERE con.contypid = t.oid ORDER BY con.oid) END AS domain_constraint_names,
                ARRAY(SELECT ARRAY[a.attname::text, format_type(a.atttypid, a.atttypmod)]
                      FROM pg_attribute a WHERE a.attrelid = t.typrelid AND a.attnum > 0
                        AND NOT a.attisdropped ORDER BY a.attnum) AS attributes
@@ -1080,6 +1083,7 @@ def capture(conn: psycopg.Connection, schemas: list[str] | None = None) -> Snaps
             partition_key=reldefs.get(oid, {}).get("partition_key"),
             partition_bound=reldefs.get(oid, {}).get("partition_bound"),
             view_definition=reldefs.get(oid, {}).get("view_definition"),
+            populated=r["populated"],
             last_analyze=_iso(r["last_analyze"]),
             last_autoanalyze=_iso(r["last_autoanalyze"]),
             n_live_tup=r["n_live_tup"],

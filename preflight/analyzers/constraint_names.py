@@ -6,9 +6,12 @@ PostgreSQL 18, measured (tests/test_against_postgres.py), and ChooseConstraintNa
 "table_column_not_null", with a number when a constraint in the schema already has the name.
 https://www.postgresql.org/docs/18/ddl-constraints.html
 
+A child has the CHECK and NOT NULL constraints of its parents, under their names unless it has its own NOT NULL on the
+column; it keeps them when it leaves the parent (https://www.postgresql.org/docs/18/ddl-inherit.html).
+
 Not followed, so that nothing is said to be missing there (``ScriptObjects.unnamed_constraints``): what a table gets from
-LIKE, INHERITS, PARTITION OF and OF, what a parent passes on to its children, and foreign keys to partitioned tables,
-which have one more constraint for each partition.
+PARTITION OF and OF, what a partitioned table passes on, and foreign keys to partitioned tables, which have one more
+constraint for each partition.
 """
 
 from __future__ import annotations
@@ -17,6 +20,7 @@ from dataclasses import dataclass, replace
 from typing import TYPE_CHECKING, Any, Iterable
 
 from pglast import ast, enums
+from pglast.stream import RawStream
 
 from preflight.analyzers import functions, own_names
 from preflight.metadata.models import Snapshot
@@ -34,10 +38,34 @@ class Named:
     kind: str                       # pg_constraint.contype: c, f, n (NOT NULL), t (CREATE CONSTRAINT TRIGGER)
     columns: frozenset[str]
     deferrable: bool = False
+    inherited: bool = False         # a parent has it too
+    local: bool = True              # it would stay without the parent
+    no_inherit: bool = False
+    enforced: bool = True
+    valid: bool = True
+    text: str | None = None         # the condition of a CHECK that the script makes
+
+
+def parents_of(o: "ScriptObjects", child: str) -> list[str]:
+    """INHERITS, not partitions."""
+    return [e.on for e in o.edges if e.kind == "table" and e.on_kind == "relation" and e.relation == child]
+
+
+def children_of(o: "ScriptObjects", parent: str) -> list[str]:
+    return [e.relation for e in o.edges if e.kind == "table" and e.on_kind == "relation" and e.on == parent and e.relation]
+
+
+def below(o: "ScriptObjects", table: str) -> list[str]:
+    """The table and everything that inherits from it."""
+    found = [table]
+    for n in found:         # it grows
+        found += [c for c in children_of(o, n) if c not in found]
+    return found
 
 
 def of_snapshot(snapshot: Snapshot) -> dict[str, dict[str, Named]]:
-    found = {t.qualified: {c.name: Named(c.type, _column_of(c.definition) if c.type == "n" else frozenset())
+    found = {t.qualified: {c.name: Named(c.type, _column_of(c.definition) if c.type == "n" else frozenset(), no_inherit="NO INHERIT" in (c.definition or ""),
+                                         enforced=c.enforced, valid=c.validated or "NOT VALID" not in (c.definition or ""))
                            for c in t.constraints if c.type not in "puxf"} for t in snapshot.tables if not t.definitions_incomplete}
     for fk in snapshot.foreign_keys:
         if (of := found.get(f"{fk.schema}.{fk.table}")) is not None:
@@ -82,7 +110,7 @@ def note(o: "ScriptObjects", node: Any, resolver: "Resolver", before: list[str] 
         o.table_constraints[name] = {}
         elements = node.tableElts or ()
         o.unnamed_constraints.discard(name)
-        if node.partbound is not None or node.inhRelations or node.ofTypename is not None:
+        if node.partbound is not None or node.ofTypename is not None:
             o.unnamed_constraints.add(name)
         for e in elements:
             if isinstance(e, ast.TableLikeClause):
@@ -90,6 +118,8 @@ def note(o: "ScriptObjects", node: Any, resolver: "Resolver", before: list[str] 
         columns = [e for e in elements if isinstance(e, ast.ColumnDef)]
         found = [(k, e.colname) for e in columns for k in e.constraints or ()] + [(e, None) for e in elements if isinstance(e, ast.Constraint)]
         _add(o, resolver, name, found, [e.colname for e in columns if _serial(e)])
+        for parent in parents_of(o, name) if node.partbound is None else ():
+            _join(o, name, parent)
     elif isinstance(node, ast.CreateTableAsStmt) and node.objtype == enums.ObjectType.OBJECT_TABLE:
         _empty(o, resolver, node.into.rel)
     elif isinstance(node, ast.SelectStmt) and node.intoClause is not None:
@@ -121,6 +151,58 @@ def _serial(e: Any) -> bool:
     return e.typeName is not None and e.typeName.names[-1].sval in {"serial", "bigserial", "smallserial", "serial2", "serial4", "serial8"}
 
 
+def _join(o: "ScriptObjects", child: str, parent: str) -> None:
+    if not known(o, parent):
+        o.unnamed_constraints.add(child)
+    _inherit(o, child, o.table_constraints.get(parent, {}))
+
+
+def _inherit(o: "ScriptObjects", child: str, given: dict[str, Named]) -> None:
+    """The constraints ``given`` of a parent reach a child, and its own children."""
+    if child not in o.table_constraints:
+        return
+    for name, c in given.items():
+        if c.kind not in "cn" or c.no_inherit:
+            continue
+        have = o.table_constraints[child]
+        own = name if c.kind == "c" else next((n for n, x in have.items() if x.kind == "n" and x.columns == c.columns), name)
+        now = replace(have[own], inherited=True) if own in have else replace(c, inherited=True, local=False)
+        o.table_constraints[child] = {**have, own: now}
+        for further in children_of(o, child):
+            _inherit(o, further, {own: now})
+
+
+def leave(o: "ScriptObjects", table: str, gone: dict[str, Named], only: bool) -> None:
+    """``table`` loses the constraints ``gone``: its children too, unless they have them of their own or from another parent."""
+    for child in children_of(o, table):
+        for name, c in gone.items():
+            have = o.table_constraints.get(child, {})
+            own = name if c.kind == "c" else next((n for n, x in have.items() if x.kind == "n" and x.columns == c.columns), None)
+            if c.kind not in "cn" or own not in have or any(_has(o, p, name, c) for p in parents_of(o, child) if p != table):
+                continue
+            if only or have[own].local:
+                o.table_constraints[child] = {**have, own: replace(have[own], inherited=False, local=True)}
+            else:
+                o.table_constraints[child] = {n: x for n, x in have.items() if n != own}
+                leave(o, child, {own: have[own]}, False)
+
+
+def _has(o: "ScriptObjects", table: str, name: str, c: Named) -> bool:
+    have = o.table_constraints.get(table, {})
+    return name in have if c.kind == "c" else any(x.kind == "n" and x.columns == c.columns for x in have.values())
+
+
+def renamed(o: "ScriptObjects", table: str, was: str, now: str) -> None:
+    """The constraint that ``table`` had as ``was`` also has the new name in its children."""
+    for child in children_of(o, table):
+        have = o.table_constraints.get(child, {})
+        if was in have and have[was].inherited:
+            o.table_constraints[child] = {now if n == was else n: c for n, c in have.items()}
+            renamed(o, child, was, now)
+        elif have:
+            o.unnamed_constraints.add(child)
+
+
 def _alter(o: "ScriptObjects", node: Any, resolver: "Resolver", before: list[str] | None) -> None:
     from preflight.analyzers.dependents import family
 
@@ -128,7 +210,7 @@ def _alter(o: "ScriptObjects", node: Any, resolver: "Resolver", before: list[str
     if table not in o.table_constraints:
         return
     dropped = {k.name for k in node.cmds if k.subtype == _AT.AT_DropColumn}
-    below = set(family(resolver, table)[1:])
+    partitions = {t for t in family(resolver, table)[1:] if not parents_of(o, t)}       # the others are followed
     for k in node.cmds:
         found: list[tuple[Any, str | None]] = []
         serial: list[str] = []
@@ -145,17 +227,35 @@ def _alter(o: "ScriptObjects", node: Any, resolver: "Resolver", before: list[str
         elif k.subtype == _AT.AT_SetNotNull:
             serial = [k.name]
         elif k.subtype == _AT.AT_DropNotNull:
+            gone = {n: c for n, c in o.table_constraints[table].items() if c.kind == "n" and k.name in c.columns}
             _without(o, table, lambda c, column=k.name: c.kind == "n" and column in c.columns)
+            leave(o, table, gone, not node.relation.inh)
+        elif k.subtype == _AT.AT_ValidateConstraint and k.name in o.table_constraints[table]:
+            o.table_constraints[table] = {**o.table_constraints[table], k.name: replace(o.table_constraints[table][k.name], valid=True)}
         elif k.subtype == _AT.AT_AlterConstraint and k.def_.alterDeferrability and (was := o.table_constraints[table].get(k.def_.conname)) is not None:
             o.table_constraints[table] = {**o.table_constraints[table], k.def_.conname: replace(was, deferrable=k.def_.deferrable)}
         elif k.subtype in {_AT.AT_AttachPartition, _AT.AT_DetachPartition, _AT.AT_DetachPartitionFinalize}:
             o.unnamed_constraints.add(resolver.relation(TableRef(k.def_.name.relname, k.def_.name.schemaname))[0])
-        elif k.subtype in {_AT.AT_AddInherit, _AT.AT_DropInherit, _AT.AT_AddOf, _AT.AT_DropOf}:
+        elif k.subtype in {_AT.AT_AddOf, _AT.AT_DropOf}:
             o.unnamed_constraints.add(table)
+        elif k.subtype in {_AT.AT_AddInherit, _AT.AT_DropInherit}:
+            parent = resolver.relation(TableRef(k.def_.relname, k.def_.schemaname))[0]
+            if k.subtype == _AT.AT_AddInherit:
+                _join(o, table, parent)
+            else:
+                others = parents_of(o, table)
+                o.table_constraints[table] = {n: replace(c, inherited=False, local=True) if c.inherited and not any(_has(o, p, n, c) for p in others) else c
+                                              for n, c in o.table_constraints[table].items()}
+        if k.subtype == _AT.AT_AlterConstraint and k.def_.alterEnforceability and (was := o.table_constraints[table].get(k.def_.conname)) is not None:
+            o.table_constraints[table] = {**o.table_constraints[table], k.def_.conname: replace(was, enforced=k.def_.is_enforced, valid=k.def_.is_enforced)}
         if found or serial:
+            there = o.table_constraints[table]
             _add(o, resolver, table, found, serial)
+            new = {n: c for n, c in o.table_constraints[table].items() if n not in there}
+            for child in children_of(o, table) if node.relation.inh else ():
+                _inherit(o, child, new)
         if found or serial or k.subtype in {_AT.AT_DropNotNull, _AT.AT_DropConstraint, _AT.AT_DropColumn}:
-            o.unnamed_constraints |= below
+            o.unnamed_constraints |= partitions
 
 
 def _without(o: "ScriptObjects", table: str, going: Any) -> None:
@@ -192,11 +292,13 @@ def moved(o: "ScriptObjects", old: str, new: str) -> None:
 def _add(o: "ScriptObjects", resolver: "Resolver", table: str, constraints: Iterable[tuple[Any, str | None]], not_null: Iterable[str]) -> None:
     schema, _, bare = table.rpartition(".")
     constraints = list(constraints)
-    later = own_names.deferrable(k for k, _ in constraints)
+    later, off = own_names.deferrable(k for k, _ in constraints), own_names.not_enforced(k for k, _ in constraints)
     have = o.columns_of(resolver.table(table), table)
 
     def put(name: str | None, second: str | None, label: str, made: Named) -> None:
         name = name or free(o, resolver, schema, bare, second, label)
+        if (there := o.table_constraints[table].get(name)) is not None and there.inherited:
+            made = replace(made, inherited=True)
         o.table_constraints[table] = {**o.table_constraints[table], name: made}
 
     for k, column in constraints:
@@ -204,14 +306,15 @@ def _add(o: "ScriptObjects", resolver: "Resolver", table: str, constraints: Iter
             columns = functions.column_refs(k.raw_expr)
             if not columns <= set(have or ()):      # the whole row, for example
                 o.unnamed_constraints.add(table)
-            put(k.conname, next(iter(columns)) if len(columns) == 1 else None, "check", Named("c", frozenset(columns)))
+            put(k.conname, next(iter(columns)) if len(columns) == 1 else None, "check",
+                Named("c", frozenset(columns), no_inherit=bool(k.is_no_inherit), enforced=id(k) not in off, valid=not k.skip_validation, text=RawStream()(k.raw_expr)))
     required = set(not_null)
     for k, column in constraints:
         of = [column] if column else [x.sval for x in k.keys or ()]
         if k.contype == _C.CONSTR_NOTNULL:
             for c in of:
                 if not _has_not_null(o, table, c):
-                    put(k.conname, c, "not_null", Named("n", frozenset({c})))
+                    put(k.conname, c, "not_null", Named("n", frozenset({c}), no_inherit=bool(k.is_no_inherit), valid=not k.skip_validation))
         elif k.contype in {_C.CONSTR_PRIMARY, _C.CONSTR_IDENTITY}:
             required |= set(of)
             if k.contype == _C.CONSTR_PRIMARY and k.indexname:
@@ -225,7 +328,7 @@ def _add(o: "ScriptObjects", resolver: "Resolver", table: str, constraints: Iter
     for k, column in constraints:
         if k.contype == _C.CONSTR_FOREIGN:
             of = [column] if column else [x.sval for x in k.fk_attrs or ()]
-            put(k.conname, own_names.joined(of), "fkey", Named("f", frozenset(of), id(k) in later))
+            put(k.conname, own_names.joined(of), "fkey", Named("f", frozenset(of), id(k) in later, enforced=id(k) not in off, valid=not k.skip_validation))
             parent = resolver.relation(TableRef(k.pktable.relname, k.pktable.schemaname))[0]
             if parent in o.partition_keys or resolver.relation_kinds.get(parent) == "p":
                 o.unnamed_constraints.add(table)
@@ -235,4 +338,4 @@ def _has_not_null(o: "ScriptObjects", table: str, column: str) -> bool:
     return any(c.kind == "n" and column in c.columns for c in o.table_constraints[table].values())
 
 
-__all__ = ["Named", "column_dropped", "column_renamed", "free", "known", "moved", "names", "note", "of_snapshot"]
+__all__ = ["Named", "below", "children_of", "column_dropped", "column_renamed", "free", "known", "leave", "moved", "names", "note", "of_snapshot", "parents_of", "renamed"]

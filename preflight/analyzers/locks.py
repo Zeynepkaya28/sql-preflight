@@ -742,7 +742,9 @@ class LockAnalyzer:
                 if runs:
                     self._to_rows(ref, STATEMENT_LOCKS["SELECT"], op, locks, report)
                     self.through_view(ref, STATEMENT_LOCKS["SELECT"], op, locks, report)
-            for ref in stmt.tables_written:
+            if stmt.modifications:          # WITH x AS (DELETE ... RETURNING ...)
+                self._dml(stmt, impact, locks, report)
+            for ref in dependents.new_relations(stmt):
                 name, exists = self.resolver.relation(ref)
                 if op in {"CREATE VIEW", "CREATE OR REPLACE VIEW"}:
                     self.views_in_script.add(name)
@@ -883,7 +885,7 @@ class LockAnalyzer:
         if stmt.statement_type == "SELECT INTO":
             self._opaque_calls(stmt, report)
             self._stable_functions(stmt.functions_called, locks, report)
-            for ref in stmt.tables_written:
+            for ref in dependents.new_relations(stmt):
                 self._creates(stmt, ref)
         opaque = [] if stmt.statement_type in {"EXPLAIN", "SELECT INTO"} else functions.may_write(
             stmt.functions_called, self.resolver, self.redefined)
@@ -1621,7 +1623,13 @@ class LockAnalyzer:
         the triggers. Nothing happens when the foreign key already is what is asked for. Locks and scans measured
         (tests/test_partition_operations.py). Returns whether the rows are verified."""
         name, enforced = sub.details.get("constraint"), sub.details.get("enforced")
-        if enforced is None or table is None:
+        if enforced is None:
+            return False
+        if table is None:           # the script made it
+            if (own := self._script_constraints.get((target, name))) is not None and own.parent != target and (
+                    getattr(self.resolver.objects.table_constraints.get(target, {}).get(name), "enforced", own.enforced) != enforced):
+                locks.add(own.parent, STATEMENT_LOCKS["ADD FOREIGN KEY" if enforced else "FK_DROP_REFERENCED"],
+                          msg(f"ALTER CONSTRAINT {name}: referans verilen tablo", f"ALTER CONSTRAINT {name}: referenced table"))
             return False
         fk = self._known_foreign_key(table, name)
         if fk is None:

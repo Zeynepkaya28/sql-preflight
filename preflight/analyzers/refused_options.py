@@ -157,6 +157,9 @@ def _statistics(c: "_Check", node: Any) -> None:
     columns = [e.name for e in elements if e.name]
     if not c._columns_exist(name, columns):
         return
+    virtual = [x for x in columns if (c.o.state_of(c.r, name, x) or (None,))[0] == "v"]
+    if virtual:
+        _fails(c, "COLUMN_STATE", f"{name}.{virtual[0]} VIRTUAL üretilen bir kolon; üzerinde istatistik desteklenmiyor", f"{name}.{virtual[0]} is a virtual generated column; statistics on it are not supported")
     unknown = [k.sval for k in node.stat_types or () if k.sval not in {"ndistinct", "dependencies", "mcv"}]
     if unknown:
         _fails(c, "WRONG_OPTION", f"{unknown[0]} diye bir istatistik türü yok (olanlar: ndistinct, dependencies, mcv)",
@@ -293,6 +296,10 @@ def _publication(c: "_Check", node: Any) -> None:
         columns = [x.sval for x in table.columns or ()]
         used = {n.fields[-1].sval for n in refused_shape.nodes(table.whereClause) if isinstance(n, ast.ColumnRef) and isinstance(n.fields[-1], ast.String)}
         c._columns_exist(name, [*columns, *used])
+        virtual = [x for x in columns if (c.o.state_of(c.r, name, x) or (None,))[0] == "v"]
+        if virtual:
+            _fails(c, "COLUMN_STATE", f"{name}.{virtual[0]} VIRTUAL üretilen bir kolon; publication'ın kolon listesinde olamaz",
+                   f"{name}.{virtual[0]} is a virtual generated column; it cannot be in the column list of a publication")
         if columns and schemas:
             _fails(c, "NOT_ALLOWED_HERE", f"{name} için kolon listesi, TABLES IN SCHEMA olan bir publication'da verilemez", f"{name} cannot have a column list in a publication with TABLES IN SCHEMA")
 

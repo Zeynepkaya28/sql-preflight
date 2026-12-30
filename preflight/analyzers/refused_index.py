@@ -54,6 +54,8 @@ _COMPRESSIONS = {"pglz", "lz4", "default"}
 
 
 def check(c: "_Check", node: Any) -> None:
+    if isinstance(node, ast.CreateTableAsStmt) and node.into.accessMethod:
+        table_method(c, node.into.accessMethod)
     if isinstance(node, ast.CreateStmt):
         _create_table(c, node)
     elif isinstance(node, ast.CreateTableAsStmt):
@@ -122,6 +124,17 @@ def _unknown_method(c: "_Check", method: str) -> None:
     own = _own_classes(c)
     if own is not None and not any(o[0] == method for o in own):
         _fails(c, "DOES_NOT_EXIST", f"{method} diye bir erişim yöntemi yok", f"There is no access method {method}")
+
+
+def table_method(c: "_Check", method: str | None) -> None:
+    """USING of CREATE TABLE and the like. Which methods an extension has added is not in the snapshot."""
+    if method in {None, "heap"}:
+        return
+    if method in _METHODS:
+        _fails(c, "WRONG_OBJECT_KIND", f"{method} indeksler için bir erişim yöntemi, tablo için kullanılamaz", f"{method} is an access method for indexes, not for tables")
+    elif "extension" not in c.o.operators_created:
+        c.report.warn("DOES_NOT_EXIST", msg(f"{method}, PostgreSQL'in tablo erişim yöntemi (heap) değil; bir eklenti eklemediyse ifade hata verir.",
+                                            f"{method} is not PostgreSQL's access method for tables (heap); unless an extension has added it, the statement fails."))
 
 
 def operator_classes(c: "_Check", method: str, keys: Iterable[Any], name: str, columns: "refused_queries.Columns | None") -> None:
@@ -233,6 +246,7 @@ def _create_table(c: "_Check", node: Any) -> None:
     name = c.r.new_name(TableRef(node.relation.relname, node.relation.schemaname))
     if node.if_not_exists and c.taken(name):
         return
+    table_method(c, node.accessMethod)
     if node.partspec is not None and node.options:
         _partitioned(c, name)
     elif node.accessMethod in {None, "heap"}:       # an extension's access method has its own
@@ -331,6 +345,8 @@ def _alter(c: "_Check", node: Any) -> None:
                 parameters(c, kind, k.def_)
         elif k.subtype == _AT.AT_SetOptions:
             parameters(c, "column", k.def_)
+        elif k.subtype == _AT.AT_SetAccessMethod:
+            table_method(c, k.name)
         elif k.subtype == _AT.AT_SetCompression:
             compression(c, f"{name}.{k.name}", types.get(k.name), k.def_.sval)
         elif k.subtype == _AT.AT_SetStorage:

@@ -216,6 +216,7 @@ class _Collector:
         self.written: list[TableRef] = []
         self.functions: list[str] = []
         self.ctes: list[str] = []
+        self.scope: tuple[str, ...] = ()        # the WITH names that can be used at this place
         self.row_locking: list[str] = []
         self.has_params = False
         # Every INSERT/UPDATE/DELETE/MERGE node met, including those nested in CTEs.
@@ -224,7 +225,7 @@ class _Collector:
     # -- recording
 
     def _is_cte(self, rv: ast.RangeVar) -> bool:
-        return rv.schemaname is None and rv.relname in self.ctes
+        return rv.schemaname is None and rv.relname in self.scope
 
     def add_read(self, rv: ast.RangeVar) -> None:
         if not self._is_cte(rv):
@@ -260,9 +261,12 @@ class _Collector:
         if "withClause" in slots:
             slots.remove("withClause")
             slots.insert(0, "withClause")
+        outside = self.scope
         for name in slots:
             if name not in skip:
                 self.visit(getattr(node, name, None))
+        if "withClause" in slots and "withClause" not in skip:
+            self.scope = outside
 
     # -- leaf nodes
 
@@ -282,8 +286,14 @@ class _Collector:
         for cte in node.ctes or ():
             if cte.ctename not in self.ctes:
                 self.ctes.append(cte.ctename)
+        # "... RECURSIVE ... allows a subquery to refer to itself by name" and to later ones; without it a name can be used
+        # only after its query (https://www.postgresql.org/docs/18/sql-select.html#SQL-WITH), and WITH t AS (SELECT * FROM t)
+        # reads the table t
+        if node.recursive:
+            self.scope += tuple(c.ctename for c in node.ctes or ())
         for cte in node.ctes or ():
             self.visit(cte.ctequery)
+            self.scope += (cte.ctename,)
 
     # -- DML
 
@@ -306,9 +316,11 @@ class _Collector:
 
     def _visit_modifying(self, node: ast.Node) -> None:
         self.modifying.append(node)
+        outside = self.scope
         self.visit(getattr(node, "withClause", None))
         self.add_written(node.relation)
         self.generic(node, skip=("relation", "withClause"))
+        self.scope = outside
 
     visit_InsertStmt = _visit_modifying
     visit_UpdateStmt = _visit_modifying

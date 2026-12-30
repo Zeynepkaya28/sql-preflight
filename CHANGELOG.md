@@ -1,5 +1,35 @@
 # Changelog
 
+## Unreleased
+
+### Fixed
+
+- **The table that a `WITH` writes to was taken for a new one** in `CREATE TABLE n AS WITH d AS (DELETE FROM t ... RETURNING ...)`: the lock on `t` was missing, and the statements after it
+  were not checked against the real table. With `SELECT ... INTO` only the second was the case.
+- `WITH t AS (SELECT * FROM t) SELECT * FROM t` did not count as reading the table `t`, so its lock was missing. The name of a `WITH` now also ends with its query.
+- The lock on the referenced table was missing for `ALTER CONSTRAINT ... [NOT] ENFORCED` on a foreign key that the script made.
+- A function of `information_schema` was reported as missing.
+
+### Added
+
+More statements that PostgreSQL refuses are reported before you run them. The comparison with PostgreSQL 18 now has 5,100 statements and scripts.
+
+- **Tables that inherit in the script**: columns, defaults, `NOT NULL` and `CHECK` constraints are followed from parent to child. Dropping, renaming or changing an inherited one, `ONLY` on a parent with children,
+  `INHERIT` when the child lacks a constraint or has another condition, and dropping a parent without `CASCADE`.
+- **Materialized views**: `REFRESH ... CONCURRENTLY` without a usable unique index or before the first `REFRESH`, and reading one that was made `WITH NO DATA`.
+- **Types and domains**: dropping one that a table, view or type of the script uses, a constraint of a domain that is not there, an attribute that a composite type does not have
+  (`(address).nosuch`, `SET address.nosuch = ...`), `ALTER DOMAIN` on something that is not a domain.
+- **Queries**: `WITH RECURSIVE` that PostgreSQL does not run, a `WITH` that writes below the top level, `DISTINCT` with `OVER`, `FILTER` on a function that is not an aggregate, frames of a window,
+  `GROUPING` of a column that is not grouped, `VALUES` rows whose types do not go together, `TABLESAMPLE`, `IS JSON`, `MERGE` with a `WHEN` that is never reached.
+- **PostgreSQL 18**: statistics and publications on virtual generated columns, columns that a generated column of the script reads, `VALIDATE CONSTRAINT` on a `NOT ENFORCED` constraint, a primary key on a column whose
+  `NOT NULL` is `NOT VALID`.
+- An open cursor is also followed through the views it reads (`TABLE_IN_USE`, a warning).
+
+### Changed
+
+- **`preflight ci` and `preflight gate` can fail on a statement they let pass before**, because it is now known that PostgreSQL refuses it.
+- The snapshot now has the names of the constraints of domains and whether a materialized view has data. With an older snapshot nothing is said about those; take a new one.
+
 ## 0.4.58
 
 ### Added

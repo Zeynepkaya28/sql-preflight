@@ -16,7 +16,7 @@ from typing import TYPE_CHECKING, Any, Iterator
 
 from pglast import ast, enums
 
-from preflight.analyzers import refused_calls
+from preflight.analyzers import refused_calls, refused_clauses
 from preflight.i18n import msg
 
 if TYPE_CHECKING:
@@ -153,6 +153,7 @@ def check(q: "Queries", node: Any, level: "_Level") -> None:
     s.none_in(node.havingClause, "HAVING")
     order = [x.node for x in node.sortClause or ()]
     s.nested([targets, node.havingClause, order])
+    refused_clauses.grouping(s, node, [targets, node.havingClause, order])
     _windows(s, node, [targets, order])
     _limit(s, node)
     aggregates = any(s.aggregate(n) for n in nodes([targets, node.havingClause, order]))
@@ -169,6 +170,7 @@ def _windows(s: _Shape, node: Any, where: Any) -> None:
         name = over.refname or (over.name if over in used else None)
         if name and name not in there:
             s.fails("DOES_NOT_EXIST", f"Sorguda {name} adlı bir pencere (WINDOW) yok", f"The query has no window {name} (WINDOW)")
+    refused_clauses.windows_twice(s, node.windowClause)
     defined = {w.name: w for w in node.windowClause or ()}
     for over in [*(o for o in used if o.name is None), *(node.windowClause or ())]:
         base, order = defined.get(over.refname) if over.refname else None, over.orderClause
@@ -184,6 +186,7 @@ def _windows(s: _Shape, node: Any, where: Any) -> None:
             if base.refname:
                 continue
             order = order or base.orderClause
+        refused_clauses.frame(s, over, order)
         if over.frameOptions & _FRAME_RANGE and over.frameOptions & _FRAME_OFFSET and len(order or ()) != 1:
             s.fails("NOT_ALLOWED_HERE", "RANGE ... PRECEDING/FOLLOWING bir değerle kullanılınca ORDER BY'da tam bir kolon olmalı",
                     "RANGE with a distance before PRECEDING or FOLLOWING needs exactly one ORDER BY column")

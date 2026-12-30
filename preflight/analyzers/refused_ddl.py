@@ -200,7 +200,8 @@ def _create_table(c: "_Check", node: Any) -> None:
         _fails(c, "COLUMN_STATE", f"{name}.{generated[0]} üretilen bir kolon; bölümleme anahtarında olamaz",
                f"{name}.{generated[0]} is a generated column; it cannot be in the partition key")
     if node.partbound is None and node.inhRelations:
-        _inherits(c, name, node.inhRelations, {e.colname: RawStream()(e.typeName) for e in columns})
+        _inherits(c, name, node.inhRelations, {e.colname: RawStream()(e.typeName) for e in columns},
+                  [k for e in elements for k in ([e] if isinstance(e, ast.Constraint) else e.constraints or () if isinstance(e, ast.ColumnDef) else ())])
 
 
 def _alter_table(c: "_Check", node: Any) -> None:
@@ -311,8 +312,14 @@ def _on_virtual(c: "_Check", table: str, columns: list[str], what: str) -> None:
 # ----------------------------------------------------------------- parents and partitions
 
 
-def _inherits(c: "_Check", name: str, parents: Any, own: dict[str, str]) -> None:
+def _inherits(c: "_Check", name: str, parents: Any, own: dict[str, str], given: Any = ()) -> None:
+    from preflight.analyzers.dependents import is_temporary
+
     names = [_name(c.r, p) for p in parents]
+    temporary = next((p for p in names if p.startswith("pg_temp.")), None)
+    if temporary is not None and not is_temporary(c.stmt):
+        _fails(c, "NOT_ALLOWED_HERE", f"{temporary} geçici bir tablo; kalıcı bir tablo ondan INHERITS yapamaz", f"{temporary} is a temporary table; a permanent table cannot inherit from it")
+        return
     twice = [x for x, n in Counter(names).items() if n > 1]
     if twice:
         _fails(c, "NAMED_TWICE", f"{twice[0]} INHERITS listesinde birden fazla kez var", f"{twice[0]} is in INHERITS more than once")
@@ -338,6 +345,21 @@ def _inherits(c: "_Check", name: str, parents: Any, own: dict[str, str]) -> None
     for column, type_name in own.items():
         if column in merged and differ(c, type_name, merged[column][1]):
             _type_conflict(c, name, column, type_name, f"{merged[column][1]} ({merged[column][0]})")
+            return
+    for k in given or ():
+        if k.contype == _CONSTR.CONSTR_CHECK and k.conname:
+            different_check(c, name, k.conname, RawStream()(k.raw_expr), names)
+
+
+def different_check(c: "_Check", table: str, name: str, text: str, others: Iterable[str]) -> bool:
+    """A CHECK of a child is merged with that of its parent when both have the same name and condition."""
+    for other in others:
+        found = c.o.table_constraints.get(other, {}).get(name)
+        if found is not None and found.kind == "c" and not found.no_inherit and found.text is not None and found.text != text:
+            _fails(c, "ALREADY_EXISTS", f"{table} ve {other} üzerinde {name} adlı CHECK kısıtının koşulları farklı ({text}; {found.text})",
+                   f"The CHECK constraint {name} has different conditions on {table} and {other} ({text}; {found.text})")
+            return True
+    return False
 
 
 def _type_conflict(c: "_Check", name: str, column: str, one: str, other: str) -> None:
@@ -368,7 +390,10 @@ def same_not_null(c: "_Check", child: str, parent: str, columns: list[str]) -> N
         if None in types or any(c.r.domain(t) is not None for t in types) or need is None or have is None or not need[0] or have[0]:
             continue
         table = c.table(parent)
-        if table is None or any(k.type == "n" and "NO INHERIT" in (k.definition or "") for k in table.constraints) or (parent, column) in c.o.altered:
+        if table is None:           # the script made it
+            if not any(n.kind == "n" and column in n.columns and not n.no_inherit for n in c.o.table_constraints.get(parent, {}).values()):
+                continue
+        elif any(k.type == "n" and "NO INHERIT" in (k.definition or "") for k in table.constraints) or (parent, column) in c.o.altered:
             continue
         _fails(c, "COLUMNS_DIFFER", f"{parent}.{column} NOT NULL ama {child}.{column} değil", f"{parent}.{column} is NOT NULL and {child}.{column} is not")
         return
@@ -484,6 +509,7 @@ def note_columns(o: "ScriptObjects", name: str, node: Any, resolver: "Resolver")
     for e in node.tableElts or ():
         if isinstance(e, ast.ColumnDef):
             o.special[name, e.colname] = state(e)
+            _reads(o, name, e.colname, next((k.raw_expr for k in e.constraints or () if k.contype == _CONSTR.CONSTR_GENERATED), None))
             for k in e.constraints or ():
                 if k.contype == _CONSTR.CONSTR_DEFAULT:
                     o.edges += [Dependency("default", e.colname, name, "relation", resolver.relation(s)[0])
@@ -501,8 +527,49 @@ def note_columns(o: "ScriptObjects", name: str, node: Any, resolver: "Resolver")
                     o.special[name, column] = (old[0] if e.options & _LIKE.CREATE_TABLE_LIKE_GENERATED else None,
                                                old[1] if e.options & _LIKE.CREATE_TABLE_LIKE_IDENTITY else None)
                 _like(o, name, source, column, old, e.options, resolver)
+            if e.options & _LIKE.CREATE_TABLE_LIKE_GENERATED:
+                o.edges += [replace(d, relation=name, on=name) for d in o.edges if d.kind == "generated column" and d.relation == source and d.on == source]
     if o.columns.get(name) is None and listed is not None:
         o.columns[name] = listed
+    if node.inhRelations and node.partbound is None and not any(isinstance(e, ast.TableLikeClause) for e in node.tableElts or ()):
+        _from_parents(o, name, node, resolver)
+
+
+def _from_parents(o: "ScriptObjects", name: str, node: Any, resolver: "Resolver") -> None:
+    """The columns of the parents come first, with their types, defaults, NOT NULL and expressions; an identity is not
+    inherited (https://www.postgresql.org/docs/18/sql-createtable.html#SQL-CREATETABLE-PARMS-INHERITS)."""
+    own = [e.colname for e in node.tableElts or () if isinstance(e, ast.ColumnDef)]
+    o.local_columns[name] = set(own)
+    given, types, sure = {e.colname: e for e in node.tableElts or () if isinstance(e, ast.ColumnDef)}, dict(o.types.get(name, {})), True
+    listed: list[str] = []
+    for parent in (_name(resolver, p) for p in node.inhRelations):
+        table = resolver.table(parent)
+        columns = o.columns_of(table, parent)
+        sure = sure and columns is not None
+        for column in columns or ():
+            type_name = o.types_of(table, parent).get(column)
+            types.setdefault(column, type_name)
+            state_there = o.state_of(resolver, parent, column) or (None, None)
+            empty = o.emptiness_of(resolver, parent, column)
+            if column not in given:
+                o.special.setdefault((name, column), (state_there[0], None))
+            if empty is not None:
+                before = o.empties.get((name, column), (False, False))
+                o.empties[name, column] = before[0] or empty[0], before[1] or (empty[1] and not state_there[1])
+            if column not in listed:
+                listed.append(column)
+            o.edges += [replace(d, relation=name, on=name) for d in o.edges if d.kind == "generated column" and (d.relation, d.name, d.on) == (parent, column, parent) and column not in given]
+            o.edges += [replace(d, relation=name) for d in o.edges if d.kind == "default" and (d.relation, d.name) == (parent, column) and column not in given]
+    o.columns[name] = [*listed, *(c for c in own if c not in listed)] if sure else None
+    o.types[name] = types
+
+
+def _reads(o: "ScriptObjects", table: str, column: str, expression: Any) -> None:
+    """The columns that a generated column is computed from."""
+    if expression is None:
+        return
+    o.edges = [e for e in o.edges if (e.kind, e.relation, e.name) != ("generated column", table, column)]
+    o.edges += [Dependency("generated column", column, table, "relation", table, x) for x in sorted(functions.column_refs(expression))]
 
 
 def _like(o: "ScriptObjects", name: str, source: str, column: str, old: State | None, options: int, resolver: "Resolver") -> None:
@@ -529,9 +596,10 @@ def _note_alter(o: "ScriptObjects", node: Any, resolver: "Resolver") -> None:
                 there = o.columns_of(resolver.table(t), t)
                 if there is None or k.def_.colname not in there:
                     o.special[t, k.def_.colname] = state(k.def_)
+                    _reads(o, t, k.def_.colname, next((x.raw_expr for x in k.def_.constraints or () if x.contype == _CONSTR.CONSTR_GENERATED), None))
             continue
         if k.subtype == _AT.AT_DropColumn:
-            for t in every:
+            for t in o.losing(every, k.name):
                 o.special.pop((t, k.name), None)
             continue
         if k.subtype == _AT.AT_AddConstraint and k.def_.contype in {_CONSTR.CONSTR_PRIMARY, _CONSTR.CONSTR_NOTNULL}:
@@ -543,6 +611,10 @@ def _note_alter(o: "ScriptObjects", node: Any, resolver: "Resolver") -> None:
                     before = o.emptiness_of(resolver, t, column)
                     if before is not None:
                         o.empties[t, column] = True, before[1]
+            continue
+        if k.subtype == _AT.AT_SetExpression:
+            for t in every:
+                _reads(o, t, k.name, k.def_)
             continue
         if k.subtype not in {_AT.AT_AddIdentity, _AT.AT_SetIdentity, _AT.AT_DropIdentity, _AT.AT_DropExpression}:
             continue
