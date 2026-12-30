@@ -17,6 +17,7 @@ from typing import Any
 from preflight.analyzers import view_writes
 from preflight.analyzers.broken_functions import BrokenFunctions
 from preflight.analyzers.dependents import ScriptObjects
+from preflight.analyzers.session_state import Session
 from preflight.analyzers.estimates import EstimateSource
 from preflight.analyzers.impact import ImpactAnalyzer, ImpactReport
 from preflight.analyzers.lock_catalog import CacheStats, LockMode, Throughput
@@ -158,6 +159,7 @@ def analyze_script(
         resolver.dropped_constraints = dropped_constraints
     if script_objects is not None:
         resolver.objects = script_objects
+        resolver.objects.session = Session()        # the next file has a session of its own
     resolver.track()
     path = ScriptSearchPath(resolver)
     given = search_path is not None     # otherwise the connection's own path is the one the snapshot has
@@ -228,6 +230,7 @@ def analyze_script(
                 ctx.in_transaction = False
                 if local_timeout:
                     ctx.lock_timeout_set, local_timeout = False, False
+            sa.locks = lock_analyzer.analyze(stmt, None, ctx)
             _score(sa, thresholds, accepted)
             path.follow(stmt)
             resolver.transaction(stmt)

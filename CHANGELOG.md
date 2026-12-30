@@ -1,5 +1,32 @@
 # Changelog
 
+## Unreleased
+
+### Added
+
+More statements that PostgreSQL refuses are reported before you run them. The comparison with PostgreSQL 18 now has 4,400 statements and scripts.
+
+- **Cursors, prepared statements and savepoints** are followed through the script: one that was closed or ended with its transaction, a name that is taken, the wrong number of values for
+  `EXECUTE`, `WHERE CURRENT OF` before the first `FETCH`, reading a `NO SCROLL` cursor backward. A name that the script never made is a warning, because the session may have it.
+- **Changing a table that an open cursor reads** (`ALTER TABLE`, `DROP TABLE`, `TRUNCATE`, `CREATE INDEX`, `CLUSTER`, `REFRESH MATERIALIZED VIEW`): `TABLE_IN_USE`.
+- **Transactions**: a write in a `READ ONLY` transaction (`READ_ONLY_TRANSACTION`), the isolation level after the first query, `SET CONSTRAINTS` for a constraint that is not there or not `DEFERRABLE`.
+- **Options of `COPY`, `EXPLAIN`, `VACUUM`, `ANALYZE`, `CLUSTER` and `REINDEX`** that do not exist, have a wrong value or do not go together; the columns that `COPY` and `ANALYZE` name;
+  `COPY ... FREEZE` into a table that the transaction neither created nor truncated.
+- **Constraints of a table that the script creates**, also with the names PostgreSQL chooses (`t_a_check`, `t_a_not_null`, `t_a_fkey`): dropping one that is not there, a second primary key,
+  `DROP NOT NULL` on a primary key or identity column, `ALTER CONSTRAINT` on one that is not a foreign key.
+- Sequences and indexes used like tables, `DROP SEQUENCE` for the sequence of an identity column, `DROP TYPE` for the row type of a table, `INHERIT` in a circle, `SHOW` of an unknown setting.
+
+### Fixed
+
+- `EXPLAIN (ANALYZE off) INSERT ...` was treated as if it ran the statement.
+- The name of a second foreign key on the same column (`t_a_fkey1`): its lock on
+  the other table was missing when it was dropped.
+- ACCESS SHARE on the sequence of a `serial` column when `INHERITS`, `PARTITION OF` or `LIKE ... INCLUDING DEFAULTS` copies its default.
+
+### Changed
+
+- **`preflight ci` and `preflight gate` can fail on a statement they let pass before**, because it is now known that PostgreSQL refuses it.
+
 ## 0.4.57
 
 ### Fixed

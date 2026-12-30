@@ -13,6 +13,7 @@ from pglast.parser import ParseError
 
 from preflight.analyzers import functions
 from preflight.analyzers.dependents import ScriptObjects
+from preflight.analyzers.session_state import Session
 from preflight.analyzers.lock_catalog import Work, volatile_calls
 from preflight.i18n import msg
 from preflight.metadata.models import Column, Constraint, ForeignKey, Index, Snapshot, Table, UserType
@@ -449,6 +450,15 @@ class Resolver:
         """Whether the script opened a transaction block that is not closed yet."""
         return bool(self._marks)
 
+    @property
+    def began(self) -> bool:
+        """Whether the script itself opened it with BEGIN, so that all of its savepoints are known."""
+        return bool(self._marks) and self._marks[0][0] is None
+
+    @property
+    def savepoints(self) -> set[str]:
+        return {name for name, _, _ in self._marks if name is not None}
+
     def transaction(self, stmt: Any) -> None:
         """Called for BEGIN, COMMIT, ROLLBACK and savepoints: what the script changed since is taken back with them. A
         savepoint needs a transaction block; without a BEGIN, the tool that runs the script has opened one."""
@@ -458,11 +468,15 @@ class Resolver:
             self.objects.committed()        # what came before was not in a block
         if (kind in {"BEGIN", "START"} and not self._marks) or kind == "SAVEPOINT":
             self._marks.append((name if kind == "SAVEPOINT" else None, [copy(c) for c in self.tracked], self.objects.state()))
+            session = self.objects.session
+            self.objects.session = replace(session, savepoints=session.savepoints | {name}) if kind == "SAVEPOINT" else session.begun(parse_sql(stmt.sql)[0].stmt)
         elif kind in {"ROLLBACK", "ROLLBACK TO", "RELEASE"} and self._marks:
             at = 0 if kind == "ROLLBACK" else next((i for i in range(len(self._marks) - 1, -1, -1) if self._marks[i][0] == name), None)
             if at is None:
                 return
-            if kind != "RELEASE":
+            if kind == "RELEASE":       # READ ONLY ends with the savepoint after which it was set
+                self.objects.session = replace(self.objects.session, read_only=self._marks[at][2]["session"].read_only)
+            else:
                 for current, before in zip(self.tracked, self._marks[at][1]):
                     current.clear()
                     current.update(before)
@@ -471,6 +485,8 @@ class Resolver:
         elif kind in {"COMMIT", "PREPARE"}:
             self._marks.clear()
             self.objects.committed()
+        elif kind == "ROLLBACK":
+            self.objects.session = Session().rolled_back(self.objects.session)
 
     def note_reshape(self, stmt: Any) -> None:
         """Called after every statement is analyzed: remember tables whose columns it changes or that it fills."""

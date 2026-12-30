@@ -458,9 +458,10 @@ def test_view_bodies_resolve_with_the_search_path_of_the_snapshot():
     from preflight.metadata.models import View
 
     def table(schema, name):
-        return SimpleNamespace(schema=schema, name=name, qualified=f"{schema}.{name}", indexes=[])
+        return SimpleNamespace(schema=schema, name=name, qualified=f"{schema}.{name}", indexes=[], constraints=[], definitions_incomplete=False)
 
     snap = SimpleNamespace(
+        foreign_keys=[],
         tables=[table("public", "t"), table("other", "t"), table("public", "x")],
         views=[View("public", "v", " SELECT a\n   FROM t;")],
         sequences=[], sequence_usage=[], settings={"search_path": {"setting": "public"}}, server=SimpleNamespace(current_user="u"))

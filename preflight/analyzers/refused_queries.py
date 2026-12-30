@@ -219,6 +219,9 @@ class Queries:
                                                    f"The statement in WITH {relation.relname} has no RETURNING; its result cannot be read, the statement fails."))
         else:
             columns, name, system = self.describe(TableRef(relation.relname, relation.schemaname))
+            if name is not None and self.o.kind_of(name, self.r) == "i":
+                self.fails("WRONG_OBJECT_KIND", msg(f"{name} bir indeks; tablo gibi okunamaz ve yazılamaz, ifade hata verir.",
+                                                    f"{name} is an index; it cannot be read or written like a table, the statement fails."))
         item = _Item(given.aliasname if given is not None else relation.relname, columns, None if given is not None else name, system, source=name)
         return self._renamed(item, given)
 
