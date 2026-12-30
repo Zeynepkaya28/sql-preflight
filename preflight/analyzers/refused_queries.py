@@ -92,6 +92,7 @@ class Queries:
         self.r, self.o = resolver, resolver.objects
         self._fails, self._possible, self.report_names = fails, possible, names
         self.said: set[str] = set()
+        self.silent: set[str] = set()               # WITH names of statements without RETURNING
         self.not_immutable: list[str] = []          # functions and casts
         self.lost: dict[str, list[str]] = {}        # table -> columns it does not have
         snapshot = resolver.snapshot
@@ -213,6 +214,9 @@ class Queries:
         given = relation.alias if alias else None
         if relation.schemaname is None and relation.relname in ctes:
             columns, name, system = ctes[relation.relname], None, False
+            if relation.relname in self.silent:
+                self.fails("NOT_ALLOWED_HERE", msg(f"WITH {relation.relname} içindeki ifadenin RETURNING'i yok; sonucu okunamaz, ifade hata verir.",
+                                                   f"The statement in WITH {relation.relname} has no RETURNING; its result cannot be read, the statement fails."))
         else:
             columns, name, system = self.describe(TableRef(relation.relname, relation.schemaname))
         item = _Item(given.aliasname if given is not None else relation.relname, columns, None if given is not None else name, system, source=name)
@@ -350,6 +354,10 @@ class Queries:
         if clause is None:
             return ctes
         ctes = dict(ctes)
+        twice = [n for n, times in Counter(c.ctename for c in clause.ctes).items() if times > 1]
+        if twice:
+            self.fails("NAMED_TWICE", msg(f"WITH içinde {', '.join(twice)} adı birden fazla kez verilmiş; ifade hata verir.",
+                                          f"WITH gives the name {', '.join(twice)} more than once; the statement fails."))
         if clause.recursive:
             ctes |= {c.ctename: None for c in clause.ctes}          # WITH RECURSIVE may also look ahead
         for cte in clause.ctes:
@@ -373,6 +381,9 @@ class Queries:
             if columns is not None and cte.cycle_clause is not None:
                 columns = [*columns, (cte.cycle_clause.cycle_mark_column, None), (cte.cycle_clause.cycle_path_column, None)]
             ctes[cte.ctename] = columns
+            self.silent.discard(cte.ctename)
+            if isinstance(q, (ast.InsertStmt, ast.UpdateStmt, ast.DeleteStmt, ast.MergeStmt)) and not (q.returningClause if hasattr(q, "returningClause") else q.returningList):
+                self.silent.add(cte.ctename)
         return ctes
 
     def _set_operation(self, node: Any, parent: _Level | None, ctes: dict, bind: Callable | None = None) -> Columns | None:
@@ -399,6 +410,9 @@ class Queries:
             if out is not None and None not in outputs and bare is not None and bare not in outputs:
                 self.missing(bare, msg(f"{what} sonucu", f"The result of {what}"))
             self._position(sort.node, out, "ORDER BY")
+            if bare is None and not isinstance(sort.node, ast.A_Const):
+                self.fails("NOT_ALLOWED_HERE", msg(f"{what} sonucunun ORDER BY'ında yalnızca bir çıktı kolonunun adı ya da sırası olabilir, bir ifade olamaz; ifade hata verir.",
+                                                   f"ORDER BY on the result of {what} takes only the name or number of an output column, not an expression; the statement fails."))
         return out
 
     def _select(self, node: Any, parent: _Level | None, ctes: dict) -> Columns | None:
@@ -486,6 +500,9 @@ class Queries:
         target = self.table(node.relation, {})
         given = [t.name for t in node.cols or () if not t.indirection]
         columns = target.columns
+        for t in node.cols or ():
+            if t.indirection and target.certain and t.name not in target.names():
+                self.missing(t.name, target.source or target.name)
         plain = len(given) == len(node.cols or ())
         into = given if node.cols else [n for n, _ in columns] if columns is not None else None
         source = node.selectStmt
@@ -581,6 +598,8 @@ class Queries:
             found = self.expression(value, level, ctes)
             if not t.indirection:
                 self.assign(found, target, t.name)
+            elif target.certain and target.columns is not None and t.name not in target.names():
+                self.missing(t.name, target.source or target.name)      # SET table.column: the table must not be named here
 
     def _update(self, node: Any, parent: _Level | None, ctes: dict) -> Columns | None:
         ctes = self._with(node.withClause, parent, ctes)
@@ -626,6 +645,9 @@ class Queries:
             if when.commandType != enums.CmdType.CMD_INSERT:
                 self._set(when.targetList, target, level, ctes)
                 continue
+            if when.targetList and when.values and len(when.targetList) > len(when.values):
+                self.fails("COLUMN_COUNT", msg(f"MERGE ... INSERT {len(when.targetList)} kolon sayıyor ama {len(when.values)} değer veriyor; ifade hata verir.",
+                                               f"MERGE ... INSERT names {len(when.targetList)} columns and gives {len(when.values)} values; the statement fails."))
             into = [t.name for t in when.targetList or ()] or [n for n, _ in target.columns or ()]
             nulls, defaults = set(), set()
             for column, value in zip(into, when.values or ()):
@@ -925,7 +947,11 @@ class Queries:
 
     def _rows(self, op: str, left: Any, right: Any, level: _Level, ctes: dict) -> None:
         """(a, b) = (1, 2) compares the columns one by one."""
-        if isinstance(left, ast.RowExpr) and isinstance(right, ast.RowExpr) and len(left.args) == len(right.args):
+        if isinstance(left, ast.RowExpr) and isinstance(right, ast.RowExpr) and len(left.args or ()) != len(right.args or ()):
+            if not any(isinstance(x, ast.ColumnRef) and isinstance(x.fields[-1], ast.A_Star) for x in (*(left.args or ()), *(right.args or ()))):
+                self.fails("COLUMN_COUNT", msg(f"{len(left.args or ())} değerlik bir satır {len(right.args or ())} değerlik bir satırla karşılaştırılıyor; ifade hata verir.",
+                                               f"A row of {len(left.args or ())} values is compared with a row of {len(right.args or ())}; the statement fails."))
+        elif isinstance(left, ast.RowExpr) and isinstance(right, ast.RowExpr):
             quiet = Queries(self.r)         # what is wrong inside them has been reported
             for a, b in zip(left.args, right.args):
                 self.compare(op, quiet.expression(a, level, ctes), quiet.expression(b, level, ctes))
@@ -1149,6 +1175,10 @@ def _name_of(node: Any) -> tuple[str | None, int]:
         return _name_of(node.arg)
     if isinstance(node, ast.CoalesceExpr):
         return "coalesce", 2
+    if isinstance(node, ast.MinMaxExpr):
+        return ("greatest" if node.op == enums.MinMaxOp.IS_GREATEST else "least"), 2
+    if isinstance(node, (ast.A_ArrayExpr, ast.RowExpr)):
+        return ("array" if isinstance(node, ast.A_ArrayExpr) else "row"), 2
     if isinstance(node, ast.TypeCast):
         name, good = _name_of(node.arg)
         return (name, good) if good > 1 or name is None else (node.typeName.names[-1].sval, 1)

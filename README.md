@@ -260,7 +260,7 @@ Every entry in `notes` has a machine-readable `code` and a `message` in the sele
   PostgreSQL 18 and are compared with `pg_locks` (`tests/test_lock_catalog.py`). The report names the source of
   each rule: `pg_locks` (measured), `docs` (documentation, for statements that cannot run in a transaction such
   as `CONCURRENTLY` / `VACUUM`) or `default` (the documented ACCESS EXCLUSIVE assumption for unmeasured
-  `ALTER TABLE` subcommands). Another 3,000 statements and short scripts are run the same way for the locks and for what PostgreSQL
+  `ALTER TABLE` subcommands). Another 3,800 statements and short scripts are run the same way for the locks and for what PostgreSQL
   refuses (`tests/test_against_postgres.py`); the differences that remain are listed there with their reason.
 - **What a `CASCADE` drops**, and what blocks a `DROP` without it: views, materialized views, foreign keys, columns and defaults, functions, publications.
   The snapshot reads them from `pg_depend`, and objects the script creates, renames or drops are followed. A snapshot from before 0.4.51 does not
@@ -270,10 +270,11 @@ Every entry in `notes` has a machine-readable `code` and a `message` in the sele
   that is not there, a partition bound that overlaps another, a column that none of the joined tables or views has, a `NOT NULL` column that an `INSERT` leaves out,
   a constant that is not a value of the column's type (`'2025-02-30'`), a comparison of types that have no operator (`text = integer`), a column that is neither
   grouped nor aggregated, a condition that is not boolean, a generated column whose expression is not `IMMUTABLE`, a new enum value used in the transaction that adds it,
-  a function, cast or operator that does not exist for these types (`upper(5)`), an index whose access method has no operator class for the column, a storage parameter that does not exist, ... After a statement with an unknown
+  a function, cast or operator that does not exist for these types (`upper(5)`), an index whose access method has no operator class for the column, a storage parameter that does not exist, a setting with a value it cannot have
+  (`SET lock_timeout = '5sec'`), ... After a statement with an unknown
   effect (`DO`, `CALL`, a volatile function) such an error is only a warning. No error does not mean that the statement succeeds. Not checked: anything that depends
   on the rows (duplicates, `NULL`s, foreign key values), privileges, the bodies of functions, functions of extensions, calls with named arguments, procedures,
-  attributes of composite types, `NOT NULL` columns under a view, names of collations, and the order of text partition bounds. A snapshot from before 0.4.54 does not have the names of roles,
+  attributes of composite types, `NOT NULL` columns under a view, names of collations, values of settings that are texts, and the order of text partition bounds. A snapshot from before 0.4.54 does not have the names of roles,
   types, aggregates, tablespaces and policies nor the columns of views, so nothing is reported about them; with one from
   before 0.4.56 types that do not go together (`TYPE_MISMATCH`) are only a warning. Take a new one.
 - **Functions that the script breaks without an error** (`FUNCTION_BREAKS`): PostgreSQL does not track what a body written as a string uses, so

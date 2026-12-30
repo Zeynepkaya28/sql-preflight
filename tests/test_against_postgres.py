@@ -24,7 +24,7 @@ from preflight.gate import unchecked_statements
 from preflight.metadata.snapshot import take_snapshot
 from preflight.parser import parse
 
-STATEMENTS = [line for name in ("against_postgres.txt", "refused_queries.txt", "calls_and_options.txt") for line in (FIXTURES / name).read_text(encoding="utf-8").splitlines()]
+STATEMENTS = [line for name in ("against_postgres.txt", "refused_queries.txt", "calls_and_options.txt", "scripts_that_follow.txt") for line in (FIXTURES / name).read_text(encoding="utf-8").splitlines()]
 RELATIONS = "SELECT c.oid, n.nspname || '.' || c.relname, c.relkind::text FROM pg_class c JOIN pg_namespace n ON n.oid = c.relnamespace " \
             "WHERE n.nspname IN ('g', 'g2')"
 
@@ -58,7 +58,6 @@ NOT_REPORTED = {
     "SELECT * FROM p WHERE id IN ('3000000000',5)": "with other numbers in the list the constant is read as their common type",
     "SELECT '1e400'::float8": "the range is only checked for whole numbers",
     "WITH c AS (SELECT * FROM d), d AS (SELECT 1) SELECT 1": "a CTE is taken to be visible to the ones before it when looking for missing tables",
-    "SELECT id FROM p LIMIT id": "columns in LIMIT are not refused",
     "SELECT nope FROM jsonb_array_elements('[1]') x": "the columns of a function in FROM are not known",
     "SELECT 1 FROM lone JOIN g2.lone ON lone.a=zz": "two tables with the same name and no alias",
     "CREATE TABLE zt(a serial[])": "arrays of serial",
@@ -123,10 +122,8 @@ NOT_REPORTED = {
                      'CREATE UNIQUE INDEX zi ON p(lower(t)); ALTER TABLE p ADD CONSTRAINT zc UNIQUE USING INDEX zi'], DATA),
     **dict.fromkeys(['CREATE TABLE z(id int4range, v tstzrange, PRIMARY KEY(id, v WITHOUT OVERLAPS)); CREATE TABLE z2(id int4range, v tstzrange, FOREIGN KEY(id, v) REFERENCES z(id, v))',
                      'ALTER TABLE lone ADD CONSTRAINT zc CHECK (b>0) NOT ENFORCED; ALTER TABLE lone VALIDATE CONSTRAINT zc',
-                     'CREATE VIEW z AS SELECT 1 AS a; CREATE OR REPLACE VIEW z AS SELECT 1 AS b',
                      "CREATE FUNCTION zf(a int) RETURNS int LANGUAGE sql AS 'SELECT a'; CREATE FUNCTION zf(a text) RETURNS int LANGUAGE sql AS 'SELECT 1'; DROP FUNCTION zf",
                      "CREATE FUNCTION zf(a int) RETURNS int LANGUAGE sql AS 'SELECT a'; DROP FUNCTION zf(int); SELECT zf(1)",
-                     'ALTER TRIGGER tg ON tr RENAME TO tg2; DROP TRIGGER tg ON tr',
                      'CREATE INDEX zi ON ONLY m0(b); CREATE INDEX z1 ON ONLY m1(c); ALTER INDEX zi ATTACH PARTITION z1',
                      'CREATE TABLE z(a int NOT NULL, b int, PRIMARY KEY(b)); ALTER TABLE q ATTACH PARTITION z FOR VALUES FROM (300) TO (400)'], SCRIPT),
     **dict.fromkeys(['CREATE VIEW z AS SELECT count(*) FROM p WITH CHECK OPTION'], "whether a new view can be written to is not worked out"),
@@ -139,6 +136,7 @@ NOT_REPORTED = {
     **dict.fromkeys(["CREATE PROCEDURE zp(a int) LANGUAGE sql AS 'INSERT INTO g.lone VALUES(a)'; CALL zp()",
                      "CREATE PROCEDURE zp(a int) LANGUAGE sql AS 'INSERT INTO g.lone VALUES(a)'; SELECT zp(1)",
                      'CALL sqlf()'], PROCEDURE),
+    **dict.fromkeys(["SET lock_timout = '5s'"], "a server can have settings of its own: the report only warns"),
     **dict.fromkeys(['DROP STATISTICS nosuch'], "the snapshot has no list of extended statistics"),
     "CREATE TABLE z(LIKE lone, a int)": "a column that LIKE brings too",
     "CREATE SEQUENCE zs MAXVALUE 100; ALTER SEQUENCE zs RESTART 200": "the limits of a sequence that the script creates are not kept",

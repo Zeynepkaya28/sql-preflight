@@ -51,11 +51,13 @@ def rows_of(conn: psycopg.Connection) -> dict[str, Any]:
         classes.setdefault(method, []).append(text)
     # a function that only PostgreSQL itself can call says nothing about a call in a script
     functions = {n: f for n, f in functions.items() if not all("internal" in x.split(";")[0].split() + [x.split(";")[1]] for x in f)}
-    return {"types": types, "functions": functions, "operators": operators, "casts": [c for c, in casts], "operator_classes": classes}
+    settings = fetch("""SELECT name, vartype, unit, min_val, max_val, context, enumvals FROM pg_settings
+                        WHERE name !~ '[.]' ORDER BY lower(name)""")
+    return {"settings": settings, "types": types, "functions": functions, "operators": operators, "casts": [c for c, in casts], "operator_classes": classes}
 
 
 def written(data: dict[str, Any]) -> str:
-    lists = [f'"types": [\n{",\n".join(json.dumps(t) for t in data["types"])}\n]']
+    lists = [f'"settings": [\n{",\n".join(json.dumps(s) for s in data["settings"])}\n]', f'"types": [\n{",\n".join(json.dumps(t) for t in data["types"])}\n]']
     for key in ("functions", "operators", "operator_classes"):
         lists.append(f'"{key}": {{\n' + ",\n".join(f"{json.dumps(n)}: {json.dumps(v)}" for n, v in data[key].items()) + "\n}")
     lists.append('"casts": ' + json.dumps(data["casts"]))

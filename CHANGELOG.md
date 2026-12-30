@@ -1,5 +1,44 @@
 # Changelog
 
+## Unreleased
+
+### Fixed
+
+- **Scripts that PostgreSQL runs were reported as errors** when they used something that belongs to a table. The tool now follows the indexes and sequences of a table, and gives them the names
+  PostgreSQL gives them. These no longer produce an error:
+  - dropping a table, materialized view, column or constraint and creating it again together with its index or sequence (`DROP MATERIALIZED VIEW mv; CREATE MATERIALIZED VIEW mv ...;
+    CREATE UNIQUE INDEX mv_i ON mv (id)`),
+  - using a name that PostgreSQL chose: `t_a_idx`, `t_pkey`, `t_a_key`, `t_id_seq` (`CREATE INDEX ON t (a); DROP INDEX t_a_idx`),
+  - renaming a constraint together with its index, `ADD CONSTRAINT ... USING INDEX`, and `SET SCHEMA`, which takes the indexes and sequences along,
+  - `ALTER TRIGGER ... RENAME` and `ALTER RULE ... RENAME`, followed by the new name,
+  - `SAVEPOINT` and `ROLLBACK TO` in a script without `BEGIN` (the migration tool opened the transaction),
+  - a new type and a new default for a column in one `ALTER TABLE`,
+  - `CREATE SEQUENCE` with the name of a sequence that was dropped before,
+  - adding a constraint again after it was dropped along with a column, a key or a table (`DROP TABLE p CASCADE; CREATE TABLE p ...; ALTER TABLE f ADD CONSTRAINT f_fk ...`),
+  - a foreign key to a table whose primary key was renamed,
+  - `ADD COLUMN IF NOT EXISTS` for a column that is there, on a table whose row type is used elsewhere,
+  - `ALTER INDEX ... RENAME` with the name of a table or sequence, which PostgreSQL accepts.
+- An unqualified name after the first table of that name was dropped: the next schema of `search_path` is now looked at.
+- Locks missing from the report: ACCESS EXCLUSIVE on the referenced table when a script drops a foreign key that it added itself, or the table that has it; on the sequences of a table that
+  moves with `SET SCHEMA`; and on a sequence renamed with `ALTER INDEX` (SHARE UPDATE EXCLUSIVE was reported).
+
+### Added
+
+More statements that PostgreSQL refuses are reported before you run them. The comparison with PostgreSQL 18 now has 3,800 statements and scripts.
+
+- **`SET` with a value the setting cannot have** (`SET lock_timeout = '5sec'`: the unit is `s`), and settings that a session cannot change. A name that PostgreSQL 18 does not have
+  (`lock_timout`) is a warning, because a server can have settings of its own.
+- `CREATE TABLE` that contradicts itself: a column that is both `NULL` and `NOT NULL`, two constraints with one name, the name of a system column (`ctid`), `ON COMMIT` on a table that is not
+  temporary, an `UNLOGGED` partitioned table, foreign keys between temporary and permanent tables, `ON DELETE SET NULL` for a column outside the key.
+- Queries: a `WITH` name given twice, a `WITH` statement without `RETURNING` whose result is read, `ORDER BY` with an expression after `UNION`, columns in `LIMIT`, window frames that lack an
+  `ORDER BY`, rows of different lengths that are compared, `UPDATE t SET t.a = ...`, and `MERGE ... INSERT` with too few values.
+- What a script made itself: `CREATE OR REPLACE VIEW` that drops or moves a column of a view from the same script, and materialized views that are used like tables or views.
+- `CREATE INDEX`, `CREATE TRIGGER`, `CREATE POLICY` and `CREATE RULE` on a table that the script dropped, and renaming a constraint or relation to a name that is taken.
+
+### Changed
+
+- **`preflight ci` and `preflight gate` can fail on a statement they let pass before**, because it is now known that PostgreSQL refuses it.
+
 ## 0.4.56
 
 **Take a new snapshot.** With an older one every `TYPE_MISMATCH` is only a warning, because older snapshots do not say whether the database has casts to its enums (see "Fixed").
