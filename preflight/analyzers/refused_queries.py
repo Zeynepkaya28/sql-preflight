@@ -565,7 +565,7 @@ class Queries:
                         defaults |= {column} if isinstance(value, ast.SetToDefault) else set()
             into = into[:min(len(r) for r in source.valuesLists)] if into is not None else None
         else:
-            out = self._insert_select(source, parent, ctes, target, into if plain else None)
+            out = self._insert_select(source, parent, ctes, target, into if plain else None, bool(node.cols))
             sure = source.larg is None and not any((source.fromClause, source.whereClause, source.limitCount, source.limitOffset, source.havingClause)) \
                 and not _has(source.targetList, ast.FuncCall)
             into = into[:len(out)] if into is not None and out is not None else None
@@ -582,10 +582,19 @@ class Queries:
             self.condition(clause.whereClause, _Level([target, excluded]), ctes, "WHERE")
         return self._returning(node, [target], target, ctes)
 
-    def _insert_select(self, source: Any, parent: _Level | None, ctes: dict, target: _Item, into: list[str] | None) -> Columns | None:
+    def _insert_select(self, source: Any, parent: _Level | None, ctes: dict, target: _Item, into: list[str] | None, named: bool) -> Columns | None:
         out = self.query(source, parent, ctes)
         if out is None or into is None:
             return out
+        first = source
+        while first.larg is not None:
+            first = first.larg
+        if len(out) > len(into) and target.certain and _has([t.val for t in first.targetList or ()], ast.A_Star):      # the others: refused_content.py
+            self.fails("COLUMN_COUNT", msg(f"INSERT {len(out)} kolon veriyor, hedefte {len(into)} kolon var; ifade hata verir.",
+                                           f"The INSERT gives {len(out)} columns for {len(into)}; the statement fails."))
+        elif named and len(out) < len(into) and _has([t.val for t in first.targetList or ()], ast.A_Star):
+            self.fails("TOO_FEW_VALUES", msg(f"INSERT {len(into)} kolon sayıyor ama sorgu {len(out)} kolon döndürüyor; ifade hata verir.",
+                                             f"The INSERT names {len(into)} columns and its query returns {len(out)}; the statement fails."))
         simple = source.larg is None and not _has([t.val for t in source.targetList or ()], ast.A_Star)
         for i, (column, (_, type_name)) in enumerate(zip(into, out)):
             constant = _constant(source.targetList[i].val) if simple else None

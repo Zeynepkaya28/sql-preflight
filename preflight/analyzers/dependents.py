@@ -22,7 +22,7 @@ from pglast.stream import RawStream
 from preflight.analyzers import constraint_names, functions, own_names
 from preflight.analyzers.session_state import Session
 from preflight.i18n import msg
-from preflight.metadata.models import Dependency, EventTrigger, Rule, Snapshot, Table, Trigger, View
+from preflight.metadata.models import Dependency, EventTrigger, ForeignKey, Rule, Snapshot, Table, Trigger, View
 from preflight.parser.models import TableRef
 
 if TYPE_CHECKING:
@@ -92,6 +92,8 @@ class ScriptObjects:
         self.index_tables: dict[str, str] = {}              # the script's indexes -> their tables
         self.checks: dict[tuple[str, str], frozenset[str]] = {}            # the script's named CHECKs: (table, name) -> columns
         self.foreign_keys: dict[tuple[str, str], tuple[str, ...]] = {}      # the script's: (table, name) -> columns
+        self.script_keys: dict[tuple[str, str], ForeignKey] = {}            # the same, with what they reference and do
+        self.fresh: set[str] = set()                        # tables that the script made: what the snapshot has under the name is another one
         self.not_enforced: set[tuple[str, str]] = set()
         self.enforced: dict[tuple[str, str], bool] = {}     # foreign keys after ALTER CONSTRAINT ... [NOT] ENFORCED
         self.constraints: dict[str, set[str]] = {}          # the named ones the script added
@@ -138,6 +140,10 @@ class ScriptObjects:
         self.other_functions_created: set[str] = set()      # bare names of aggregates, and of functions that got another name or schema
         self.functions_gone: set[str] = set()               # of the snapshot; not one of several with the same name
         self.functions_moved: set[str] = set()              # the same, renamed or in another schema now
+        self.made_functions: dict[str, Any] = {}            # the script's: "schema.name(types)" -> its CREATE FUNCTION
+        self.aggregates_made: dict[str, int] = {}           # bare name -> how many
+        self.functions_absent: set[str] = set()             # bare names that the script had or the snapshot has, and none is left
+        self.publications: dict[str, tuple[bool, frozenset[str]]] = {}      # the script's: (FOR ALL TABLES, the tables it names)
         self.functions_changed = False                      # functions were dropped or altered: which ones is not followed
         self.view_columns: dict[str, dict[str, str]] = {}   # view of the snapshot -> {column: its name now}
         self.temporary: dict[str, bool] = {}                # temporary relations -> ON COMMIT DROP
@@ -146,6 +152,7 @@ class ScriptObjects:
         self.empties: dict[tuple[str, str], tuple[bool, bool]] = {}     # (table, column) the script created or changed -> (NOT NULL, has a default)
         self.not_null_unknown: set[str] = set()             # tables that lost a constraint that may have been a NOT NULL
         self.partition_keys: dict[str, str] = {}            # PARTITION BY ... of the partitioned tables the script created
+        self.partition_of: dict[str, str] = {t.qualified: t.parent for t in snapshot.tables if t.is_partition and t.parent}     # at this point
         self.bounds: dict[str, tuple[str, str]] = {}        # partition -> (parent, FOR VALUES ...), as the script left them
         self.roles_changed: dict[str, bool] = {}            # created / dropped
         self.tablespaces_changed: dict[str, bool] = {}
@@ -251,7 +258,7 @@ class ScriptObjects:
 
     def note(self, stmt: Any, resolver: "Resolver") -> None:
         """Called after a statement was analyzed."""
-        from preflight.analyzers import refused_types
+        from preflight.analyzers import own_functions, refused_options, refused_types
 
         node = parse_sql(stmt.sql)[0].stmt
         if getattr(node, "if_not_exists", False) and isinstance(node, (ast.CreateStmt, ast.IndexStmt, ast.CreateSeqStmt)):
@@ -269,10 +276,12 @@ class ScriptObjects:
         own_names.note(self, node, resolver, before)
         constraint_names.note(self, node, resolver, before)
         refused_types.sync(self, node, resolver)
+        own_functions.note(self, node, resolver)
+        refused_options.note(self, node, resolver)
         self.session = self.session.after(node, stmt, resolver)
 
     def _note(self, stmt: Any, node: Any, resolver: "Resolver") -> None:
-        from preflight.analyzers import refused_ddl, refused_types
+        from preflight.analyzers import own_functions, refused_ddl, refused_types
 
         ddl = stmt.ddl
         refused_types.note(self, node, resolver)
@@ -280,7 +289,8 @@ class ScriptObjects:
         self._note_event_trigger(node, resolver)
         refused_ddl.note(self, node, resolver)
         self.truncated |= {resolver.relation(m.table)[0] for m in stmt.modifications if m.operation == "TRUNCATE"}
-        if stmt.statement_type in _OPAQUE or functions.may_write(stmt.functions_called, resolver, resolver.functions_in_script):
+        if stmt.statement_type in _OPAQUE or (own_functions.runs(node, stmt) and functions.may_write(
+                own_functions.not_quiet(self, stmt.functions_called), resolver, resolver.functions_in_script)):
             self.opaque = True
         self._note_calls(stmt, resolver)
         if ddl is None:
@@ -338,10 +348,13 @@ class ScriptObjects:
 
     def _note_names(self, node: Any, resolver: "Resolver") -> None:
         """Schemas, types, functions and publications that change their name or go away."""
+        from preflight.analyzers import own_functions
+
         kinds = enums.ObjectType
         for written, into in ((node.objects if isinstance(node, ast.DropStmt) else (), self.functions_gone),
                               ([node.object] if isinstance(node, (ast.RenameStmt, ast.AlterObjectSchemaStmt)) else (), self.functions_moved)):
-            into |= self._only([".".join(p.sval for p in o.objname) for o in written or () if isinstance(o, ast.ObjectWithArgs)], resolver)
+            into |= self._only([".".join(p.sval for p in o.objname) for o in written or () if isinstance(o, ast.ObjectWithArgs)
+                                and not own_functions.another(self, o, resolver)], resolver)
         for made, dropped, into in ((ast.CreateRoleStmt, ast.DropRoleStmt, self.roles_changed),
                                     (ast.CreateTableSpaceStmt, ast.DropTableSpaceStmt, self.tablespaces_changed)):
             if isinstance(node, made):
@@ -353,8 +366,9 @@ class ScriptObjects:
                 self.publications_changed |= {o.sval for o in node.objects}
             if node.removeType == kinds.OBJECT_SCHEMA:
                 self.dropped_schemas |= {o.sval for o in node.objects}
-            if node.behavior == enums.DropBehavior.DROP_CASCADE or node.removeType in {
-                    kinds.OBJECT_FUNCTION, kinds.OBJECT_PROCEDURE, kinds.OBJECT_ROUTINE, kinds.OBJECT_AGGREGATE}:
+            of_functions = node.removeType in {kinds.OBJECT_FUNCTION, kinds.OBJECT_PROCEDURE, kinds.OBJECT_ROUTINE}
+            if (of_functions and not own_functions.follows(self, node, resolver)) or node.removeType == kinds.OBJECT_AGGREGATE or (
+                    node.behavior == enums.DropBehavior.DROP_CASCADE and not of_functions):
                 self.functions_changed = True
         elif isinstance(node, ast.CreateFunctionStmt):
             self.functions_created.add(node.funcname[-1].sval)
@@ -386,7 +400,7 @@ class ScriptObjects:
             elif kind == kinds.OBJECT_PUBLICATION:
                 self.publications_changed |= {node.object.sval, node.newname}
             elif kind in {kinds.OBJECT_FUNCTION, kinds.OBJECT_PROCEDURE, kinds.OBJECT_ROUTINE, kinds.OBJECT_AGGREGATE}:
-                self.functions_changed = True
+                self.functions_changed = self.functions_changed or not own_functions.follows(self, node, resolver)
                 self.functions_created.add(node.newname if renamed else node.object.objname[-1].sval)
                 self.other_functions_created.add(node.newname if renamed else node.object.objname[-1].sval)
             elif kind in {kinds.OBJECT_ROLE, kinds.OBJECT_TABLESPACE}:
@@ -438,7 +452,7 @@ class ScriptObjects:
         self.temporary = {name: False for name, on_commit_drop in self.temporary.items() if not on_commit_drop}
 
     def _forget(self, reached: Iterable[Reached], resolver: "Resolver") -> None:
-        from preflight.analyzers import refused_clauses, refused_queries, refused_types
+        from preflight.analyzers import own_functions, refused_clauses, refused_queries, refused_types
 
         gone = {(r.dependency.kind, r.dependency.relation, r.dependency.name) for r in reached}
         relations = {rel for kind, rel, _ in gone if kind in VIEWS | {"table"}}
@@ -455,6 +469,9 @@ class ScriptObjects:
             self.composites[name] = {n: t for n, t in fields.items() if (refused_types.used_type(self, resolver, t) or ("", ""))[1] not in types} if fields is not None else None
         self._remove(relations, gone)
         self._types_gone({name for kind, _, name in gone if kind == "type"})
+        for name in {name for kind, _, name in gone if kind == "function"} & set(self.made_functions):
+            own_functions.gone(self, name)
+            own_functions._look(self, own_functions._bare(name), resolver)
         self.functions_gone |= self._only([name.partition("(")[0] for kind, _, name in gone if kind == "function"], resolver)
         for r in reached:
             if r.dependency.kind == "default" and (known := self.emptiness_of(resolver, r.dependency.relation, r.dependency.name)) is not None:
@@ -481,9 +498,12 @@ class ScriptObjects:
         self.dropped |= relations
         self.gone |= relations
         self.created -= relations
+        self.fresh -= relations
+        self.script_keys = {k: fk for k, fk in self.script_keys.items() if k[0] not in relations and f"{fk.ref_schema}.{fk.ref_table}" not in relations}
         self.edges = [e for e in self.edges if e.relation not in relations and e.on not in relations
                       and (e.kind, e.relation, e.name) not in objects]
         for name in relations:
+            self.partition_of.pop(name, None)
             self.columns.pop(name, None)
             self.table_constraints.pop(name, None)
             self.unnamed_constraints.discard(name)
@@ -520,6 +540,7 @@ class ScriptObjects:
 
     def _drop_constraint(self, table: str, name: str) -> None:
         self._drop_foreign_key(table, name)
+        self.script_keys.pop((table, name), None)
         self.checks.pop((table, name), None)
         if name in self.table_constraints.get(table, ()):
             self.table_constraints[table] = {n: c for n, c in self.table_constraints[table].items() if n != name}
@@ -549,8 +570,13 @@ class ScriptObjects:
         roots, going = drop_roots(stmt, resolver)
         if roots:
             if ddl.options.get("cascade"):
+                # those that reference a partitioned table go as a whole with any of its partitions
+                referenced = list(going)
+                for name in referenced:         # it grows
+                    referenced += [p for t, p in self.partition_of.items() if t == name and p not in referenced]
                 self.foreign_keys_gone([(f"{fk.schema}.{fk.table}", fk.name) for fk in resolver.snapshot.foreign_keys
-                                        if f"{fk.ref_schema}.{fk.ref_table}" in going - self.created], resolver)
+                                        if f"{fk.ref_schema}.{fk.ref_table}" in set(referenced) - self.fresh], resolver)
+                self.foreign_keys_gone([k for k, fk in self.script_keys.items() if f"{fk.ref_schema}.{fk.ref_table}" in referenced], resolver)
                 self._forget(self.reach(roots, going), resolver)
             self._remove(going)
             self.temporary = {name: v for name, v in self.temporary.items() if f"pg_temp.{name}" not in going}
@@ -566,8 +592,7 @@ class ScriptObjects:
                 self.edges = [e for e in self.edges if (e.kind, e.relation, e.name) != key]
         elif ddl.object_type == "INDEX":
             going = {resolver.relation(name)[0] for name in ddl.options["objects"]}
-            own_names.below_unsure(self, [t for name in going if name in self.owned for t in family(resolver, self.owned[name].table)[1:]])
-            self._remove(going)
+            self._remove(going | own_names.below(self, [t for name in going if name in self.owned for t in family(resolver, self.owned[name].table)[1:]], going))
 
     def _create(self, stmt: Any, resolver: "Resolver") -> None:
         ddl = stmt.ddl
@@ -600,6 +625,7 @@ class ScriptObjects:
             if op == "CREATE OR REPLACE VIEW":
                 self.edges = [e for e in self.edges if e.relation != name]
             self.created.add(name)
+            self.fresh.add(name)
             self.dropped.discard(name)
             self.unsure.discard(name)
             self.made[name] = _KIND_MADE.get(op, "r")
@@ -646,7 +672,8 @@ class ScriptObjects:
             if node.partbound is not None:
                 parent = resolver.relation(TableRef(node.inhRelations[0].relname, node.inhRelations[0].schemaname))[0]
                 self.bounds[name] = (parent, stored(node.partbound))
-                self.types[name] = dict(self.types_of(resolver.table(parent), parent))
+                self._partition(name, parent)
+                refused_ddl.note_partition(self, name, parent, node, resolver)
                 return
             columns = [e for e in node.tableElts or () if isinstance(e, ast.ColumnDef) and e.typeName is not None]
             self.types[name] = {c.colname: stored(c.typeName) for c in columns}
@@ -724,6 +751,8 @@ class ScriptObjects:
         if was in self.table_constraints.get(table, ()):
             self.table_constraints[table] = {now if n == was else n: c for n, c in self.table_constraints[table].items()}
         self.renamed_constraints[table, now] = self.renamed_constraints.pop((table, was), was)
+        if (table, was) in self.script_keys:
+            self.script_keys[table, now] = replace(self.script_keys.pop((table, was)), name=now)
         if (table, was) in self.foreign_keys:
             self.foreign_keys[table, now] = self.foreign_keys.pop((table, was))
         if (table, was) in self.checks:
@@ -740,6 +769,7 @@ class ScriptObjects:
             self.bounds[new] = own
         if (key := self.partition_keys.pop(old, None) or getattr(resolver.table(old), "partition_key", None)) is not None:
             self.partition_keys[new] = key
+        self.partition_of = {new if t == old else t: new if p == old else p for t, p in self.partition_of.items()}
         table = resolver.table(old)
         for c in table.columns if table is not None and old not in self.created else ():
             self.empties.setdefault((old, c.name), self.emptiness_of(resolver, old, c.name) or (False, False))
@@ -749,6 +779,7 @@ class ScriptObjects:
         self.not_null_unknown = {new if t == old else t for t in self.not_null_unknown}
         self.types = {**{t: v for t, v in self.types.items() if t != old}, new: types}
         self.edges = [_moved(e, old, new) for e in self.edges]
+        self.fresh = self.fresh - {old, new} | ({new} if old in self.fresh else set())
         self.dropped.add(old)
         for own in (self.triggers, self.rules):
             for on, name in [k for k in own if k[0] == old]:
@@ -771,6 +802,8 @@ class ScriptObjects:
         own_names.moved(self, resolver, old, new)
 
     def _alter(self, ddl: Any, resolver: "Resolver") -> None:
+        from preflight.analyzers import refused_ddl
+
         target = resolver.relation(ddl.target_table)[0]
         only = ddl.target_table.only
         every = [target] if only else family(resolver, target)
@@ -794,8 +827,7 @@ class ScriptObjects:
                 self._drop_constraint(target, sub.target)
                 going = own_names.with_constraint(self, target, sub.target)
                 if going:
-                    own_names.below_unsure(self, every[1:])
-                    self._remove(going)
+                    self._remove(going | own_names.below(self, every[1:], going))
             if sub.raw_type == "AT_DropIdentity":
                 self._remove({n for n in own_names.with_column(self, target, sub.target) if self.owned[n].identity})
             if sub.raw_type == "AT_AlterConstraint" and sub.details.get("enforced") is not None:
@@ -848,6 +880,10 @@ class ScriptObjects:
                 child = resolver.relation(sub.target)[0]
                 self.detached.add(child)
                 self.bounds.pop(child, None)
+                self.partition_of.pop(child, None)
+                if sub.raw_type == "AT_AttachPartition":
+                    self._partition(child, target)
+                refused_ddl.note_attached(self, child, target, sub.raw_type == "AT_AttachPartition", resolver)
                 if sub.raw_type == "AT_AttachPartition" and (bound := attached_bound(ddl)) is not None:
                     self.bounds[child] = (target, bound)
                 if sub.raw_type == "AT_DetachPartition":
@@ -869,6 +905,10 @@ class ScriptObjects:
             else:
                 out.append(name)
         return out
+
+    def _partition(self, child: str, parent: str) -> None:
+        if parent != child and parent not in constraint_names.partitions_below(self, child):
+            self.partition_of[child] = parent
 
     def _link(self, child: str, parent: str) -> None:
         """INHERITS. PostgreSQL refuses a circle; the statements after it are still looked at."""
@@ -993,6 +1033,7 @@ def drop_roots(stmt: Any, resolver: "Resolver") -> tuple[list[Root], set[str]]:
             table = resolver.table(relation)
             if table is not None:
                 going |= {t.qualified for t in resolver.descendants(table) if t.is_partition}
+            going |= constraint_names.partitions_below(resolver.objects, relation)
         going |= {s for name in list(going) for s in resolver.owned_sequences(name)}
         return [Root("relation", name) for name in sorted(going)], going
     if kind in {"FUNCTION", "PROCEDURE", "ROUTINE", "AGGREGATE"}:
@@ -1056,9 +1097,10 @@ def _dropped_with(dep: Dependency) -> Root | None:
 
 
 def new_relations(stmt: Any) -> list[TableRef]:
-    """What CREATE TABLE AS and SELECT INTO write to, without the tables that their WITH changes."""
-    changed = [m.table for m in stmt.modifications]
-    return [ref for ref in stmt.tables_written if ref not in changed]
+    """What CREATE VIEW, CREATE TABLE AS and SELECT INTO make, without the tables that their WITH changes."""
+    node = parse_sql(stmt.sql)[0].stmt
+    made = node.view if isinstance(node, ast.ViewStmt) else getattr(getattr(node, "into", None) or getattr(node, "intoClause", None), "rel", None)
+    return [ref for ref in stmt.tables_written if made is None or (ref.schema, ref.name) == (made.schemaname, made.relname)]
 
 
 def _created_relations(stmt: Any) -> list[TableRef]:

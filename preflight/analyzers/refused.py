@@ -18,11 +18,11 @@ from pglast import ast, enums, parse_sql
 from pglast.parser import ParseError
 from pglast.stream import RawStream
 
-from preflight.analyzers import catalog, constraint_names, functions, own_names, refused_bounds, refused_content, refused_ddl, refused_index, refused_names, refused_options, refused_queries, refused_rules, refused_session, refused_types, refused_utility, view_writes
+from preflight.analyzers import catalog, constraint_names, functions, own_functions, own_names, refused_bounds, refused_clauses, refused_content, refused_ddl, refused_index, refused_names, refused_options, refused_queries, refused_rules, refused_session, refused_types, refused_utility, view_writes
 from preflight.analyzers.dependents import USES_COLUMN_TYPE, Reached, Root, column_roots, drop_roots, family, is_temporary, names
 from preflight.analyzers.lock_catalog import Work
 from preflight.i18n import msg
-from preflight.metadata.models import Table
+from preflight.metadata.models import Table, View
 from preflight.parser.models import ParsedStatement, TableRef
 
 if TYPE_CHECKING:
@@ -91,6 +91,7 @@ def check(a: "LockAnalyzer", stmt: ParsedStatement, report: "LockReport", work: 
     refused_session.check(c, node)
     refused_utility.check(c, node)
     refused_types.check(c, node)
+    own_functions.check(c, node)
     if stmt.statement_type == "EXPLAIN" and not stmt.modifications:
         return
     c.gone_relations()
@@ -417,6 +418,10 @@ class _Check:
                                f"Yerine: ALTER TABLE ... DROP CONSTRAINT {own.constraint}.",
                                f"The constraint {own.constraint} on {own.table} uses the index {full}; DROP INDEX fails. "
                                f"Use ALTER TABLE ... DROP CONSTRAINT {own.constraint} instead."))
+            elif own is not None and own.inherited and full in self.o.created and full not in self.o.unsure:
+                self.fails("INDEX_REQUIRED",
+                           msg(f"{full}, üst tablodaki indeksin bir bölümüdür; DROP INDEX hata verir. Üst indeksi düşürün.",
+                               f"{full} is a partition of the index on the parent table; DROP INDEX fails. Drop the parent index."))
             found = self.r.index(obj)
             if found is None or full in self.o.created or not self.taken(f"{found[0].schema}.{found[1].name}"):
                 continue
@@ -821,6 +826,15 @@ class _Check:
         if "Partition" in raw and self.kind(name) not in {"p", None}:
             self.fails("WRONG_OBJECT_KIND", msg(f"{name} bölümlenmiş bir tablo değil; ifade hata verir.", f"{name} is not a partitioned table; the statement fails."))
             return
+        if "Partition" in raw and self.kind(child) is not None:
+            now = self.o.partition_of.get(child)
+            if raw == "AT_AttachPartition" and now is not None:
+                self.fails("ALREADY_EXISTS", msg(f"{child} zaten {now} tablosunun bölümü; ifade hata verir.", f"{child} is already a partition of {now}; the statement fails."))
+                return
+            if raw != "AT_AttachPartition":
+                if now != parent:
+                    self.fails("NOT_A_CHILD", msg(f"{child}, {parent} tablosunun bölümü değil; ifade hata verir.", f"{child} is not a partition of {parent}; the statement fails."))
+                return
         table, above = self.table(child), self.table(parent)
         if raw == "AT_AddInherit" and (child == parent or parent in self._children(child)):
             self.fails("NOT_ALLOWED_HERE", msg(f"{parent} zaten {child} tablosunun altında; miras döngü oluşturamaz, ifade hata verir.",
@@ -830,6 +844,10 @@ class _Check:
             self.fails("WRONG_OBJECT_KIND", why)
             return
         linked = constraint_names.parents_of(self.o, child)
+        if raw == "AT_DropInherit" and child in self.o.partition_of:
+            self.fails("WRONG_OBJECT_KIND", msg(f"{child} bir bölüm; NO INHERIT yerine DETACH PARTITION gerekir, ifade hata verir.",
+                                                f"{child} is a partition; it needs DETACH PARTITION instead of NO INHERIT, the statement fails."))
+            return
         if raw == "AT_AddInherit" and parent in linked:
             self.fails("ALREADY_EXISTS", msg(f"{child} zaten {parent} tablosunun alt tablosu; ifade hata verir.", f"{child} is already a child of {parent}; the statement fails."))
             return
@@ -885,6 +903,19 @@ class _Check:
             if refused_ddl.differ(self, ours.get(column), theirs.get(column)):
                 self.fails("COLUMNS_DIFFER", msg(f"{column} kolonunun tipi {child} üzerinde {ours[column]}, {parent} üzerinde {theirs[column]}; ifade hata verir.",
                                                  f"The column {column} is {ours[column]} in {child} and {theirs[column]} in {parent}; the statement fails."))
+                return
+        for column in need:
+            mine, given = (self.o.state_of(self.r, t, column) for t in (child, parent))
+            if mine is None or given is None:
+                continue
+            if partition and mine[1]:
+                self.fails("COLUMNS_DIFFER", msg(f"{child}.{column} bir identity kolonu; identity kolonu olan bir tablo bölüm yapılamaz, ifade hata verir.",
+                                                 f"{child}.{column} is an identity column; a table with one cannot become a partition, the statement fails."))
+                return
+            if (mine[0] or "") != (given[0] or ""):
+                tr, en = (("üretilen bir kolon", "a generated column") if given[0] else ("düz bir kolon", "a plain column")) if not (mine[0] and given[0]) else (
+                    ("STORED", "STORED") if given[0] == "s" else ("VIRTUAL", "VIRTUAL"))
+                self.fails("COLUMNS_DIFFER", msg(f"{parent}.{column} {tr}, {child}.{column} değil; ifade hata verir.", f"{parent}.{column} is {en} and {child}.{column} is not; the statement fails."))
                 return
         refused_ddl.same_not_null(self, child, parent, need)
         self._parent_checks(child, parent)
@@ -942,11 +973,13 @@ class _Check:
                        f"{name} has child tables; this change cannot be made with ONLY, the statement fails."))
 
     def _in_partition_key(self, name: str, column: str, what: str) -> bool:
-        for t in (self.table(n) for n in family(self.r, name) if n not in self.o.detached):
-            if t is not None and t.kind == "p" and (key := _partition_columns(t)) is not None and column in key[0] | key[1]:
+        for n in [name, *self._children(name)]:
+            t = self.table(n)
+            key = _key_columns(self.o.partition_keys.get(n)) if n in self.o.created else _partition_columns(t) if t is not None and t.kind == "p" else None
+            if key is not None and column in key[0] | key[1]:
                 self.fails("PARTITION_KEY_COLUMN",
-                           msg(f"{column} kolonu {t.qualified} tablosunun bölümleme anahtarında; {what}. İfade hata verir.",
-                               f"The column {column} is in the partition key of {t.qualified}; it {what}. The statement fails."))
+                           msg(f"{column} kolonu {n} tablosunun bölümleme anahtarında; {what}. İfade hata verir.",
+                               f"The column {column} is in the partition key of {n}; it {what}. The statement fails."))
                 return True
         return False
 
@@ -955,7 +988,7 @@ class _Check:
                 name, column, msg("düşürülemez", "cannot be dropped")):
             return
         table = self.table(name)
-        if only and table is not None and table.kind == "p" and self._children(name):
+        if only and self.kind(name) == "p" and self._children(name):
             self._only(name)
             return
         if cascade:
@@ -978,9 +1011,10 @@ class _Check:
 
     def _add_column(self, name: str, column: str, have: list[str] | None, dropped: set[str], added: list[str], only: bool) -> None:
         table = self.table(name)
-        if table is not None and table.is_partition and name not in self.o.detached:
-            self.fails("INHERITED", msg(f"{name} bir bölüm; bölüme kolon eklenemez. Kolonu {table.parent} tablosuna ekleyin.",
-                                        f"{name} is a partition; a column cannot be added to it. Add it to {table.parent}."))
+        if name in self.o.partition_of:
+            above = self.o.partition_of[name]
+            self.fails("INHERITED", msg(f"{name} bir bölüm; bölüme kolon eklenemez. Kolonu {above} tablosuna ekleyin.",
+                                        f"{name} is a partition; a column cannot be added to it. Add it to {above}."))
             return
         if only and self._children(name):
             self._only(name)
@@ -1051,7 +1085,12 @@ class _Check:
         if inherited is not None:
             self._from_parent(name, inherited, msg("tek başına düşürülemez", "cannot be dropped on its own"))
             return
-        if raw == "AT_SetNotNull" and only and table is not None and table.kind == "p" and self._children(name):
+        if raw in {"AT_AddIdentity", "AT_SetIdentity", "AT_DropIdentity"} and name in self.o.partition_of:
+            above = self.o.partition_of[name]
+            self.fails("INHERITED", msg(f"{name} bir bölüm; identity yalnızca {above} tablosunda eklenip değiştirilebilir, ifade hata verir.",
+                                        f"{name} is a partition; an identity can only be added or changed on {above}, the statement fails."))
+            return
+        if raw == "AT_SetNotNull" and only and self.kind(name) == "p" and self._children(name) and not (self.o.emptiness_of(self.r, name, column) or (True,))[0]:
             self._only(name)
         found = next((c for c in table.columns if c.name == column), None) if table is not None else None
         if found is None or name in self.o.columns or (name, column) in self.o.altered or self.o.opaque:
@@ -1092,6 +1131,15 @@ class _Check:
             bad = msg("bir identity kolonu", "is an identity column")
         elif generated and raw == "AT_ColumnDefault" and "AT_DropExpression" not in others:
             bad = msg("üretilen bir kolon", "is a generated column")
+        elif (known := self.o.state_of(self.r, name, column)) is not None and raw in {"AT_DropIdentity", "AT_SetIdentity"} and not identity \
+                and not sub.details.get("if_exists") and "AT_AddIdentity" not in others:
+            bad = msg("bir identity kolonu değil", "is not an identity column")
+        elif known is not None and raw in {"AT_DropExpression", "AT_SetExpression"} and not generated and not sub.details.get("if_exists"):
+            bad = msg("üretilen bir kolon değil", "is not a generated column")
+        elif raw == "AT_AddIdentity" and name not in self.o.not_null_unknown and (empty := self.o.emptiness_of(self.r, name, column)) is not None \
+                and self.r.domain(self.o.types_of(self.r.table(name), name).get(column) or "") is None and (
+                    (not empty[0] and "AT_SetNotNull" not in others) or (empty[1] and "AT_ColumnDefault" not in others)):
+            bad = msg("NOT NULL değil", "is not declared NOT NULL") if not empty[0] else msg("zaten bir varsayılan değere sahip", "already has a default value")
         elif raw == "AT_DropNotNull" and key is not None and column in key.primary and key.constraint not in {s.target for s in subs if s.raw_type == "AT_DropConstraint"}:
             bad = msg("primary key'in parçası", "is in the primary key")
         if bad:
@@ -1114,6 +1162,9 @@ class _Check:
 
     def _inherited_constraint(self, table: str, name: str) -> None:
         if (own := self.o.table_constraints.get(table, {}).get(name)) is not None and own.inherited:
+            self._from_parent(table, name, msg("tek başına düşürülemez", "cannot be dropped on its own"))
+            return
+        if any(self.o.owned[n].inherited and n not in self.o.unsure for n in own_names.with_constraint(self.o, table, name)) and table in self.o.partition_of:
             self._from_parent(table, name, msg("tek başına düşürülemez", "cannot be dropped on its own"))
             return
         parent = next((p for p in self._parents(table) for t in [self.r.table(p)] if t is not None and (
@@ -1147,7 +1198,7 @@ class _Check:
         if sub.target and sub.target not in drops:
             have = self.o.table_constraints.get(name, {}).get(sub.target)
             same = kind == "NOTNULL" and have is not None and have.kind == "n" and set(d.get("columns") or ()) == have.columns     # nothing to do
-            if kind == "CHECK" and have is not None and have.kind == "c" and have.inherited and not have.local and have.text is not None and d.get("expression"):
+            if kind == "CHECK" and have is not None and have.kind == "c" and have.inherited and not have.local and name not in self.o.partition_of and have.text is not None and d.get("expression"):
                 # merged with the one that comes from the parent, when the condition is the same
                 same = have.text == RawStream()(parse_sql(f"SELECT {d['expression']}")[0].stmt.targetList[0].val)
             if not same and sub.target in self._constraint_names(name):
@@ -1384,10 +1435,38 @@ class _Check:
 
     # ----------------------------------------------------------------- DML
 
+    def _rules_in_with(self) -> None:
+        """A statement in WITH or COPY can only be rewritten into one other, and so can one that has a WITH itself: RewriteQuery in
+        src/backend/rewrite/rewriteHandler.c, BeginCopyTo in src/backend/commands/copyto.c."""
+        kinds = {ast.InsertStmt: "INSERT", ast.UpdateStmt: "UPDATE", ast.DeleteStmt: "DELETE"}
+        node = parse_sql(self.stmt.sql)[0].stmt
+        queries = [(n.ctequery, "WITH") for n in refused_clauses._all(node) if isinstance(n, ast.CommonTableExpr)]
+        queries += [(node.query, "COPY")] if isinstance(node, ast.CopyStmt) else [(node, None)] if getattr(node, "withClause", None) is not None else []
+        for query, place in queries:
+            if type(query) not in kinds:
+                continue
+            name = self.r.relation(TableRef(query.relation.relname, query.relation.schemaname))[0]
+            schema, _, bare = name.rpartition(".")
+            on = self.r.table(name) if name not in self.o.created else None
+            for rule in self.o.rules_of(on or View(schema, bare, None)):
+                if rule.event != kinds[type(query)]:
+                    continue
+                made = parse_sql(rule.definition)[0].stmt
+                what = "DO ALSO" if not made.instead else msg("koşullu", "conditional") if made.whereClause is not None else "DO INSTEAD NOTHING" if not made.actions else msg(
+                    "birden fazla ifadeli", "multi-statement") if len(made.actions) > 1 else None
+                if what is None or (place is None and what == "DO INSTEAD NOTHING"):
+                    continue
+                where = (f"{place} içindeki bir {rule.event}", f"{'an' if rule.event[0] in 'IU' else 'a'} {rule.event} in {place}") if place else (
+                    f"WITH'i olan bir {rule.event}", f"{'an' if rule.event[0] in 'IU' else 'a'} {rule.event} that has a WITH")
+                self.fails("NOT_SUPPORTED", msg(f"{name} üzerindeki {rule.name} rule'u {what}; {where[0]} bununla çalışmaz, ifade hata verir.",
+                                                f"The rule {rule.name} on {name} is {what}; {where[1]} does not work with it, the statement fails."))
+                return
+
     def modifications(self) -> None:
         for w in view_writes.through(self.stmt):
             if w.refused is not None:
                 self.fails("VIEW_NOT_UPDATABLE", w.refused)
+        self._rules_in_with()
         for m in self.stmt.modifications:
             name = self.r.relation(m.table)[0]
             kind = self.kind(name)

@@ -12,6 +12,7 @@ from typing import TYPE_CHECKING, Any, Callable, Iterable
 
 from pglast import ast, enums
 
+from preflight.analyzers import own_functions
 from preflight.analyzers.dependents import serial
 from preflight.i18n import msg
 from preflight.parser.models import TableRef
@@ -180,6 +181,12 @@ def _functions(c: "_Check", node: Any, nodes: list[Any]) -> None:
         full = full - gone
         bare = {f.partition(".")[2] for f in full}
     for name, short in dict.fromkeys(wanted):
+        if own_functions.only_procedures(c.o, name[-1]) and name[-1] not in bare and not isinstance(node, (ast.CallStmt, ast.CommentStmt, ast.GrantStmt)):
+            c.fails("WRONG_OBJECT_KIND", msg(f"{'.'.join(name)} bir prosedür; CALL ile çağrılır, ifade hata verir.", f"{'.'.join(name)} is a procedure and needs CALL; the statement fails."))
+            continue
+        if name[-1] in c.o.functions_absent and not (short and (name[-1] in _type_names(c) or name[-1] in _column_names(c))):
+            _not_there(c, f"{'.'.join(name)} fonksiyonu", f"The function {'.'.join(name)}")
+            continue
         if len(name) > 2 or name[-1] in c.o.functions_created | c.r.functions_in_script or "multirange" in name[-1]:
             continue
         if ".".join(name) in full if len(name) == 2 else name[0] in bare:

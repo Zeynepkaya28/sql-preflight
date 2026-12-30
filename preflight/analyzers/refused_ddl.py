@@ -535,6 +535,37 @@ def note_columns(o: "ScriptObjects", name: str, node: Any, resolver: "Resolver")
         _from_parents(o, name, node, resolver)
 
 
+def note_partition(o: "ScriptObjects", name: str, parent: str, node: Any, resolver: "Resolver") -> None:
+    """CREATE TABLE ... PARTITION OF: the columns are those of the parent, also their identity; the statement can give them other
+    defaults and more constraints."""
+    table = resolver.table(parent)
+    columns = o.columns_of(table, parent)
+    o.columns[name] = list(columns) if columns is not None else None
+    o.types[name] = dict(o.types_of(table, parent))
+    given = {e.colname: {k.contype for k in e.constraints or ()} for e in node.tableElts or () if isinstance(e, ast.ColumnDef)}
+    for column in columns or ():
+        kinds = given.get(column, set())
+        if (state_there := o.state_of(resolver, parent, column)) is not None:
+            o.special[name, column] = state_there
+        if (empty := o.emptiness_of(resolver, parent, column)) is not None:
+            o.empties[name, column] = empty[0] or bool(kinds & {_CONSTR.CONSTR_NOTNULL, _CONSTR.CONSTR_PRIMARY}), empty[1] or _CONSTR.CONSTR_DEFAULT in kinds
+    o.edges += [replace(d, relation=name, on=name if d.on == parent else d.on) for d in o.edges if d.relation == parent and (
+        d.kind == "default" or (d.kind == "generated column" and d.on == parent))]
+
+
+def note_attached(o: "ScriptObjects", child: str, parent: str, attached: bool, resolver: "Resolver") -> None:
+    """A partition has the identity columns of its parent, and loses them when it leaves."""
+    for column in o.columns_of(resolver.table(child), child) or ():
+        mine, theirs = o.state_of(resolver, child, column), o.state_of(resolver, parent, column)
+        if mine is None or theirs is None or not theirs[1]:
+            continue
+        empty = o.emptiness_of(resolver, child, column)
+        o.special[child, column] = (mine[0], theirs[1] if attached else None)
+        if empty is not None:
+            o.empties[child, column] = empty[0], attached
+        o.altered.add((child, column))
+
+
 def _from_parents(o: "ScriptObjects", name: str, node: Any, resolver: "Resolver") -> None:
     """The columns of the parents come first, with their types, defaults, NOT NULL and expressions; an identity is not
     inherited (https://www.postgresql.org/docs/18/sql-createtable.html#SQL-CREATETABLE-PARMS-INHERITS)."""
@@ -629,4 +660,4 @@ def _note_alter(o: "ScriptObjects", node: Any, resolver: "Resolver") -> None:
                 o.special[t, k.name] = (old[0], k.def_.generated_when if k.subtype == _AT.AT_AddIdentity else None)
 
 
-__all__ = ["check", "differ", "labels_of", "note", "note_columns", "same_not_null", "state", "too_long"]
+__all__ = ["check", "differ", "labels_of", "note", "note_attached", "note_columns", "note_partition", "same_not_null", "state", "too_long"]
