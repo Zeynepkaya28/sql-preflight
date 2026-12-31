@@ -511,7 +511,7 @@ def note_columns(o: "ScriptObjects", name: str, node: Any, resolver: "Resolver")
             for k in e.constraints or ():
                 if k.contype == _CONSTR.CONSTR_DEFAULT:
                     o.edges += [Dependency("default", e.colname, name, "relation", resolver.relation(s)[0])
-                                for s in functions.named_sequences(f"SELECT {RawStream()(k.raw_expr)}")]
+                                for s in functions.named_sequences(f"SELECT {RawStream()(k.raw_expr)}", depended=True)]
             listed = [*listed, e.colname] if listed is not None else None
         elif isinstance(e, ast.TableLikeClause):
             source = _name(resolver, e.relation)

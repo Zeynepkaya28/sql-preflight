@@ -432,7 +432,8 @@ def test_copy_cannot_read_a_view_or_a_partitioned_table(db, snap, sql):
 ])
 def test_functions_run_by_a_statement(db, snap, sql, runs):
     """vol() reads the table lone: PostgreSQL shows whether it ran."""
-    assert bool(_run(sql, snap)[-1].locks.locks_unknown) is runs
+    last = _run(sql, snap)[-1]
+    assert not last.locks.locks_unknown and ("sp_a.lone" in _locks(last) or not runs)
     assert ("sp_a.lone" in _real(db, sql)) is runs
 
 

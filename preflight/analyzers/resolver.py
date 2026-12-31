@@ -175,6 +175,10 @@ class Resolver:
         return set(getattr(snap, "schemas", None) or ()) | {o.schema for o in objects}
 
     @cached_property
+    def relation_names(self) -> frozenset[str]:
+        return frozenset(getattr(self.snapshot, "relation_names", None) or ())
+
+    @cached_property
     def functions_by_name(self) -> dict[str, list[Any]]:
         out: dict[str, list[Any]] = {}
         for f in getattr(self.snapshot, "functions", None) or ():

@@ -117,12 +117,13 @@ def effects(trigger: EventTrigger, resolver: "Resolver") -> functions.Effects | 
     """What its function does; None when it belongs to an extension or is written in C, which are not looked into."""
     scripted = resolver.objects.bodies.get(trigger.function)
     if scripted is not None:
-        return functions.follow_body(trigger.function, *scripted, None, resolver)
+        return functions.follow_body(trigger.function, *scripted, resolver.objects.function_paths.get(trigger.function), resolver)
     if trigger.extension is not None or trigger.function_language in {"c", "internal"}:
         return None
     if trigger.function_definition is None:
         return functions.Effects(unknown=(trigger.function,))
-    return functions.follow_body(trigger.function, *functions.source_of(trigger.function_definition), trigger.function_definition, resolver)
+    return functions.follow_body(trigger.function, *functions.source_of(trigger.function_definition),
+                                 functions.own_search_path(trigger.function_definition), resolver)
 
 
 def created(node: ast.CreateEventTrigStmt, resolver: "Resolver") -> EventTrigger:

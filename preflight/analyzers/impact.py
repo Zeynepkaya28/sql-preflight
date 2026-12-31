@@ -835,13 +835,14 @@ f"affected rows are referenced{when}."),
         """The body of a trigger function with what the functions it calls do; its tables found along its own search_path."""
         schema, _, name = cut(trig.function)
         own = next((f for f in self.resolver.functions_by_name.get(name, ()) if f.schema == schema), None)
-        path = functions.own_search_path(own.definition) if own is not None and trig.function not in self.resolver.objects.bodies else None
+        paths = self.resolver.objects.function_paths
+        path = paths[trig.function] if trig.function in paths else functions.own_search_path(own.definition) if own is not None else None
         inner, calls = self.resolver, body.user_calls()
         if path is not None:
             inner = Resolver(self.resolver.snapshot, list(path))
             body = replace(body, reads=[inner.relation(t)[0] for t in body.reads],
                            writes=[TableWrite(inner.relation(w.table)[0], w.operation) for w in body.writes],
-                           statements=[replace(s, path=path) for s in body.statements])
+                           statements=[replace(s, path=path) for s in body.statements], changes=[replace(s, path=path) for s in body.changes])
         if not calls:
             return body
         effects = functions.follow(calls, self.resolver, inner, inner)
@@ -854,7 +855,7 @@ f"affected rows are referenced{when}."),
             problems.append(msg("Çağrılan fonksiyonların (", "The bodies of the called functions (") + ", ".join(effects.external)
                             + msg(") içeriği analiz edilmedi.", ") were not analyzed."))
         return replace(body, analyzable=body.analyzable and not effects.unknown, problems=problems, may_raise=body.may_raise or effects.may_raise,
-                       statements=[*body.statements, *effects.statements],
+                       statements=[*body.statements, *effects.statements], changes=[*body.changes, *effects.changes],
                        reads=list(dict.fromkeys([*body.reads, *(t for t, _ in effects.reads)])),
                        writes=list(dict.fromkeys([*body.writes, *(TableWrite(t, op) for t, op, _ in effects.writes)])))
 

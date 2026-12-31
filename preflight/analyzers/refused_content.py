@@ -30,6 +30,8 @@ def check(c: "_Check", node: Any) -> None:
         _insert(c, node)
     elif isinstance(node, ast.UpdateStmt):
         _update(c, node)
+    elif isinstance(node, ast.MergeStmt):
+        _merge(c, node)
     elif isinstance(node, ast.CopyStmt) and node.relation is not None:
         _named(c, node.relation, [x.sval for x in node.attlist or ()])
     elif isinstance(node, ast.CreateStmt):
@@ -98,6 +100,15 @@ def _update(c: "_Check", node: Any) -> None:
     whole = [t for t in node.targetList if not t.indirection]       # not a[1] = ..., row.field = ...
     _twice(c, [t.name for t in whole], name)
     _only_default(c, name, [t.name for t in whole if not isinstance(t.val, ast.SetToDefault)], "UPDATE")
+
+
+def _merge(c: "_Check", node: Any) -> None:
+    name = _name(c, node.relation)
+    if c.kind(name) not in {"r", "p", None}:
+        return
+    for when in node.mergeWhenClauses or ():
+        if when.commandType == enums.CmdType.CMD_UPDATE:
+            _only_default(c, name, [t.name for t in when.targetList or () if not t.indirection and not isinstance(t.val, ast.SetToDefault)], "MERGE")
 
 
 def _only_default(c: "_Check", name: str, given: list[str], operation: str, overriding: bool = False) -> None:

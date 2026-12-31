@@ -38,6 +38,8 @@ CREATE FUNCTION tf() RETURNS trigger LANGUAGE plpgsql AS 'BEGIN RETURN NEW; END'
 CREATE FUNCTION f1(int) RETURNS int LANGUAGE sql IMMUTABLE AS 'SELECT 1';
 CREATE FUNCTION writes() RETURNS void LANGUAGE sql AS 'UPDATE ul.t SET b = 1 WHERE false';
 CREATE FUNCTION evt() RETURNS event_trigger LANGUAGE plpgsql AS 'BEGIN END'; CREATE PROCEDURE pr() LANGUAGE sql AS 'SELECT 1';
+CREATE PROCEDURE dyn() LANGUAGE plpgsql AS 'BEGIN EXECUTE ''SELECT 1''; END';
+CREATE FUNCTION dynf() RETURNS int LANGUAGE plpgsql AS 'BEGIN EXECUTE ''SELECT 1''; RETURN 1; END';
 CREATE TRIGGER tg BEFORE INSERT ON t FOR EACH ROW EXECUTE FUNCTION tf();
 CREATE TRIGGER qt AFTER INSERT ON q FOR EACH ROW EXECUTE FUNCTION tf();
 CREATE RULE ru AS ON DELETE TO t WHERE false DO ALSO NOTHING; CREATE POLICY po ON t;
@@ -173,7 +175,7 @@ def test_locks_match_postgres(db, snap, sql):
 
 
 UNKNOWN = [
-    "DO $$ BEGIN DROP TABLE ul.t; END $$", "CALL pr()", "SELECT writes()", "INSERT INTO o SELECT 1 FROM writes()", "EXECUTE x",
+    "DO $$ BEGIN DROP TABLE ul.t; END $$", "DO $$ BEGIN EXECUTE 'SELECT 1'; END $$", "CALL dyn()", "SELECT dynf()", "INSERT INTO o SELECT dynf()", "EXECUTE x",
     "DROP EXTENSION plpgsql CASCADE", "DROP OWNED BY ul_role", "CREATE EXTENSION hstore",
     "DROP STATISTICS nowhere", "DROP INDEX nowhere", "ALTER INDEX nowhere SET (fillfactor = 50)", "ALTER PUBLICATION nowhere SET TABLE o",
     "CREATE VIEW nv AS SELECT * FROM t; UPDATE nv SET b = 1", "CREATE VIEW nv AS SELECT * FROM t; SELECT * FROM nv",
@@ -239,7 +241,7 @@ def test_reindex_reaches_partitions_but_not_inheritance_children(db, snap, sql, 
 
 
 def test_a_blocker_counts_more_than_an_unknown_lock(db, snap):
-    analysis = analyze_script("ALTER TABLE t ADD COLUMN n int; DO $$ BEGIN END $$;", snap, search_path=["ul"])
+    analysis = analyze_script("ALTER TABLE t ADD COLUMN n int; DO $$ BEGIN EXECUTE 'SELECT 1'; END $$;", snap, search_path=["ul"])
     with psycopg.connect(db) as holder, psycopg.connect(db) as conn:
         holder.execute("SELECT 1 FROM ul.t LIMIT 1")
         for allow in (False, True):
@@ -269,7 +271,9 @@ def test_drop_index_if_exists(snap):
 
 def test_a_function_replaced_in_the_script_is_not_trusted(snap):
     assert not _one("SELECT f1(1)", snap).locks.locks_unknown
-    assert _one("CREATE OR REPLACE FUNCTION f1(int) RETURNS int LANGUAGE plpgsql AS 'BEGIN RETURN 1; END'; SELECT f1(1)", snap).locks.locks_unknown
+    assert _one("CREATE OR REPLACE FUNCTION f1(int) RETURNS int LANGUAGE plpgsql AS 'BEGIN EXECUTE ''SELECT 1''; RETURN 1; END'; SELECT f1(1)", snap).locks.locks_unknown
+    known = _one("CREATE OR REPLACE FUNCTION f1(int) RETURNS int LANGUAGE plpgsql AS 'BEGIN UPDATE ul.o SET a = 1; RETURN 1; END'; SELECT f1(1)", snap).locks
+    assert not known.locks_unknown and [(t.table, t.mode) for t in known.tables] == [("ul.o", "ROW EXCLUSIVE")]
     assert not _one("SELECT nextval('sq'), setval('sq', 5), pg_sleep(0), lower('A')", snap).locks.locks_unknown
 
 
@@ -280,7 +284,7 @@ def _gate_cli(dsn, tmp_path, sql, *args):
 
 
 def test_gate_command(db, tmp_path):
-    sql = "ALTER TABLE o ADD COLUMN n int;\nDO $$ BEGIN END $$;"
+    sql = "ALTER TABLE o ADD COLUMN n int;\nDO $$ BEGIN EXECUTE 'SELECT 1'; END $$;"
     refused = _gate_cli(db, tmp_path, sql)
     assert refused.exit_code == EXIT_RISK and "TAM KONTROL EDİLEMEDİ" in refused.output and "#2 DO" in refused.output and "--allow-unknown" in refused.output
     data = json.loads(_gate_cli(db, tmp_path, sql, "--json").stdout)

@@ -14,6 +14,7 @@ from __future__ import annotations
 from preflight.i18n import msg
 
 import functools
+import re
 from dataclasses import dataclass, field
 from typing import Any
 
@@ -21,7 +22,7 @@ from pglast import ast, parse_plpgsql, parse_sql
 from pglast.parser import ParseError, scan
 
 from preflight.parser import parse as parse_sql_script
-from preflight.parser.models import StatementCategory
+from preflight.parser.models import ParsedStatement, StatementCategory
 from preflight.parser.parse import PURE_BUILTINS
 
 # elog.h: ERROR = 21; RAISE EXCEPTION uses ERROR
@@ -48,6 +49,9 @@ class InnerStatement:
 # what a write to the rows of a table is called; another operation in ``writes`` is that of an InnerStatement
 ROW_OPERATIONS = frozenset({"INSERT", "UPDATE", "DELETE", "MERGE"})
 _SEQUENCE_CALLS = {"nextval", "setval"}
+# settings that change what the names after them mean
+_PATH_SETTINGS = {"search_path", "role", "session_authorization"}
+_HEADER = re.compile(r"/\*preflight: (.*?)\*/\n", re.S)
 
 
 @dataclass
@@ -58,7 +62,9 @@ class FunctionBodyAnalysis:
     writes: list[TableWrite] = field(default_factory=list)
     calls: list[str] = field(default_factory=list)
     statements: list[InnerStatement] = field(default_factory=list)
+    changes: list[InnerStatement] = field(default_factory=list)     # INSERT, UPDATE, DELETE and MERGE, in full
     dynamic_sql: bool = False
+    changes_path: bool = False
     may_raise: bool = False
     problems: list[str] = field(default_factory=list)
 
@@ -109,10 +115,21 @@ def _absorb_sql(result: FunctionBodyAnalysis, sql: str) -> None:
         for fn in stmt.functions_called:
             if fn not in result.calls:
                 result.calls.append(fn)
+        if _changes_path(stmt):
+            result.changes_path = True
+        if any(w.operation in ROW_OPERATIONS for w in stmt.modifications):
+            result.changes.append(InnerStatement(stmt.sql))
         if any(n.code == "DYNAMIC_CODE" for n in stmt.notes):
             result.dynamic_sql = True
         elif stmt.row_locking or _SEQUENCE_CALLS & {f.rpartition(".")[2] for f in stmt.functions_called} or stmt.category not in {StatementCategory.QUERY, StatementCategory.DML, StatementCategory.TRANSACTION}:
             result.statements.append(InnerStatement(stmt.sql))
+
+
+def _changes_path(stmt: ParsedStatement) -> bool:
+    """SET search_path, SET ROLE or set_config() in a body: which table a later name means is not followed there."""
+    if stmt.statement_type in {"SET", "RESET"}:
+        return stmt.ddl is None or stmt.ddl.object_name in _PATH_SETTINGS | {None}
+    return any(f.lower().rpartition(".")[2] == "set_config" for f in stmt.functions_called) and any(s in stmt.sql.lower() for s in _PATH_SETTINGS)
 
 
 def _walk_plpgsql(node: Any, result: FunctionBodyAnalysis) -> None:
@@ -155,9 +172,40 @@ def _assignment(query: str) -> tuple[str, str]:
     return "NULL", query
 
 
+def with_header(node: ast.CreateFunctionStmt, source: str) -> str:
+    """The PL/pgSQL body with the parameters and the result of its function in a comment before it: without them the parser
+    refuses an assignment to a parameter and RETURN QUERY."""
+    parameters, returns = [], "trigger"
+    for i, p in enumerate(node.parameters or ()):
+        mode = {"FUNC_PARAM_OUT": "OUT ", "FUNC_PARAM_INOUT": "INOUT "}.get(p.mode.name, "")
+        # the parser knows no other schema than public, and only the names matter here
+        name = p.argType.names[-1].sval.lower()
+        kind = name if name in _POLYMORPHIC or name in {"record", "refcursor"} else _quoted(p.argType.names[-1].sval)
+        parameters.append(f"{mode}{_quoted(p.name) if p.name else ''} {kind if not p.argType.pct_type else 'text'}")
+    if node.returnType is not None:
+        returns = node.returnType.names[-1].sval if node.returnType.names[-1].sval in {"trigger", "event_trigger", "void"} else "record"
+        returns = ("SETOF " if node.returnType.setof else "") + returns
+    elif node.parameters:
+        returns = "" if any(p.mode.name in {"FUNC_PARAM_OUT", "FUNC_PARAM_INOUT"} for p in node.parameters) else "void"
+    else:
+        returns = "void"
+    text = f"({', '.join(parameters)}) {'RETURNS ' + returns if returns else ''}"
+    if "*/" in text or text == "() RETURNS trigger":
+        return source
+    return f"/*preflight: {text}*/\n{source}"
+
+
+_POLYMORPHIC = {"anyelement", "anyarray", "anycompatible", "anycompatiblearray", "anynonarray", "anyenum", "anyrange", "anymultirange"}
+
+
+def _quoted(name: str) -> str:
+    return '"' + name.replace('"', '""') + '"'
+
+
 def _parse_plpgsql(source: str) -> Any:
-    return parse_plpgsql("CREATE FUNCTION preflight_tmp() RETURNS trigger LANGUAGE plpgsql AS "
-                         f"$preflight_body${source}$preflight_body$")
+    given = _HEADER.match(source)
+    header = given.group(1) if given else "() RETURNS trigger"
+    return parse_plpgsql(f"CREATE FUNCTION preflight_tmp{header} LANGUAGE plpgsql AS $preflight_body${source}$preflight_body$")
 
 
 def embedded_sql(language: str, source: str | None) -> tuple[list[str], list[str], bool]:
@@ -218,6 +266,10 @@ def analyze_function_body(language: str, source: str | None) -> FunctionBodyAnal
         result.analyzable = False
         result.problems.append(msg(f"'{language}' dilindeki fonksiyonlar statik olarak analiz edilemez.", f"Functions in the '{language}' language cannot be analyzed statically."))
         return result
+    if result.changes_path:
+        result.analyzable = False
+        result.problems.append(msg("search_path'i ya da rolü değiştiriyor; ondan sonraki adların hangi tabloyu gösterdiği izlenmedi.",
+                                   "Changes the search_path or the role; which tables the names after that mean was not followed."))
     if result.dynamic_sql:
         result.analyzable = False
         result.problems.append(msg("Dinamik SQL (EXECUTE) içeriyor; çalıştırılacak sorgular bilinmiyor.", "Contains dynamic SQL (EXECUTE); the queries it runs are unknown."))

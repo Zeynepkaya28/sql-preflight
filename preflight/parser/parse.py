@@ -995,7 +995,8 @@ def _describe(stmt: ast.Node) -> tuple[str, StatementCategory, DdlInfo | None, l
             notes.append(
                 Note(
                     "DYNAMIC_CODE",
-                    msg("DO bloğu prosedürel kod içerir; içindeki işlemler statik olarak analiz edilemez.", "A DO block contains procedural code; what it does cannot be analyzed statically."),
+                    msg("DO bloğu prosedürel kod içerir; okunabilen kilitleri listelenir, etkilediği satır sayısı ve süresi tahmin edilmez.",
+                        "A DO block contains procedural code; the locks that can be read from it are listed, its row counts and duration are not estimated."),
                     Severity.WARNING,
                 )
             )
@@ -1003,7 +1004,7 @@ def _describe(stmt: ast.Node) -> tuple[str, StatementCategory, DdlInfo | None, l
             notes.append(
                 Note(
                     "OPAQUE_CALL",
-                    msg(f"{stype} ile çalıştırılan kodun içeriği analiz edilmedi.", f"The code run by {stype} was not analyzed."),
+                    msg(f"{stype} ile çalıştırılan kodun etkilediği satır sayısı ve süresi tahmin edilmedi.", f"The row counts and duration of the code run by {stype} were not estimated."),
                     Severity.WARNING,
                 )
             )
@@ -1169,9 +1170,9 @@ def _analyze_statement(stmt: ast.Node, index: int, text: str, line: int) -> Pars
         notes.append(
             Note(
                 "FUNCTION_BODIES_NOT_ANALYZED",
-                msg("Çağrılan fonksiyonların (", "The table accesses and side effects inside the called functions (") + ", ".join(opaque) + msg(") içinde yapılan tablo "
-                "erişimleri ve yan etkiler analiz edilmedi.", ") were not "
-"analyzed."),
+                msg("Çağrılan fonksiyonların (", "The row counts and duration of the called functions (") + ", ".join(opaque) + msg(") etkilediği satır "
+                "sayısı ve süresi tahmin edilmedi; okunabilen kilitleri listelenir.", ") were not estimated; "
+                    "the locks that can be read from them are listed."),
                 Severity.WARNING,
             )
         )
