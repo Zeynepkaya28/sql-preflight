@@ -568,6 +568,9 @@ def _names(conn: psycopg.Connection, schemas: list[str] | None) -> dict[str, Any
                        AND (t.typtype <> 'c' OR n.nspname NOT IN {system}) ORDER BY 1) AS type_names,
                ARRAY(SELECT DISTINCT n.nspname || '.' || p.proname FROM pg_proc p JOIN pg_namespace n ON n.oid = p.pronamespace
                      WHERE p.prokind IN ('a', 'p') ORDER BY 1) AS other_functions,
+               ARRAY(SELECT n.nspname || '.' || c.relname FROM pg_class c JOIN pg_namespace n ON n.oid = c.relnamespace
+                     WHERE n.nspname NOT IN {system} ORDER BY 1) AS relation_names,
+               ARRAY(SELECT n.nspname::text FROM pg_namespace n WHERE n.nspname NOT IN {system} ORDER BY 1) AS schema_names,
                EXISTS (SELECT 1 FROM pg_operator o WHERE o.oid >= 16384 AND {ours.format('o.oprleft')} AND {ours.format('o.oprright')}
                        AND oprname IN ('=', '<>', '<', '>', '<=', '>=', '~~', '!~~', '~~*', '!~~*', '~', '!~', '~*', '!~*'))
                  OR EXISTS (SELECT 1 FROM pg_cast c WHERE c.oid >= 16384 AND {ours.format('c.castsource')} AND {ours.format('c.casttarget')}) AS own_operators,

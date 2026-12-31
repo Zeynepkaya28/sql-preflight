@@ -192,8 +192,8 @@ Every entry in `notes` has a machine-readable `code` and a `message` in the sele
 |---|---|
 | `NO_WHERE_CLAUSE` | `UPDATE`/`DELETE` (even inside a CTE) without WHERE |
 | `DATA_MODIFYING_CTE` | Other writes inside `WITH` next to the main statement |
-| `DYNAMIC_CODE` | A `DO` block — static analysis is not possible |
-| `FUNCTION_BODIES_NOT_ANALYZED` | A call to a user-defined function — its body was not analyzed |
+| `DYNAMIC_CODE` | A `DO` block — the locks that can be read from it are listed, its row counts and duration are not estimated |
+| `FUNCTION_BODIES_NOT_ANALYZED` | A call to a user-defined function — the locks that can be read from it are listed, its row counts and duration are not estimated |
 | `EXPLAIN_ANALYZE_EXECUTES` | `EXPLAIN ANALYZE` really runs the statement |
 | `PARAMETERS_PRESENT` | Parameters such as `$1`: selectivity is estimated with generic assumptions |
 | `UNCLASSIFIED_STATEMENT` | A statement type this version does not analyze in detail |
@@ -278,7 +278,7 @@ Every entry in `notes` has a machine-readable `code` and a `message` in the sele
   on the rows (duplicates, `NULL`s, foreign key values), privileges, the bodies of functions, functions of extensions, calls with named arguments, procedures,
   `NOT NULL` columns under a view, names of collations, languages, encodings and foreign servers, what is in a jsonpath, values of settings that are texts, and the order of text partition bounds. A snapshot from before 0.4.54 does not have the names of roles,
   types, aggregates, tablespaces and policies nor the columns of views, so nothing is reported about them; with one from
-  before 0.4.56 types that do not go together (`TYPE_MISMATCH`) are only a warning. Take a new one.
+  before 0.4.56 types that do not go together (`TYPE_MISMATCH`) are only a warning; with one from before 0.4.63 a table that is not there is only a warning (`TABLE_NOT_IN_SNAPSHOT`), and a schema that is not there is not reported. Take a new one.
 - **Functions that the script breaks without an error** (`FUNCTION_BREAKS`): PostgreSQL does not track what a body written as a string uses, so
   dropping or renaming a table, column, sequence or function succeeds and the function fails the next time it is called. The report names the functions,
   and the tables whose triggers call them. A body that cannot be read in full (dynamic SQL, other languages) is reported if it contains the
@@ -298,7 +298,10 @@ Every entry in `notes` has a machine-readable `code` and a `message` in the sele
   on the role that runs the statement.
 - **Event triggers**: the tables that their functions lock are listed for the DDL statements that fire them, with those the script creates,
   disables or drops. The ones of an extension (`pgaudit`, ...) are only named. A snapshot from before 0.4.53 does not have them; the first DDL statement then
-  gets the note `EVENT_TRIGGERS_NOT_CAPTURED`. The DDL inside a `DO` block is not followed.
+  gets the note `EVENT_TRIGGERS_NOT_CAPTURED`. The DDL inside a `DO` block does not count as firing them.
+- **`DO` blocks, `CALL` and volatile functions** are read: the tables that their statements lock are listed, with the triggers and foreign keys behind them.
+  Which branch runs is not known, so everything in the body is listed. A schema change inside is listed with its locks, but the statements after it are
+  still judged by the schema before it (`CHANGES_NOT_FOLLOWED`). Dynamic SQL (`EXECUTE`), other languages and a body that changes `search_path` or the role cannot be read.
 - Behaviours found by measuring that are easy to miss:
   - Dropping an FK (`DROP CONSTRAINT`, `DROP TABLE`) also takes ACCESS EXCLUSIVE on the **referenced** table.
   - `ADD CONSTRAINT ... NOT VALID` does not scan but still takes ACCESS EXCLUSIVE (briefly).
@@ -693,7 +696,7 @@ preflight gate migrations/V42__add_column.sql --dsn-env PREFLIGHT_DSN && psql -f
   `ALTER TABLE` subcommands, `TRUNCATE`, `LOCK TABLE`, `DROP TABLE ... CASCADE`, `VACUUM`, `ANALYZE`, `SELECT`,
   `UPDATE`, `DELETE` and `MERGE` without `ONLY`. A child in a schema the snapshot does not cover is listed by name, with the
   warning `INHERITANCE_CHILDREN_NOT_IN_SNAPSHOT`.
-- **A statement whose locks cannot be known is never a "go".** `DO` blocks, `CALL`, volatile functions, dynamic SQL,
+- **A statement whose locks cannot be known is never a "go".** Dynamic SQL, code that changes the schema inside a `DO` block, `CALL` or function,
   writes to a view that the script creates or changes, a `... CASCADE` drop with a snapshot from before 0.4.51 and the like give `? NOT FULLY CHECKED` and are listed with
   the reason. Check them yourself, then run with `--allow-unknown`: the known locks are still checked, the statements are
   still listed, and the exit code is 0 if nothing blocks.

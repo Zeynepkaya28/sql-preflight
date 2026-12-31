@@ -26,7 +26,7 @@ from preflight.metadata.snapshot import take_snapshot
 from preflight.parser import parse
 
 STATEMENTS = [line for name in ("against_postgres.txt", "refused_queries.txt", "calls_and_options.txt", "scripts_that_follow.txt", "sessions_and_options.txt",
-                                                 "types_and_inheritance.txt", "writes_partitions_functions.txt", "renamed_tables.txt") for line in (FIXTURES / name).read_text(encoding="utf-8").splitlines()]
+                                                 "types_and_inheritance.txt", "writes_partitions_functions.txt", "renamed_tables.txt", "code_and_names.txt") for line in (FIXTURES / name).read_text(encoding="utf-8").splitlines()]
 RELATIONS = "SELECT c.oid, n.nspname || '.' || c.relname, c.relkind::text FROM pg_class c JOIN pg_namespace n ON n.oid = c.relnamespace " \
             "WHERE n.nspname IN ('g', 'g2')"
 RELATIONS_NOW = RELATIONS.split("WHERE")[0] + "WHERE c.oid = ANY(%s::oid[])"        # the script can rename the schema too
@@ -97,7 +97,6 @@ NOT_REPORTED = {
                      "SELECT * FROM json_populate_record(NULL::comp,'{}') AS x(a int)",
                      "SELECT * FROM pg_get_keywords() AS x(a int)",
                      "SELECT * FROM jsonb_each('{}') AS x(a text, b jsonb)"], "what a function in FROM returns is only known when it is one plain type"),
-    **dict.fromkeys(["WITH b AS (SELECT * FROM a), a AS (SELECT 1 AS n) SELECT * FROM b"], UNKNOWN),
     **dict.fromkeys(["FETCH nosuch", "DECLARE c CURSOR FOR SELECT id FROM p; FETCH d", "UPDATE p SET t='x' WHERE CURRENT OF nosuch", "CLOSE nosuch", "MOVE nosuch",
                      "EXECUTE nosuch", "DEALLOCATE nosuch", "CREATE TABLE z AS EXECUTE nosuch", "EXPLAIN EXECUTE nosuch", "SAVEPOINT a; ROLLBACK TO b",
                      "SAVEPOINT a; RELEASE b", 'SAVEPOINT "A"; ROLLBACK TO a', "ROLLBACK TO nosuch", "RELEASE nosuch"], SESSION),
@@ -144,7 +143,6 @@ NOT_REPORTED = {
     "SELECT * FROM p WHERE id=ANY('{1,x}')": "the elements of an array constant are not read",
     "SELECT * FROM p WHERE id IN ('3000000000',5)": "with other numbers in the list the constant is read as their common type",
     "SELECT '1e400'::float8": "the range is only checked for whole numbers",
-    "WITH c AS (SELECT * FROM d), d AS (SELECT 1) SELECT 1": "a CTE is taken to be visible to the ones before it when looking for missing tables",
     "SELECT nope FROM jsonb_array_elements('[1]') x": "the columns of a function in FROM are not known",
     "SELECT 1 FROM lone JOIN g2.lone ON lone.a=zz": "two tables with the same name and no alias",
     "CREATE TABLE zt(a serial[])": "arrays of serial",
@@ -159,7 +157,7 @@ NOT_REPORTED = {
     **dict.fromkeys(["INSERT INTO lone(a,b) SELECT 'x',1 UNION SELECT 'y',2", "SELECT 1 UNION SELECT 'x'",
                      "SELECT id FROM p UNION SELECT 'x'", "SELECT NULL UNION SELECT NULL UNION SELECT 1",
                      "CREATE TABLE z PARTITION OF q FOR VALUES FROM (10+90) TO (300)"], TYPES),
-    **dict.fromkeys(["CREATE TRIGGER zt AFTER INSERT ON p FOR EACH ROW EXECUTE FUNCTION sqlf()", "CREATE AGGREGATE zz(int)(sfunc=nosuch, stype=int)",
+    **dict.fromkeys(["CREATE AGGREGATE zz(int)(sfunc=nosuch, stype=int)",
                      "CREATE OPERATOR = (leftarg=text,rightarg=int,function=int4eq)", "SELECT lower(e::text), md5(t), digest(t,'md5') FROM p LIMIT 1",
                      "SELECT crypt('a',gen_salt('md5'))"], ARGUMENTS),
     **dict.fromkeys(["INSERT INTO vw(t) VALUES('x')", "INSERT INTO upv(b) VALUES(1)"], VIEW),
@@ -169,7 +167,6 @@ NOT_REPORTED = {
     "SELECT * FROM p WHERE to_tsvector(t) @@ to_tsquery('a') OR t % 'a'": "operators other than comparisons and LIKE are not checked",
     "CREATE TABLE n(a timestamptz) PARTITION BY RANGE(a); CREATE TABLE n1 PARTITION OF n FOR VALUES FROM ('2025-01-01') TO ('2025-02-01'); CREATE TABLE n2 PARTITION OF n FOR VALUES FROM ('2025-02-01 00:00+03') TO ('2025-03-01')":
         "depends on the time zone of the session",
-    "SELECT * FROM p, g2.p": UNKNOWN,
     **dict.fromkeys(["ALTER TYPE en ADD VALUE 'c'; INSERT INTO p(id,e) VALUES(99999,'c')", "ALTER TYPE en ADD VALUE 'c'; SELECT 1 FROM p WHERE e='c' LIMIT 1",
                      "ALTER TYPE en ADD VALUE 'c'; ALTER TABLE p ALTER e SET DEFAULT 'c'", "ALTER TYPE en ADD VALUE 'c'; ALTER TABLE p ADD CHECK (e<>'c') NOT VALID",
                      "ALTER TYPE en ADD VALUE 'c'; CREATE INDEX ON p(id) WHERE e='c'"], ONE_TRANSACTION),
@@ -191,7 +188,6 @@ NOT_REPORTED = {
                     "expressions of domains, and aggregates in VALUES"),
     **dict.fromkeys(["SELECT date_trunc('nosuch', ts) FROM p",
                      'SELECT json_build_object(1) FROM p',
-                     "SELECT nextval('nosuch_seq')",
                      'SELECT nextval(5)',
                      "SELECT pg_total_relation_size('nosuch')",
                      "SELECT to_tsvector('nosuch', t) FROM p"], VALUES),
@@ -213,15 +209,12 @@ NOT_REPORTED = {
                      "CREATE FUNCTION zf() RETURNS int LANGUAGE sql AS 'SELECT count(*) FROM nosuch'",
                      'CREATE FUNCTION zf() RETURNS int LANGUAGE sql BEGIN ATOMIC SELECT nope FROM p; END',
                      "CREATE FUNCTION zf() RETURNS int LANGUAGE plpgsql AS 'BEGIN RETRUN 1; END'"], BODY),
-    **dict.fromkeys(["CREATE PROCEDURE zp(a int) LANGUAGE sql AS 'INSERT INTO g.lone VALUES(a)'; CALL zp()",
-                     'CALL sqlf()'], PROCEDURE),
+    **dict.fromkeys(["CREATE PROCEDURE zp(a int) LANGUAGE sql AS 'INSERT INTO g.lone VALUES(a)'; CALL zp()"], PROCEDURE),
     **dict.fromkeys(["SET lock_timout = '5s'"], "a server can have settings of its own: the report only warns"),
     **dict.fromkeys(['DROP STATISTICS nosuch'], "the snapshot has no list of extended statistics"),
     "CREATE TABLE z(LIKE lone, a int)": "a column that LIKE brings too",
     "CREATE SEQUENCE zs MAXVALUE 100; ALTER SEQUENCE zs RESTART 200": "the limits of a sequence that the script creates are not kept",
-    "CREATE TABLE z() INHERITS(nosuch)": UNKNOWN,
-    **dict.fromkeys(["ALTER TABLE MixT ADD COLUMN z int", "CREATE TABLE z(LIKE nope)", "ALTER TABLE q DETACH PARTITION nope", "REINDEX INDEX nope",
-                     "REFRESH MATERIALIZED VIEW nope", "SELECT * FROM nope", "GRANT SELECT ON nope TO CURRENT_USER"], UNKNOWN),
+    **dict.fromkeys(["REINDEX INDEX nope"], UNKNOWN),
 }
 
 

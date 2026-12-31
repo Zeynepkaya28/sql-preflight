@@ -18,7 +18,7 @@ from pglast import ast, enums, parse_sql
 from pglast.parser import ParseError
 from pglast.stream import RawStream
 
-from preflight.analyzers import catalog, constraint_names, functions, own_functions, own_names, refused_bounds, refused_clauses, refused_content, refused_ddl, refused_index, refused_names, refused_options, refused_queries, refused_rules, refused_session, refused_types, refused_utility, type_names, view_writes
+from preflight.analyzers import catalog, constraint_names, functions, own_functions, own_names, refused_bounds, refused_clauses, refused_content, refused_ddl, refused_index, refused_names, refused_objects, refused_options, refused_queries, refused_rules, refused_session, refused_types, refused_utility, type_names, view_writes
 from preflight.analyzers.dependents import USES_COLUMN_TYPE, Reached, Root, column_roots, drop_roots, family, is_temporary, names
 from preflight.analyzers.lock_catalog import Work
 from preflight.i18n import msg
@@ -85,7 +85,7 @@ def check(a: "LockAnalyzer", stmt: ParsedStatement, report: "LockReport", work: 
     """``gone``: (table, constraint) for each constraint that earlier statements dropped."""
     c = _Check(a, stmt, report, gone)
     ddl = stmt.ddl
-    node = parse_sql(stmt.sql)[0].stmt
+    c.node = node = parse_sql(stmt.sql)[0].stmt
     refused_queries.check(c, node)
     refused_names.check(c, node)
     refused_session.check(c, node)
@@ -99,6 +99,7 @@ def check(a: "LockAnalyzer", stmt: ParsedStatement, report: "LockReport", work: 
     refused_ddl.check(c, node)
     refused_index.check(c, node)
     refused_options.check(c, node)
+    refused_objects.check(c, node)
     refused_rules.check(c, node)
     c.named_objects(node)
     if ddl is None:
@@ -144,6 +145,7 @@ class _Check:
     def __init__(self, a: "LockAnalyzer", stmt: ParsedStatement, report: "LockReport", gone: frozenset[tuple[str, str]]) -> None:
         self.a, self.stmt, self.report, self.gone = a, stmt, report, gone
         self.r, self.o, self.ddl = a.resolver, a.resolver.objects, stmt.ddl
+        self.node: Any = None
 
     # ----------------------------------------------------------------- reporting
 
@@ -192,6 +194,10 @@ class _Check:
                 refs.append(ddl.target_table)       # what they are made on has to be there
         else:
             refs = [*self.stmt.tables_read, *self.stmt.tables_written, *([ddl.target_table] if ddl is not None and ddl.target_table else [])]
+        for ref in dict.fromkeys(refs):
+            if not getattr(node, "missing_ok", False) and refused_objects.missing_relation(self, ref):
+                self.fails("DOES_NOT_EXIST", msg(f"{ref.qualified} snapshot'ta ve betikte yok; ifade hata verir.",
+                                                 f"{ref.qualified} is neither in the snapshot nor in the script; the statement fails."))
         for name in dict.fromkeys(self.r.relation(ref)[0] for ref in refs):
             if name in self.o.dropped and name not in self.o.created and name != made:
                 self.fails("DOES_NOT_EXIST", msg(f"{name} betiğin bu noktasında yok (düşürüldü ya da adı değişti); ifade hata verir.",

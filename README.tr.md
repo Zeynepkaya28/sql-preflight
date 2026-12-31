@@ -200,8 +200,8 @@ içerir. Örnekler:
 |---|---|
 | `NO_WHERE_CLAUSE` | `UPDATE`/`DELETE` (CTE içinde olsa bile) WHERE içermiyor |
 | `DATA_MODIFYING_CTE` | Ana ifadenin yanında `WITH` içinde başka yazma işlemleri var |
-| `DYNAMIC_CODE` | `DO` bloğu — statik analiz mümkün değil |
-| `FUNCTION_BODIES_NOT_ANALYZED` | Kullanıcı tanımlı fonksiyon çağrısı — içeriği analiz edilmedi |
+| `DYNAMIC_CODE` | `DO` bloğu — okunabilen kilitleri listelenir, etkilediği satır sayısı ve süresi tahmin edilmez |
+| `FUNCTION_BODIES_NOT_ANALYZED` | Kullanıcı tanımlı fonksiyon çağrısı — okunabilen kilitleri listelenir, etkilediği satır sayısı ve süresi tahmin edilmez |
 | `EXPLAIN_ANALYZE_EXECUTES` | `EXPLAIN ANALYZE` ifadeyi gerçekten çalıştırır |
 | `PARAMETERS_PRESENT` | `$1` gibi parametreler: seçicilik genel varsayımlarla tahmin edilecek |
 | `UNCLASSIFIED_STATEMENT` | Bu sürümün ayrıntılı tanımadığı ifade türü |
@@ -290,7 +290,7 @@ içerir. Örnekler:
   yetkiler, fonksiyonların gövdeleri, eklentilerin fonksiyonları, adlandırılmış argümanlı çağrılar, prosedürler, collation, dil, encoding ve foreign server adları, jsonpath'lerin içeriği, bir view'ın altındaki `NOT NULL`
   kolonlar, değeri metin olan ayarlar ve metin bölüm sınırlarının sırası. 0.4.54'ten önceki snapshot'larda rollerin, tiplerin, aggregate'lerin, tablespace'lerin ve policy'lerin adları ile view'ların
   kolonları yoktur; bunlar hakkında bir şey bildirilmez. 0.4.56'dan önceki snapshot'larda birbirine uymayan tipler
-  (`TYPE_MISMATCH`) yalnızca uyarıdır. Yeni bir snapshot alın.
+  (`TYPE_MISMATCH`) yalnızca uyarıdır. 0.4.63'ten önceki snapshot'larda bulunmayan bir tablo yalnızca uyarıdır (`TABLE_NOT_IN_SNAPSHOT`), bulunmayan bir şema bildirilmez. Yeni bir snapshot alın.
 - **Betiğin hata vermeden bozduğu fonksiyonlar** (`FUNCTION_BREAKS`): PostgreSQL, metin olarak yazılmış bir gövdenin neleri kullandığını izlemez. Bir tabloyu,
   kolonu, sequence'i veya fonksiyonu düşürmek ya da adını değiştirmek başarılı olur, fonksiyon ise bir sonraki çağrısında hata verir. Rapor bu fonksiyonları ve onları
   trigger olarak çağıran tabloları adlandırır. Tam okunamayan bir gövde (dinamik SQL, başka diller) o adı içeriyorsa bildirilir (`FUNCTION_MAY_BREAK`).
@@ -309,7 +309,10 @@ içerir. Örnekler:
   fonksiyonların tablo kilitlemediği varsayılır; rapor bunlardan `VOLATILE` olanları adlandırır. Listelenmeyenler: row-level security policy'lerindeki fonksiyonlar (ifadeyi çalıştıran role bağlıdır).
 - **Event trigger'lar**: Fonksiyonlarının kilitlediği tablolar, onları çalıştıran DDL ifadelerinde listelenir; betiğin oluşturduğu, kapattığı ya da düşürdüğü
   event trigger'lar da hesaba katılır. Eklentilere ait olanlar (`pgaudit`, ...) yalnızca adlandırılır. 0.4.53'ten önceki snapshot'larda bu bilgi yoktur; ilk DDL ifadesine
-  `EVENT_TRIGGERS_NOT_CAPTURED` notu eklenir. `DO` bloğunun içindeki DDL izlenmez.
+  `EVENT_TRIGGERS_NOT_CAPTURED` notu eklenir. `DO` bloğunun içindeki DDL'in onları çalıştırdığı hesaba katılmaz.
+- **`DO` blokları, `CALL` ve volatile fonksiyonlar** okunur: ifadelerinin kilitlediği tablolar, arkalarındaki trigger'lar ve foreign key'lerle birlikte listelenir.
+  Hangi dalın çalışacağı bilinmediği için gövdedeki her şey listelenir. İçerideki bir şema değişikliği kilitleriyle listelenir, ama sonraki ifadeler
+  değişiklikten önceki şemaya göre değerlendirilir (`CHANGES_NOT_FOLLOWED`). Dinamik SQL (`EXECUTE`), başka diller ve `search_path`'i ya da rolü değiştiren gövdeler okunamaz.
 - Ölçümle bulunan ve göz ardı edilmesi kolay bazı davranışlar:
   - Bir FK'yi kaldırmak (`DROP CONSTRAINT`, `DROP TABLE`) **referans verilen** tabloda da
     ACCESS EXCLUSIVE alır.
@@ -715,7 +718,7 @@ preflight gate migrations/V42__add_column.sql --dsn-env PREFLIGHT_DSN && psql -f
   `ALTER TABLE` alt komutu, `TRUNCATE`, `LOCK TABLE`, `DROP TABLE ... CASCADE`, `VACUUM`, `ANALYZE`, `SELECT`, `UPDATE`,
   `DELETE` ve `MERGE`. Snapshot'ın kapsamadığı bir şemadaki alt tablo adıyla listelenir ve
   `INHERITANCE_CHILDREN_NOT_IN_SNAPSHOT` uyarısı verilir.
-- **Kilitleri bilinemeyen bir ifadeye asla "çalıştırılabilir" denmez.** `DO` blokları, `CALL`, volatile fonksiyonlar, dinamik SQL,
+- **Kilitleri bilinemeyen bir ifadeye asla "çalıştırılabilir" denmez.** Dinamik SQL, bir `DO` bloğunun, `CALL`'un ya da fonksiyonun içinde şemayı değiştiren kod,
   betiğin oluşturduğu ya da değiştirdiği bir view'a yazma, 0.4.51'den önceki bir snapshot'la `... CASCADE` düşürme ve benzerleri `? TAM KONTROL EDİLEMEDİ` sonucunu verir ve
   nedeniyle listelenir. Bunlara kendiniz bakın, sonra `--allow-unknown` ile çalıştırın: bilinen kilitler yine denetlenir,
   ifadeler yine listelenir ve engel yoksa çıkış kodu 0 olur.

@@ -274,7 +274,7 @@ class BrokenFunctions:
             if name not in self.o.bodies:
                 yield _Function(name, f.definition, *functions.body_of(f), functions.own_search_path(f.definition))
         for name, (language, source) in self.o.bodies.items():
-            yield _Function(name, "", language, source, None)
+            yield _Function(name, "", language, source, self.o.function_paths.get(name))
 
     def _resolver(self, f: _Function) -> "Resolver":
         return type(self.r)(self.r.snapshot, list(f.path) if f.path is not None else self.start)

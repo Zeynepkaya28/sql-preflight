@@ -438,6 +438,8 @@ class Snapshot:
     type_names: list[str] | None = None        # "schema.name" of every type in every schema, without the array types
     other_functions: list[str] | None = None   # "schema.name" of aggregates and procedures: function_volatility has the rest
     policies: dict[str, list[str]] | None = None    # "schema.table" -> the names of its policies
+    relation_names: list[str] | None = None    # "schema.name" of every relation in every schema, composite types included
+    schema_names: list[str] | None = None
     own_operators: bool | None = None          # a comparison or cast between built-in types or enums was added to PostgreSQL's
     own_arithmetic: bool | None = None         # the same for + - * / % ||
     # operator classes that are not PostgreSQL's own: [access method, "schema.name", type, whether it is the default for the type]

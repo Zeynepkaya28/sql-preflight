@@ -141,7 +141,12 @@ class ScriptObjects:
         self.operators_created: set[str] = set()            # names of operators; "cast", "extension"
         self.dropped_schemas: set[str] = set()              # also renamed ones
         self.publications_changed: set[str] = set()
+        self.publications_renamed: set[str] = set()     # the names they have now
+        self.schemas_made: set[str] = set()
+        self.explained: set[str] = set()            # EXPLAIN ANALYZE CREATE TABLE ... AS makes the table: that is not followed
+        self.schemas_filled: set[str] = set()       # made together with what is in them
         self.functions_created: set[str] = set()            # bare names
+        self.function_paths: dict[str, tuple[str, ...] | None] = {}     # their SET search_path
         self.new_functions: list[tuple[str, Any]] = []      # "schema.name" and the CREATE FUNCTION of each
         self.other_functions_created: set[str] = set()      # bare names of aggregates, and of functions that got another name or schema
         self.functions_gone: set[str] = set()               # of the snapshot; not one of several with the same name
@@ -259,6 +264,16 @@ class ScriptObjects:
         return [replace(t, function_language=self.bodies[t.function][0], function_source=self.bodies[t.function][1])
                 if t.function in self.bodies else t for t in there]
 
+    def functions_made(self, name: str, resolver: "Resolver") -> dict[str, dict[str, Any]]:
+        """The functions of the script with the bare name: schema.name -> the arguments, as in a signature -> CREATE FUNCTION."""
+        from preflight.analyzers.own_functions import signature
+
+        found: dict[str, dict[str, Any]] = {}
+        for full, node in self.new_functions:
+            if cut(full)[2] == name:
+                found.setdefault(full, {})[signature(node, resolver, full).partition("(")[2]] = node
+        return found
+
     def rules_of(self, table: Table | View) -> list[Rule]:
         name = table.qualified
         there = [r for r in table.rules or () if (name, r.name) not in self.rules and self.has_named("RULE", name, r.name, {r.name})]
@@ -374,27 +389,35 @@ class ScriptObjects:
                 into |= {r.rolename: False for r in node.roles if r.rolename} if dropped is ast.DropRoleStmt else {node.tablespacename: False}
         if isinstance(node, ast.DropStmt):
             if node.removeType == kinds.OBJECT_PUBLICATION:
-                self.publications_changed |= {o.sval for o in node.objects}
+                gone = {o.sval for o in node.objects}
+                self.publications_changed |= gone
+                self.publications_renamed -= gone
+                self.edges = [e for e in self.edges if e.kind != "publication" or e.name not in gone]
             if node.removeType == kinds.OBJECT_SCHEMA:
                 self.dropped_schemas |= {o.sval for o in node.objects}
+                self.schemas_made -= {o.sval for o in node.objects}
             of_functions = node.removeType in {kinds.OBJECT_FUNCTION, kinds.OBJECT_PROCEDURE, kinds.OBJECT_ROUTINE}
             if (of_functions and not own_functions.follows(self, node, resolver)) or node.removeType == kinds.OBJECT_AGGREGATE or (
                     node.behavior == enums.DropBehavior.DROP_CASCADE and not of_functions):
                 self.functions_changed = True
         elif isinstance(node, ast.CreateFunctionStmt):
             self.functions_created.add(node.funcname[-1].sval)
-            given = {o.defname: o.arg for o in node.options or ()}
             name = resolver.new_name(TableRef.parse(ObjectName(p.sval for p in node.funcname)))
             self.new_functions.append((name, node))
-            self.bodies[name] = (given["language"].sval if "language" in given else "sql",
-                                 "".join(s.sval for s in given.get("as") or () if isinstance(s, ast.String)))
+            self.bodies[name] = functions.written_body(node)
+            self.function_paths[name] = functions.path_of(node)
         elif isinstance(node, ast.DefineStmt) and node.kind == kinds.OBJECT_AGGREGATE:
             self.functions_created.add(node.defnames[-1].sval)
             self.other_functions_created.add(node.defnames[-1].sval)
         elif isinstance(node, ast.CreatePolicyStmt):
             self.named["POLICY", resolver.relation(TableRef(node.table.relname, node.table.schemaname))[0], node.policy_name] = True
+        elif isinstance(node, ast.ExplainStmt) and isinstance(node.query, ast.CreateTableAsStmt):
+            self.explained.add(node.query.into.rel.relname)
         elif isinstance(node, ast.CreateSchemaStmt):
             self.dropped_schemas.discard(node.schemaname)
+            self.schemas_made.add(made := node.schemaname or node.authrole.rolename)
+            if node.schemaElts:
+                self.schemas_filled.add(made)
         elif isinstance(node, (ast.RenameStmt, ast.AlterObjectSchemaStmt)):
             renamed = isinstance(node, ast.RenameStmt)
             kind = node.renameType if renamed else node.objectType
@@ -405,6 +428,8 @@ class ScriptObjects:
                 type_names.rename(self, resolver, old, new)
             elif kind == kinds.OBJECT_PUBLICATION:
                 self.publications_changed |= {node.object.sval, node.newname}
+                self.publications_renamed = self.publications_renamed - {node.object.sval} | {node.newname}
+                self.edges = [replace(e, name=node.newname) if (e.kind, e.name) == ("publication", node.object.sval) else e for e in self.edges]
             elif kind in {kinds.OBJECT_FUNCTION, kinds.OBJECT_PROCEDURE, kinds.OBJECT_ROUTINE, kinds.OBJECT_AGGREGATE}:
                 self.functions_changed = self.functions_changed or not own_functions.follows(self, node, resolver)
                 self.functions_created.add(node.newname if renamed else node.object.objname[-1].sval)
@@ -436,6 +461,7 @@ class ScriptObjects:
         from preflight.analyzers import refused_types
 
         self.dropped_schemas.add(old)
+        self.schemas_made = self.schemas_made - {old} | {new}
         self.dropped_schemas.discard(new)
         self.functions_changed = True
         self.functions_moved |= {f"{f.schema}.{f.name}" for f in resolver.snapshot.functions or () if f.schema == old}
@@ -595,8 +621,9 @@ class ScriptObjects:
         elif ddl.object_type in {"TRIGGER", "RULE", "POLICY"}:
             for table, full in zip(ddl.options["on_table"], ddl.options["objects"]):
                 key = (ddl.object_type.lower(), resolver.relation(table)[0], cut(full)[2])
-                self.named[ddl.object_type, key[1], key[2]] = False
-                self.triggers.pop((key[1], key[2]), None) if ddl.object_type == "TRIGGER" else self.rules.pop((key[1], key[2]), None)
+                for on in [key[1], *(constraint_names.partitions_below(self, key[1]) if ddl.object_type == "TRIGGER" else ())]:
+                    self.named[ddl.object_type, on, key[2]] = False
+                    self.triggers.pop((on, key[2]), None) if ddl.object_type == "TRIGGER" else self.rules.pop((on, key[2]), None)
                 self.edges = [e for e in self.edges if (e.kind, e.relation, e.name) != key]
         elif ddl.object_type == "INDEX":
             going = {resolver.relation(name)[0] for name in ddl.options["objects"]}
@@ -617,7 +644,11 @@ class ScriptObjects:
             if op == "RULE":
                 self.rules[on, name] = Rule(name, enums.CmdType(node.event).name.removeprefix("CMD_"), stmt.sql)
             else:
-                self.triggers[on, name] = self._trigger(node, stmt.sql, resolver)
+                made = self._trigger(node, stmt.sql, resolver)
+                self.triggers[on, name] = made
+                for below in constraint_names.partitions_below(self, on) if node.row else ():       # they get a copy
+                    self.named["TRIGGER", below, name] = True
+                    self.triggers[below, name] = made
         if op in {"CREATE TYPE", "CREATE DOMAIN"} and ddl.object_name:
             name = resolver.new_name(TableRef.parse(ddl.object_name))
             self.created_types.add(name)
@@ -680,7 +711,7 @@ class ScriptObjects:
             if node.partbound is not None:
                 parent = resolver.relation(TableRef(node.inhRelations[0].relname, node.inhRelations[0].schemaname))[0]
                 self.bounds[name] = (parent, stored(node.partbound))
-                self._partition(name, parent)
+                self._partition(name, parent, resolver)
                 refused_ddl.note_partition(self, name, parent, node, resolver)
                 return
             columns = [e for e in node.tableElts or () if isinstance(e, ast.ColumnDef) and e.typeName is not None]
@@ -790,6 +821,7 @@ class ScriptObjects:
         self.not_null_unknown = {new if t == old else t for t in self.not_null_unknown}
         self.types = {**{t: v for t, v in self.types.items() if t != old}, new: types}
         self.edges = [_moved(e, old, new) for e in self.edges]
+        self.session = self.session.renamed(old, new)
         self.fresh = self.fresh - {old, new} | ({new} if old in self.fresh else set())
         self.dropped.add(old)
         for own in (self.triggers, self.rules):
@@ -866,7 +898,7 @@ class ScriptObjects:
                 self.edges = [e for e in self.edges if (e.kind, e.relation, e.name) != ("default", target, sub.target)]
             if sub.raw_type in {"AT_ColumnDefault", "AT_AddColumn"} and sub.details.get("default"):
                 self.edges += [Dependency("default", sub.target, target, "relation", resolver.relation(s)[0])
-                               for s in functions.named_sequences(f"SELECT {sub.details['default']}")]
+                               for s in functions.named_sequences(f"SELECT {sub.details['default']}", depended=True)]
             if sub.raw_type in {"AT_AddColumn", "AT_DropColumn"}:
                 if sub.raw_type == "AT_DropColumn" and only:
                     for child in constraint_names.children_of(self, target):
@@ -909,7 +941,7 @@ class ScriptObjects:
                 self.bounds.pop(child, None)
                 self.partition_of.pop(child, None)
                 if sub.raw_type == "AT_AttachPartition":
-                    self._partition(child, target)
+                    self._partition(child, target, resolver)
                 refused_ddl.note_attached(self, child, target, sub.raw_type == "AT_AttachPartition", resolver)
                 if sub.raw_type == "AT_AttachPartition" and (bound := attached_bound(ddl)) is not None:
                     self.bounds[child] = (target, bound)
@@ -933,9 +965,16 @@ class ScriptObjects:
                 out.append(name)
         return out
 
-    def _partition(self, child: str, parent: str) -> None:
+    def _partition(self, child: str, parent: str, resolver: "Resolver") -> None:
         if parent != child and parent not in constraint_names.partitions_below(self, child):
             self.partition_of[child] = parent
+            table = resolver.table(parent)
+            own = self.triggers_of(table) if table is not None else [t for (on, _), t in self.triggers.items() if on == parent]
+            for trigger in own:         # it gets a copy of each row trigger
+                if trigger.level == "ROW":
+                    for name in (child, *constraint_names.partitions_below(self, child)):
+                        self.named["TRIGGER", name, trigger.name] = True
+                        self.triggers[name, trigger.name] = trigger
 
     def _link(self, child: str, parent: str) -> None:
         """INHERITS. PostgreSQL refuses a circle; the statements after it are still looked at."""

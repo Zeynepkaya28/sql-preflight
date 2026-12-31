@@ -1,5 +1,31 @@
 # Changelog
 
+## Unreleased
+
+### Added
+
+- **`DO` blocks, `CALL` and volatile functions are read.** The tables that their statements lock are listed, with the triggers and foreign keys behind them, also for procedures with parameters and functions that the script
+  creates. Until now their locks were "unknown" and `preflight gate` never said "go". A schema change inside such code is listed with its locks; the statements after it are still judged by the schema before it
+  (`CHANGES_NOT_FOLLOWED`, "not fully checked"). Dynamic SQL and other languages still cannot be read.
+- **Names that do not exist** are now an error: tables, views, schemas, sequences in `nextval()`, procedures, aggregates, publications, event triggers and extensions. Tables and schemas need a new snapshot; with an older
+  one they stay as they were.
+- More statements that PostgreSQL refuses: `CALL` of a function and `DROP PROCEDURE` of one, a trigger whose function does not return `trigger`, an event trigger for an event that does not exist, `USING` or `WITH CHECK` in a
+  policy that cannot have it, `ALTER FOREIGN TABLE` and `COMMENT ON DOMAIN` of something else, `OWNED BY` and `SET SCHEMA` of a sequence that belongs to a column, `MERGE` that updates a generated column.
+
+### Fixed
+
+- **Missing locks**: writing to a partition that the script created or attached also locks its parent, and fires the parent's row triggers. An
+  `INSERT` into a table that the same statement also reads locks the tables that inherit from it.
+- **False errors**: `DROP COLUMN` after `DROP PUBLICATION` or `ALTER PUBLICATION ... DROP / SET TABLE` had taken the column out of the publication; `DROP SEQUENCE` when a default uses it only as text
+  (`nextval('s'::text)`); an open cursor whose table was renamed, after a new table took the old name.
+- Columns in the column list or `WHERE` of a publication that the script makes cannot be dropped: that was not reported.
+- A function with its own `SET search_path` that the script creates is read with that path.
+
+### Changed
+
+- **`preflight ci` and `preflight gate` can give another answer**: "go" for a `DO` block, `CALL` or volatile function whose locks are now known and harmless, "wait" for one that takes a heavy lock, and an error for a name
+  that does not exist.
+
 ## 0.4.62
 
 ### Fixed

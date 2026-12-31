@@ -16,6 +16,7 @@ from pglast.stream import RawStream
 
 from preflight.analyzers import catalog, refused_calls, refused_index, refused_queries, refused_shape
 from preflight.i18n import msg
+from preflight.metadata.models import Dependency
 from preflight.parser.models import TableRef
 
 if TYPE_CHECKING:
@@ -316,11 +317,31 @@ def _publication(c: "_Check", node: Any) -> None:
             _fails(c, "NOT_ALLOWED_HERE", f"{name} için kolon listesi, TABLES IN SCHEMA olan bir publication'da verilemez", f"{name} cannot have a column list in a publication with TABLES IN SCHEMA")
 
 
+def _note_columns(o: "ScriptObjects", node: Any, resolver: "Resolver") -> None:
+    """A publication depends on the columns of its column lists and of its WHERE conditions."""
+    kinds, given = enums.AlterPublicationAction, node.pubobjects or ()
+    named = {_table_of(resolver, x.pubtable): x.pubtable for x in given if x.pubtable is not None}
+    if isinstance(node, ast.AlterPublicationStmt) and given and node.action != kinds.AP_AddObjects:
+        every = node.action == kinds.AP_SetObjects
+        o.edges = [e for e in o.edges if (e.kind, e.name) != ("publication", node.pubname) or not (every or e.relation in named)]
+        if not every:
+            return
+    for table, written in named.items():
+        used = [n.fields[-1].sval for n in refused_shape.nodes(written.whereClause) if isinstance(n, ast.ColumnRef) and isinstance(n.fields[-1], ast.String)]
+        o.edges += [Dependency("publication", node.pubname, table, "relation", table, column)
+                    for column in dict.fromkeys([*(x.sval for x in written.columns or ()), *used])]
+
+
+def _table_of(resolver: "Resolver", written: Any) -> str:
+    return resolver.relation(TableRef(written.relation.relname, written.relation.schemaname))[0]
+
+
 def note(o: "ScriptObjects", node: Any, resolver: "Resolver") -> None:
     """The tables that a publication of the script names."""
     if o.publications and o.dropped:
         o.publications = {n: (every, tables - (o.dropped - o.created)) for n, (every, tables) in o.publications.items()}
     if isinstance(node, (ast.CreatePublicationStmt, ast.AlterPublicationStmt)):
+        _note_columns(o, node, resolver)
         named = frozenset(resolver.relation(TableRef(x.pubtable.relation.relname, x.pubtable.relation.schemaname))[0] for x in node.pubobjects or () if x.pubtable is not None)
         if isinstance(node, ast.CreatePublicationStmt):
             o.publications[node.pubname] = bool(node.for_all_tables), named

@@ -99,7 +99,7 @@ def analyze(a: "LockAnalyzer", stmt: ParsedStatement, locks: Any, report: "LockR
             locks.add(table, STATEMENT_LOCKS["ALTER DOMAIN"], "ALTER DOMAIN")
         if not users:
             return Work.METADATA
-        a._opaque_calls(stmt, report)
+        a._opaque_calls(stmt, locks, report)
         a._stable_functions(stmt.functions_called, locks, report)
         report.warn("DOMAIN_SCAN",
                     msg(f"ALTER DOMAIN, domain'i kullanan her tabloyu ({', '.join(users)}) SHARE kilidiyle, yani yazmaları bloklayarak baştan sona "
@@ -126,7 +126,7 @@ def analyze(a: "LockAnalyzer", stmt: ParsedStatement, locks: Any, report: "LockR
 
     if node == "DeclareCursorStmt":
         rule = STATEMENT_LOCKS["SELECT FOR" if stmt.row_locking else "SELECT"]
-        a._opaque_calls(stmt, report)       # the FETCH that runs them is not analyzed
+        a._opaque_calls(stmt, locks, report)       # the FETCH that runs them is not analyzed
         a._stable_functions(stmt.functions_called, locks, report)
         for ref in stmt.tables_read:
             locks.add(resolver.relation(ref)[0], rule, "DECLARE CURSOR")

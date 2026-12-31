@@ -48,6 +48,15 @@ def signature(node: Any, resolver: "Resolver", full: str | None = None) -> str:
     return f"{full}({', '.join(_type(RawStream()(p.argType), resolver) for p in node.parameters or () if p.mode not in _OUTPUTS)})"
 
 
+def arguments(function: Any, resolver: "Resolver") -> str | None:
+    """The argument types of a function of the snapshot, as ``signature`` ends; None when its definition cannot be read."""
+    try:
+        node = type_names.definition(parse_sql(function.definition)[0].stmt, resolver)
+    except (ParseError, IndexError):
+        return None
+    return signature(node, resolver, f"{function.schema}.{function.name}").partition("(")[2]
+
+
 # --------------------------------------------------------------------------- following the script
 
 
@@ -109,11 +118,7 @@ def another(o: "ScriptObjects", given: Any, resolver: "Resolver") -> bool:
     for f in resolver.functions_by_name.get(name, ()):
         if schema and f.schema != schema[0]:
             continue
-        try:
-            node = type_names.definition(parse_sql(f.definition)[0].stmt, resolver)
-        except (ParseError, IndexError):
-            return False
-        if signature(node, resolver, f"{f.schema}.{name}").partition("(")[2] == f"{wanted})":
+        if arguments(f, resolver) in {None, f"{wanted})"}:
             return False
     return True
 

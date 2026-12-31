@@ -87,6 +87,12 @@ class Session:
             out = out._set(node, resolver.in_block)
         return out if isinstance(node, _NO_SNAPSHOT) else replace(out, queried=True)
 
+    def renamed(self, old: str, new: str) -> "Session":
+        """An open cursor goes on reading the table under its new name."""
+        if not any(old in (c.tables or ()) for c in self.cursors.values()):
+            return self
+        return replace(self, cursors={n: replace(c, tables=frozenset(new if t == old else t for t in c.tables)) if c.tables else c for n, c in self.cursors.items()})
+
     def _without_cursors(self, names: Iterable[str]) -> "Session":
         going = set(names) & set(self.cursors)
         return replace(self, cursors={n: c for n, c in self.cursors.items() if n not in going}, ended=self.ended | {("cursor", n) for n in going})

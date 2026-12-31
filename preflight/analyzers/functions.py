@@ -191,8 +191,10 @@ def writing_calls(names: Iterable[str], snapshot, path: list[str],
     return out
 
 
-def named_sequences(sql: str) -> list[str]:
-    """The sequences of nextval('name') and setval('name', ...); one that is not a constant is not found."""
+def named_sequences(sql: str, depended: bool = False) -> list[str]:
+    """The sequences of nextval('name') and setval('name', ...); one that is not a constant is not found. ``depended``: only
+    those that a stored expression depends on, which one written as nextval('name'::text) does not
+    (https://www.postgresql.org/docs/18/functions-sequence.html)."""
     if "nextval" not in sql.lower() and "setval" not in sql.lower():
         return []
     found: list[str] = []
@@ -200,7 +202,8 @@ def named_sequences(sql: str) -> list[str]:
     def walk(n: Any) -> None:
         if isinstance(n, ast.FuncCall) and n.funcname[-1].sval in {"nextval", "setval"} and n.args:
             arg = n.args[0].arg if isinstance(n.args[0], ast.TypeCast) else n.args[0]
-            if isinstance(arg, ast.A_Const) and isinstance(arg.val, ast.String):
+            late = isinstance(n.args[0], ast.TypeCast) and n.args[0].typeName.names[-1].sval != "regclass"
+            if isinstance(arg, ast.A_Const) and isinstance(arg.val, ast.String) and not (depended and late):
                 found.append(arg.val.sval.replace('"', ""))
         if isinstance(n, (list, tuple)):
             for x in n:
@@ -219,18 +222,31 @@ def body_of(function: Any) -> tuple[str, str | None]:
         node = parse_sql(function.definition)[0].stmt
     except ParseError:
         return "?", None
+    return written_body(node) if node.sql_body is None else (written_body(node)[0], None)
+
+
+def written_body(node: ast.CreateFunctionStmt) -> tuple[str, str]:
+    """(language, source) of a CREATE FUNCTION; a BEGIN ATOMIC or RETURN body as the statements it consists of."""
+    from preflight.analyzers.triggers import with_header
+
     options = {o.defname: o.arg for o in node.options or ()}
-    source = None if node.sql_body is not None else "".join(s.sval for s in options.get("as") or () if isinstance(s, ast.String))
-    return options["language"].sval if "language" in options else "sql", source
+    language = options["language"].sval.lower() if "language" in options else "sql"
+    if node.sql_body is not None:
+        return language, _atomic(node.sql_body)
+    source = "".join(s.sval for s in options.get("as") or () if isinstance(s, ast.String))
+    return language, with_header(node, source) if language == "plpgsql" else source
 
 
 @functools.lru_cache(maxsize=2048)
 def own_search_path(definition: str) -> tuple[str, ...] | None:
     """The search_path of the function's SET clause."""
     try:
-        node = parse_sql(definition)[0].stmt
+        return path_of(parse_sql(definition)[0].stmt)
     except ParseError:
         return None
+
+
+def path_of(node: ast.CreateFunctionStmt) -> tuple[str, ...] | None:
     for o in node.options or ():
         if o.defname == "set" and getattr(o.arg, "name", None) == "search_path":
             return tuple(a.val.sval for a in o.arg.args or () if isinstance(getattr(a, "val", None), ast.String))
@@ -279,9 +295,7 @@ def reads(names: Iterable[str], resolver, redefined: set[str] | frozenset[str] =
                 for t in _sql_body_tables(node)[0]:
                     tables[(inner.relation(t)[0], label)] = None
                 continue
-            options = {o.defname: o.arg for o in node.options or ()}
-            language = options["language"].sval if "language" in options else "?"
-            body = analyze_function_body(language, "".join(s.sval for s in options.get("as") or () if isinstance(s, ast.String)))
+            body = analyze_function_body(*written_body(node))
             if not body.analyzable:
                 unread.append(label)
             for t in body.reads:
@@ -300,6 +314,8 @@ class Effects:
     external: tuple[str, ...] = ()                      # VOLATILE functions of extensions, which the snapshot leaves out
     may_raise: bool = False
     statements: tuple[Any, ...] = ()                    # triggers.InnerStatement
+    changes: tuple[Any, ...] = ()                       # the same, for what ``writes`` says in short
+    functions: tuple[str, ...] = ()                     # those whose body was found
 
     def __bool__(self) -> bool:
         return bool(self.reads or self.writes or self.unknown or self.external or self.statements)
@@ -337,10 +353,10 @@ def follow(names: Iterable[str], resolver, lookup=None, session=None) -> Effects
     return walk.effects()
 
 
-def follow_body(label: str, language: str, source: str | None, definition: str | None, resolver) -> Effects:
-    """The same for a function whose body is at hand."""
+def follow_body(label: str, language: str, source: str | None, path: tuple[str, ...] | None, resolver) -> Effects:
+    """The same for a function whose body is at hand; ``path``: its SET search_path."""
     walk = _Follower(resolver)
-    walk.body(label, language, source, own_search_path(definition) if definition else None, resolver)
+    walk.body(label, language, source, path, resolver)
     return walk.effects()
 
 
@@ -353,17 +369,20 @@ class _Follower:
         self.external: dict[str, None] = {}
         self.may_raise = False
         self.statements: list[Any] = []
-        self.seen: set[str] = set()
+        self.changes: list[Any] = []
+        self.seen: dict[str, None] = {}
 
     def effects(self) -> Effects:
         return Effects(tuple(self.reads), tuple(self.writes), tuple(self.unknown), tuple(self.external), self.may_raise,
-                       tuple(self.statements))
+                       tuple(self.statements), tuple(self.changes), tuple(self.seen))
 
     def call(self, qualified: str, lookup, session) -> None:
         schema, name = split_name(qualified)
         if schema == "pg_catalog":
             return
-        scripted = {n: b for n, b in self.resolver.objects.bodies.items() if cut(n)[2] == name}
+        from preflight.analyzers.own_functions import arguments
+
+        scripted = self.resolver.objects.functions_made(name, self.resolver)
         known = {f"{f.schema}.{f.name}" for f in self.resolver.functions_by_name.get(name, ())} | set(scripted)
         if not known:
             self._elsewhere(qualified, schema, name)
@@ -373,12 +392,11 @@ class _Follower:
         for full in sorted({f"{chosen}.{name}"} & known if chosen else known):
             if full in self.seen:
                 continue
-            self.seen.add(full)
-            if full in scripted:
-                self.body(full, *scripted[full], None, session)
-                continue
-            for f in self.resolver.functions_by_name[name]:
-                if f"{f.schema}.{f.name}" == full:
+            self.seen[full] = None
+            for node in scripted.get(full, {}).values():
+                self.body(full, *written_body(node), path_of(node), session)
+            for f in self.resolver.functions_by_name.get(name, ()):
+                if f"{f.schema}.{f.name}" == full and (full not in scripted or arguments(f, self.resolver) not in scripted[full]):
                     self.body(full, *source_of(f.definition), own_search_path(f.definition), session)
 
     def _elsewhere(self, qualified: str, schema: str | None, name: str) -> None:
@@ -418,6 +436,7 @@ class _Follower:
             self.writes[inner.relation(w.table)[0], w.operation, label] = None
         own = tuple(inner.search_path) if inner is not self.resolver else None
         self.statements += [replace(s, path=own, function=label) for s in body.statements]
+        self.changes += [replace(s, path=own, function=label) for s in body.changes]
         for name in body.user_calls():
             self.call(name, inner, inner)
 
@@ -426,13 +445,18 @@ class _Follower:
 def source_of(definition: str) -> tuple[str, str | None]:
     """(language, source) of a function; a BEGIN ATOMIC or RETURN body as the statements it consists of."""
     try:
-        node = parse_sql(definition)[0].stmt
+        return written_body(parse_sql(definition)[0].stmt)
     except ParseError:
         return "?", None
-    options = {o.defname: o.arg for o in node.options or ()}
-    if node.sql_body is None:
-        return (options["language"].sval if "language" in options else "?",
-                "".join(s.sval for s in options.get("as") or () if isinstance(s, ast.String)))
+
+
+def block_body(node: ast.DoStmt) -> tuple[str, str]:
+    """(language, source) of a DO block; without LANGUAGE it is PL/pgSQL (https://www.postgresql.org/docs/18/sql-do.html)."""
+    options = {o.defname: o.arg for o in node.args or ()}
+    return options["language"].sval.lower() if "language" in options else "plpgsql", options["as"].sval
+
+
+def _atomic(body: Any) -> str:
     from pglast.stream import RawStream
 
     statements: list[str] = []
@@ -446,8 +470,8 @@ def source_of(definition: str) -> tuple[str, str | None]:
         elif n is not None:
             statements.append(RawStream()(n))
 
-    walk(node.sql_body)
-    return "sql", "; ".join(statements)
+    walk(body)
+    return "; ".join(statements)
 
 
 def column_refs(node: Any) -> set[str]:
@@ -471,6 +495,6 @@ def column_refs(node: Any) -> set[str]:
     return found
 
 
-__all__ = ["BUILTIN_AGGREGATES", "Effects", "body_of", "calls", "calls_in", "column_refs", "created_function", "declared_volatility",
-           "follow", "follow_body", "lookup", "may_write", "named_sequences", "own_search_path", "reads",
-           "search_path", "search_paths", "source_of", "split_name", "volatility_index", "writing_calls"]
+__all__ = ["BUILTIN_AGGREGATES", "Effects", "block_body", "body_of", "calls", "calls_in", "column_refs", "created_function", "declared_volatility",
+           "follow", "follow_body", "lookup", "may_write", "named_sequences", "own_search_path", "path_of", "reads",
+           "search_path", "search_paths", "source_of", "split_name", "volatility_index", "writing_calls", "written_body"]
