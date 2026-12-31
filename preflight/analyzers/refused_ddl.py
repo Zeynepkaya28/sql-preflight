@@ -20,7 +20,7 @@ from pglast.stream import RawStream
 from preflight.analyzers import functions, literals, refused_queries
 from preflight.i18n import msg
 from preflight.metadata.models import Dependency
-from preflight.parser.models import TableRef
+from preflight.parser.models import ObjectName, TableRef, cut
 
 if TYPE_CHECKING:
     from preflight.analyzers.dependents import ScriptObjects
@@ -86,7 +86,7 @@ def _sequence(c: "_Check", node: Any) -> None:
         table = c.r.relation(TableRef(owner[-2], owner[-3] if len(owner) > 2 else None))[0]
         c._not_there(table)
         c._columns_exist(table, [owner[-1]])
-        if c.kind(table) is not None and "pg_temp" not in name and table.rpartition(".")[0] != name.rpartition(".")[0] and (create or base is not None):
+        if c.kind(table) is not None and "pg_temp" not in name and cut(table)[0] != cut(name)[0] and (create or base is not None):
             _fails(c, "INVALID_OPTION", f"{name} ile {table} aynı şemada değil; OWNED BY bunu gerektirir", f"{name} and {table} are not in the same schema, which OWNED BY needs")
 
 
@@ -287,7 +287,7 @@ def _generation(c: "_Check", table: str, column: str, type_name: str | None, exp
         if c.r._user_type(type_name or "") is not None:
             _fails(c, "COLUMN_STATE", f"{where}: VIRTUAL üretilen kolon, kullanıcı tanımlı bir tipte ({type_name}) olamaz; STORED yazın",
                    f"{where}: a virtual generated column cannot have a user-defined type ({type_name}); write STORED")
-        own = [".".join(p.sval for p in n.funcname) for n in refused_queries.calls(expression) if _user_function(c, n)]
+        own = [ObjectName(p.sval for p in n.funcname) for n in refused_queries.calls(expression) if _user_function(c, n)]
         if own:
             _fails(c, "COLUMN_STATE", f"{where}: VIRTUAL üretilen kolon, kullanıcı tanımlı bir fonksiyon ({own[0]}) kullanamaz; STORED yazın",
                    f"{where}: a virtual generated column cannot use a user-defined function ({own[0]}); write STORED")
@@ -417,7 +417,7 @@ def note(o: "ScriptObjects", node: Any, resolver: "Resolver") -> None:
     """Called after a statement was analyzed: generated and identity columns, enum labels and sequences as it leaves them."""
     _note_keys(o, node, resolver)
     if isinstance(node, ast.CreateEnumStmt):
-        o.enum_labels[resolver.new_name(TableRef.parse(".".join(p.sval for p in node.typeName)))] = tuple(v.sval for v in node.vals or ())
+        o.enum_labels[resolver.new_name(TableRef.parse(ObjectName(p.sval for p in node.typeName)))] = tuple(v.sval for v in node.vals or ())
     elif isinstance(node, ast.AlterEnumStmt):
         _note_label(o, node, resolver)
     elif isinstance(node, ast.AlterSeqStmt):
@@ -463,7 +463,7 @@ def _note_keys(o: "ScriptObjects", node: Any, resolver: "Resolver") -> None:
     elif isinstance(node, ast.IndexStmt):
         name = _name(resolver, node.relation)
         if node.idxname:
-            o.new_indexes[f"{name.rpartition('.')[0]}.{node.idxname}"] = node
+            o.new_indexes[f"{cut(name)[0]}.{node.idxname}"] = node
         if node.unique and node.whereClause is None and all(e.name for e in node.indexParams):
             add(name, [e.name for e in node.indexParams])
     elif isinstance(node, ast.AlterTableStmt):
@@ -480,7 +480,7 @@ def _note_keys(o: "ScriptObjects", node: Any, resolver: "Resolver") -> None:
 
 
 def _note_label(o: "ScriptObjects", node: Any, resolver: "Resolver") -> None:
-    name = resolver.type_name(".".join(p.sval for p in node.typeName))
+    name = resolver.type_name(ObjectName(p.sval for p in node.typeName))
     labels = labels_of(o, resolver, name)
     if node.oldVal is None and (labels is None or node.newVal not in labels) and name not in o.created_types:
         # "... the new value cannot be used until after the transaction has been committed" (sql-altertype.html)

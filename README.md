@@ -286,13 +286,15 @@ Every entry in `notes` has a machine-readable `code` and a `message` in the sele
 - **Writes through a view** are followed to the table under it: its rows, triggers, foreign keys and locks. `INSTEAD OF` triggers and rules of the view
   are followed too, and a write that a view does not allow is an error (`VIEW_NOT_UPDATABLE`). A snapshot from before 0.4.52 does not have what
   this needs: the write is then "not determined". Take a new one. The same goes for a view the script itself creates or changes.
+- **A type that the script renames or moves** is followed too: a new type of the old name has its own labels and no columns yet.
 - **A table that the script renames or moves to another schema** keeps its rows, size, foreign keys, triggers, sequences and publications in the report,
   under its new name; `EXPLAIN` on production uses the name that production has. If the statement uses a name that another table has on production
   (`ALTER TABLE t RENAME TO t_old; ALTER TABLE t_new RENAME TO t`, where the script made `t_new`), nothing is asked of production: the row count is then "not determined".
 - **Functions that a statement runs without naming them** are followed to the tables they read and write: those in column defaults, `CHECK` constraints,
   domains, generated columns, index expressions, partition keys and `WHEN` conditions of triggers, and the functions those call. Their locks are marked "conditional".
   A body that cannot be read (dynamic SQL, other languages) makes the locks of the statement unknown (`FUNCTION_LOCKS_UNKNOWN`), so the gate does not
-  say "go". Functions of extensions and in C are assumed to lock no table; the report names those that are `VOLATILE`. Not listed: functions in row-level security policies, which depend
+  say "go". Statements in a body that take a heavy lock (`TRUNCATE`, `LOCK TABLE`, `REFRESH MATERIALIZED VIEW`, DDL) are listed with every table they
+  lock and count for the gate (`STRONG_LOCK_IN_FUNCTION`). Functions of extensions and in C are assumed to lock no table; the report names those that are `VOLATILE`. Not listed: functions in row-level security policies, which depend
   on the role that runs the statement.
 - **Event triggers**: the tables that their functions lock are listed for the DDL statements that fire them, with those the script creates,
   disables or drops. The ones of an extension (`pgaudit`, ...) are only named. A snapshot from before 0.4.53 does not have them; the first DDL statement then
@@ -494,6 +496,8 @@ estimated from statistics instead:
 
 - `WILL_FAIL_NULLS`: `SET NOT NULL` or `PRIMARY KEY` on a column with `null_frac > 0`.
 - `WILL_FAIL_NOT_NULL`: adding a `NOT NULL` column without a default to a non-empty table.
+- `MAY_FAIL_NULLS`, `MAY_FAIL_NOT_NULL`: the same, when it is not known whether the table has rows (never analyzed, or changed by the script before). A table that the script
+  empties first (`TRUNCATE`, `DELETE` without `WHERE`) gives neither.
 - `MAY_FAIL_DUPLICATES`: adding `UNIQUE` when `n_distinct` indicates duplicate values.
 
 #### Counting on production (`--verify-data`)
@@ -778,7 +782,12 @@ This is the **only command that reads row data from production** (the IDE mode e
   deterministic, the new values are computed too, and the rollback only applies to rows still holding them; a
   change made in between by someone else is not overwritten. When `UPDATE ... FROM` matches a row with several
   source rows that give different new values, PostgreSQL writes an unpredictable one of them: that column is
-  left out of the guard (`ROLLBACK_AMBIGUOUS_FROM`).
+  left out of the guard (`ROLLBACK_AMBIGUOUS_FROM`). The guard compares the text form, so it works for types without `=` (`json`, `xml`, `point`).
+- **UNIQUE columns whose values move from row to row** (`SET pos = pos - 1`) are written back in an order that never collides; deferrable constraints are
+  deferred. For expression indexes and exclusion constraints the order is not worked out: the plan warns (`ROLLBACK_UNIQUE_ORDER`) that the script may
+  fail with "duplicate key" and change nothing.
+- **Columns that the script changes itself.** A statement that uses a column which an earlier statement adds, renames, drops or gives another type is
+  refused (`ROLLBACK_COLUMN_UNKNOWN`, `ROLLBACK_COLUMN_CHANGED`); if a later statement does it, that is a warning: undo that statement first.
 - **Value format.** Values are stored in PostgreSQL's text form (`'value'::type`), the round-trip format COPY
   uses, which works for every type.
 - **Not supported** (reported with the reason): INSERT (keys cannot be known in advance; delete with

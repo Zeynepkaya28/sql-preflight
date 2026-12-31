@@ -1,6 +1,7 @@
 """The review of 0.4.49: a search_path that the script sets, keys that foreign keys reference, durations that cannot be
 known, tables outside the snapshot, and queries run by other statements. Compared with PostgreSQL 18."""
 
+import copy
 import json
 
 import psycopg
@@ -324,9 +325,19 @@ def test_a_referenced_key_cannot_be_dropped_without_cascade(db, snap):
     assert "CONSTRAINT_REFERENCED" in _codes(last) and last.risk.level is RiskLevel.RED
 
 
-def test_with_a_second_key_on_the_columns_it_is_a_maybe(snap):
-    assert "CONSTRAINT_MAY_BE_REFERENCED" in _codes(_run("ALTER TABLE twin DROP CONSTRAINT twin_pk", snap)[-1])
+def test_with_a_second_key_on_the_columns_the_index_of_the_foreign_key_decides(snap):
+    last = _run("ALTER TABLE twin DROP CONSTRAINT twin_pk", snap)[-1]
+    assert "CONSTRAINT_REFERENCED" in _codes(last) and "CONSTRAINT_MAY_BE_REFERENCED" not in _codes(last)
     last = _run("ALTER TABLE twin DROP CONSTRAINT twin_pk CASCADE", snap)[-1]
+    assert not next(t for t in last.locks.tables if t.table == "sp_a.f_twin").conditional
+
+
+def test_a_snapshot_that_does_not_say_which_key_it_is_gives_a_maybe(snap):
+    old = copy.deepcopy(snap)
+    for fk in old.foreign_keys:
+        fk.ref_index = None         # taken by a version before 0.4.62
+    assert "CONSTRAINT_MAY_BE_REFERENCED" in _codes(_run("ALTER TABLE twin DROP CONSTRAINT twin_pk", old)[-1])
+    last = _run("ALTER TABLE twin DROP CONSTRAINT twin_pk CASCADE", old)[-1]
     assert next(t for t in last.locks.tables if t.table == "sp_a.f_twin").conditional
 
 

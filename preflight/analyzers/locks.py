@@ -8,7 +8,7 @@ off indirectly - FK checks, FK cascades, trigger writes - are included and marke
 from __future__ import annotations
 
 import re
-from typing import Any, NamedTuple
+from typing import Any, Iterable, NamedTuple
 
 from preflight.i18n import msg
 
@@ -16,7 +16,7 @@ from dataclasses import dataclass, field, replace
 
 from pglast import ast as _ast, enums as _enums, parse_sql as _parse_sql
 
-from preflight.analyzers.impact import CascadeNode, ImpactReport
+from preflight.analyzers.impact import CascadeNode, ImpactAnalyzer, ImpactReport
 from preflight.analyzers.lock_catalog import (
     DEFAULT_KEY_WIDTH,
     DEFAULT_THROUGHPUT,
@@ -39,9 +39,11 @@ from preflight.analyzers.lock_catalog import (
 from preflight.analyzers import catalog_statements, constraint_names, dependents, event_triggers, functions, hidden_calls, inheritance, partitions, refused, view_writes
 from preflight.analyzers.resolver import Resolver, TypeChange
 from preflight.analyzers.resources import ResourceEstimate, estimate_resources, fmt_bytes
+from preflight.analyzers.triggers import ROW_OPERATIONS, InnerStatement
 from preflight.common import Note, Severity
 from preflight.metadata.models import Column, ForeignKey, Index, Table, View
-from preflight.parser.models import ParsedStatement, StatementCategory, TableRef
+from preflight.parser import parse as parse_sql_script
+from preflight.parser.models import ParsedStatement, StatementCategory, TableRef, cut
 
 LONG_LOCK_SECONDS = 1.0
 def _WORK_TR() -> dict:
@@ -287,6 +289,7 @@ class LockAnalyzer:
         # views the script creates or replaces: the tables under them are not followed
         self.views_in_script: set[str] = set()
         self._said_no_event_triggers = False
+        self._inside: frozenset[tuple] = frozenset()    # the function statements that are being followed
         resolver.tracked += [self._script_constraints, self._inherit_changes, self.script_queries, self.views_in_script]
 
     def analyze(
@@ -471,7 +474,7 @@ class LockAnalyzer:
                 report.warn("TABLE_NOT_IN_SNAPSHOT",
                             msg(f"{why}; kilitlenecek tablo ve süre bilinmiyor. Tabloyu şema adıyla yazın.",
                                 f"{why}; the table to be locked and the duration are unknown. Write the table with its schema."), incomplete=True)
-            elif ddl is not None and ddl.options.get("if_exists") and name.rpartition(".")[0] in r.snapshot.schemas:
+            elif ddl is not None and ddl.options.get("if_exists") and cut(name)[0] in r.snapshot.schemas:
                 report.info("TABLE_NOT_IN_SNAPSHOT",
                             msg(f"{name} snapshot'ta yok; canlıda da yoksa IF EXISTS sayesinde ifade bir şey yapmaz.",
                                 f"{name} is not in the snapshot; if production does not have it either, IF EXISTS makes the statement do nothing."))
@@ -574,6 +577,8 @@ class LockAnalyzer:
                 found, full = self.resolver.index(name), self.resolver.relation(name)[0]
                 table = self.resolver.objects.index_tables.get(full)        # the script made it, or gave it this name
                 if table is not None or (found is None and full in self.resolver.indexes_in_script):
+                    if ddl.options.get("cascade") and (was := self.resolver.renamed_index(full)) is not None and was[1].is_unique and not was[1].constraint:
+                        self._foreign_keys_go(was[0], "DROP INDEX", *self._references(was[0], was[1].name, was[1].name), locks, report)
                     if table is not None:
                         locks.add(table, STATEMENT_LOCKS[key], f"{key} {name}")
                         self._to_partitions(TableRef.parse(table), STATEMENT_LOCKS[key], f"{key} {name}", locks, report)
@@ -582,11 +587,13 @@ class LockAnalyzer:
                     report.warn("INDEX_NOT_IN_SNAPSHOT", msg(f"{name} indeksi snapshot'ta yok; kilitlenecek tablo bilinmiyor.", f"Index {name} is not in the snapshot; the table to be locked is unknown."),
                                 # IF EXISTS on an index that a covered schema does not have: nothing is dropped
                                 incomplete=True, locks_known=bool(ddl.options.get("if_exists"))
-                                and self.resolver.relation(name)[0].rpartition(".")[0] in self.resolver.snapshot.schemas)
+                                and cut(self.resolver.relation(name)[0])[0] in self.resolver.snapshot.schemas)
                     continue
                 locks.add(found[0].qualified, STATEMENT_LOCKS[key], f"{key} {name}")
                 if found[0].kind == "p":        # every partition is locked before the index goes, attached index or not
                     self._to_partitions(TableRef.parse(found[0].qualified), STATEMENT_LOCKS[key], f"{key} {name}", locks, report)
+                if ddl.options.get("cascade") and found[1].is_unique and not found[1].constraint:       # without CASCADE: refused.py
+                    self._foreign_keys_go(found[0], "DROP INDEX", *self._references(found[0], found[1].name, found[1].name), locks, report)
             if ddl.options.get("concurrent"):
                 self._not_in_tx(ctx, report, "DROP INDEX CONCURRENTLY")
             return Work.METADATA, None, []
@@ -721,7 +728,7 @@ class LockAnalyzer:
             created = self._creates(stmt, ddl.target_table)
             for i, (name, columns, parent, parent_columns) in enumerate(ddl.options.get("foreign_keys") or []):
                 if created is not None:
-                    name = name or f"{created.rpartition('.')[2]}_{'_'.join(columns)}_fkey"
+                    name = name or f"{cut(created)[2]}_{'_'.join(columns)}_fkey"
                     self._script_constraints[(created, name)] = _FkCheck(
                         name, created, columns, q(TableRef.parse(parent)), parent_columns, validated=True)
                     self.resolver.dropped_constraints.discard((created, name))
@@ -854,7 +861,7 @@ class LockAnalyzer:
             locks.add(q(m.table), STATEMENT_LOCKS["DML_TARGET"], m.operation)
             table = self.resolver.table(m.table)
             name = q(m.table)
-            made = View(name.rpartition(".")[0], name.rpartition(".")[2], None) if name in self.resolver.objects.created else None
+            made = View(cut(name)[0], cut(name)[2], None) if name in self.resolver.objects.created else None
             self._rule_locks(table or made, m.events, locks, report, frozenset())
             if table is not None and {"INSERT", "UPDATE"} & set(m.events):
                 self._above(table, m.operation, locks)
@@ -917,12 +924,17 @@ class LockAnalyzer:
 
     def _trigger_locks(self, impact: ImpactReport, locks: _LockSet, report: LockReport) -> None:
         for trig in impact.triggers:
+            made = self._inner_statements(trig.body.statements, f"trigger {trig.trigger}", locks, report)
             for w in trig.body.writes:
+                if w.operation not in ROW_OPERATIONS or self._made_inside(w.table, made):
+                    continue
                 self._indirect_write(TableRef.parse(w.table), w.operation, f"trigger {trig.trigger}", locks, report, conditional=True)
                 if w.operation in {"INSERT", "MERGE"}:
                     self._default_sequences(self.resolver.qualified(TableRef.parse(w.table)), None, locks)
             for r in trig.body.reads:
                 ref, reason = TableRef.parse(r), f"trigger {trig.trigger}"
+                if self._made_inside(r, made):
+                    continue
                 locks.add(self.resolver.relation(ref)[0], STATEMENT_LOCKS["SELECT"], reason, conditional=True)
                 self._to_rows(ref, STATEMENT_LOCKS["SELECT"], reason, locks, report, conditional=True)
                 self.through_view(ref, STATEMENT_LOCKS["SELECT"], reason, locks, report, conditional=True)
@@ -936,11 +948,16 @@ class LockAnalyzer:
     def _effects(self, effects: functions.Effects, where: str, locks: _LockSet, report: LockReport) -> None:
         """The tables that functions lock which the statement does not name; ``where`` they are called."""
         read = STATEMENT_LOCKS["SELECT"]
+        made = self._inner_statements(effects.statements, where, locks, report)
         for table, operation, function in effects.writes:
+            if operation not in ROW_OPERATIONS or self._made_inside(table, made):
+                continue
             self._indirect_write(TableRef.parse(table), operation, f"{function}(): {where}", locks, report, conditional=True)
             if operation in {"INSERT", "MERGE"}:
                 self._default_sequences(table, None, locks)
         for table, function in effects.reads:
+            if self._made_inside(table, made):
+                continue
             ref, reason = TableRef.parse(table), f"{function}(): {where}"
             locks.add(table, read, reason, conditional=True)
             self._to_rows(ref, read, reason, locks, report, conditional=True)
@@ -950,6 +967,63 @@ class LockAnalyzer:
             report.warn("FUNCTION_LOCKS_UNKNOWN",
                         msg(f"{where} {names} fonksiyonunu çalıştırır; onun alacağı kilitler bilinmiyor.",
                             f"The {where} runs {names}; the locks taken inside it are unknown."), incomplete=True)
+
+    def _inner_statements(self, statements: Iterable[InnerStatement], where: str, locks: _LockSet, report: LockReport) -> set[str]:
+        """The locks of the statements that a function runs besides reading and writing rows, worked out like those of the
+        script's own statements. They are held until the end of the transaction. Returns the tables that they create."""
+        made: set[str] = set()
+        todo = [s for s in statements if (s.sql, s.path) not in self._inside]
+        if not todo:
+            return made
+        analyzers: dict[tuple[str, ...] | None, LockAnalyzer] = {None: self}
+        outer = self._inside
+        with self.resolver.trial():
+            for inner in todo:
+                a = analyzers.get(inner.path)
+                if a is None:
+                    a = analyzers[inner.path] = LockAnalyzer(Resolver(self.resolver.snapshot, list(inner.path)), self.throughput)
+                a._inside = outer | {(inner.sql, inner.path)}
+                objects = a.resolver.objects
+                before = set(objects.created)
+                try:
+                    for stmt in parse_sql_script(inner.sql).statements:
+                        self._inner_statement(a, stmt, inner, where, made, locks, report)
+                        a.resolver.note_reshape(stmt)
+                        made |= set(objects.created) - before
+                finally:
+                    a._inside = outer
+        return made
+
+    def _made_inside(self, table: str, made: set[str]) -> bool:
+        """Whether a table of a function's body is one that the body itself creates, such as a temporary one."""
+        name, exists = self.resolver.relation(TableRef.parse(table))
+        return name in made or (not exists and f"pg_temp.{cut(name)[2]}" in made)
+
+    def _inner_statement(self, analyzer: LockAnalyzer, stmt: ParsedStatement, inner: InnerStatement, where: str, made: set[str],
+                         locks: _LockSet, report: LockReport) -> None:
+        found = analyzer.analyze(stmt, ImpactAnalyzer(analyzer.resolver).analyze(stmt), ScriptContext(in_transaction=True))
+        if found is None:
+            return
+        runs = f"{inner.function}(): {where}" if inner.function else where
+        taken = [t for t in found.tables if t.table not in made]
+        for t in taken:
+            locks.add(t.table, LockRule(LockMode(t.level), t.provenance), f"{stmt.statement_type}, {runs}", conditional=True,
+                      may_be_pruned=t.may_be_pruned)
+        if stmt.category in {StatementCategory.QUERY, StatementCategory.DML}:
+            return      # SELECT ... FOR UPDATE: what else it does is in the reads, writes and calls of the function
+        for why in found.locks_unknown:
+            report.warn("FUNCTION_LOCKS_UNKNOWN", f"{stmt.statement_type}, {runs}: {why}", incomplete=True)
+        strong = [t for t in taken if t.level >= int(LockMode.SHARE)]
+        if strong:
+            seconds = found.duration.seconds if found.duration is not None else None
+            lasts = seconds is None or seconds >= 0.1
+            names = ", ".join(f"{t.table} ({t.mode})" for t in strong[:5]) + (", ..." if len(strong) > 5 else "")
+            report.warn("STRONG_LOCK_IN_FUNCTION",
+                        msg(f"{runs}: {stmt.statement_type} de çalışır; transaction bitene kadar kilitlenir: {names}."
+                            + (" Bu işin süresi tahmine dahil değil." if lasts else ""),
+                            f"{runs}: {stmt.statement_type} runs too, which locks until the end of the transaction: {names}."
+                            + (" The time this takes is not in the estimate." if lasts else "")),
+                        incomplete=lasts, locks_known=True)
 
     def _copied_into(self, stmt: ParsedStatement, ref: TableRef, locks: _LockSet, report: LockReport) -> None:
         """COPY FROM fires triggers and checks foreign keys like an INSERT, but applies no rules, and it writes to a view only
@@ -1026,7 +1100,7 @@ class LockAnalyzer:
             if w.table is None:
                 return
             ref, name = w.table, w.table.qualified
-        schema, _, bare = name.rpartition(".")
+        schema, _, bare = cut(name)
         ref, table = TableRef(bare, schema or None, ref.only), self.resolver.table(name)
         locks.add(name, rule, reason, conditional=conditional)
         self._to_partitions(ref, rule, reason, locks, report, conditional=conditional, may_be_pruned=True)
@@ -1206,7 +1280,7 @@ class LockAnalyzer:
                 if not runs and self.resolver.kind(table) in {"m", "f", "S"}:
                     continue
                 locks.add(table, rule, f"{reason} ({name})", conditional=conditional)
-                self._to_rows(TableRef(table.rpartition(".")[2], table.rpartition(".")[0], under.only), rule, reason, locks, report, conditional, pruned=runs)
+                self._to_rows(TableRef(cut(table)[2], cut(table)[0], under.only), rule, reason, locks, report, conditional, pruned=runs)
                 todo.append(table)
 
     def _stored_query(self, name: str, reason: str, locks: _LockSet, report: LockReport) -> None:
@@ -1505,26 +1579,15 @@ class LockAnalyzer:
         """DROP CONSTRAINT of a PRIMARY KEY or UNIQUE constraint that foreign keys reference: it fails, or with CASCADE
         drops them and locks their tables ACCESS EXCLUSIVE, partitions too (measured on PostgreSQL 18,
         tests/test_script_search_path.py). https://www.postgresql.org/docs/18/sql-altertable.html"""
-        keys = {ix.constraint or ix.name: {c for c in (ix.key_columns if ix.key_columns is not None else ix.columns) if c}
-                for ix in table.indexes if ix.is_unique and not ix.is_partial}
-        columns = keys.pop(sub.target, None)
-        if columns is None and not any(c.name == sub.target and c.type in {"p", "u"} for c in table.constraints):
+        index = next((ix.name for ix in table.indexes if ix.constraint == sub.target), None)
+        if index is None and not any(c.name == sub.target and c.type in {"p", "u"} for c in table.constraints):
             return
         if sub.details.get("cascade") and not self._dependents_unknown(report):
             now = next((new for (on, new), was in self.resolver.objects.renamed_constraints.items() if (on, was) == (table.qualified, sub.target)), sub.target)
             self._drop_dependents(self.resolver.objects.reach([dependents.Root("constraint", table.qualified, now)]), locks, report)
-        # the snapshot does not say which of two keys on the same columns a foreign key depends on; the columns are
-        # unknown when the table was locked while the snapshot was taken
-        sure = columns is not None and columns not in keys.values()
-        fks = [fk for fk in self.resolver.foreign_keys_referencing(table)
-               if columns in (None, set(fk.ref_columns)) and not self._fk_gone(f"{fk.schema}.{fk.table}", fk.name)]
-        fks = {(f"{fk.schema}.{fk.table}", fk.name): None for fk in fks}
-        fks |= {key: None for key, fk in self._script_constraints.items() if fk is not None and fk.parent == table.qualified
-                and key not in self.resolver.dropped_constraints and columns in (None, set(fk.parent_columns or columns or ()))}
-        if not fks:
-            return
-        names = ", ".join(f"{name} ({child})" for child, name in fks)
-        if not sub.details.get("cascade"):
+        fks, sure = self._references(table, sub.target, index)
+        if fks and not sub.details.get("cascade"):
+            names = ", ".join(f"{name} ({child})" for child, name in fks)
             text = msg(f"{sub.target} kısıtına şu FK'ler dayanıyor: {names}. CASCADE olmadan DROP CONSTRAINT hata verir.",
                        f"These foreign keys depend on the constraint {sub.target}: {names}. Without CASCADE, DROP CONSTRAINT fails.")
             if sure:
@@ -1533,10 +1596,33 @@ class LockAnalyzer:
                 report.warn("CONSTRAINT_MAY_BE_REFERENCED",
                             text + msg(" Ancak FK'ler aynı tablodaki başka bir unique indekse de dayanıyor olabilir.",
                                        " They may depend on another unique index of the table instead, though."))
+        elif fks:
+            self._foreign_keys_go(table, "DROP CONSTRAINT", fks, sure, locks, report)
+
+    def _references(self, table: Table, key: str, index: str | None) -> tuple[dict[tuple[str, str], None], bool]:
+        """The foreign keys that depend on a key of the table, and whether that is certain. ``index``: its index; None: not known."""
+        keys = {ix.constraint or ix.name: {c for c in (ix.key_columns if ix.key_columns is not None else ix.columns) if c}
+                for ix in table.indexes if ix.is_unique and not ix.is_partial}
+        columns = keys.pop(key, None)
+        # of two keys on the same columns a foreign key depends on one, which an older snapshot does not say; the columns
+        # are unknown when the table was locked while the snapshot was taken
+        fks = [fk for fk in self.resolver.foreign_keys_referencing(table)
+               if (columns in (None, set(fk.ref_columns)) if None in (fk.ref_index, index) else fk.ref_index == index)
+               and not self._fk_gone(f"{fk.schema}.{fk.table}", fk.name)]
+        known = index is not None and all(fk.ref_index is not None for fk in fks)
+        fks = {(f"{fk.schema}.{fk.table}", fk.name): None for fk in fks}
+        fks |= {key: None for key, fk in self._script_constraints.items() if fk is not None and fk.parent == table.qualified
+                and key not in self.resolver.dropped_constraints and columns in (None, set(fk.parent_columns or columns or ()))}
+        return fks, columns is not None and (columns not in keys.values() or (known and not any(k in self._script_constraints for k in fks)))
+
+    def _foreign_keys_go(self, table: Table, what: str, fks: dict[tuple[str, str], None], sure: bool, locks: _LockSet, report: LockReport) -> None:
+        """CASCADE drops the foreign keys that depend on a key and locks their tables."""
+        if not fks:
             return
+        names = ", ".join(f"{name} ({child})" for child, name in fks)
         report.warn("CASCADE_DROPS_FOREIGN_KEYS",
-                    (msg("DROP CONSTRAINT ... CASCADE şu FK'leri de düşürür", "DROP CONSTRAINT ... CASCADE also drops these foreign keys") if sure else
-                     msg("DROP CONSTRAINT ... CASCADE şu FK'leri de düşürebilir", "DROP CONSTRAINT ... CASCADE may also drop these foreign keys"))
+                    (msg(f"{what} ... CASCADE şu FK'leri de düşürür", f"{what} ... CASCADE also drops these foreign keys") if sure else
+                     msg(f"{what} ... CASCADE şu FK'leri de düşürebilir", f"{what} ... CASCADE may also drop these foreign keys"))
                     + msg(f": {names}. Bundan sonra bu tablolara, {table.qualified} tablosunda karşılığı olmayan satırlar yazılabilir.",
                           f": {names}. After that, rows without a match in {table.qualified} can be written to these tables."))
         for child, name in fks:
@@ -1919,7 +2005,7 @@ class LockAnalyzer:
             # (benchmark D10: 0.19 s estimated, 0.90 s real with calibrated speeds).
             scanned_mb = 0.0
             for relation in impact.seq_scanned:
-                schema, _, name = relation.rpartition(".")
+                schema, _, name = cut(relation)
                 t = self.resolver.table(TableRef(name=name, schema=schema or None))
                 if t is not None and t.size_bytes:
                     scanned_mb += t.size_bytes / 1024 / 1024
@@ -2352,7 +2438,7 @@ class LockAnalyzer:
         reads = likely = 0.0
         ratios: list[str] = []
         for node_type, relation, index_name, searches, rows in impact.index_searches:
-            schema, _, name = relation.rpartition(".")
+            schema, _, name = cut(relation)
             table = self.resolver.table(TableRef(name=name, schema=schema or None))
             if table is None or searches <= 0:
                 continue

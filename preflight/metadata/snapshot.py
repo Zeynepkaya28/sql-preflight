@@ -418,7 +418,8 @@ def _foreign_keys(conn: psycopg.Connection, oids: list[int], version_num: int) -
                (SELECT bool_and(t.tgenabled IN ('O', 'A'))
                   FROM pg_trigger t
                  WHERE t.tgconstraint = con.oid AND t.tgrelid = con.confrelid AND t.tgisinternal
-                   AND (t.tgtype::int & 8) <> 0) AS delete_trigger_enabled
+                   AND (t.tgtype::int & 8) <> 0) AS delete_trigger_enabled,
+               (SELECT ic.relname FROM pg_class ic WHERE ic.oid = con.conindid) AS ref_index
         FROM pg_constraint con
         JOIN pg_class c ON c.oid = con.conrelid
         JOIN pg_namespace n ON n.oid = c.relnamespace

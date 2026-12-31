@@ -15,7 +15,7 @@ from pglast import ast, enums, parse_sql
 from pglast.parser import ParseError
 from pglast.stream import RawStream
 
-from preflight.analyzers import catalog, literals
+from preflight.analyzers import catalog, literals, type_names
 from preflight.analyzers.catalog import QUOTED, Signature
 from preflight.i18n import msg
 
@@ -75,9 +75,10 @@ def signatures(q: "Queries", schema: str | None, name: str) -> list[Signature] |
     if None in made:
         return None
     cache = q.r.name_sets.setdefault("signatures", {})
-    if (schema, name) not in cache:
-        cache[schema, name] = _signatures(q, schema, name)
-    found = cache[schema, name]
+    key = schema, name, *sorted(q.o.type_names.items())
+    if key not in cache:
+        cache[key] = _signatures(q, schema, name)
+    found = cache[key]
     if found is None or (q.o.functions_changed and any(s.volatility == "" for s in found)):
         return None
     return [*found, *made] or None
@@ -118,7 +119,7 @@ def _signatures(q: "Queries", schema: str | None, name: str) -> list[Signature] 
 
 def _own(q: "Queries", definition: str) -> Signature | None:
     try:
-        node = parse_sql(definition)[0].stmt
+        node = type_names.definition(parse_sql(definition)[0].stmt, q.r)
     except (ParseError, IndexError):
         return None
     return _signature(q, node)

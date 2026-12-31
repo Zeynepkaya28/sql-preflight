@@ -15,7 +15,7 @@ from preflight.analyzers import dependents
 from preflight.analyzers.lock_catalog import STATEMENT_LOCKS, Work, alter_subcommand_lock
 from preflight.i18n import msg
 from preflight.metadata.models import Table
-from preflight.parser.models import ParsedStatement, TableRef
+from preflight.parser.models import ParsedStatement, TableRef, cut
 
 if TYPE_CHECKING:
     from preflight.analyzers.locks import LockAnalyzer, LockReport
@@ -142,7 +142,7 @@ def analyze(a: "LockAnalyzer", stmt: ParsedStatement, locks: Any, report: "LockR
         return Work.METADATA
 
     if node == "CreateFunctionStmt":
-        a.redefined.add(ddl.object_name.rpartition(".")[2])
+        a.redefined.add(cut(ddl.object_name)[2])
         for name in options["body_reads"]:
             add(name, "SELECT", msg("fonksiyon gövdesinin denetimi", "check of the function body"))
         for name in options["body_writes"]:

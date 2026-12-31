@@ -23,13 +23,14 @@ from __future__ import annotations
 
 import functools
 import re
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from typing import Any, Iterable
 
 from pglast import ast, parse_sql
 from pglast.parser import ParseError
 
 from preflight.i18n import msg
+from preflight.parser.models import cut
 
 # pg_proc.prokind = 'a' in pg_catalog, measured on PostgreSQL 18. function_volatility keeps
 # prokind 'f' / 'w' only, so these names are not in it; aggregates never write.
@@ -107,7 +108,7 @@ def lookup(index: dict[str, dict[int | None, str]], path: list[str], schema: str
 
 
 def split_name(qualified: str) -> tuple[str | None, str]:
-    schema, dot, name = qualified.rpartition(".")
+    schema, dot, name = cut(qualified)
     return (schema or None) if dot else None, name
 
 
@@ -256,7 +257,7 @@ def reads(names: Iterable[str], resolver, redefined: set[str] | frozenset[str] =
         if name in redefined or name not in by_name:
             continue
         found = {f.schema for f in by_name[name]}
-        chosen = schema or finder.schema_of(name, lambda q: q.rpartition(".")[0] in found)
+        chosen = schema or finder.schema_of(name, lambda q: cut(q)[0] in found)
         for f in by_name[name]:
             label = f"{f.schema}.{f.name}"
             if f.schema != chosen or f.signature in seen or declared_volatility(f.definition) == "v":
@@ -298,9 +299,10 @@ class Effects:
     unknown: tuple[str, ...] = ()                       # functions whose body is not known or not all of it can be read
     external: tuple[str, ...] = ()                      # VOLATILE functions of extensions, which the snapshot leaves out
     may_raise: bool = False
+    statements: tuple[Any, ...] = ()                    # triggers.InnerStatement
 
     def __bool__(self) -> bool:
-        return bool(self.reads or self.writes or self.unknown or self.external)
+        return bool(self.reads or self.writes or self.unknown or self.external or self.statements)
 
 
 @functools.lru_cache(maxsize=4096)
@@ -350,16 +352,18 @@ class _Follower:
         self.unknown: dict[str, None] = {}
         self.external: dict[str, None] = {}
         self.may_raise = False
+        self.statements: list[Any] = []
         self.seen: set[str] = set()
 
     def effects(self) -> Effects:
-        return Effects(tuple(self.reads), tuple(self.writes), tuple(self.unknown), tuple(self.external), self.may_raise)
+        return Effects(tuple(self.reads), tuple(self.writes), tuple(self.unknown), tuple(self.external), self.may_raise,
+                       tuple(self.statements))
 
     def call(self, qualified: str, lookup, session) -> None:
         schema, name = split_name(qualified)
         if schema == "pg_catalog":
             return
-        scripted = {n: b for n, b in self.resolver.objects.bodies.items() if n.rpartition(".")[2] == name}
+        scripted = {n: b for n, b in self.resolver.objects.bodies.items() if cut(n)[2] == name}
         known = {f"{f.schema}.{f.name}" for f in self.resolver.functions_by_name.get(name, ())} | set(scripted)
         if not known:
             self._elsewhere(qualified, schema, name)
@@ -412,6 +416,8 @@ class _Follower:
                 self.reads[inner.relation(table)[0], label] = None
         for w in body.writes:
             self.writes[inner.relation(w.table)[0], w.operation, label] = None
+        own = tuple(inner.search_path) if inner is not self.resolver else None
+        self.statements += [replace(s, path=own, function=label) for s in body.statements]
         for name in body.user_calls():
             self.call(name, inner, inner)
 

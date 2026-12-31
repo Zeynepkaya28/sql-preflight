@@ -37,7 +37,7 @@ from preflight.analyzers import functions, hidden_calls, view_writes
 from preflight.analyzers.triggers import FunctionBodyAnalysis, TableWrite, analyze_function_body, trigger_spec
 from preflight.common import Note, Severity
 from preflight.metadata.models import ForeignKey, Table, Trigger, View
-from preflight.parser.models import Modification, ParsedStatement, StatementCategory, TableRef
+from preflight.parser.models import Modification, ParsedStatement, StatementCategory, TableRef, cut
 
 MAX_CASCADE_DEPTH = 10
 MAX_TRIGGER_DEPTH = 3
@@ -253,7 +253,7 @@ class ImpactAnalyzer:
             if table is None:
                 name = self.resolver.relation(mod.table)[0]
                 if name in self.resolver.objects.created - self.resolver.objects.created_views:     # what the script put on it
-                    made = View(name.rpartition(".")[0], name.rpartition(".")[2], None)
+                    made = View(cut(name)[0], cut(name)[2], None)
                     self._rules(made, mod.events, report)
                     self._triggers(made, mod.events, mi.estimate.rows, mod.columns, msg("ifadenin kendisi", "the statement itself"), 0, report, set())
                 continue
@@ -448,7 +448,7 @@ class ImpactAnalyzer:
             name = self.resolver.relation(ref)[0]
             target = self.resolver.table(ref) or next((v for v in self.resolver.current.views if v.qualified == name and name not in objects.gone), None)
             if target is None and name in objects.created - objects.created_views:
-                target = View(name.rpartition(".")[0], name.rpartition(".")[2], None)
+                target = View(cut(name)[0], cut(name)[2], None)
             if target is not None:
                 self._triggers(target, ["INSERT"], None, columns, msg("ifadenin kendisi", "the statement itself"), 0, report, set(),
                                set() if columns is None else None)      # without a list the file has every column
@@ -833,14 +833,15 @@ f"affected rows are referenced{when}."),
 
     def _with_calls(self, trig: Trigger, body: FunctionBodyAnalysis) -> FunctionBodyAnalysis:
         """The body of a trigger function with what the functions it calls do; its tables found along its own search_path."""
-        schema, _, name = trig.function.rpartition(".")
+        schema, _, name = cut(trig.function)
         own = next((f for f in self.resolver.functions_by_name.get(name, ()) if f.schema == schema), None)
         path = functions.own_search_path(own.definition) if own is not None and trig.function not in self.resolver.objects.bodies else None
         inner, calls = self.resolver, body.user_calls()
         if path is not None:
             inner = Resolver(self.resolver.snapshot, list(path))
             body = replace(body, reads=[inner.relation(t)[0] for t in body.reads],
-                           writes=[TableWrite(inner.relation(w.table)[0], w.operation) for w in body.writes])
+                           writes=[TableWrite(inner.relation(w.table)[0], w.operation) for w in body.writes],
+                           statements=[replace(s, path=path) for s in body.statements])
         if not calls:
             return body
         effects = functions.follow(calls, self.resolver, inner, inner)
@@ -853,6 +854,7 @@ f"affected rows are referenced{when}."),
             problems.append(msg("Çağrılan fonksiyonların (", "The bodies of the called functions (") + ", ".join(effects.external)
                             + msg(") içeriği analiz edilmedi.", ") were not analyzed."))
         return replace(body, analyzable=body.analyzable and not effects.unknown, problems=problems, may_raise=body.may_raise or effects.may_raise,
+                       statements=[*body.statements, *effects.statements],
                        reads=list(dict.fromkeys([*body.reads, *(t for t, _ in effects.reads)])),
                        writes=list(dict.fromkeys([*body.writes, *(TableWrite(t, op) for t, op, _ in effects.writes)])))
 

@@ -27,7 +27,7 @@ from pglast.stream import RawStream
 
 from preflight.analyzers import functions, own_names
 from preflight.metadata.models import ForeignKey, Snapshot
-from preflight.parser.models import TableRef
+from preflight.parser.models import TableRef, cut
 
 if TYPE_CHECKING:
     from preflight.analyzers.dependents import ScriptObjects
@@ -302,7 +302,7 @@ def column_renamed(o: "ScriptObjects", table: str, column: str, to: str) -> None
 
 
 def moved(o: "ScriptObjects", old: str, new: str) -> None:
-    schema, _, bare = new.rpartition(".")
+    schema, _, bare = cut(new)
     keys = {}
     for (table, name), fk in o.script_keys.items():
         if table == old:
@@ -323,7 +323,7 @@ def moved(o: "ScriptObjects", old: str, new: str) -> None:
 
 
 def _add(o: "ScriptObjects", resolver: "Resolver", table: str, constraints: Iterable[tuple[Any, str | None]], not_null: Iterable[str]) -> None:
-    schema, _, bare = table.rpartition(".")
+    schema, _, bare = cut(table)
     constraints = list(constraints)
     later, off = own_names.deferrable(k for k, _ in constraints), own_names.not_enforced(k for k, _ in constraints)
     at_commit = {id(a) for (a, _), (b, _) in zip(constraints, constraints[1:]) if b.contype == _C.CONSTR_ATTR_DEFERRED}

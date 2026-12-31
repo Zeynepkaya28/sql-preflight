@@ -248,6 +248,9 @@ class ForeignKey:
     # normal session (tgenabled O or A; ALTER TABLE ... DISABLE TRIGGER ALL sets D). None: not
     # captured (older snapshot).
     delete_trigger_enabled: bool | None = None
+    # The unique index of the referenced table that it depends on (pg_constraint.conindid): of two on the same columns only this one
+    # cannot be dropped. None: not captured (older snapshot).
+    ref_index: str | None = None
 
 
 @dataclass

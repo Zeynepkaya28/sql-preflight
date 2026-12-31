@@ -132,6 +132,9 @@ def _types(c: "_Check", node: Any, nodes: list[Any]) -> None:
         wanted.append(tuple(p.sval for p in node.typeName))
     elif isinstance(node, ast.RenameStmt) and node.renameType in {_KINDS.OBJECT_TYPE, _KINDS.OBJECT_DOMAIN} and isinstance(node.object, (list, tuple)):
         wanted.append(tuple(p.sval for p in node.object))
+    elif (isinstance(node, ast.AlterTableStmt) and node.objtype == _KINDS.OBJECT_TYPE) or (
+            isinstance(node, ast.RenameStmt) and node.renameType == _KINDS.OBJECT_ATTRIBUTE and node.relationType == _KINDS.OBJECT_TYPE):
+        wanted.append(tuple(p for p in (node.relation.schemaname, node.relation.relname) if p))
     elif isinstance(node, ast.AlterDomainStmt) and not node.missing_ok:
         wanted.append(tuple(p.sval for p in node.typeName))
     if not wanted:
@@ -142,6 +145,9 @@ def _types(c: "_Check", node: Any, nodes: list[Any]) -> None:
         there = there - dropped
         bare = {n.partition(".")[2] for n in there}
     there, bare = there | new, bare | {n.partition(".")[2] for n in new}
+    if c.r.unknown_path is None and not c.r.other_paths and not c.r.uncovered:         # those that moved out of the search_path
+        moved = {t.partition(".")[2] for t in c.o.dropped_types} & bare
+        bare = bare - {n for n in moved if not any(f"{s}.{n}" in there for s in ("pg_temp", "pg_catalog", *c.r.search_path))}
     for name in dict.fromkeys(wanted):
         if name[-1].startswith("_") or "multirange" in name[-1]:
             continue            # the names PostgreSQL makes up for array and multirange types

@@ -133,7 +133,7 @@ def test_an_unknown_setting_is_a_warning_with_the_name_that_was_meant(snap):
 
 @pytest.mark.parametrize("last", ["DROP CONSTRAINT child_fk", "ADD CONSTRAINT child_fk CHECK (true)"])
 def test_a_foreign_key_that_may_have_gone_with_a_key_is_neither_missing_nor_there(admin_dsn, last):
-    """Two keys on the same column: the snapshot does not say which one the foreign key depends on."""
+    """Two keys on the same column: the snapshot says which one the foreign key depends on; an older one does not."""
     from psycopg.conninfo import make_conninfo
 
     with psycopg.connect(admin_dsn, autocommit=True) as conn:
@@ -146,6 +146,12 @@ def test_a_foreign_key_that_may_have_gone_with_a_key_is_neither_missing_nor_ther
                             ALTER TABLE two ADD CONSTRAINT two_u UNIQUE (id);       -- in CREATE TABLE they would be merged
                             CREATE TABLE child (a int CONSTRAINT child_fk REFERENCES two)""")
         snapshot = take_snapshot(dsn, schemas=["public"], measure_throughput=False)
+        for key, gone in (("two_pk", True), ("two_u", False)):         # PostgreSQL 18: it depends on the primary key
+            code = "DOES_NOT_EXIST" if gone else "ALREADY_EXISTS"
+            fails = gone == last.startswith("DROP")
+            assert _notes(f"ALTER TABLE two DROP CONSTRAINT {key} CASCADE; ALTER TABLE child {last}", snapshot) == ([(code, "error")] if fails else [])
+        for fk in snapshot.foreign_keys:
+            fk.ref_index = None                                         # taken by a version before 0.4.62
         for key in ("two_pk", "two_u"):
             assert _notes(f"ALTER TABLE two DROP CONSTRAINT {key} CASCADE; ALTER TABLE child {last}", snapshot) == []
     finally:

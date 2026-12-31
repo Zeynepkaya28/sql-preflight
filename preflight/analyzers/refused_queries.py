@@ -25,7 +25,7 @@ from pglast.stream import RawStream
 from preflight.analyzers import catalog, literals, refused_calls, refused_clauses, refused_shape
 from preflight.analyzers.literals import Constant
 from preflight.i18n import msg
-from preflight.parser.models import TableRef
+from preflight.parser.models import TableRef, cut
 
 if TYPE_CHECKING:
     from preflight.analyzers.refused import _Check
@@ -170,7 +170,7 @@ class Queries:
             return True
         found = (self.r.volatility_by_name or {}).get(name, {})
         return any(schema != "pg_catalog" for schema in found) or any(
-            f.rpartition(".")[2] == name and not f.startswith("pg_catalog.") for f in getattr(self.r.snapshot, "other_functions", None) or ())
+            cut(f)[2] == name and not f.startswith("pg_catalog.") for f in getattr(self.r.snapshot, "other_functions", None) or ())
 
     def _bare(self, level: _Level, name: str) -> str | None:
         unsure = False
@@ -903,7 +903,7 @@ class Queries:
 
     def table_expression(self, name: str, columns: Columns | None, expression: Any) -> str | Constant | None:
         """The type of an expression over the columns of one table."""
-        return self.expression(expression, _Level([_Item(name.rpartition(".")[2], columns, name, True)]))
+        return self.expression(expression, _Level([_Item(cut(name)[2], columns, name, True)]))
 
     def readable(self, value: str, type_name: str | None, whole_range: bool = True) -> bool:
         t = literals.describe(type_name, self.r)
@@ -1177,7 +1177,7 @@ def table_expressions(c: "_Check", name: str, columns: Columns | None, expressio
     """The types in a CHECK constraint (``condition``), an index expression or predicate. Missing columns are found elsewhere.
     What in them is not IMMUTABLE."""
     queries = Queries(c.r, c.fails, c.report.warn, names=False)
-    level = _Level([_Item(name.rpartition(".")[2], columns, name, True)])
+    level = _Level([_Item(cut(name)[2], columns, name, True)])
     for expression in expressions:
         if condition:
             queries.condition(expression, level, {}, what)
