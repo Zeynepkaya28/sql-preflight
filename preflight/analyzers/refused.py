@@ -18,12 +18,12 @@ from pglast import ast, enums, parse_sql
 from pglast.parser import ParseError
 from pglast.stream import RawStream
 
-from preflight.analyzers import catalog, constraint_names, functions, own_functions, own_names, refused_bounds, refused_clauses, refused_content, refused_ddl, refused_index, refused_names, refused_options, refused_queries, refused_rules, refused_session, refused_types, refused_utility, view_writes
+from preflight.analyzers import catalog, constraint_names, functions, own_functions, own_names, refused_bounds, refused_clauses, refused_content, refused_ddl, refused_index, refused_names, refused_options, refused_queries, refused_rules, refused_session, refused_types, refused_utility, type_names, view_writes
 from preflight.analyzers.dependents import USES_COLUMN_TYPE, Reached, Root, column_roots, drop_roots, family, is_temporary, names
 from preflight.analyzers.lock_catalog import Work
 from preflight.i18n import msg
 from preflight.metadata.models import Table, View
-from preflight.parser.models import ParsedStatement, TableRef
+from preflight.parser.models import ObjectName, ParsedStatement, TableRef, cut
 
 if TYPE_CHECKING:
     from preflight.analyzers.locks import LockAnalyzer, LockReport
@@ -125,7 +125,7 @@ def check(a: "LockAnalyzer", stmt: ParsedStatement, report: "LockReport", work: 
         c.rename()
     elif op.endswith(" SET SCHEMA") and ddl.target_table is not None:
         name = c.r.relation(ddl.target_table)[0]
-        to = f"{ddl.options['new_schema']}.{name.rpartition('.')[2]}"
+        to = f"{ddl.options['new_schema']}.{cut(name)[2]}"
         if to != name and c.taken(to):
             c.exists(to)
     elif op.startswith("ALTER ") and ddl.target_table is not None:
@@ -246,7 +246,7 @@ class _Check:
         if self.o.exists(name, self.r):
             self.report.warn("DOES_NOT_EXIST", msg(f"{name}, betikte daha önce düşürülen bir nesneyle birlikte gitmiş olabilir; o durumda ifade hata verir.",
                                                    f"{name} may have gone together with something the script dropped earlier; if so, the statement fails."))
-        elif name.rpartition(".")[0] in self.o.unnamed_in:
+        elif cut(name)[0] in self.o.unnamed_in:
             self.report.warn("DOES_NOT_EXIST", text + msg(" Ancak betik bu şemada adını PostgreSQL'in verdiği indeksler ya da sequence'ler oluşturuyor; biri bu ada sahip olabilir.",
                                                           " The script makes indexes or sequences in this schema that PostgreSQL names, though; one of them may have this name."))
         else:
@@ -287,13 +287,13 @@ class _Check:
         there = {}          # argument types -> the last CREATE FUNCTION
         for text in (f.definition for f in self.r.snapshot.functions or [] if f"{f.schema}.{f.name}" == full):
             try:
-                old = parse_sql(text)[0].stmt
+                old = type_names.definition(parse_sql(text)[0].stmt, self.r)
             except (ParseError, IndexError):
                 continue
             there[tuple(_inputs(old))] = old
         there |= {tuple(_inputs(old)): old for made, old in self.o.new_functions if made == full}
         for old in there.values():
-            if _inputs(old) != _inputs(node):
+            if _inputs(old) != _inputs(node) or (self.o.type_names and own_functions.signature(old, self.r, full) != own_functions.signature(node, self.r, full)):
                 continue
             if not node.replace:
                 self.exists(msg(f"Aynı argümanlarla {full} fonksiyonu", f"The function {full} with the same arguments"))
@@ -312,7 +312,7 @@ class _Check:
         kind, cascade, if_exists = ddl.object_type, ddl.options["cascade"], ddl.options["if_exists"]
         if kind in {"TRIGGER", "RULE", "POLICY"}:
             for on, full in zip(ddl.options["on_table"], ddl.options["objects"]):
-                self._drop_named(kind, self.r.relation(on)[0], full.rpartition(".")[2], if_exists)
+                self._drop_named(kind, self.r.relation(on)[0], cut(full)[2], if_exists)
             return
         if kind in _KINDS:
             for obj in ddl.options["objects"]:
@@ -329,10 +329,10 @@ class _Check:
                                                        f"{name} is the sequence of an identity column of {own.table}; it cannot be dropped on its own, not even with CASCADE, the statement fails."))
         if kind in {"TYPE", "DOMAIN"}:
             for obj in ddl.options["objects"]:
-                self._row_type(self.r.relation(obj.replace('"', ""))[0], ddl.operation)
+                self._row_type(self.r.relation(obj)[0], ddl.operation)
         if kind in {"TYPE", "DOMAIN"} and not if_exists:
             for obj in ddl.options["objects"]:
-                ref = TableRef.parse(obj.replace('"', ""))
+                ref = TableRef.parse(obj)
                 name = self.r.type_name(obj) if ref.schema else self.r.new_name(ref)
                 if name in self.o.dropped_types:
                     self.fails("DOES_NOT_EXIST", msg(f"{name} tipi betiğin bu noktasında yok (düşürüldü ya da adı değişti); ifade hata verir.",
@@ -355,7 +355,7 @@ class _Check:
 
     def _captured(self, name: str) -> bool:
         """Whether a name that is not in the snapshot is really missing: its schema was read."""
-        return name.rpartition(".")[0] in self.r.snapshot.schemas and not name.startswith("pg_temp.")
+        return cut(name)[0] in self.r.snapshot.schemas and not name.startswith("pg_temp.")
 
     def _dependents(self, operation: str, roots: list[Root], going: set[str]) -> None:
         ddl = self.ddl
@@ -429,6 +429,8 @@ class _Check:
                                f"{full} is a partition of the index on the parent table; DROP INDEX fails. Drop the parent index."))
             found = self.r.index(obj)
             if found is None or full in self.o.created or not self.taken(f"{found[0].schema}.{found[1].name}"):
+                if (was := self.r.renamed_index(full)) is not None and not (own is not None and (own.constraint or own.inherited)):
+                    self._index_referenced(*was, full)
                 continue
             table, index = found
             name = f"{table.schema}.{index.name}"
@@ -442,15 +444,28 @@ class _Check:
                 self.fails("INDEX_REQUIRED",
                            msg(f"{name}, üst tablodaki indeksin bir bölümüdür; DROP INDEX hata verir. Üst indeksi düşürün.",
                                f"{name} is a partition of the index on the parent table; DROP INDEX fails. Drop the parent index."))
-            elif not self.ddl.options["cascade"] and index.is_unique:
-                fks = [fk for fk in self.r.foreign_keys_referencing(table) if set(fk.ref_columns) == {c for c in index.key_columns or [] if c}
-                       and not self._constraint_gone(f"{fk.schema}.{fk.table}", fk.name)]
-                others = [ix for ix in table.indexes if ix is not index and ix.is_unique and not ix.is_partial
-                          and set(ix.key_columns or []) == set(index.key_columns or [])]
-                if fks and not others:
-                    self.fails("INDEX_REQUIRED",
-                               msg(f"{name} indeksine FK'ler dayanıyor: {', '.join(fk.name for fk in fks)}. CASCADE olmadan DROP INDEX hata verir.",
-                                   f"Foreign keys depend on the index {name}: {', '.join(fk.name for fk in fks)}. Without CASCADE, DROP INDEX fails."))
+            else:
+                self._index_referenced(table, index, name)
+
+    def _index_referenced(self, table: Table, index: Any, name: str) -> None:
+        if self.ddl.options["cascade"] or not index.is_unique:
+            return
+        fks = [fk for fk in self.r.foreign_keys_referencing(table) if set(fk.ref_columns) == {c for c in index.key_columns or [] if c}
+               and not self._constraint_gone(f"{fk.schema}.{fk.table}", fk.name)]
+        others = [ix for ix in table.indexes if ix is not index and ix.is_unique and not ix.is_partial
+                  and set(ix.key_columns or []) == set(index.key_columns or [])]
+        sure = [fk for fk in fks if (fk.ref_index == index.name if fk.ref_index is not None else not others)]
+        maybe, fks = [fk for fk in fks if fk.ref_index is None and others], sure
+        if maybe and not sure:
+            self.report.warn("CONSTRAINT_MAY_BE_REFERENCED",
+                             msg(f"{name} indeksine şu FK'ler dayanıyor olabilir: {', '.join(fk.name for fk in maybe)}. Öyleyse CASCADE olmadan DROP INDEX hata "
+                                 "verir. Aynı kolonlarda başka bir unique indeks de var ve bu snapshot hangisi olduğunu söylemiyor.",
+                                 f"These foreign keys may depend on the index {name}: {', '.join(fk.name for fk in maybe)}. If so, DROP INDEX fails without "
+                                 "CASCADE. There is another unique index on the same columns, and this snapshot does not say which one it is."))
+        if fks:
+            self.fails("INDEX_REQUIRED",
+                       msg(f"{name} indeksine FK'ler dayanıyor: {', '.join(fk.name for fk in fks)}. CASCADE olmadan DROP INDEX hata verir.",
+                           f"Foreign keys depend on the index {name}: {', '.join(fk.name for fk in fks)}. Without CASCADE, DROP INDEX fails."))
 
     def _drop_named(self, kind: str, table: str, name: str, if_exists: bool) -> None:
         found = self.table(table)
@@ -501,7 +516,7 @@ class _Check:
             tr, en = _KIND_NAMES[kind]
             self.fails("WRONG_OBJECT_KIND", msg(f"{name} {tr}; üzerinde indeks oluşturulamaz.", f"{name} is {en}; it cannot have an index."))
             return
-        index = f"{name.rpartition('.')[0]}.{self.ddl.object_name}" if self.ddl.object_name else None
+        index = f"{cut(name)[0]}.{self.ddl.object_name}" if self.ddl.object_name else None
         if index is not None and self.taken(index):
             if not o.get("if_not_exists"):
                 self.exists(index)
@@ -561,7 +576,7 @@ class _Check:
         have = self.columns(table)
         if have is None:
             return True
-        lost = sorted({c for c in wanted if c} - {*have, *extra} - _SYSTEM_COLUMNS - {table.rpartition(".")[2]})
+        lost = sorted({c for c in wanted if c} - {*have, *extra} - _SYSTEM_COLUMNS - {cut(table)[2]})
         if lost:
             self.missing(msg(f"{', '.join(lost)} kolonu", f"column {', '.join(lost)}"), table)
         return not lost
@@ -693,7 +708,7 @@ class _Check:
                 self._only(name)
         elif kind == "TABCONSTRAINT":
             if self._constraint_exists(name, o["subname"]):
-                schema = name.rpartition(".")[0]
+                schema = cut(name)[0]
                 if (known := self.o.table_constraints.get(name, {}).get(o["subname"])) is not None and known.inherited:
                     self._from_parent(name, o["subname"], msg("yeniden adlandırılamaz", "cannot be renamed"))
                 elif own_names.with_constraint(self.o, name, o["subname"]) and self.taken(f"{schema}.{new}"):
@@ -708,7 +723,7 @@ class _Check:
                 self.fails("WRONG_OBJECT_KIND", msg(f"{name} {tr}; {ddl.operation} hata verir.", f"{name} is {en}; {ddl.operation} fails."))
             if kind in {"INDEX", "SEQUENCE", "VIEW", "MATERIALIZED VIEW"} and not o.get("if_exists"):
                 self._not_there(name)
-            if self.taken(to := f"{name.rpartition('.')[0]}.{new}"):       # also its own name
+            if self.taken(to := f"{cut(name)[0]}.{new}"):       # also its own name
                 self.exists(to)
         elif kind == "TRIGGER" and (found := self.table(name)) is not None and not self.o.has_named(
                 "TRIGGER", name, o["subname"], {t.name for t in found.triggers}):
@@ -1209,7 +1224,7 @@ class _Check:
             if not same and sub.target in self._constraint_names(name):
                 self.exists(msg(f"{name} üzerinde {sub.target} kısıtı", f"The constraint {sub.target} on {name}"))
                 return
-            schema = name.rpartition(".")[0]
+            schema = cut(name)[0]
             if kind in _ADDS_NAMED_CONSTRAINT and d.get("using_index") != sub.target and self.taken(f"{schema}.{sub.target}"):
                 self.exists(f"{schema}.{sub.target}")
                 return
@@ -1345,7 +1360,7 @@ class _Check:
         table = self.table(name)
         if table is None or index is None or table.definitions_incomplete:
             return None
-        bare = index.rpartition(".")[2].strip('"')
+        bare = index.strip('"')         # USING INDEX, CLUSTER USING: always a name without a schema
         full = f"{table.schema}.{bare}"
         found = next((ix for ix in table.indexes if ix.name == bare), None)
         if found is not None and full not in self.o.dropped:
@@ -1357,7 +1372,7 @@ class _Check:
     def _new_index(self, table: str, index: str) -> None:
         """ADD CONSTRAINT ... USING INDEX with an index that the script creates
         (https://www.postgresql.org/docs/18/sql-altertable.html#SQL-ALTERTABLE-DESC-ADD-TABLE-CONSTRAINT-USING-INDEX)."""
-        full = f"{table.rpartition('.')[0]}.{index.rpartition('.')[2]}"
+        full = f"{cut(table)[0]}.{index}"
         node = self.o.new_indexes.get(full)
         if node is None or full not in self.o.created or full in self.o.dropped:
             return
@@ -1395,7 +1410,7 @@ class _Check:
         node = parse_sql(self.stmt.sql)[0].stmt
         if not isinstance(node, ast.AlterEnumStmt):
             return
-        name = self.r.type_name(".".join(p.sval for p in node.typeName))
+        name = self.r.type_name(ObjectName(p.sval for p in node.typeName))
         refused_ddl.too_long(self, [node.newVal])
         labels = refused_ddl.labels_of(self.o, self.r, name)
         if labels is None:
@@ -1429,10 +1444,10 @@ class _Check:
         reached = self.o.reach([Root("type", t) for t in [name, *self.o.holding_types(name)]])
         held = {r.dependency.name for r in reached if r.dependency.kind in {"type", "attribute"}}
         held |= {r.dependency.relation for r in reached if r.dependency.kind == "column"}
-        domains = {f"{t.schema}.{t.name}" for t in self.r.snapshot.types if t.kind == "domain"}
+        domains = {f"{t.schema}.{t.name}" for t in self.r.current.types if t.kind == "domain"}
         users = [Reached(e, True) for e in self.o.edges if e.kind == "column" and e.on in held and (
             e.on_kind == "row type" or (e.on_kind == "type" and e.on not in domains))]
-        family = {name}
+        family = {self.o.type_names.get(name, name)}
         while more := {f"{t.schema}.{t.name}" for t in self.r.snapshot.types if t.base_type and self.r.stored.type_name(t.base_type) in family} - family:
             family |= more
         arrays = [f"{t.qualified}.{c.name}" for t in self.r.snapshot.tables if t.qualified not in self.o.dropped for c in t.columns
@@ -1458,7 +1473,7 @@ class _Check:
             if type(query) not in kinds:
                 continue
             name = self.r.relation(TableRef(query.relation.relname, query.relation.schemaname))[0]
-            schema, _, bare = name.rpartition(".")
+            schema, _, bare = cut(name)
             on = self.r.table(name) if name not in self.o.created else None
             for rule in self.o.rules_of(on or View(schema, bare, None)):
                 if rule.event != kinds[type(query)]:
@@ -1499,7 +1514,7 @@ class _Check:
                                    msg(f"{name} tablosuna betiğin eklediği şu FK'ler başvuruyor: {names(keys)}. CASCADE olmadan TRUNCATE hata verir.",
                                        f"These foreign keys, added by the script, reference {name}: {names(keys)}. Without CASCADE, TRUNCATE fails."))
             elif m.columns and kind in {"r", "p", None}:
-                self._columns_exist(name, [c.rpartition(".")[2] for c in m.columns])
+                self._columns_exist(name, m.columns)
 
 
 # --------------------------------------------------------------------------- helpers

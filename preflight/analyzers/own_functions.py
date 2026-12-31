@@ -17,11 +17,11 @@ from pglast import ast, enums, parse_sql
 from pglast.parser import ParseError
 from pglast.stream import RawStream
 
-from preflight.analyzers import catalog, refused_types
+from preflight.analyzers import catalog, refused_types, type_names
 from preflight.analyzers.refused_clauses import _all
 from preflight.i18n import msg
 from preflight.metadata.models import Dependency
-from preflight.parser.models import TableRef
+from preflight.parser.models import ObjectName, TableRef
 
 if TYPE_CHECKING:
     from preflight.analyzers.dependents import ScriptObjects
@@ -43,8 +43,8 @@ def _type(text: str, resolver: "Resolver") -> str:
     return catalog.shown(known) if known in catalog.types() and resolver.domain(text) is None else resolver.type_name(text)
 
 
-def _identity(node: Any, resolver: "Resolver", full: str | None = None) -> str:
-    full = full or resolver.new_name(TableRef.parse(".".join(p.sval for p in node.funcname)))
+def signature(node: Any, resolver: "Resolver", full: str | None = None) -> str:
+    full = full or resolver.new_name(TableRef.parse(ObjectName(p.sval for p in node.funcname)))
     return f"{full}({', '.join(_type(RawStream()(p.argType), resolver) for p in node.parameters or () if p.mode not in _OUTPUTS)})"
 
 
@@ -110,10 +110,10 @@ def another(o: "ScriptObjects", given: Any, resolver: "Resolver") -> bool:
         if schema and f.schema != schema[0]:
             continue
         try:
-            node = parse_sql(f.definition)[0].stmt
+            node = type_names.definition(parse_sql(f.definition)[0].stmt, resolver)
         except (ParseError, IndexError):
             return False
-        if _identity(node, resolver, f"{f.schema}.{name}").partition("(")[2] == f"{wanted})":
+        if signature(node, resolver, f"{f.schema}.{name}").partition("(")[2] == f"{wanted})":
             return False
     return True
 
@@ -168,7 +168,7 @@ def _look(o: "ScriptObjects", name: str, resolver: "Resolver", renamed: bool = F
 
 
 def _create(o: "ScriptObjects", node: Any, resolver: "Resolver") -> None:
-    identity = _identity(node, resolver)
+    identity = signature(node, resolver)
     o.edges = [e for e in o.edges if (e.kind, e.name) != ("function", identity)]
     o.made_functions[identity] = node
     o.functions_absent.discard(_bare(identity))
@@ -259,7 +259,7 @@ def _called(o: "ScriptObjects", expression: Any, resolver: "Resolver") -> Iterab
             except (ParseError, IndexError):
                 found = {}
                 break
-            found.setdefault(_identity(node, resolver, f"{f.schema}.{name}"), node)
+            found.setdefault(signature(node, resolver, f"{f.schema}.{name}"), node)
         if len(found) > 1:
             found = {x: node for x, node in found.items() if _count(x) == len(n.args or ())}
         if len(found) == 1:

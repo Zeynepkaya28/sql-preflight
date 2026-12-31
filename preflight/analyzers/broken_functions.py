@@ -22,7 +22,7 @@ from preflight.analyzers.refused_content import _rows as values_of
 from preflight.analyzers.triggers import embedded_sql
 from preflight.common import Note, Severity
 from preflight.i18n import msg
-from preflight.parser.models import TableRef
+from preflight.parser.models import TableRef, cut
 
 if TYPE_CHECKING:
     from preflight.analyzers.resolver import Resolver
@@ -197,7 +197,7 @@ class BrokenFunctions:
         replaced = {n for n in self.o.created if n in self.r.relation_kinds and self.r.relation_kinds[n] in {"r", "p"}}
         there = {f"{f.schema}.{f.name}" for f in self.r.snapshot.functions or ()}
         lost_functions = {n: sa for n, sa in self.functions.items() if n in there and n in self.o.functions_gone | self.o.functions_moved and n not in self.o.bodies}
-        words = {n.rpartition(".")[2] for n in (*gone, *lost_functions, *replaced)} | {t.rpartition(".")[2] for t, _ in lost_columns}
+        words = {cut(n)[2] for n in (*gone, *lost_functions, *replaced)} | {cut(t)[2] for t, _ in lost_columns}
         if not words and not lost_columns:
             return []
         triggers: dict[str, set[str]] = {}
@@ -231,10 +231,10 @@ class BrokenFunctions:
             if readable:
                 continue
             for name, sa in (*gone.items(), *lost_functions.items()):
-                if _mentions(text, name.rpartition(".")[2]):
+                if _mentions(text, cut(name)[2]):
                     add(maybe, sa, f.name, name)
             for (table, column), sa in lost_columns.items():
-                if table not in gone and _mentions(text, column) and _mentions(text, table.rpartition(".")[2]):
+                if table not in gone and _mentions(text, column) and _mentions(text, cut(table)[2]):
                     add(maybe, sa, f.name, f"{table}.{column}")
         fires = {f: sorted(on) for f, on in triggers.items()}
         for sa, found in broken.values():

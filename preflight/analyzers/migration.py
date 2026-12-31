@@ -29,11 +29,12 @@ from pglast.stream import RawStream
 
 from preflight.analyzers.lock_catalog import LockMode, Work
 from preflight.analyzers.locks import LockReport
-from preflight.analyzers import partitions
+from preflight.analyzers import partitions, rows_now
+from preflight.analyzers.dependents import serial
 from preflight.analyzers.resolver import Resolver, TypeChange
 from preflight.common import Severity
 from preflight.metadata.models import Index, Table
-from preflight.parser.models import DdlSubcommand, ParsedStatement, StatementCategory, TableRef
+from preflight.parser.models import DdlSubcommand, ParsedStatement, StatementCategory, TableRef, cut
 
 _SIMPLE_IDENT = re.compile(r"^[a-z_][a-z0-9_$]*$")
 
@@ -358,7 +359,7 @@ class MigrationAnalyzer:
         changes = self.resolver.type_changes(ddl, self._rebuilt if measured else None)
         for i, sub in enumerate(ddl.subcommands):
             cmd = cmds[i] if i < len(cmds) else None
-            self._data_checks(report, sub, table, tname)
+            self._data_checks(report, sub, table, tname, {s.target for s in ddl.subcommands if s.raw_type == "AT_AlterColumnType"})
             raw = sub.raw_type
             if raw == "AT_AttachPartition" and ddl.operation == "ALTER TABLE":
                 self._default_partition_scan(report, table, f"ATTACH PARTITION {sub.target}")
@@ -440,7 +441,7 @@ class MigrationAnalyzer:
         kind = "PRIMARY KEY" if sub.details["constraint_type"] == "PRIMARY" else "UNIQUE"
         cols = sub.details.get("columns") or []
         name = sub.target or f"{tname.rsplit('.', 1)[-1]}_{'_'.join(cols)}_{'pkey' if kind == 'PRIMARY KEY' else 'key'}"
-        schema, _, table = tname.rpartition(".")
+        schema, _, table = cut(tname)
         steps = []
         if cols:
             steps = [
@@ -457,7 +458,7 @@ class MigrationAnalyzer:
 
     def _set_not_null(self, report: MigrationReport, sub: DdlSubcommand, tname: str) -> None:
         col = sub.target or "col"
-        schema, _, table = tname.rpartition(".")
+        schema, _, table = cut(tname)
         name = f"{table}_{col}_not_null"
         qt = f"{ident(schema)}.{ident(table)}"
         report.add("NOT_NULL_SCAN", Severity.WARNING,
@@ -477,7 +478,7 @@ class MigrationAnalyzer:
         new_type = sub.details.get("type") or "yeni_tip"
         if sub.details.get("collate"):
             new_type += f" COLLATE {sub.details['collate']}"
-        schema, _, tbl = tname.rpartition(".")
+        schema, _, tbl = cut(tname)
         qt = f"{ident(schema)}.{ident(tbl)}"
         pk = _primary_key(table) or "id"
         using = sub.details.get("using") or f"{ident(col)}::{new_type}"
@@ -524,7 +525,7 @@ f"(some widenings, e.g. growing varchar(n), do not; {why})."))
         """The table is not rewritten, but indexes may be rebuilt and CHECK constraints verified again."""
         if change is None or table is None:
             return
-        schema, _, tbl = tname.rpartition(".")
+        schema, _, tbl = cut(tname)
         qt, col, new_type = f"{ident(schema)}.{ident(tbl)}", ident(sub.target or ""), sub.details.get("type")
         source = msg("gölgede ölçüldü", "measured in the shadow") if measured else msg("kurallarla tahmin", "estimated by rules")
         if change.rebuilt:
@@ -603,7 +604,7 @@ f"(some widenings, e.g. growing varchar(n), do not; {why})."))
 
     def _add_column_rewrite(self, report: MigrationReport, sub: DdlSubcommand, table: Table | None, tname: str) -> None:
         col = sub.target or "col"
-        schema, _, tbl = tname.rpartition(".")
+        schema, _, tbl = cut(tname)
         qt = f"{ident(schema)}.{ident(tbl)}"
         pk = _primary_key(table) or "id"
         default = sub.details.get("default")
@@ -647,28 +648,66 @@ f"AND {ident(pk)} BETWEEN :start AND :end;  -- in small batches")]
 
     # ----------------------------------------------------------------- data-dependent failures
 
-    def _data_checks(self, report: MigrationReport, sub: DdlSubcommand, table: Table | None, tname: str) -> None:
-        if table is None or table.reltuples == 0:
+    def _not_null(self, sub: DdlSubcommand) -> bool:
+        domain = self.resolver.domain(sub.details.get("type") or "")
+        return bool(sub.details.get("not_null")) or "PRIMARY" in (sub.details.get("constraints") or ()) or (domain is not None and domain.domain_not_null)
+
+    def _has_default(self, sub: DdlSubcommand) -> bool:
+        """Whether ADD COLUMN gives the rows that are there a value: its own, that of serial, or that of the domain."""
+        given = sub.details.get("default")
+        if sub.details.get("identity") or sub.details.get("generated") or serial(sub.details.get("type")):
+            return True
+        if given is not None:
+            return given.strip().upper() != "NULL"
+        domain, seen = self.resolver.domain(sub.details.get("type") or ""), set()
+        while domain is not None and domain.domain_default is None and domain.name not in seen:       # a domain over a domain has its default
+            seen.add(domain.name)
+            domain = self.resolver.domain(domain.base_type or "")
+        return domain is not None and domain.domain_default is not None
+
+    def _data_checks(self, report: MigrationReport, sub: DdlSubcommand, table: Table | None, tname: str, retyped: set[str | None]) -> None:
+        """``retyped``: the columns that the same statement writes anew (ALTER COLUMN ... TYPE ... USING)."""
+        there = rows_now.rows(self.resolver, table) if table is not None else rows_now.NONE
+        if table is None or there == rows_now.NONE:
             return
+
+        def nulls(columns: list[str], what_tr: str, what_en: str) -> None:
+            still = {c: rows_now.UNKNOWN if c in retyped else rows_now.may_have_nulls(self.resolver, table, c)
+                     for c in columns if (stats[c].null_frac or 0) > 0}
+            for state in (rows_now.SOME, rows_now.UNKNOWN):
+                if not (named := [c for c, s in still.items() if s == state]):
+                    continue
+                share = ", ".join(f"{c} ~{stats[c].null_frac * 100:.2g}%" for c in named)
+                if state == rows_now.SOME:
+                    report.add("WILL_FAIL_NULLS", Severity.ERROR,
+                               msg(f"İstatistiklere göre {tname} tablosunda NULL değerler var ({share}); {what_tr} büyük olasılıkla hata verir. "
+                                   "Önce NULL'ları doldurun.",
+                                   f"According to the statistics {tname} has NULLs ({share}); {what_en} will very likely fail. Fill in the NULLs first."))
+                else:
+                    report.add("MAY_FAIL_NULLS", Severity.WARNING,
+                               msg(f"İstatistiklere göre {tname} tablosunda NULL değerler vardı ({share}) ve betik bu satırları daha önce değiştiriyor; "
+                                   f"NULL kalırsa {what_tr} hata verir.",
+                                   f"According to the statistics {tname} had NULLs ({share}), and the script changes the rows before; if any NULL is "
+                                   f"left, {what_en} fails."))
+
         stats = {s.attname: s for s in table.stats if not s.inherited}
         rows = f"~{table.reltuples:,.0f}" if table.reltuples > 0 else msg("bilinmeyen sayıda", "an unknown number of")
-        if sub.raw_type == "AT_SetNotNull" and sub.target in stats and (stats[sub.target].null_frac or 0) > 0:
-            pct = stats[sub.target].null_frac * 100
-            report.add("WILL_FAIL_NULLS", Severity.ERROR,
-                       msg(f"İstatistiklere göre {tname}.{sub.target} değerlerinin ~%{pct:.2g}'i NULL; SET NOT NULL "
-                       "büyük olasılıkla hata verir. Önce NULL'ları doldurun.", f"According to the statistics ~{pct:.2g}% of {tname}.{sub.target} is NULL; SET NOT NULL "
-"will very likely fail. Fill in the NULLs first."))
-        if sub.raw_type == "AT_AddColumn" and sub.details.get("not_null") and not sub.details.get("default") \
-                and not sub.details.get("identity") and not sub.details.get("generated"):
-            report.add("WILL_FAIL_NOT_NULL", Severity.ERROR,
-                       msg(f"{tname} tablosunda {rows} satır var; varsayılan değeri olmayan NOT NULL kolon eklemek hata verir.", f"{tname} has {rows} rows; adding a NOT NULL column without a default value fails."))
+        if sub.raw_type == "AT_SetNotNull" and sub.target in stats:
+            nulls([sub.target], "SET NOT NULL", "SET NOT NULL")
+        if sub.raw_type == "AT_AddColumn" and self._not_null(sub) and not self._has_default(sub):
+            if there == rows_now.SOME:
+                report.add("WILL_FAIL_NOT_NULL", Severity.ERROR,
+                           msg(f"{tname} tablosunda {rows} satır var; varsayılan değeri olmayan NOT NULL kolon eklemek hata verir.",
+                               f"{tname} has {rows} rows; adding a NOT NULL column without a default value fails."))
+            else:
+                report.add("MAY_FAIL_NOT_NULL", Severity.WARNING,
+                           msg(f"{tname} tablosunda satır olup olmadığı bilinmiyor; tek satır bile varsa varsayılan değeri olmayan NOT NULL kolon "
+                               "eklemek hata verir.",
+                               f"Whether {tname} has rows is not known; adding a NOT NULL column without a default value fails if there is even one."))
         if sub.raw_type == "AT_AddConstraint" and sub.details.get("constraint_type") in {"PRIMARY", "UNIQUE"}:
             cols = sub.details.get("columns") or []
             if sub.details["constraint_type"] == "PRIMARY":
-                nullable = [c for c in cols if c in stats and (stats[c].null_frac or 0) > 0]
-                if nullable:
-                    report.add("WILL_FAIL_NULLS", Severity.ERROR,
-                               msg(f"İstatistiklere göre {', '.join(nullable)} kolonunda NULL değer var; PRIMARY KEY hata verir.", f"According to the statistics column(s) {', '.join(nullable)} contain NULLs; the PRIMARY KEY will fail."))
+                nulls([c for c in cols if c in stats], "PRIMARY KEY", "the PRIMARY KEY")
             if len(cols) == 1 and cols[0] in stats and table.reltuples > 0:
                 nd = stats[cols[0]].n_distinct
                 distinct = nd if nd is not None and nd > 0 else (-nd * table.reltuples if nd else None)

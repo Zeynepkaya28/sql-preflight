@@ -27,6 +27,7 @@ from preflight.parser.models import (
     ParseErrorInfo,
     ParseResult,
     StatementCategory,
+    ObjectName,
     TableRef,
 )
 
@@ -141,6 +142,8 @@ def _deparse(node: Any) -> str:
 
 def _names(parts: Iterable[Any]) -> str:
     """Join a qualified name given as a sequence of ``String`` nodes."""
+    if parts and all(isinstance(p, ast.String) for p in parts):
+        return ObjectName(p.sval for p in parts)
     out = []
     for p in parts or ():
         if isinstance(p, ast.String):
@@ -714,7 +717,9 @@ def _describe(stmt: ast.Node) -> tuple[str, StatementCategory, DdlInfo | None, l
         objtype = _object_type(stmt.removeType)
         objects = []
         for obj in stmt.objects or ():
-            objects.append(_names(obj) if isinstance(obj, (list, tuple)) else
+            objects.append(ObjectName(p.sval for p in obj) if isinstance(obj, (list, tuple)) and all(isinstance(p, ast.String) for p in obj) else
+                           _names(obj) if isinstance(obj, (list, tuple)) else
+                           ObjectName(p.sval for p in obj.names) if isinstance(obj, ast.TypeName) and not obj.arrayBounds and obj.names[0].sval != "pg_catalog" else
                            obj.sval if isinstance(obj, ast.String) else _deparse(obj))
         # DROP TRIGGER / RULE / POLICY name ON table: the table's name comes before the object's own
         on = [_name_list_to_table(o[:-1]).qualified for o in stmt.objects or ()] if objtype in {"TRIGGER", "RULE", "POLICY"} else []
@@ -1072,7 +1077,8 @@ def _catalog_options(stmt: ast.Node) -> dict[str, Any] | None:
         return {"object_type": _object_type(stmt.objectType)}
     if isinstance(stmt, ast.AlterDomainStmt):
         return {"object_type": "DOMAIN", "name": _names(stmt.typeName), "action": _char(stmt.subtype),
-                "not_valid": bool(getattr(stmt.def_, "skip_validation", False))}
+                "not_valid": bool(getattr(stmt.def_, "skip_validation", False)),
+                "default": _deparse(stmt.def_) if _char(stmt.subtype) == "T" and stmt.def_ is not None else None}
     if isinstance(stmt, ast.AlterPublicationStmt):
         return {"object_type": "PUBLICATION", "name": stmt.pubname,
                 "replaces": bool(stmt.pubobjects) and _enum_name(stmt.action) == "AP_SetObjects"}

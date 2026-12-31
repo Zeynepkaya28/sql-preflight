@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import enum
+from collections.abc import Iterable
 from dataclasses import dataclass, field
 from typing import Any
 
@@ -16,6 +17,30 @@ class StatementCategory(str, enum.Enum):
     UTILITY = "utility"        # VACUUM, ANALYZE, EXPLAIN, LOCK, SET, COPY, DO ...
     TRANSACTION = "transaction"  # BEGIN / COMMIT / ROLLBACK / SAVEPOINT
     OTHER = "other"            # parsed, but not classified by this version
+
+
+class ObjectName(str):
+    """The name of an object as "schema.name" or "name", which still knows where the name begins: in DROP INDEX "users.idx" the
+    dot is a part of it."""
+
+    parts: tuple[str, ...]
+
+    def __new__(cls, parts: Iterable[str]) -> "ObjectName":
+        parts = tuple(parts)
+        out = super().__new__(cls, ".".join(parts))
+        out.parts = parts
+        return out
+
+    def __getnewargs__(self) -> tuple:
+        return (self.parts,)
+
+
+def cut(name: str) -> tuple[str, str, str]:
+    """("schema", ".", "name") of a name, or ("", "", "name") without a schema. A further dot belongs to the name: one in the name of an
+    index is common ("users.email_unique"), one in the name of a schema is not."""
+    if isinstance(name, ObjectName):
+        return ".".join(name.parts[:-1]), "." if len(name.parts) > 1 else "", name.parts[-1]
+    return name.partition(".") if "." in name else ("", "", name)
 
 
 @dataclass(frozen=True)
@@ -32,12 +57,12 @@ class TableRef:
 
     @property
     def qualified(self) -> str:
-        return f"{self.schema}.{self.name}" if self.schema else self.name
+        return ObjectName((self.schema, self.name) if self.schema else (self.name,))
 
     @classmethod
     def parse(cls, text: str) -> "TableRef":
         """``"schema.name"`` or ``"name"`` -> TableRef."""
-        schema, _, name = text.rpartition(".")
+        schema, _, name = cut(text)
         return cls(name=name, schema=schema or None)
 
 

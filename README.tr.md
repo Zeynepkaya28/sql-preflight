@@ -298,12 +298,14 @@ içerir. Örnekler:
 - **View üzerinden yazma**, alttaki tabloya kadar izlenir: satırları, trigger'ları, FK'leri ve kilitleri. View'ın `INSTEAD OF` trigger'ları ve rule'ları da izlenir;
   view'ın izin vermediği bir yazma hatadır (`VIEW_NOT_UPDATABLE`). 0.4.52'den önceki snapshot'larda gereken bilgi yoktur: yazma "belirlenemedi" kalır. Yeni bir
   snapshot alın. Betiğin kendisinin oluşturduğu ya da değiştirdiği view'lar için de böyledir.
+- **Betiğin adını değiştirdiği ya da taşıdığı tip** de izlenir: eski adla oluşturulan yeni tipin kendi etiketleri vardır, henüz hiçbir kolonu yoktur.
 - **Betiğin adını değiştirdiği ya da başka şemaya taşıdığı tablo**, raporda satırlarını, boyutunu, FK'lerini, trigger'larını, sequence'lerini ve publication'larını
   yeni adıyla korur; canlıdaki `EXPLAIN` ise canlıdaki adı kullanır. İfadenin kullandığı ad canlıda başka bir tablonunsa
   (`ALTER TABLE t RENAME TO t_old; ALTER TABLE t_new RENAME TO t`, `t_new`'i betik oluşturduysa) canlıya bir şey sorulmaz: satır sayısı "belirlenemedi" kalır.
 - **İfadenin adını anmadan çalıştırdığı fonksiyonlar**, okudukları ve yazdıkları tablolara kadar izlenir: kolon varsayılanları, `CHECK` kısıtları, domain'ler, üretilmiş
   kolonlar, indeks ifadeleri, bölümleme anahtarları ve trigger'ların `WHEN` koşulları ile bunların çağırdığı fonksiyonlar. Kilitleri "koşullu" işaretlenir. Okunamayan bir gövde
-  (dinamik SQL, başka diller) ifadenin kilitlerini bilinmez yapar (`FUNCTION_LOCKS_UNKNOWN`); gate o zaman "geçebilirsiniz" demez. Eklentilerin ve C dilindeki
+  (dinamik SQL, başka diller) ifadenin kilitlerini bilinmez yapar (`FUNCTION_LOCKS_UNKNOWN`); gate o zaman "geçebilirsiniz" demez. Gövdede ağır kilit alan ifadeler
+  (`TRUNCATE`, `LOCK TABLE`, `REFRESH MATERIALIZED VIEW`, DDL), kilitledikleri bütün tablolarla listelenir ve gate'te sayılır (`STRONG_LOCK_IN_FUNCTION`). Eklentilerin ve C dilindeki
   fonksiyonların tablo kilitlemediği varsayılır; rapor bunlardan `VOLATILE` olanları adlandırır. Listelenmeyenler: row-level security policy'lerindeki fonksiyonlar (ifadeyi çalıştıran role bağlıdır).
 - **Event trigger'lar**: Fonksiyonlarının kilitlediği tablolar, onları çalıştıran DDL ifadelerinde listelenir; betiğin oluşturduğu, kapattığı ya da düşürdüğü
   event trigger'lar da hesaba katılır. Eklentilere ait olanlar (`pgaudit`, ...) yalnızca adlandırılır. 0.4.53'ten önceki snapshot'larda bu bilgi yoktur; ilk DDL ifadesine
@@ -515,6 +517,8 @@ istatistiklerden tahmin edilir:
 
 - `WILL_FAIL_NULLS`: `null_frac > 0` olan kolonda `SET NOT NULL` veya `PRIMARY KEY`.
 - `WILL_FAIL_NOT_NULL`: Dolu tabloya varsayılansız `NOT NULL` kolon eklemek.
+- `MAY_FAIL_NULLS`, `MAY_FAIL_NOT_NULL`: Aynı durumlar, tabloda satır olup olmadığı bilinmiyorsa (hiç analiz edilmemiş ya da betik daha önce değiştirmiş). Betiğin önce
+  boşalttığı tablo (`TRUNCATE`, `WHERE`'siz `DELETE`) için ikisi de verilmez.
 - `MAY_FAIL_DUPLICATES`: `n_distinct` değerine göre tekrar eden değerler varken `UNIQUE` eklemek.
 
 #### Canlıda saymak (`--verify-data`)
@@ -800,7 +804,12 @@ Bu, aracın **canlıdan satır verisi okuduğu tek komuttur** (IDE modu istisnas
   değerler de hesaplanır. Geri alma yalnızca hâlâ bu değerde duran satırlara uygulanır; araya giren başka
   bir değişiklik ezilmez. `UPDATE ... FROM` bir satırı farklı yeni değer veren birden çok kaynak satırla
   eşleştirdiğinde PostgreSQL bunlardan hangisini yazacağını önceden söylemez: o kolon korumanın dışında bırakılır
-  (`ROLLBACK_AMBIGUOUS_FROM`).
+  (`ROLLBACK_AMBIGUOUS_FROM`). Koruma metin biçimini karşılaştırır; bu yüzden `=` operatörü olmayan tiplerde de (`json`, `xml`, `point`) çalışır.
+- **Değerleri satırdan satıra kayan UNIQUE kolonlar** (`SET pos = pos - 1`), hiç çakışmayan bir sırayla geri yazılır; ertelenebilir (deferrable) kısıtlar
+  ertelenir. İfade indekslerinde ve EXCLUDE kısıtlarında sıra hesaplanmaz: plan, betiğin "duplicate key" hatası verip hiçbir şeyi değiştirmeyebileceği
+  konusunda uyarır (`ROLLBACK_UNIQUE_ORDER`).
+- **Betiğin kendisinin değiştirdiği kolonlar.** Önceki bir ifadenin eklediği, adını ya da tipini değiştirdiği veya düşürdüğü bir kolonu kullanan ifade
+  reddedilir (`ROLLBACK_COLUMN_UNKNOWN`, `ROLLBACK_COLUMN_CHANGED`). Bunu sonraki bir ifade yapıyorsa uyarı verilir: önce o ifadeyi geri alın.
 - **Değer biçimi.** Değerler PostgreSQL'in metin biçiminde (`'değer'::tip`) saklanır; bu, COPY'nin
   kullandığı gidiş-dönüş biçimidir ve her tipte çalışır.
 - **Desteklenmeyenler** (nedeniyle raporlanır): INSERT (anahtarlar önceden bilinemez; `RETURNING` ile

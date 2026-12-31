@@ -17,7 +17,7 @@ from pglast.stream import RawStream
 
 from preflight.analyzers import catalog, own_names, refused_queries, refused_shape
 from preflight.i18n import msg
-from preflight.parser.models import TableRef
+from preflight.parser.models import TableRef, cut
 
 if TYPE_CHECKING:
     from preflight.analyzers.refused import _Check
@@ -87,8 +87,8 @@ def create_index(c: "_Check", node: Any, name: str, columns: "refused_queries.Co
         _fails(c, "NOT_ALLOWED_HERE", f"Sistem kolonları ({system[0]}) indekslenemez", f"System columns ({system[0]}) cannot be indexed")
     if any(e.expr is not None for e in included):
         _fails(c, "NOT_ALLOWED_HERE", "INCLUDE yalnızca kolon alır, ifade alamaz", "INCLUDE only takes columns, not expressions")
-    if columns is not None and any(e.name == name.rpartition(".")[2] and e.name not in dict(columns) for e in keys):
-        c.missing(msg(f"{name.rpartition('.')[2]} kolonu", f"column {name.rpartition('.')[2]}"), name)      # not the whole row here
+    if columns is not None and any(e.name == cut(name)[2] and e.name not in dict(columns) for e in keys):
+        c.missing(msg(f"{cut(name)[2]} kolonu", f"column {cut(name)[2]}"), name)      # not the whole row here
     can = _METHODS.get(method)
     if can is None:
         _unknown_method(c, method)

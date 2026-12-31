@@ -21,6 +21,7 @@ from pglast import ast, parse_plpgsql, parse_sql
 from pglast.parser import ParseError, scan
 
 from preflight.parser import parse as parse_sql_script
+from preflight.parser.models import StatementCategory
 from preflight.parser.parse import PURE_BUILTINS
 
 # elog.h: ERROR = 21; RAISE EXCEPTION uses ERROR
@@ -34,6 +35,21 @@ class TableWrite:
     operation: str
 
 
+@dataclass(frozen=True)
+class InnerStatement:
+    """A statement of a function's body whose locks do not follow from the tables it reads and writes rows of: TRUNCATE,
+    LOCK TABLE, REFRESH, ALTER TABLE, SELECT ... FOR UPDATE, nextval('s') and so on."""
+
+    sql: str
+    path: tuple[str, ...] | None = None     # the search_path it runs with; None: the session's
+    function: str | None = None             # a function that the body calls
+
+
+# what a write to the rows of a table is called; another operation in ``writes`` is that of an InnerStatement
+ROW_OPERATIONS = frozenset({"INSERT", "UPDATE", "DELETE", "MERGE"})
+_SEQUENCE_CALLS = {"nextval", "setval"}
+
+
 @dataclass
 class FunctionBodyAnalysis:
     language: str
@@ -41,6 +57,7 @@ class FunctionBodyAnalysis:
     reads: list[str] = field(default_factory=list)
     writes: list[TableWrite] = field(default_factory=list)
     calls: list[str] = field(default_factory=list)
+    statements: list[InnerStatement] = field(default_factory=list)
     dynamic_sql: bool = False
     may_raise: bool = False
     problems: list[str] = field(default_factory=list)
@@ -94,6 +111,8 @@ def _absorb_sql(result: FunctionBodyAnalysis, sql: str) -> None:
                 result.calls.append(fn)
         if any(n.code == "DYNAMIC_CODE" for n in stmt.notes):
             result.dynamic_sql = True
+        elif stmt.row_locking or _SEQUENCE_CALLS & {f.rpartition(".")[2] for f in stmt.functions_called} or stmt.category not in {StatementCategory.QUERY, StatementCategory.DML, StatementCategory.TRANSACTION}:
+            result.statements.append(InnerStatement(stmt.sql))
 
 
 def _walk_plpgsql(node: Any, result: FunctionBodyAnalysis) -> None:

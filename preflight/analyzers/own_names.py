@@ -27,7 +27,7 @@ from pglast import ast, enums, parse_sql
 
 from preflight.analyzers import functions
 from preflight.metadata.models import Dependency, Snapshot
-from preflight.parser.models import TableRef
+from preflight.parser.models import TableRef, cut
 
 if TYPE_CHECKING:
     from preflight.analyzers.dependents import ScriptObjects
@@ -231,7 +231,7 @@ def note(o: "ScriptObjects", node: Any, resolver: "Resolver", before: list[str] 
 
     if isinstance(node, ast.CreateStmt) and node.relation.relpersistence != "t":
         name = resolver.new_name(TableRef(node.relation.relname, node.relation.schemaname))
-        schema = name.rpartition(".")[0]
+        schema = cut(name)[0]
         if schema == "pg_temp":
             return
         elements = node.tableElts or ()
@@ -247,7 +247,7 @@ def note(o: "ScriptObjects", node: Any, resolver: "Resolver", before: list[str] 
             _from_parent(o, resolver, name)
     elif isinstance(node, ast.IndexStmt):
         table = resolver.relation(TableRef(node.relation.relname, node.relation.schemaname))[0]
-        schema, _, bare = table.rpartition(".")
+        schema, _, bare = cut(table)
         if schema == "pg_temp":
             return
         params = (*(node.indexParams or ()), *(node.indexIncludingParams or ()))
@@ -290,7 +290,7 @@ def _sequence(o: "ScriptObjects", resolver: "Resolver", table: str, column: Any)
 
 
 def _new_sequence(o: "ScriptObjects", resolver: "Resolver", table: str, column: str, options: Any, identity: bool) -> None:
-    schema, _, bare = table.rpartition(".")
+    schema, _, bare = cut(table)
     given = next(([p.sval for p in x.arg] for x in options or () if x.defname == "sequence_name"), None)
     name = f"{given[-2] if len(given) > 1 else schema}.{given[-1]}" if given else _free(o, resolver, schema, bare, column, "seq", False)
     _add(o, resolver, name, Own(table, "S", frozenset({column}), identity=identity))
@@ -300,7 +300,7 @@ def _new_sequence(o: "ScriptObjects", resolver: "Resolver", table: str, column: 
 
 def _keys(o: "ScriptObjects", resolver: "Resolver", table: str, constraints: Iterable[tuple[Any, str | None]], later: set[int] | None = None) -> None:
     """The indexes of primary keys, unique and exclusion constraints; that of the primary key is made first."""
-    schema, _, bare = table.rpartition(".")
+    schema, _, bare = cut(table)
     constraints = list(constraints)
     later = later if later is not None else deferrable(k for k, _ in constraints)
     seen: set[tuple] = set()
@@ -325,7 +325,7 @@ def _keys(o: "ScriptObjects", resolver: "Resolver", table: str, constraints: Ite
             seen.add(key)
         first = None if k.contype == _CONSTR.CONSTR_PRIMARY else joined([*named, *including])
         name = f"{schema}.{k.conname}" if k.conname else _free(o, resolver, schema, bare, first, _KEYS[k.contype], True)
-        _add(o, resolver, name, Own(table, "i", frozenset({*used, *including}), name.rpartition(".")[2], deferrable=id(k) in later, named=tuple([*named, *including]), label=_KEYS[k.contype],
+        _add(o, resolver, name, Own(table, "i", frozenset({*used, *including}), cut(name)[2], deferrable=id(k) in later, named=tuple([*named, *including]), label=_KEYS[k.contype],
                                     overlaps=bool(k.without_overlaps),
                                     primary=frozenset(named) if k.contype == _CONSTR.CONSTR_PRIMARY else frozenset()))
 
@@ -334,7 +334,7 @@ def _alter(o: "ScriptObjects", node: Any, resolver: "Resolver", before: list[str
     if node.objtype != enums.ObjectType.OBJECT_TABLE:
         return
     table = resolver.relation(TableRef(node.relation.relname, node.relation.schemaname))[0]
-    schema = table.rpartition(".")[0]
+    schema = cut(table)[0]
     if schema == "pg_temp":
         return
     keys: list[tuple[Any, str | None]] = []
@@ -379,7 +379,7 @@ def _from_parent(o: "ScriptObjects", resolver: "Resolver", child: str) -> None:
 
 
 def _to_partition(o: "ScriptObjects", resolver: "Resolver", index: str, child: str) -> None:
-    own, (schema, _, bare) = o.owned[index], child.rpartition(".")
+    own, (schema, _, bare) = o.owned[index], cut(child)
     own = _described(o, own)
     mine = [x for x in o.owned.values() if x.table == child and x.kind == "i" and not x.inherited]
     if own.named is None or index in o.unsure or any(x.columns is None or x.columns == own.columns for x in mine):
@@ -388,7 +388,7 @@ def _to_partition(o: "ScriptObjects", resolver: "Resolver", index: str, child: s
         return
     constraint = own.constraint is not None
     name = _free(o, resolver, schema, bare, None if own.label == "pkey" else joined(list(own.named)), own.label or "idx", constraint)
-    _add(o, resolver, name, Own(child, "i", own.columns, name.rpartition(".")[2] if constraint else None, own.definition, inherited=True,
+    _add(o, resolver, name, Own(child, "i", own.columns, cut(name)[2] if constraint else None, own.definition, inherited=True,
                                 deferrable=own.deferrable, primary=own.primary, of=index, named=own.named, label=own.label))
     _to_partitions(o, resolver, name)
 
@@ -410,12 +410,12 @@ def moved(o: "ScriptObjects", resolver: "Resolver", old: str, new: str) -> None:
     """A table, index or sequence has another name or schema."""
     if old in o.owned:
         _moved(o, resolver, old, new)
-    schema = new.rpartition(".")[0]
+    schema = cut(new)[0]
     for name, own in [(n, x) for n, x in o.owned.items() if x.table == old]:
         o.owned[name] = replace(own, table=new)
         if name in o.index_tables:
             o.index_tables[name] = new
-        if (to := f"{schema}.{name.rpartition('.')[2]}") != name:
+        if (to := f"{schema}.{cut(name)[2]}") != name:
             _moved(o, resolver, name, to)
 
 
@@ -424,7 +424,7 @@ def _moved(o: "ScriptObjects", resolver: "Resolver", old: str, new: str) -> None
     if old == new:
         return
     own, mine = o.owned.pop(old), old in o.created and old not in o.names
-    was, now = own.constraint, new.rpartition(".")[2]
+    was, now = own.constraint, cut(new)[2]
     if was is not None and was != now:
         o.constraint_renamed(own.table, was, now)
         own = replace(own, constraint=now)

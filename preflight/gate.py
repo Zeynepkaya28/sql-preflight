@@ -41,6 +41,7 @@ from dataclasses import dataclass, field, replace
 import psycopg
 
 from preflight.analyzers.lock_catalog import LockMode, conflicts
+from preflight.analyzers.locks import TableLock
 from preflight.analyzers.pipeline import ScriptAnalysis
 from preflight.common import Note, Severity
 from preflight.metadata.role import ACTIVITY_FUNCTION, STATS_SCHEMA
@@ -150,13 +151,19 @@ def waits_for_older_transactions(analysis: ScriptAnalysis) -> bool:
     return False
 
 
+def _counts(lock: TableLock) -> bool:
+    """A lock that is perhaps not taken, such as that of a foreign key check, counts when it is one that ordinary writes
+    wait for: a trigger that runs TRUNCATE."""
+    return not lock.conditional or lock.level >= int(LockMode.SHARE_UPDATE_EXCLUSIVE)
+
+
 def needed_locks(analysis: ScriptAnalysis) -> dict[str, LockMode]:
     out: dict[str, LockMode] = {}
     for sa in analysis.statements:
         if sa.locks is None:
             continue
         for lock in sa.locks.tables:
-            if lock.conditional:
+            if not _counts(lock):
                 continue
             mode = LockMode(lock.level)
             if lock.table not in out or mode > out[lock.table]:
@@ -166,7 +173,7 @@ def needed_locks(analysis: ScriptAnalysis) -> dict[str, LockMode]:
 
 def prunable_partitions(analysis: ScriptAnalysis) -> set[str]:
     """The partitions that are only locked if partition pruning does not leave them out."""
-    locks = [lock for sa in analysis.statements if sa.locks is not None for lock in sa.locks.tables if not lock.conditional]
+    locks = [lock for sa in analysis.statements if sa.locks is not None for lock in sa.locks.tables if _counts(lock)]
     return {lock.table for lock in locks if lock.may_be_pruned} - {lock.table for lock in locks if not lock.may_be_pruned}
 
 

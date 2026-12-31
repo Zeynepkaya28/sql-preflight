@@ -24,7 +24,7 @@ from preflight.i18n import msg
 
 import datetime as dt
 import re
-from collections.abc import Collection
+from collections.abc import Collection, Iterable
 from dataclasses import dataclass, field
 from typing import Any
 
@@ -32,13 +32,13 @@ import psycopg
 from pglast import ast, parse_sql
 from pglast.stream import RawStream
 
-from preflight.analyzers import functions as fn
+from preflight.analyzers import functions as fn, rollback_order
 from preflight.analyzers.changes import tables_changed
 from preflight.analyzers.resolver import Resolver
 from preflight.analyzers.search_path import ScriptSearchPath, quoted, unsure_names
 from preflight.common import Note, Severity
 from preflight.metadata.models import Snapshot, Table
-from preflight.parser.models import ParsedStatement, StatementCategory, TableRef
+from preflight.parser.models import ParsedStatement, StatementCategory, TableRef, cut
 from preflight.shadow.ddl import qi, qn
 
 MAX_ROWS_DEFAULT = 10_000
@@ -73,6 +73,8 @@ class BackupSet:
     # key is not changed (a key is unique per table, not across the hierarchy). False for a
     # partitioned table, where ONLY would match no rows.
     only: bool = False
+    # updated: the rows of each UPDATE, when a unique index needs them written back one after the other (rollback_order.py)
+    steps: list[list[int]] | None = None
 
 
 @dataclass
@@ -85,6 +87,7 @@ class RollbackPlan:
     sets: list[BackupSet] = field(default_factory=list)
     notes: list[Note] = field(default_factory=list)
     defer_constraints: bool = False   # the script needs SET CONSTRAINTS ALL DEFERRED
+    defer_unique: list[str] = field(default_factory=list)    # so do these deferrable UNIQUE and EXCLUDE constraints
 
     @property
     def row_count(self) -> int:
@@ -219,6 +222,7 @@ _ENABLE_TRIGGER = frozenset({"AT_EnableTrig", "AT_EnableAlwaysTrig", "AT_EnableR
 # children in place.
 _DISABLE_ALL = frozenset({"AT_DisableTrigAll"})
 _ENABLE_ALL = frozenset({"AT_EnableTrigAll"})
+_COLUMN_CHANGES = {"AT_AddColumn": "added", "AT_DropColumn": "dropped", "AT_AlterColumnType": "retyped"}
 
 
 def _walk(node: Any):
@@ -321,6 +325,8 @@ class RollbackBuilder:
         self._script_triggers: set[str] = set()   # tables that get a trigger created / enabled by the script
         self._script_rules: dict[str, list[tuple[str, str, bool | None]]] = {}   # table -> rules the script creates
         self._replaced: dict[str, int] = {}         # name -> the statement that drops or renames the table, or gives another one the name
+        # (table, column) -> the statements that rename, drop or add the column or change its type
+        self._columns: dict[tuple[str, str], list[tuple[int, str]]] = {}
         self._redefined: set[str] = set()         # functions created or replaced by the script
         # FK triggers that do not fire while the script runs. session_replication_role = replica
         # fires only REPLICA / ALWAYS triggers, never the FK ones
@@ -388,6 +394,13 @@ class RollbackBuilder:
                     f"(#{self._replaced[later[0]]}); geri alma betiği eski ada yazar. Önce o ifadeyi geri alın.",
                     f"The script drops or renames {', '.join(later)} later (#{self._replaced[later[0]]}); the rollback script writes to the "
                     "old name. Undo that statement first."), Severity.WARNING))
+            changed = self._changed_columns({(s.table, c) for s in plan.sets for c in s.columns}, after=plan.statement_index)
+            if plan.supported and not later and changed:
+                plan.notes.append(Note("ROLLBACK_COLUMN_CHANGED", msg(
+                    f"Betik daha sonra {changed} kolonunu değiştiriyor (adını, tipini ya da kendisini); geri alma betiği kolonun bugünkü "
+                    "hâline göre yazılmıştır. Önce o ifadeyi geri alın.",
+                    f"The script changes the column {changed} later (its name, its type, or it drops it); the rollback script is written "
+                    "for the column as it is today. Undo that statement first."), Severity.WARNING))
         package.notes.append(Note(
             "BACKUP_POINT_IN_TIME",
             msg("Yedek, betiğin oluşturulduğu andaki veriyi içerir. Yedek ile asıl ifadenin çalıştırılması arasında "
@@ -449,6 +462,13 @@ class RollbackBuilder:
         ddl = stmt.ddl
         for name in self._names_changed(stmt):
             self._replaced.setdefault(name, stmt.index)
+        if ddl is not None and ddl.target_table is not None:
+            table = self.resolver.qualified(ddl.target_table)
+            named = [(ddl.options["subname"], "renamed"), (ddl.options["new_name"], "renamed")] if ddl.object_type == "COLUMN" \
+                and ddl.operation.endswith(" RENAME") else [(s.target, _COLUMN_CHANGES[s.raw_type]) for s in ddl.subcommands
+                                                            if s.raw_type in _COLUMN_CHANGES]
+            for column, how in named:
+                self._columns.setdefault((table, column), []).append((stmt.index, how))
         if ddl is not None and ddl.target_table is not None and (
                 ddl.operation == "CREATE TRIGGER" or any(s.raw_type in _ENABLE_TRIGGER for s in ddl.subcommands)):
             self._script_triggers.add(self.resolver.qualified(ddl.target_table))
@@ -487,7 +507,7 @@ class RollbackBuilder:
         if ddl.target_table is None or ddl.object_type not in {"TABLE", None} and not ddl.operation.endswith(" SET SCHEMA"):
             return []
         old = r.qualified(ddl.target_table)
-        schema, _, bare = old.rpartition(".")
+        schema, _, bare = cut(old)
         if ddl.operation.endswith(" SET SCHEMA"):
             return [old, f"{ddl.options['new_schema']}.{bare}"]
         return [old, f"{schema}.{ddl.options['new_name']}"] if ddl.operation.endswith(" RENAME") else []
@@ -697,6 +717,16 @@ class RollbackBuilder:
                     found.append(f"'{value}'")
         return list(dict.fromkeys(found)), list(dict.fromkeys(session))
 
+    def _changed_columns(self, columns: Iterable[tuple[str, str]], after: int = 0) -> str:
+        """Those of the (table, column) that a statement of the script changes; not the ones that it only adds."""
+        return ", ".join(f"{t}.{c} (#{hits[0]})" for t, c in sorted(columns)
+                         if (hits := [i for i, how in self._columns.get((t, c), ()) if i > after and how != "added"]))
+
+    def _columns_named(self, node: Any, tables: set[str]) -> set[tuple[str, str]]:
+        """The columns that an UPDATE or DELETE can mean, in every table it touches."""
+        names = fn.column_refs(node) | {t.name for t in getattr(node, "targetList", None) or ()}
+        return {(t, c) for t, c in self._columns if t in tables and c in names}
+
     # ----------------------------------------------------------------- one statement
 
     def _plan(self, stmt: ParsedStatement) -> RollbackPlan:
@@ -739,6 +769,18 @@ class RollbackBuilder:
                 "name. No script was generated, because the wrong table could be backed up; run that statement first, and this one "
                 "separately."))
         node = parse_sql(stmt.sql)[0].stmt
+
+        def refuse_columns(changed: str) -> RollbackPlan:
+            return refuse("ROLLBACK_COLUMN_CHANGED", msg(
+                f"Betik {changed} kolonunu daha önce değiştiriyor (adını, tipini ya da kendisini); canlıda bu adla başka bir kolon "
+                "olabilir ya da hiç olmayabilir. Yanlış değerler yedeklenebileceği için betik üretilmedi; önce o ifadeyi, sonra bunu ayrı "
+                "ayrı çalıştırın.",
+                f"The script changes the column {changed} earlier (its name, its type, or it drops it); production may have another "
+                "column of that name, or none. No script was generated, because the wrong values could be backed up; run that statement "
+                "first, and this one separately."))
+
+        if changed := self._changed_columns(self._columns_named(node, touched)):
+            return refuse_columns(changed)
         table = self.resolver.table(TableRef(node.relation.relname, node.relation.schemaname))
         if table is None:
             return refuse("ROLLBACK_TABLE_UNKNOWN", msg(f"{node.relation.relname} snapshot'ta bulunamadı.", f"{node.relation.relname} was not found in the snapshot."))
@@ -756,6 +798,14 @@ class RollbackBuilder:
         where_sql = f" WHERE {_deparse(node.whereClause)}" if node.whereClause is not None else ""
         with_sql = f"{_deparse(node.withClause)} " if node.withClause is not None else ""
         types = {c.name: c.type for c in table.columns}
+        if missing := [t.name for t in (node.targetList if isinstance(node, ast.UpdateStmt) else None) or ()
+                       if isinstance(t, ast.ResTarget) and t.name not in types]:
+            return refuse("ROLLBACK_COLUMN_UNKNOWN", msg(
+                f"{table.qualified} tablosunda {', '.join(missing)} kolonu canlıda yok (betik onu daha önce ekliyor ya da ad yanlış); "
+                "yedeklenecek eski değeri de yok. Kolonu ekleyen ifadeyi geri almak yeterliyse bu ifade için ayrıca bir şey gerekmez.",
+                f"Production has no column {', '.join(missing)} in {table.qualified} (the script adds it earlier, or the name is "
+                "wrong), so there is no old value to back up. If undoing the statement that adds the column is enough, nothing more is "
+                "needed for this one."))
 
         # Without ONLY, DELETE / UPDATE on a regular table also changes the rows of its inheritance
         # children (CREATE TABLE ... INHERITS). Their rows would be backed up as the parent's, with
@@ -806,6 +856,10 @@ class RollbackBuilder:
                     "back up the table with pg_dump before the change."))
             return refuse("ROLLBACK_QUERY_FAILED", msg(f"Yedek sorgusu çalışmadı: {str(exc).splitlines()[0]}", f"The backup query failed: {str(exc).splitlines()[0]}"))
 
+        if changed := self._changed_columns({(s.table, c) for s in plan.sets for c in s.columns}):
+            plan.sets.clear()
+            plan.defer_constraints, plan.defer_unique = False, []
+            return refuse_columns(changed)
         instead_rules, also_rules = self._rule_problems(plan)
         if instead_rules:
             plan.sets.clear()
@@ -1273,6 +1327,9 @@ class RollbackBuilder:
         unguarded = [c for c in changed if c not in guarded]
         select = [f"{ref}.{qi(k)}::text" for k in keys] + [f"{ref}.{qi(c)}::text" for c in changed]
         select += [f"({_deparse(expr)})::{types[name]}::text" for name, expr in targets if name in guarded]
+        unique = rollback_order.unique_keys(table, set(changed))
+        others = sorted({c for k in unique.keys for c in k.columns} - {*keys, *changed})     # the rest of those keys
+        select += [f"{ref}.{qi(c)}::text" for c in others]
         # every joined row, not one per key: with UPDATE ... FROM a target row can match several
         # source rows, and PostgreSQL then uses an unpredictable one of them
         # (https://www.postgresql.org/docs/18/sql-update.html, Notes). The old values are
@@ -1285,7 +1342,9 @@ class RollbackBuilder:
         for row in fetched:
             key = tuple(row[:len(keys)])
             rows.setdefault(key, row)
-            new_values.setdefault(key, set()).add(tuple(row[n_old:]))
+            new_values.setdefault(key, set()).add(tuple(row[n_old:n_old + len(guarded)]))
+        beside = [dict(zip(others, r[len(r) - len(others):])) for r in rows.values()] if others else [{} for _ in rows]
+        rows = {k: r[:len(r) - len(others)] for k, r in rows.items()}
         ambiguous = [c for i, c in enumerate(guarded)
                      if any(len({v[i] for v in values}) > 1 for values in new_values.values())]
         if ambiguous:
@@ -1303,14 +1362,40 @@ class RollbackBuilder:
                     "columns are left out of the guard: the rollback may overwrite later changes others make to "
                     "them. Fix FROM / WHERE so each row matches once."),
                 Severity.WARNING))
-        plan.sets.append(BackupSet(table.qualified, "updated", keys, keys + changed, types, list(rows.values()),
-                                   guard_columns=guarded, query=query, only=table.kind != "p"))
+        backup = BackupSet(table.qualified, "updated", keys, keys + changed, types, list(rows.values()),
+                           guard_columns=guarded, query=query, only=table.kind != "p")
+        plan.sets.append(backup)
+        self._write_back_order(plan, table, backup, unique, beside)
         if unguarded:
             plan.notes.append(Note(
                 "ROLLBACK_PARTIAL_GUARD",
                 msg(f"{', '.join(unguarded)} kolon(lar)ının yeni değeri önceden hesaplanamıyor (fonksiyon/alt sorgu); "
                 "geri alma bu kolonlarda sonradan başkasının yaptığı değişikliklerin üzerine yazabilir.", f"The new value of column(s) {', '.join(unguarded)} cannot be computed in advance (function/subquery); "
 "the rollback may overwrite later changes others make to these columns."),
+                Severity.WARNING))
+
+    def _write_back_order(self, plan: RollbackPlan, table: Table, s: BackupSet, unique: rollback_order.UniqueKeys,
+                          beside: list[dict[str, str | None]]) -> None:
+        """Without it, a unique index can refuse an old value that another row still has as its new one."""
+        if len(s.rows) < 2:
+            return
+        plan.defer_unique = unique.deferrable
+        n = len(s.columns)
+        old = [{**b, **dict(zip(s.columns, r))} for b, r in zip(beside, s.rows)]
+        new = [{**o, **dict(zip(s.guard_columns, r[n:]))} for o, r in zip(old, s.rows)]
+        unguarded = set(s.columns) - set(s.key_columns) - set(s.guard_columns)
+        sure = [k for k in unique.keys if not unguarded & set(k.columns)]
+        unsure = [*unique.unknown, *(k.name for k in unique.keys if k not in sure)]
+        try:
+            s.steps = rollback_order.order(sure, old, new, s.types)
+        except ValueError:
+            unsure += [k.name for k in sure]
+        if unsure:
+            plan.notes.append(Note("ROLLBACK_UNIQUE_ORDER", msg(
+                f"{', '.join(unsure)} için eski ve yeni değerlerin çakışıp çakışmayacağı hesaplanamadı. Bir satırın eski değeri başka "
+                "bir satırın yeni değeriyse geri alma betiği 'duplicate key' hatası verir ve hiçbir şeyi değiştirmez; önce bir kopyada deneyin.",
+                f"Whether old and new values collide in {', '.join(unsure)} could not be worked out. If the old value of one row is the new "
+                "value of another, the rollback script fails with 'duplicate key' and changes nothing; try it on a copy first."),
                 Severity.WARNING))
 
     # ----------------------------------------------------------------- helpers
@@ -1364,6 +1449,10 @@ def render_script(package: RollbackPackage) -> str:
                     "COMMIT. ALL, because SET CONSTRAINTS by name fails as a whole if a constraint of the same name "
                     "in the schema is not deferrable; constraints that are not deferrable are unaffected."),
                 "SET CONSTRAINTS ALL DEFERRED;"]
+    elif later := sorted({c for p in supported for c in p.defer_unique}):
+        out += [msg(f"-- {', '.join(later)} DEFERRABLE: eski değerler yazılırken geçici olarak çakışabilir, COMMIT'te kontrol edilir.",
+                    f"-- {', '.join(later)}: DEFERRABLE; the old values can collide while they are written back; checked at COMMIT."),
+                "SET CONSTRAINTS ALL DEFERRED;"]
     out.append("")
     for plan in reversed(supported):  # undo the last statement first
         out.append(msg(f"-- ---- #{plan.statement_index} {plan.statement_type} geri alınıyor ----", f"-- ---- rolling back #{plan.statement_index} {plan.statement_type} ----"))
@@ -1400,7 +1489,9 @@ def _restore_updated(s: BackupSet) -> list[str]:
     value_types = [s.types[c] for c in s.columns] + [s.types[c] for c in s.guard_columns]
     sets = ", ".join(f"{qi(c)} = v.{qi(c)}" for c in changed)
     match = " AND ".join(f"t.{qi(k)} = v.{qi(k)}" for k in s.key_columns)
-    guard = "".join(f" AND t.{qi(c)} IS NOT DISTINCT FROM v.{qi('__new_' + c)}" for c in s.guard_columns)
+    # as text: json, xml, point and others have no "=", and that of box, circle and path only compares the area or the number of
+    # points (https://www.postgresql.org/docs/18/functions-geometry.html)
+    guard = "".join(f" AND t.{qi(c)}::text IS NOT DISTINCT FROM v.{qi('__new_' + c)}::text" for c in s.guard_columns)
     label = {"set_null": msg("SET NULL ile değişen FK değerleri", "FK values changed by SET NULL"),
              "relinked": msg("NULL olarak eklenen FK değerleri", "FK values inserted as NULL")}.get(
         s.kind, msg("güncellenen satırların eski değerleri", "old values of the updated rows"))
@@ -1410,11 +1501,17 @@ def _restore_updated(s: BackupSet) -> list[str]:
         out.append(msg(f"-- Koruma: yalnızca {', '.join(s.guard_columns)} değeri hâlâ ifadenin yazdığı değerde olan satırlar "
                    "geri alınır (başkasının sonraki değişikliği ezilmez).", f"-- Guard: only rows whose {', '.join(s.guard_columns)} still hold the value the statement wrote "
 "are rolled back (a later change by someone else is not overwritten)."))
-    for i in range(0, len(s.rows), _CHUNK):
-        chunk = s.rows[i:i + _CHUNK]
-        out.append(f"UPDATE {'ONLY ' if s.only else ''}{qn(schema, name)} AS t SET {sets} FROM (VALUES")
-        out.append(",\n".join("  " + v for v in _values(chunk, value_types)))
-        out.append(f") AS v({', '.join(qi(c) for c in value_cols)}) WHERE {match}{guard};")
+    update = f"UPDATE {'ONLY ' if s.only else ''}{qn(schema, name)} AS t SET"
+    where = f") AS v({', '.join(qi(c) for c in value_cols)}) WHERE {match}{guard};"
+    if s.steps is not None:
+        out.append(msg("-- Bir satırın eski değeri başka bir satırın yeni değeri: UNIQUE indeks yüzünden satırlar sırayla yazılır.",
+                       "-- The old value of one row is the new value of another: a UNIQUE index needs the rows written one after the other."))
+    for step in s.steps if s.steps is not None else [range(len(s.rows))]:
+        for i in range(0, len(step), _CHUNK):
+            chunk = [s.rows[n] for n in step[i:i + _CHUNK]]
+            out.append(f"{update} {sets} FROM (VALUES")
+            out.append(",\n".join("  " + v for v in _values(chunk, value_types)))
+            out.append(where)
     return out + [""]
 
 

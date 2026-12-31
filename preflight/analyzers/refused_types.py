@@ -22,7 +22,7 @@ from pglast.stream import RawStream
 from preflight.analyzers import catalog, own_names, refused_clauses, refused_queries
 from preflight.i18n import msg
 from preflight.metadata.models import Dependency
-from preflight.parser.models import TableRef
+from preflight.parser.models import ObjectName, TableRef, cut
 
 if TYPE_CHECKING:
     from preflight.analyzers.dependents import ScriptObjects
@@ -37,7 +37,7 @@ def _fails(c: "_Check", code: str, tr: str, en: str) -> None:
 
 
 def _written(names: Iterable[Any]) -> str:
-    return ".".join(p.sval for p in names)
+    return ObjectName(p.sval for p in names)
 
 
 def _relation(relation: Any) -> str:
@@ -61,6 +61,13 @@ def check(c: "_Check", node: Any) -> None:
             c.exists(msg(f"{name} üzerinde {node.newname} kısıtı", f"The constraint {node.newname} on {name}"))
     elif isinstance(node, ast.RenameStmt) and node.renameType == _OBJ.OBJECT_ATTRIBUTE:
         _rename_attribute(c, node)
+    elif (isinstance(node, ast.RenameStmt) and node.renameType in {_OBJ.OBJECT_TYPE, _OBJ.OBJECT_DOMAIN}) or (
+            isinstance(node, ast.AlterObjectSchemaStmt) and node.objectType in {_OBJ.OBJECT_TYPE, _OBJ.OBJECT_DOMAIN}):
+        old = c.r.type_name(_written(node.object))
+        new = f"{cut(old)[0]}.{node.newname}" if isinstance(node, ast.RenameStmt) else f"{node.newschema}.{cut(old)[2]}"
+        there = new in c.o.created_types or (new not in c.o.dropped_types and any(f"{t.schema}.{t.name}" == new for t in c.r.snapshot.types))
+        if (there and new != old) or (c.taken(new) and c.kind(new) in {"r", "p", "v", "m", "f"}):
+            c.exists(msg(f"{new} tipi", f"The type {new}"))
     elif isinstance(node, ast.DropStmt) and node.removeType == _OBJ.OBJECT_DOMAIN:
         for o in node.objects:
             _is_not(c, c.r.type_name(_written(o.names)), "domain")
@@ -270,7 +277,7 @@ def note(o: "ScriptObjects", node: Any, resolver: "Resolver") -> None:
         _note_rename(o, node, resolver)
     elif isinstance(node, ast.AlterObjectSchemaStmt) and node.objectType in {_OBJ.OBJECT_TYPE, _OBJ.OBJECT_DOMAIN}:
         old = resolver.type_name(_written(node.object))
-        _renamed(o, resolver, old, f"{node.newschema}.{old.rpartition('.')[2]}")
+        _renamed(o, resolver, old, f"{node.newschema}.{cut(old)[2]}")
     elif isinstance(node, ast.CreateTableAsStmt) and node.objtype == _OBJ.OBJECT_MATVIEW:
         name = resolver.new_name(TableRef(node.into.rel.relname, node.into.rel.schemaname))
         o.new_matviews.add(name)
@@ -307,13 +314,13 @@ def _note_rename(o: "ScriptObjects", node: Any, resolver: "Resolver") -> None:
         o.composites[name] = {node.newname if n == node.subname else n: t for n, t in fields.items()} if fields is not None else None
     elif node.renameType in {_OBJ.OBJECT_TYPE, _OBJ.OBJECT_DOMAIN}:
         old = resolver.type_name(_written(node.object))
-        _renamed(o, resolver, old, f"{old.rpartition('.')[0]}.{node.newname}")
+        _renamed(o, resolver, old, f"{cut(old)[0]}.{node.newname}")
     elif node.renameType == _OBJ.OBJECT_MATVIEW or (node.renameType == _OBJ.OBJECT_TABLE and node.relation is not None):
         old = resolver.relation(TableRef(node.relation.relname, node.relation.schemaname))[0]
         for names in (o.unpopulated, o.new_matviews):
             if old in names:
                 names.discard(old)
-                names.add(f"{old.rpartition('.')[0]}.{node.newname}")
+                names.add(f"{cut(old)[0]}.{node.newname}")
 
 
 def _renamed(o: "ScriptObjects", resolver: "Resolver", old: str, new: str) -> None:
@@ -335,7 +342,7 @@ def _add_constraint(o: "ScriptObjects", resolver: "Resolver", domain: str, x: An
 
 
 def _free(o: "ScriptObjects", resolver: "Resolver", domain: str, label: str) -> str:
-    schema, _, bare = domain.rpartition(".")
+    schema, _, bare = cut(domain)
     taken, n = own_names.constraints_in(o, resolver, schema) | {k for d, names in o.domain_constraints.items() if d.startswith(f"{schema}.") for k in names or ()}, 0
     while (name := own_names.object_name(bare, None, f"{label}{n or ''}")) in taken:
         n += 1

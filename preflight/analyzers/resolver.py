@@ -3,10 +3,11 @@
 from __future__ import annotations
 
 import re
+from contextlib import contextmanager
 from copy import copy
 from dataclasses import dataclass, field, replace
 from functools import cached_property
-from typing import Any, Callable
+from typing import Any, Callable, Iterator
 
 from pglast import parse_sql
 from pglast.parser import ParseError
@@ -18,7 +19,7 @@ from preflight.analyzers.lock_catalog import Work, volatile_calls
 from preflight.analyzers.renames import Now
 from preflight.i18n import msg
 from preflight.metadata.models import Column, Constraint, ForeignKey, Index, Snapshot, Table, UserType
-from preflight.parser.models import TableRef
+from preflight.parser.models import ObjectName, TableRef, cut
 
 
 # pg_catalog's types and their SQL names (first word); none of them is a domain
@@ -133,8 +134,8 @@ class Resolver:
     @property
     def current(self) -> Now:
         """The snapshot's tables, foreign keys and sequences with the names they have at this point of the script."""
-        if self._current is None or self._current.names != self.objects.names:
-            self._current = Now(self.snapshot, self.objects.names)
+        if self._current is None or self._current.names != self.objects.names or self._current.type_names != self.objects.type_names:
+            self._current = Now(self.snapshot, self.objects.names, self.objects.type_names, self.start_path)
         return self._current
 
     @property
@@ -193,7 +194,7 @@ class Resolver:
             return None
         out: dict[str, dict[str, set[str]]] = {}
         for key, overloads in index.items():
-            schema, _, name = key.rpartition(".")
+            schema, _, name = cut(key)
             out.setdefault(name, {})[schema] = set(overloads.values())
         return out
 
@@ -301,7 +302,7 @@ class Resolver:
 
     def type_name(self, name: str) -> str:
         """The qualified name of a type, along search_path."""
-        ref = TableRef.parse(name.replace('"', ""))
+        ref = TableRef.parse(name if isinstance(name, ObjectName) else name.replace('"', ""))
         types = {f"{t.schema}.{t.name}" for t in self.snapshot.types} | {e.on for e in self.objects.edges if e.on_kind == "type"} \
             | self.objects.created_types
         return ref.qualified if ref.schema else f"{self.schema_of(ref.name, types.__contains__)}.{ref.name}"
@@ -322,11 +323,11 @@ class Resolver:
 
     def _user_type(self, type_name: str) -> UserType | None:
         name = re.sub(r"\(.*?\)", "", type_name).replace('"', "").strip()
-        schema, _, bare = name.rpartition(".")
+        schema, _, bare = cut(name)
         for key in [name] if schema else [bare, *(f"{s}.{bare}" for s in self.search_path)]:
             if key in self.types_in_script:
                 return self.types_in_script[key]
-        types = {f"{t.schema}.{t.name}": t for t in self.snapshot.types}
+        types = {f"{t.schema}.{t.name}": t for t in self.current.types}
         return types.get(f"{schema or self.schema_of(bare, types.__contains__)}.{bare}")
 
     def domain_rewrites(self, type_name: str | None, has_default: bool) -> bool | None:
@@ -523,6 +524,19 @@ class Resolver:
         elif kind == "ROLLBACK":
             self.objects.session = Session().rolled_back(self.objects.session)
 
+    @contextmanager
+    def trial(self) -> Iterator[None]:
+        """What is noted inside is forgotten afterwards: the statements of a function's body are followed in order, but the
+        function runs somewhere in the middle of a statement, perhaps not at all."""
+        kept, objects = [copy(c) for c in self.tracked], self.objects.state()
+        try:
+            yield
+        finally:
+            for current, before in zip(self.tracked, kept):
+                current.clear()
+                current.update(before)
+            vars(self.objects).update(objects)
+
     def note_reshape(self, stmt: Any) -> None:
         """Called after every statement is analyzed: remember tables whose columns it changes or that it fills."""
         self.objects.note(stmt, self)
@@ -545,13 +559,15 @@ class Resolver:
     def _note_type(self, ddl: Any) -> None:
         o = ddl.options
         if ddl.operation == "CREATE DOMAIN" and ddl.object_name:
-            schema, _, name = ddl.object_name.rpartition(".")
+            schema, _, name = cut(ddl.object_name)
             self.types_in_script[ddl.object_name] = UserType(
                 schema, name, "domain", base_type=o["base_type"], domain_not_null=o["not_null"], domain_default=o["default"],
                 domain_constraints=["CHECK"] if o["check"] else [])
         elif ddl.operation == "CREATE TYPE" and ddl.object_name:
-            schema, _, name = ddl.object_name.rpartition(".")
+            schema, _, name = cut(ddl.object_name)
             self.types_in_script[ddl.object_name] = UserType(schema, name, "other")       # only that it is not a domain
+        elif ddl.operation == "ALTER DOMAIN" and o.get("action") in {"T", "N"} and (known := self.domain(o["name"])) is not None:
+            self.types_in_script[o["name"]] = replace(known, domain_default=o.get("default")) if o["action"] == "T" else replace(known, domain_not_null=False)
         elif ddl.operation == "ALTER DOMAIN" and o.get("action") in {"C", "O"} and (known := self.domain(o["name"])) is not None:
             # ADD CONSTRAINT or SET NOT NULL; a constraint the script drops is still counted, the cautious side
             self.types_in_script[o["name"]] = replace(known, domain_not_null=known.domain_not_null or o["action"] == "O",
@@ -563,6 +579,13 @@ class Resolver:
             ref = TableRef.parse(ref)
         found = {f"{t.schema}.{i.name}": (t, i) for t in reversed(self.tables) for i in reversed(t.indexes)}
         return found.get(f"{ref.schema or self.schema_of(ref.name, found.__contains__)}.{ref.name}")
+
+    def renamed_index(self, full: str) -> tuple[Table, Index] | None:
+        """An index of the snapshot that the script gave this name."""
+        own = self.objects.owned.get(full)
+        table = self.table(own.table) if own is not None and own.first not in (None, full) else None
+        found = next((ix for ix in table.indexes if ix.name == cut(own.first)[2]), None) if table is not None else None
+        return (table, found) if found is not None else None
 
     def partitions(self, table: Table) -> list[Table]:
         """Direct partitions of a partitioned table, without those the script detached or dropped."""

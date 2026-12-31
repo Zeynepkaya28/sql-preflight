@@ -1,5 +1,31 @@
 # Changelog
 
+## Unreleased
+
+### Fixed
+
+- **A lock that a trigger takes with a statement of its own was missing**, and `preflight gate` could say "go". `TRUNCATE`, `LOCK TABLE`, `REFRESH MATERIALIZED VIEW`, `ALTER TABLE`, `CREATE INDEX`, `DROP` and
+  others inside a trigger or function are now listed with the tables they lock, `CASCADE` included, and count for the gate (`STRONG_LOCK_IN_FUNCTION`).
+- **After `ALTER TYPE t RENAME TO t_old; CREATE TYPE t ...` the new type was described with the columns and labels of the old one**: `DEPENDENTS_EXIST` for `DROP TYPE t_old` after every column was moved, and
+  `INVALID_VALUE` for a label that only the new enum has. Renamed and moved types are now followed, with the columns, domains, functions and views that use them.
+- **Names with a dot** (`"users.idx"`, `"my.table"`, `"a.b"`) were split at the last dot: `DROP INDEX`, `REINDEX INDEX`, `CLUSTER ... USING`, `USING INDEX`, `DROP TRIGGER`, `DROP TYPE` and columns were "not in the
+  snapshot", without the lock, or a false error.
+- **Two unique keys on the same columns**: the snapshot now says which one a foreign key depends on, so dropping the other one no longer gives `CONSTRAINT_MAY_BE_REFERENCED` or `CASCADE_DROPS_FOREIGN_KEYS`. `DROP INDEX`
+  of such an index was not reported when it fails, nor the table that `CASCADE` locks. With an older snapshot the answer is still "may".
+- **`WILL_FAIL_NOT_NULL` and `WILL_FAIL_NULLS` were errors for tables without rows**: those without statistics, and those that the script empties first (`TRUNCATE`, `DELETE` without `WHERE`). When it is not known
+  whether there are rows, it is now a warning: `MAY_FAIL_NOT_NULL`, `MAY_FAIL_NULLS`. `serial`, identity columns and domains with a default have one, `DEFAULT NULL` does not.
+- **`preflight rollback` wrote a script that failed**
+  - for changed columns of a type without `=` (`json`, `xml`, `point`, ...); for `box` and `circle` the guard compared only the area.
+  - when the values of a unique column move from row to row (`SET pos = pos - 1`): the rows are now written back in an order that works, and deferrable constraints are deferred. Where that cannot be worked out
+    (expression indexes, exclusion constraints), the plan says so (`ROLLBACK_UNIQUE_ORDER`).
+- **`preflight rollback` stopped with a `KeyError`** for a column that the script adds or renames first. It now refuses that statement with the reason (`ROLLBACK_COLUMN_UNKNOWN`, `ROLLBACK_COLUMN_CHANGED`), also when a
+  rename would have made it back up another column. A column that the script changes later is a warning.
+
+### Changed
+
+- **`preflight ci` and `preflight gate` can fail on a statement they let pass before**: one whose trigger takes a heavy lock, and one that PostgreSQL refuses because of a renamed type or a name with a dot.
+- Take a new snapshot for the exact answer about two unique keys on the same columns; older snapshots can still be read.
+
 ## 0.4.61
 
 ### Added

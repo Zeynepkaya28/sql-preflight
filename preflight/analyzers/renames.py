@@ -17,7 +17,8 @@ from pglast import ast, parse_sql
 from pglast.stream import RawStream
 from pglast.visitors import Visitor
 
-from preflight.metadata.models import ForeignKey, SequenceUsage, Snapshot, Table, View
+from preflight.analyzers.type_names import in_path, renamed
+from preflight.metadata.models import ForeignKey, SequenceUsage, Snapshot, Table, UserType, View
 from preflight.parser.models import TableRef
 
 if TYPE_CHECKING:
@@ -30,10 +31,13 @@ def _split(name: str) -> tuple[str, str]:
 
 
 class Now:
-    """The snapshot with the names of one point of the script. ``names``: name now -> name in the snapshot."""
+    """The snapshot with the names of one point of the script. ``names``: name now -> name in the snapshot; ``type_names``: the
+    same for types; ``path``: the search_path that the snapshot was taken with."""
 
-    def __init__(self, snapshot: Snapshot, names: Mapping[str, str]) -> None:
-        self.snapshot, self.names = snapshot, dict(names)
+    def __init__(self, snapshot: Snapshot, names: Mapping[str, str], type_names: Mapping[str, str] | None = None, path: Iterable[str] = ()) -> None:
+        self.snapshot, self.names, self.type_names = snapshot, dict(names), dict(type_names or {})
+        self._new_types = {was: now for now, was in self.type_names.items()}
+        self._in_path = in_path(tuple(path), {f"{t.schema}.{t.name}" for t in snapshot.types}) if self.type_names else None
         self.of = {was: now for now, was in self.names.items()}
         self.replaced = {name for name in self.names if name not in self.of}        # what had the name before is gone
 
@@ -42,7 +46,19 @@ class Now:
 
     @cached_property
     def tables(self) -> list[Table]:
-        return [self._table(t) for t in self.snapshot.tables if t.qualified not in self.replaced] if self.names else self.snapshot.tables
+        return [self._table(t) for t in self.snapshot.tables if t.qualified not in self.replaced] \
+            if self.names or self.type_names else self.snapshot.tables
+
+    def type_text(self, text: str | None) -> str | None:
+        return renamed(text, self._new_types.get, self._in_path) if self._in_path is not None else text
+
+    @cached_property
+    def types(self) -> list[UserType]:
+        if not self.type_names:
+            return self.snapshot.types
+        replaced = {n for n in self.type_names if n not in self._new_types}
+        return [replace(t, schema=_split(now)[0], name=_split(now)[1], base_type=self.type_text(t.base_type), attributes=[[a, self.type_text(x)] for a, x in t.attributes])
+                for t in self.snapshot.types if (was := f"{t.schema}.{t.name}") not in replaced and (now := self._new_types.get(was, was))]
 
     @cached_property
     def by_name(self) -> dict[str, Table]:
@@ -79,6 +95,8 @@ class Now:
     def _table(self, t: Table) -> Table:
         parent = self.now(t.parent) if t.parent else t.parent
         children = [self.now(c) for c in t.inheritance_children] if t.inheritance_children else t.inheritance_children
+        if self.type_names and (columns := [c if (now := self.type_text(c.type)) == c.type else replace(c, type=now) for c in t.columns]) != t.columns:
+            t = replace(t, columns=columns)
         if (name := self.now(t.qualified)) == t.qualified and parent == t.parent and children == t.inheritance_children:
             return t
         schema, bare = _split(name)
