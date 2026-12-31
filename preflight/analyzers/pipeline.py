@@ -21,7 +21,7 @@ from preflight.analyzers.session_state import Session
 from preflight.analyzers.estimates import EstimateSource
 from preflight.analyzers.impact import ImpactAnalyzer, ImpactReport
 from preflight.analyzers.lock_catalog import CacheStats, LockMode, Throughput
-from preflight.analyzers.locks import LockAnalyzer, LockReport, ScriptContext, TableLock, fmt_seconds
+from preflight.analyzers.locks import LockAnalyzer, LockReport, ScriptContext, TableLock, fmt_seconds, fmt_upper_bound
 from preflight.analyzers.migration import MigrationAnalyzer, MigrationReport, measured_work
 from preflight.analyzers.batching import batched_alternative
 from preflight.analyzers.correlation import (
@@ -72,6 +72,9 @@ class TransactionBlock:
     statements: list[int] = field(default_factory=list)
     locks: list[TableLock] = field(default_factory=list)
     estimated_seconds: float | None = None
+    # as DurationEstimate.default_speed and fast_seconds, for the whole transaction
+    default_speed: bool = False
+    fast_seconds: float | None = None
     notes: list[Note] = field(default_factory=list)
 
 
@@ -340,6 +343,7 @@ def _merge_block_locks(block: TransactionBlock, sa: StatementAnalysis) -> None:
 def _finish_block(block: TransactionBlock, result: ScriptAnalysis) -> None:
     by_index = {sa.statement.index: sa for sa in result.statements}
     seconds: float | None = 0.0
+    fast = 0.0
     upper = False
     for idx in block.statements:
         d = by_index[idx].locks.duration if by_index[idx].locks else None
@@ -347,8 +351,11 @@ def _finish_block(block: TransactionBlock, result: ScriptAnalysis) -> None:
             seconds = None
             break
         seconds += d.seconds
+        fast += d.seconds if d.usual_seconds is None else d.usual_seconds
         upper = upper or (d.default_speed and d.seconds > 0)
     block.estimated_seconds = seconds
+    if seconds and upper:
+        block.default_speed, block.fast_seconds = True, fast if fast < seconds else None
     block.locks.sort(key=lambda l: (-l.level, l.table))
     for lock in block.locks:
         if lock.level < int(LockMode.SHARE):
@@ -358,8 +365,7 @@ def _finish_block(block: TransactionBlock, result: ScriptAnalysis) -> None:
         later = [i for i in block.statements if i > first_idx]
         if later:
             span = msg("süresi bilinmiyor", "duration unknown") if seconds is None else (
-                msg(f"en çok ~{fmt_seconds(seconds)} (varsayılan hızlarla üst sınır)",
-                    f"at most ~{fmt_seconds(seconds)} (upper bound, default speeds)") if upper else f"~{fmt_seconds(seconds)}")
+                fmt_upper_bound(seconds, fast) if upper else f"~{fmt_seconds(seconds)}")
             block.notes.append(Note(
                 "LOCK_HELD_ACROSS_STATEMENTS",
                 msg(f"{lock.table}: {lock.mode} kilidi {first}'de alınıp transaction sonuna kadar "

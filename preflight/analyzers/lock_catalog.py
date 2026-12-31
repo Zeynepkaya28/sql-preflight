@@ -542,6 +542,13 @@ class Throughput:
         """``source`` for display, in the current language."""
         return msg("varsayılan", "default") if self.source == "varsayılan" else self.source
 
+    def usual_for(self, key: str) -> float | None:
+        """The speed without a margin: production's median if measured, FAST_SERVER's for a built-in speed, the value
+        itself if set in .preflight.toml. None for a measured speed without a median (older snapshots)."""
+        if self.is_default(key):
+            return FAST_SERVER.get(key)
+        return self.typical_for(key) if self.source == "ölçüldü" else getattr(self, key)
+
     def is_default(self, key: str) -> bool:
         """Whether ``key`` is the built-in conservative speed: not measured on production and not set
         in .preflight.toml (a [throughput] section may set only some of the values)."""
@@ -575,6 +582,12 @@ class Throughput:
         return {Work.SCAN: self.scan_mb_per_s, Work.INDEX_BUILD: self.index_build_mb_per_s,
                 Work.REWRITE: self.rewrite_mb_per_s}[work]
 
+
+# What the built-in speeds are on a fast server: from the seven quiet benchmark runs on one machine (16 CPUs, NVMe, data mostly
+# in memory). About the medians, except GIN (the lower of two) and DML (the best fit) (benchmarks/RESULTS.md, fast-server figure).
+# About half of the statements took longer than the figure these give, so it is a typical value and no lower bound.
+FAST_SERVER = {"scan_mb_per_s": 1_500.0, "index_key_mb_per_s": 75.0, "gin_mb_per_s": 30.0, "index_build_mb_per_s": 250.0,
+               "rewrite_mb_per_s": 140.0, "dml_rows_per_s": 70_000.0}
 
 DEFAULT_THROUGHPUT = Throughput()
 # Kept for callers that only need the defaults (e.g. the benchmark's calibration table).

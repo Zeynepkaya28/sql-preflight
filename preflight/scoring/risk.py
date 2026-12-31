@@ -17,6 +17,7 @@ from dataclasses import dataclass, field
 from typing import Any
 
 from preflight.analyzers.lock_catalog import LockMode
+from preflight.analyzers.locks import fmt_seconds
 from preflight.common import Severity
 
 
@@ -203,10 +204,15 @@ def assess_statement(sa: Any, thresholds: RiskThresholds = RiskThresholds()) -> 
         locks = sa.locks
         strongest = locks.tables[0]
         seconds = locks.duration.seconds if locks.duration else None
+        fast = locks.duration.fast_seconds if locks.duration else None
+        if fast is not None and fmt_seconds(fast) == fmt_seconds(seconds):
+            fast = None
+        fast_tr = f" (hızlı bir sunucuda, veri bellekteyken ~{fmt_seconds(fast)})" if fast is not None else ""
+        fast_en = f" (~{fmt_seconds(fast)} on a fast server with the data in memory)" if fast is not None else ""
         # the level stays: a cautious answer is not hidden, but the reader learns it is an upper bound
-        upper = msg(" Süre varsayılan (temkinli) hızlarla hesaplandı ve bir üst sınırdır; canlının hızları için "
+        upper = msg(f" Süre varsayılan (temkinli) hızlarla hesaplandı ve bir üst sınırdır{fast_tr}; canlının hızları için "
                     "`preflight calibrate` çalıştırın ya da `.preflight.toml` dosyasına [throughput] ekleyin.",
-                    " The duration uses the default (conservative) speeds and is an upper bound; for production's "
+                    f" The duration uses the default (conservative) speeds and is an upper bound{fast_en}; for production's "
                     "speeds run `preflight calibrate` or add [throughput] to `.preflight.toml`.") \
             if locks.duration is not None and locks.duration.default_speed and seconds else ""
         if strongest.level >= int(LockMode.SHARE) and not strongest.conditional:

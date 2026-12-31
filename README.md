@@ -325,7 +325,10 @@ Every entry in `notes` has a machine-readable `code` and a `message` in the sele
   entries 15 MB/s, GIN values 5 MB/s, other indexes 50 MB/s, rewrite 40 MB/s, DML 20,000 rows/s. In the benchmark real durations were 3–15× shorter (measured
   with a warm cache and no concurrent load). A duration computed with a default speed is therefore shown as an
   upper bound (`at most ~…`), and the lock risk reason says so and how to give production's speeds; the risk
-  level itself does not change. When the snapshot measured the speeds from production's history, the report
+  level itself does not change. In front of it stands what the benchmark's speeds give: `~2 s on a fast server, at most ~16 s`.
+  That figure (scan 1,500 MB/s, B-tree entries 75, GIN values 30, other indexes 250, rewrite 140 MB/s, DML 70,000 rows/s)
+  is for an NVMe disk with the data in memory and is typical, not a lower bound: about half of the benchmark's statements
+  took longer ([details](benchmarks/RESULTS.md#4-duration-estimates-are-too-cautious-315-too-high)). When the snapshot measured the speeds from production's history, the report
   shows two figures: `expected ~… (warm cache)` uses the median of the past runs, and `cautious ~…` the margins below
   (50% of the median, 25% with only one or two runs). The expected figure is a typical value, not a bound; the
   risk level uses the cautious one. The expected figure assumes the data is in memory, as it usually is on a busy

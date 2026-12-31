@@ -14,7 +14,7 @@ from rich.text import Text
 
 from preflight import __version__
 from preflight.analyzers.impact import CascadeNode, ImpactReport, RowEstimate
-from preflight.analyzers.locks import LockReport, fmt_seconds
+from preflight.analyzers.locks import LockReport, fmt_seconds, fmt_upper_bound
 from preflight.analyzers.pipeline import ScriptAnalysis, StatementAnalysis
 from preflight.common import Note, Severity, to_jsonable
 from preflight.metadata.models import Snapshot
@@ -199,8 +199,7 @@ def _lock_rows(grid: Table, locks: LockReport) -> None:
         d = locks.duration
         value = msg("bilinmiyor", "unknown") if d.seconds is None else (
             msg("anlık", "instant") if d.seconds == 0 else
-            msg(f"en çok ~{fmt_seconds(d.seconds)} (varsayılan hızlarla üst sınır)",
-                f"at most ~{fmt_seconds(d.seconds)} (upper bound, default speeds)") if d.default_speed else
+            fmt_upper_bound(d.seconds, d.fast_seconds) if d.default_speed else
             # the medians come from production's history, mostly with the data in memory: with cold caches
             # the benchmark's statements took 1.3x longer at the median, up to 4x (benchmarks/RESULTS.md)
             msg(f"beklenen ~{fmt_seconds(d.expected_seconds)} (sıcak önbellekte), temkinli ~{fmt_seconds(d.seconds)}",
@@ -333,7 +332,8 @@ def render_check(console: Console, result: ScriptAnalysis, source: str) -> None:
         grid.add_row(msg("İfadeler", "Statements"), ", ".join(f"#{i}" for i in block.statements) or "—")
         grid.add_row(msg("Tutulan kilitler", "Locks held"), "\n".join(f"{l.table}: {l.mode}" for l in block.locks) or "—")
         if block.estimated_seconds is not None:
-            grid.add_row(msg("Tahmini süre", "Estimated duration"), f"~{fmt_seconds(block.estimated_seconds)}")
+            grid.add_row(msg("Tahmini süre", "Estimated duration"), fmt_upper_bound(block.estimated_seconds, block.fast_seconds)
+                         if block.default_speed else f"~{fmt_seconds(block.estimated_seconds)}")
         parts: list[Any] = [grid]
         if block.notes:
             parts.append(_notes_text(block.notes))
