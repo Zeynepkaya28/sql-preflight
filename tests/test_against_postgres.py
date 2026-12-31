@@ -1,11 +1,11 @@
-"""About 6,200 statements and short scripts, run on PostgreSQL 18 and compared with the report:
+"""About 6,400 statements and short scripts, run on PostgreSQL 18 and compared with the report:
 
 - a statement that PostgreSQL refuses is reported as one that fails, and no other statement is;
 - every lock PostgreSQL takes on a table, view or sequence is in the report.
 
 The schema is in fixtures/against_postgres.sql, the statements in fixtures/against_postgres.txt,
 refused_queries.txt, calls_and_options.txt, scripts_that_follow.txt, sessions_and_options.txt, types_and_inheritance.txt,
-writes_partitions_functions.txt, renamed_tables.txt, code_and_names.txt and other_names.txt, one script per line. What the report leaves out on purpose is listed here with the reason, and a line that no longer needs its entry fails too.
+writes_partitions_functions.txt, renamed_tables.txt, code_and_names.txt, other_names.txt and texts_and_foreign_tables.txt, one script per line. What the report leaves out on purpose is listed here with the reason, and a line that no longer needs its entry fails too.
 """
 
 from __future__ import annotations
@@ -26,7 +26,7 @@ from preflight.metadata.snapshot import take_snapshot
 from preflight.parser import parse
 
 STATEMENTS = [line for name in ("against_postgres.txt", "refused_queries.txt", "calls_and_options.txt", "scripts_that_follow.txt", "sessions_and_options.txt",
-                                                 "types_and_inheritance.txt", "writes_partitions_functions.txt", "renamed_tables.txt", "code_and_names.txt", "other_names.txt") for line in (FIXTURES / name).read_text(encoding="utf-8").splitlines()]
+                                                 "types_and_inheritance.txt", "writes_partitions_functions.txt", "renamed_tables.txt", "code_and_names.txt", "other_names.txt", "texts_and_foreign_tables.txt") for line in (FIXTURES / name).read_text(encoding="utf-8").splitlines()]
 RELATIONS = "SELECT c.oid, n.nspname || '.' || c.relname, c.relkind::text FROM pg_class c JOIN pg_namespace n ON n.oid = c.relnamespace " \
             "WHERE n.nspname IN ('g', 'g2')"
 RELATIONS_NOW = RELATIONS.split("WHERE")[0] + "WHERE c.oid = ANY(%s::oid[])"        # the script can rename the schema too
@@ -56,6 +56,19 @@ NOT_REPORTED = {
                      "CREATE PROCEDURE prc(a date) LANGUAGE sql AS 'SELECT 1'; DROP PROCEDURE prc"], "a name without a schema counts as there when any schema has it, and as unique"),
     "CREATE PROCEDURE zp(a comp) LANGUAGE plpgsql AS 'BEGIN END'; CALL zp(1)": TYPES,
     **dict.fromkeys(["EXPLAIN ANALYZE EXECUTE nosuch"], SESSION),
+    **dict.fromkeys(["SELECT cursor_to_xml('nosuch', 1, true, false, '')", "SELECT pg_get_serial_sequence('g.s', 'nosuch')", "SELECT query_to_xml('SELECT * FROM g.lone FOR UPDATE', true, false, '')",
+                     "ALTER TEXT SEARCH CONFIGURATION tsc ADD MAPPING FOR url WITH simple"], VALUES),
+    **dict.fromkeys(["CREATE COLLATION zc FROM \"C\"; ALTER TABLE xst ALTER t TYPE text COLLATE zc; DROP COLLATION zc",
+                     "CREATE TABLE z(a text, v tsvector GENERATED ALWAYS AS (to_tsvector('g.tsc', a)) STORED); DROP TEXT SEARCH CONFIGURATION tsc"],
+                    "what depends on a collation or a text search configuration is not in the snapshot"),
+    **dict.fromkeys(["SET search_path = g2; DROP STATISTICS xst_s", "SET search_path = g2; CREATE TABLE z(a text COLLATE coll)", "SET search_path = g2; SELECT to_tsvector('tsc', 'x')",
+                     "CREATE PROCEDURE g2.zp(a int) LANGUAGE sql AS 'SELECT 1'; CALL zp(1)"], "a name without a schema counts as there when any schema has it"),
+    **dict.fromkeys(["SET default_text_search_config = 'nosuch'", "SET default_table_access_method = zheap; CREATE TABLE z(a int)"], "values of settings that are texts are not checked"),
+    **dict.fromkeys(["CREATE FOREIGN TABLE zf(a int, b int) SERVER srv; ALTER TABLE qp ATTACH PARTITION zf FOR VALUES IN(7)",
+                     "CREATE FOREIGN TABLE zf(a int, b int) SERVER srv; ALTER TABLE q ATTACH PARTITION zf FOR VALUES FROM(300) TO(400)",
+                     "CREATE PROCEDURE zp(INOUT a int) LANGUAGE plpgsql AS 'BEGIN a := 1; END'; CALL zp(NULL); CALL zp()", "CREATE TYPE zr AS RANGE(subtype=int4); DROP TYPE zr; SELECT zr(1,2)"], SCRIPT),
+    "CREATE PROCEDURE zp(a int, b int DEFAULT 1) LANGUAGE plpgsql AS 'BEGIN INSERT INTO g.lone VALUES(a,b); COMMIT; END'; CALL zp(b => 2, a => 1)":
+        "COMMIT in a procedure only fails when the script runs in one transaction",
     **dict.fromkeys(["PREPARE a AS SELECT 1; EXECUTE a; DROP TABLE lone"], "after EXECUTE the report only warns: what the statement does is not worked out"),
     **dict.fromkeys(["DECLARE c CURSOR FOR SELECT * FROM lone FOR UPDATE; FETCH c; DELETE FROM lone WHERE CURRENT OF c",
                      "CREATE TABLE z PARTITION OF q FOR VALUES FROM(300) TO(400); INSERT INTO z VALUES(500,1)"], DATA),

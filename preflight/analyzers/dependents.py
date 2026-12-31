@@ -414,6 +414,10 @@ class ScriptObjects:
         elif isinstance(node, ast.DefineStmt) and node.kind == kinds.OBJECT_AGGREGATE:
             self.functions_created.add(node.defnames[-1].sval)
             self.other_functions_created.add(node.defnames[-1].sval)
+        elif isinstance(node, ast.CreateRangeStmt):         # its constructor functions have the name of the type and of its multirange
+            named = [p.arg.names[-1].sval for p in node.params or () if p.defname == "multirange_type_name" and isinstance(p.arg, ast.TypeName)]
+            self.functions_created |= {node.typeName[-1].sval, *named}
+            self.other_functions_created |= {node.typeName[-1].sval, *named}
         elif isinstance(node, ast.CreatePolicyStmt):
             self.named["POLICY", resolver.relation(TableRef(node.table.relname, node.table.schemaname))[0], node.policy_name] = True
         elif isinstance(node, ast.ExplainStmt) and isinstance(node.query, ast.CreateTableAsStmt):

@@ -42,6 +42,7 @@ _OBJECTS = {
 _IN_SCHEMAS = {"collation", "statistics", "text search configuration", "text search dictionary"}
 # functions whose first argument is a configuration when they are given this many
 _CONFIGURED = {"to_tsvector": {2}, "to_tsquery": {2}, "plainto_tsquery": {2}, "phraseto_tsquery": {2}, "websearch_to_tsquery": {2}, "ts_headline": {4}}
+_CASTS = {"regconfig": "text search configuration", "regdictionary": "text search dictionary", "regcollation": "collation"}
 _PART = re.compile(r'\s*(?:"((?:[^"]|"")+)"|([^".\s]+))\s*(?:\.|$)')
 Name = tuple[str, ...]
 
@@ -234,8 +235,8 @@ def _wanted(c: "_Check", node: Any) -> Iterator[tuple[str, Name]]:
             yield "collation", _parts(n.collname)
         elif isinstance(n, (ast.IndexElem, ast.PartitionElem)) and n.collation:
             yield "collation", _parts(n.collation)
-        elif isinstance(n, ast.TypeCast) and n.typeName.names[-1].sval == "regconfig":
-            yield from _configuration(n.arg)
+        elif isinstance(n, ast.TypeCast) and (kind := _CASTS.get(n.typeName.names[-1].sval)) and not n.typeName.arrayBounds:
+            yield from ((kind, name) for _, name in _configuration(n.arg))
         elif isinstance(n, ast.FuncCall) and len(n.args or ()) in _CONFIGURED.get(n.funcname[-1].sval, ()) and not c.o.functions_created & {n.funcname[-1].sval}:
             yield from _configuration(n.args[0])
         elif isinstance(n, ast.FuncCall) and n.funcname[-1].sval == "ts_headline" and len(n.args or ()) == 3 and _is_tsquery(n.args[2]):

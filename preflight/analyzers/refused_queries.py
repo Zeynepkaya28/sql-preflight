@@ -1137,6 +1137,9 @@ def check(c: "_Check", node: Any) -> None:
     elif isinstance(node, ast.CallStmt):
         given = [queries.expression(x.arg if isinstance(x, ast.NamedArgExpr) else x, _Level([])) for x in node.funccall.args or ()]
         refused_calls.check(queries, node.funccall, given, procedure=True)
+        if any(isinstance(n, ast.SubLink) for n in refused_shape.nodes(node.funccall.args)):
+            c.fails("NOT_ALLOWED_HERE", msg("CALL'ın argümanında alt sorgu olamaz; ifade hata verir. Değeri önce bir değişkene alın.",
+                                            "An argument of CALL cannot have a subquery; the statement fails. Put the value into a variable first."))
         queries.finish()
     elif isinstance(node, (ast.CreatePolicyStmt, ast.AlterPolicyStmt)):
         level = _Level([queries.table(node.table, {})])

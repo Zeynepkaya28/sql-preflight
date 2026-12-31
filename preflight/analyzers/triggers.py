@@ -12,6 +12,7 @@
 
 from __future__ import annotations
 
+from preflight.analyzers.functions import queries_in_texts
 from preflight.i18n import msg
 
 import functools
@@ -117,6 +118,11 @@ def _absorb_sql(result: FunctionBodyAnalysis, sql: str) -> None:
         for fn in stmt.functions_called:
             if fn not in result.calls:
                 result.calls.append(fn)
+        for _, query in queries_in_texts(stmt.sql):
+            if query is None:
+                result.dynamic_sql = True
+            else:
+                _absorb_sql(result, query)
         if _changes_path(stmt):
             result.changes_path = True
         if any(w.operation in ROW_OPERATIONS for w in stmt.modifications):

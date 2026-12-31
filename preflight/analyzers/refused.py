@@ -40,6 +40,11 @@ _TABLES_ONLY = {"AT_AddColumn", "AT_DropColumn", "AT_AlterColumnType", "AT_SetNo
                 "AT_SetLogged", "AT_SetUnLogged", "AT_DropExpression", "AT_EnableTrig", "AT_EnableAlwaysTrig", "AT_EnableReplicaTrig",
                 "AT_DisableTrig", "AT_EnableTrigAll", "AT_DisableTrigAll", "AT_EnableTrigUser", "AT_DisableTrigUser", "AT_EnableRule",
                 "AT_EnableAlwaysRule", "AT_EnableReplicaRule", "AT_DisableRule"}
+# and those that a foreign table does not take (measured on PostgreSQL 18)
+_NOT_FOREIGN = {"AT_EnableRowSecurity", "AT_DisableRowSecurity", "AT_ForceRowSecurity", "AT_NoForceRowSecurity", "AT_SetLogged", "AT_SetUnLogged", "AT_ClusterOn",
+                "AT_DropCluster", "AT_SetAccessMethod", "AT_SetTableSpace", "AT_SetRelOptions", "AT_ResetRelOptions", "AT_ReplicaIdentity", "AT_EnableRule",
+                "AT_EnableAlwaysRule", "AT_EnableReplicaRule", "AT_DisableRule", "AT_SetCompression", "AT_AddOf", "AT_DropOf", "AT_AttachPartition", "AT_DetachPartition"}
+_KEYS = {"PRIMARY": "PRIMARY KEY", "UNIQUE": "UNIQUE", "EXCLUSION": "EXCLUDE", "FOREIGN": "FOREIGN KEY"}
 # those that a materialized view takes and a view does not
 _NOT_A_VIEW = {"AT_SetStatistics", "AT_SetStorage", "AT_SetCompression", "AT_SetOptions", "AT_ResetOptions", "AT_SetTableSpace",
                "AT_ClusterOn", "AT_DropCluster", "AT_ReplicaIdentity", "AT_SetAccessMethod"}
@@ -751,6 +756,8 @@ class _Check:
                 tr, en = _KIND_NAMES[kind]
                 self.fails("WRONG_OBJECT_KIND", msg(f"{name} {tr}; {wrong[0]} hata verir.", f"{name} is {en}; {wrong[0]} fails."))
             return
+        if kind == "f":
+            self._foreign_table(name, subs)
         have = self.columns(name)
         dropped = {s.target for s in subs if s.raw_type == "AT_DropColumn"}
         added = [s.target for s in subs if s.raw_type == "AT_AddColumn"]
@@ -820,6 +827,17 @@ class _Check:
                     self.missing(f"{column} trigger", name)
         if rewritten:
             self._row_type_used(name)
+
+    def _foreign_table(self, name: str, subs: list[Any]) -> None:
+        """https://www.postgresql.org/docs/18/sql-alterforeigntable.html; ALTER TABLE takes the same."""
+        for s in subs:
+            keys = [_KEYS[k] for k in (*s.details.get("constraints", ()), s.details.get("constraint_type")) if k in _KEYS]
+            if s.raw_type in _NOT_FOREIGN or (s.raw_type == "AT_AlterColumnType" and s.details.get("using")):
+                action = f"{s.action} ... USING" if s.raw_type == "AT_AlterColumnType" else s.action
+                self.fails("WRONG_OBJECT_KIND", msg(f"{name} bir foreign table; {action} hata verir.", f"{name} is a foreign table; {action} fails."))
+            elif keys:
+                self.fails("NOT_SUPPORTED", msg(f"Yabancı tabloda ({name}) {keys[0]} olamaz; ifade hata verir.",
+                                                f"The foreign table {name} cannot have a {keys[0]}; the statement fails."))
 
     def _typed_table(self, name: str, action: str) -> None:
         """A table made with CREATE TABLE ... OF type: its columns are those of the type."""
