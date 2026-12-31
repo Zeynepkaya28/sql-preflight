@@ -1,11 +1,11 @@
-"""About 5,400 statements and short scripts, run on PostgreSQL 18 and compared with the report:
+"""About 6,200 statements and short scripts, run on PostgreSQL 18 and compared with the report:
 
 - a statement that PostgreSQL refuses is reported as one that fails, and no other statement is;
 - every lock PostgreSQL takes on a table, view or sequence is in the report.
 
 The schema is in fixtures/against_postgres.sql, the statements in fixtures/against_postgres.txt,
-refused_queries.txt, calls_and_options.txt, scripts_that_follow.txt, sessions_and_options.txt, types_and_inheritance.txt and
-writes_partitions_functions.txt, one script per line. What the report leaves out on purpose is listed here with the reason, and a line that no longer needs its entry fails too.
+refused_queries.txt, calls_and_options.txt, scripts_that_follow.txt, sessions_and_options.txt, types_and_inheritance.txt,
+writes_partitions_functions.txt, renamed_tables.txt, code_and_names.txt and other_names.txt, one script per line. What the report leaves out on purpose is listed here with the reason, and a line that no longer needs its entry fails too.
 """
 
 from __future__ import annotations
@@ -26,7 +26,7 @@ from preflight.metadata.snapshot import take_snapshot
 from preflight.parser import parse
 
 STATEMENTS = [line for name in ("against_postgres.txt", "refused_queries.txt", "calls_and_options.txt", "scripts_that_follow.txt", "sessions_and_options.txt",
-                                                 "types_and_inheritance.txt", "writes_partitions_functions.txt", "renamed_tables.txt", "code_and_names.txt") for line in (FIXTURES / name).read_text(encoding="utf-8").splitlines()]
+                                                 "types_and_inheritance.txt", "writes_partitions_functions.txt", "renamed_tables.txt", "code_and_names.txt", "other_names.txt") for line in (FIXTURES / name).read_text(encoding="utf-8").splitlines()]
 RELATIONS = "SELECT c.oid, n.nspname || '.' || c.relname, c.relkind::text FROM pg_class c JOIN pg_namespace n ON n.oid = c.relnamespace " \
             "WHERE n.nspname IN ('g', 'g2')"
 RELATIONS_NOW = RELATIONS.split("WHERE")[0] + "WHERE c.oid = ANY(%s::oid[])"        # the script can rename the schema too
@@ -37,15 +37,24 @@ ARGUMENTS = "what the functions of a trigger, an aggregate, an operator or an ex
 BODY = "the shadow database checks the body of a function"
 SCRIPT = "what the script made of it earlier is not followed this far"
 VALUES = "what a constant argument means to the function is not checked"
-PROCEDURE = "procedures are not checked"
 VIEW = "the NOT NULL columns under a view are not checked"
 UNKNOWN = "the name is not in the snapshot: the report says so and the gate does not let it pass"
 ONE_TRANSACTION = "without BEGIN it depends on how the script is run: the report warns (NEW_ENUM_VALUE)"
 MAYBE = "which of the joined tables a column of the view belongs to is not worked out: the report warns that the statement may fail"
 SESSION = "the session, or the tool that runs the script, may have it: the report warns that the statement may fail"
 ONE_BLOCK = "it only fails when the script runs in one transaction: with a BEGIN in the script see test_refused_session.py"
-SERVER = "the snapshot does not have the languages, encodings and files of the server"
+SERVER = "the snapshot does not have the encodings and files of the server"
 NOT_REPORTED = {
+    **dict.fromkeys(["DO $$BEGIN PERFORM id FROM g.p ORDER BY t COLLATE nosuch; END$$", "DO $$BEGIN CALL g.prc(now()); END$$"],
+                    "which statements of a body run depends on the data, and it can catch their errors: they are not judged"),
+    **dict.fromkeys(["DROP FOREIGN DATA WRAPPER fw", "CREATE FOREIGN TABLE z(a int) SERVER srv; DROP SERVER srv", "CREATE USER MAPPING FOR CURRENT_USER SERVER srv; DROP SERVER srv",
+                     "CREATE TABLE z(a text COLLATE coll); DROP COLLATION coll"], "what depends on a server, a wrapper and a collation is not in the snapshot"),
+    **dict.fromkeys(["DROP FOREIGN DATA WRAPPER fw CASCADE; CREATE FOREIGN TABLE z(a int) SERVER srv", "CREATE EXTENSION btree_gist; CREATE TABLE z(a int) USING nosuch",
+                     "ALTER PROCEDURE prc(int, text) RENAME TO prc2; CALL prc2(now())", "CREATE LANGUAGE plpgsql",
+                     "CREATE TABLE sp(a int) PARTITION BY RANGE(a); CREATE FOREIGN TABLE z PARTITION OF sp FOR VALUES FROM(0) TO(4) SERVER srv; CREATE TABLE z2 PARTITION OF sp FOR VALUES FROM(1) TO(6)"], SCRIPT),
+    **dict.fromkeys(["CREATE STATISTICS zs(ndistinct) ON a,b FROM xst; ALTER STATISTICS zs SET SCHEMA g2; DROP STATISTICS zs",
+                     "CREATE PROCEDURE prc(a date) LANGUAGE sql AS 'SELECT 1'; DROP PROCEDURE prc"], "a name without a schema counts as there when any schema has it, and as unique"),
+    "CREATE PROCEDURE zp(a comp) LANGUAGE plpgsql AS 'BEGIN END'; CALL zp(1)": TYPES,
     **dict.fromkeys(["EXPLAIN ANALYZE EXECUTE nosuch"], SESSION),
     **dict.fromkeys(["PREPARE a AS SELECT 1; EXECUTE a; DROP TABLE lone"], "after EXECUTE the report only warns: what the statement does is not worked out"),
     **dict.fromkeys(["DECLARE c CURSOR FOR SELECT * FROM lone FOR UPDATE; FETCH c; DELETE FROM lone WHERE CURRENT OF c",
@@ -58,7 +67,6 @@ NOT_REPORTED = {
                      "CREATE OPERATOR === (LEFTARG=int, RIGHTARG=int, FUNCTION=int4eq); SELECT 1===1; DROP OPERATOR ===(int,int); SELECT 1===1",
                      "CREATE CAST (comp AS text) WITH INOUT; DROP CAST (comp AS text); DROP CAST (comp AS text)",
                      "CREATE FUNCTION zf(int) RETURNS int LANGUAGE sql AS 'SELECT 1'; ALTER FUNCTION zf(int) SET SCHEMA g2; SELECT zf(1)"], SCRIPT),
-    **dict.fromkeys(["CREATE PROCEDURE zp(int) LANGUAGE sql AS 'SELECT 1'; CALL zp()"], PROCEDURE),
     **dict.fromkeys(["CREATE AGGREGATE za(int)(SFUNC=int4pl, STYPE=int); SELECT za(a) FROM lone; DROP AGGREGATE za(int); SELECT za(a) FROM lone"], "a call of an unknown aggregate may have changed something: the report warns"),
     **dict.fromkeys(["DECLARE c CURSOR FOR SELECT id FROM vw; DROP TABLE p CASCADE",
                      "DECLARE c CURSOR FOR SELECT id FROM vw; TRUNCATE p CASCADE",
@@ -69,15 +77,10 @@ NOT_REPORTED = {
                      "DECLARE c CURSOR FOR SELECT a FROM upv; TRUNCATE lone"], "the plan of the cursor may leave the table out, or it is read through a view: the report warns"),
     **dict.fromkeys(["CREATE MATERIALIZED VIEW m2 AS SELECT 1 AS a WITH NO DATA; CREATE VIEW v2 AS SELECT * FROM m2; SELECT * FROM v2"], "whether the query really reads what is under the view is not worked out: the report warns"),
     **dict.fromkeys(["SELECT * FROM p TABLESAMPLE nosuch(1)",
-                     "CREATE TABLE z(a int) USING nosuch",
-                     "ALTER TABLE lone SET ACCESS METHOD nosuch",
-                     "CREATE MATERIALIZED VIEW z USING nosuch AS SELECT 1 AS a",
                      "CREATE EXTENSION btree_gist; CREATE TABLE z(a int, b int, PRIMARY KEY(a, b WITHOUT OVERLAPS))"], "an extension could have added it: the report warns"),
     **dict.fromkeys(["CREATE EXTENSION btree_gist; CREATE TABLE z(a int, b int4range, PRIMARY KEY(a, b WITHOUT OVERLAPS)); CREATE TABLE y(a int, b int4range, FOREIGN KEY(a, b) REFERENCES z)",
                      "CREATE EXTENSION btree_gist; CREATE TABLE z(a int, b int4range, PRIMARY KEY(a, b WITHOUT OVERLAPS)); CREATE TABLE y(a int, b int4range, FOREIGN KEY(a, PERIOD b) REFERENCES z ON DELETE CASCADE)"], "foreign keys with PERIOD are not checked"),
-    **dict.fromkeys(["CREATE FOREIGN TABLE z(a int) SERVER nosuch",
-                     "CREATE FOREIGN TABLE z(LIKE p) SERVER nosuch",
-                     "CREATE ACCESS METHOD m2 TYPE TABLE HANDLER nosuch"], "foreign servers and access methods are not in the snapshot: the report says that the statement is not analyzed"),
+    **dict.fromkeys(["CREATE ACCESS METHOD m2 TYPE TABLE HANDLER nosuch"], "the handler of a new access method is not checked: the report says that the statement is not analyzed"),
     **dict.fromkeys(["CREATE MATERIALIZED VIEW m2 AS SELECT 1 AS a; CREATE UNIQUE INDEX k ON m2(a); DROP INDEX k; REFRESH MATERIALIZED VIEW CONCURRENTLY m2"], SCRIPT),
     **dict.fromkeys(["SELECT * FROM p TABLESAMPLE system(200)",
                      'SELECT JSON_VALUE(\'{"a":1}\'::jsonb, \'$..a\')',
@@ -119,7 +122,8 @@ NOT_REPORTED = {
                      "SET TRANSACTION READ ONLY; SELECT id FROM p FOR UPDATE", "SET TRANSACTION READ ONLY; CREATE TEMP TABLE z(a int)",
                      "SET TRANSACTION READ ONLY; SELECT nextval('s_id_seq')", "SELECT 1; SET TRANSACTION READ ONLY; SET TRANSACTION READ WRITE",
                      "SET transaction_read_only = on; INSERT INTO lone(a) VALUES(1)"], ONE_BLOCK),
-    **dict.fromkeys(["COPY p TO STDOUT WITH (ENCODING 'nosuch')", "DO LANGUAGE nosuch 'x'", "LOAD 'nosuch'"], SERVER),
+    **dict.fromkeys(["COPY p TO STDOUT WITH (ENCODING 'nosuch')",
+                     "LOAD 'nosuch'"], SERVER),
     "CREATE TABLE z(a int REFERENCES q); ALTER TABLE z DROP CONSTRAINT z_a_fkey1": "PostgreSQL gives a foreign key to a partitioned table more constraints, whose names are not followed",
     "CREATE CONSTRAINT TRIGGER ct AFTER INSERT ON lone FOR EACH ROW EXECUTE FUNCTION trf(); ALTER TABLE lone DROP CONSTRAINT ct": "the constraint of a constraint trigger is not followed",
     "CREATE TABLE z(id serial); DROP SEQUENCE z_id_seq CASCADE; INSERT INTO z DEFAULT VALUES": "the NOT NULL columns of a new table are not checked in INSERT",
@@ -149,7 +153,6 @@ NOT_REPORTED = {
     "CREATE TABLE zt(a int4, b int8, c float8, d bool, e timestamptz, f bpchar, g \"char\", h name, i oid, j regclass, k xid8, l tsvector, m int4range, n int4multirange, o record)": "pseudo-types",
     "CREATE TYPE zz AS RANGE (subtype=int4); CREATE TABLE zt(a zz, b zzmultirange, c zz_multirange)": "names of multirange types are not checked",
     "CREATE FUNCTION zf(a p.nope%TYPE) RETURNS int LANGUAGE sql AS 'SELECT 1'": "%TYPE is not followed",
-    "CREATE FUNCTION zf() RETURNS int LANGUAGE nosuchlang AS 'x'": "the snapshot has no list of languages",
     "CREATE TABLE z PARTITION OF q FOR VALUES FROM (200) TO (300); DROP TABLE z; CREATE TABLE z2 PARTITION OF q FOR VALUES FROM (250) TO (400)":
         "the foreign key to the parent also holds a partition that the script creates",
     "CREATE TABLE n(a text) PARTITION BY RANGE(a); CREATE TABLE n1 PARTITION OF n FOR VALUES FROM ('a') TO ('m'); CREATE TABLE n2 PARTITION OF n FOR VALUES FROM ('b') TO ('z')":
@@ -176,8 +179,7 @@ NOT_REPORTED = {
     **dict.fromkeys(["SELECT 1/0", "SELECT id FROM p WHERE ts > now() - '30 dayz'::interval",
                      "SELECT id FROM p WHERE extract(nosuch FROM ts)=1"], "what a function, an interval or a division by a constant 0 gives is not worked out"),
     **dict.fromkeys(["SELECT array_append(ARRAY[1],'x') FROM p", "SELECT ts::date+'1 day' FROM p LIMIT 1", "SELECT '1 day'-ts FROM p", "SELECT sum('5')"], TYPES),
-    **dict.fromkeys(["SELECT id FROM p WHERE t COLLATE \"nosuch\" = 'x'", 'SELECT id FROM p ORDER BY t COLLATE "nosuch"', 'CREATE TABLE z(a text COLLATE "nosuch")',
-                     'CREATE INDEX ON p(t COLLATE "nosuch")', "SELECT p.* FROM p TABLESAMPLE nosuch(1)"], "the snapshot has no list of collations and sampling methods"),
+    **dict.fromkeys(["SELECT p.* FROM p TABLESAMPLE nosuch(1)"], "a sampling method is a function, which an extension could have added: the report warns"),
     **dict.fromkeys(["SELECT p.id, count(*) FROM p GROUP BY p", "SELECT f2.u, count(*) FROM p LEFT JOIN f2 USING(u) GROUP BY p.u"],
                     "GROUP BY of a whole row, or of a column with the same name in another table"),
     **dict.fromkeys(["SELECT p.id FROM p LEFT JOIN f ON f.p_id=p.id WHERE p.id>5 FOR UPDATE LIMIT 1", "SELECT p.id FROM p LEFT JOIN (SELECT p_id FROM f) f ON f.p_id=p.id FOR UPDATE",
@@ -189,14 +191,12 @@ NOT_REPORTED = {
     **dict.fromkeys(["SELECT date_trunc('nosuch', ts) FROM p",
                      'SELECT json_build_object(1) FROM p',
                      'SELECT nextval(5)',
-                     "SELECT pg_total_relation_size('nosuch')",
-                     "SELECT to_tsvector('nosuch', t) FROM p"], VALUES),
+                     "SELECT pg_total_relation_size('nosuch')"], VALUES),
     **dict.fromkeys(["SELECT lag(id, 1, 'x') OVER (ORDER BY id) FROM p",
                      "SELECT array_position(y, 'zz') FROM ucc"], TYPES),
     **dict.fromkeys(['SELECT gen_random_uuid(1)',
                      "SELECT digest(id, 'sha256') FROM p"], ARGUMENTS),
     **dict.fromkeys(['SELECT tkf(f) FROM f'], ARGUMENTS),
-    **dict.fromkeys(['SELECT make_interval(dayz => 5)'], "calls with named arguments are not checked"),
     **dict.fromkeys(['UPDATE p SET u = length(t), t = upper(t)',
                      'CREATE UNIQUE INDEX zi ON p(lower(t)); ALTER TABLE p ADD CONSTRAINT zc UNIQUE USING INDEX zi'], DATA),
     **dict.fromkeys(["CREATE FUNCTION zf(a int) RETURNS int LANGUAGE sql AS 'SELECT a'; CREATE FUNCTION zf(a text) RETURNS int LANGUAGE sql AS 'SELECT 1'; DROP FUNCTION zf",
@@ -209,9 +209,7 @@ NOT_REPORTED = {
                      "CREATE FUNCTION zf() RETURNS int LANGUAGE sql AS 'SELECT count(*) FROM nosuch'",
                      'CREATE FUNCTION zf() RETURNS int LANGUAGE sql BEGIN ATOMIC SELECT nope FROM p; END',
                      "CREATE FUNCTION zf() RETURNS int LANGUAGE plpgsql AS 'BEGIN RETRUN 1; END'"], BODY),
-    **dict.fromkeys(["CREATE PROCEDURE zp(a int) LANGUAGE sql AS 'INSERT INTO g.lone VALUES(a)'; CALL zp()"], PROCEDURE),
     **dict.fromkeys(["SET lock_timout = '5s'"], "a server can have settings of its own: the report only warns"),
-    **dict.fromkeys(['DROP STATISTICS nosuch'], "the snapshot has no list of extended statistics"),
     "CREATE TABLE z(LIKE lone, a int)": "a column that LIKE brings too",
     "CREATE SEQUENCE zs MAXVALUE 100; ALTER SEQUENCE zs RESTART 200": "the limits of a sequence that the script creates are not kept",
     **dict.fromkeys(["REINDEX INDEX nope"], UNKNOWN),

@@ -87,10 +87,16 @@ def test_the_views_postgres_ships_with_have_no_errors_and_the_right_columns(db):
     ("CREATE TABLE z(a int) TABLESPACE nosuch", "DOES_NOT_EXIST"),
     ("CREATE POLICY pol ON p", "ALREADY_EXISTS"),
     ("SELECT nope FROM vw", "DOES_NOT_EXIST"),
+    ('CREATE TABLE z(a text COLLATE "nosuch")', "DOES_NOT_EXIST"),
+    ("DO LANGUAGE nosuch 'x'", "DOES_NOT_EXIST"),
+    ("CREATE FOREIGN TABLE z(a int) SERVER nosuch", "DOES_NOT_EXIST"),
+    ("CREATE SERVER z FOREIGN DATA WRAPPER nosuch", "DOES_NOT_EXIST"),
+    ("DROP STATISTICS nosuch", "DOES_NOT_EXIST"),
+    ("SELECT to_tsvector('nosuch', t) FROM p", "DOES_NOT_EXIST"),
 ])
 def test_an_older_snapshot_without_the_names_reports_nothing_about_them(snap, sql, code):
     data = snap.to_dict()
-    for name in ("roles", "tablespaces", "type_names", "other_functions", "policies", "own_operators", "own_arithmetic", "relation_names", "schema_names"):
+    for name in ("roles", "tablespaces", "type_names", "other_functions", "policies", "own_operators", "own_arithmetic", "relation_names", "schema_names", "other_names"):
         data.pop(name, None)
     for view in data["views"]:
         view.pop("columns", None)

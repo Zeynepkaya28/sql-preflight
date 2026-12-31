@@ -1,5 +1,22 @@
 # Changelog
 
+## Unreleased
+
+### Added
+
+- **More names that do not exist** are now an error: collations, languages, foreign servers and wrappers, access methods, extended statistics, text search configurations and dictionaries. They need a new snapshot; with an older one
+  they stay as they were.
+- **`CALL` and named arguments are checked**: the number, names and types of the arguments (`CALL p('x')`, `make_interval(dayz => 5)`), also of procedures and functions that the script creates, renames or drops.
+- **`EXECUTE` of a constant is read** like any other statement in `DO` blocks, functions and triggers, also when the text is put together from constants with `||`, `concat()`, `format()`, `quote_ident()` and `quote_literal()`. An
+  `EXECUTE` of a variable still makes the locks unknown.
+- `CREATE FOREIGN TABLE` is analyzed: its names, columns and locks, constraints that a foreign table cannot have, and a partition of a table with a unique index.
+- `CREATE OR REPLACE` of a function or procedure that removes the `DEFAULT` of a parameter, and a constant that is not a label of the enum that a function of the database takes, are reported.
+
+### Fixed
+
+- **A missed warning**: `RETURN QUERY EXECUTE` in a function was not recognized as dynamic SQL, so its locks were not called unknown.
+- **False errors**: the options of `ALTER TEXT SEARCH DICTIONARY`, `ALTER OPERATOR` and `CREATE TYPE ... AS RANGE` were read as the names of types.
+
 ## 0.4.63
 
 ### Added

@@ -746,6 +746,10 @@ def _describe(stmt: ast.Node) -> tuple[str, StatementCategory, DdlInfo | None, l
             )
         return ddl.operation, StatementCategory.DDL, ddl, notes
 
+    if isinstance(stmt, ast.CreateForeignTableStmt):
+        _, category, ddl, notes = _describe(stmt.base)
+        return "CREATE FOREIGN TABLE", category, dataclasses.replace(ddl, operation="CREATE FOREIGN TABLE", object_type="FOREIGN TABLE"), notes
+
     if isinstance(stmt, ast.CreateStmt):
         target = _range_var(stmt.relation)
         opts: dict[str, Any] = {"if_not_exists": bool(stmt.if_not_exists), **_temporary(stmt.relation, stmt.oncommit)}

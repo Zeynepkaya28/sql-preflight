@@ -277,7 +277,26 @@ def _dropped(c: "_Check", node: ast.DropStmt) -> None:
                 _fails(c, "WRONG_OBJECT_KIND", f"{name} bir foreign table değil", f"{name} is not a foreign table")
 
 
+_K = enums.ConstrType
+_NOT_FOREIGN = {_K.CONSTR_PRIMARY: "PRIMARY KEY", _K.CONSTR_UNIQUE: "UNIQUE", _K.CONSTR_EXCLUSION: "EXCLUDE", _K.CONSTR_FOREIGN: "FOREIGN KEY"}
+
+
+def _new_foreign_table(c: "_Check", node: Any) -> None:
+    """https://www.postgresql.org/docs/18/sql-createforeigntable.html"""
+    name = node.base.relation.relname
+    for k in _all(node.base.tableElts):
+        if isinstance(k, ast.Constraint) and k.contype in _NOT_FOREIGN:
+            _fails(c, "NOT_SUPPORTED", f"Yabancı tabloda ({name}) {_NOT_FOREIGN[k.contype]} olamaz", f"The foreign table {name} cannot have a {_NOT_FOREIGN[k.contype]}")
+    for parent in node.base.inhRelations or () if node.base.partbound is not None else ():
+        table = c.table(on := c.r.relation(TableRef(parent.relname, parent.schemaname))[0])
+        if table is not None and any(i.is_unique and c.taken(f"{table.schema}.{i.name}") for i in table.indexes):
+            _fails(c, "NOT_SUPPORTED", f"{on} üzerinde unique bir indeks var; bölümü yabancı bir tablo olamaz", f"{on} has a unique index; a foreign table cannot be a partition of it")
+
+
 def _foreign_table(c: "_Check", node: Any) -> None:
+    if isinstance(node, ast.CreateForeignTableStmt):
+        _new_foreign_table(c, node)
+        return
     kind = getattr(node, "renameType", None) or getattr(node, "objectType", None) or getattr(node, "objtype", None)
     relation = getattr(node, "relation", None)
     if isinstance(node, (ast.AlterTableStmt, ast.RenameStmt, ast.AlterObjectSchemaStmt)) and kind == _OBJ.OBJECT_FOREIGN_TABLE and relation is not None:

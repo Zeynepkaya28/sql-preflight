@@ -167,6 +167,10 @@ class ScriptObjects:
         self.bounds: dict[str, tuple[str, str]] = {}        # partition -> (parent, FOR VALUES ...), as the script left them
         self.roles_changed: dict[str, bool] = {}            # created / dropped
         self.tablespaces_changed: dict[str, bool] = {}
+        self.other_names: dict[tuple[str, str], bool] = {}  # (kind, name) of refused_other_names.py -> created / dropped
+        self.dropped_any = False
+        self.statistics_on: dict[str, tuple[str, frozenset[str]]] = {}     # those the script made or renamed: table and columns
+        self.names_unsure: set[str] = set()     # the kinds of other_names of which something may have come or gone unseen
         self.opaque = False
         self._mentions: dict[str, frozenset[str] | None] = {}
 
@@ -283,7 +287,7 @@ class ScriptObjects:
 
     def note(self, stmt: Any, resolver: "Resolver") -> None:
         """Called after a statement was analyzed."""
-        from preflight.analyzers import own_functions, refused_options, refused_types
+        from preflight.analyzers import own_functions, refused_options, refused_other_names, refused_types
 
         node = parse_sql(stmt.sql)[0].stmt
         if getattr(node, "if_not_exists", False) and isinstance(node, (ast.CreateStmt, ast.IndexStmt, ast.CreateSeqStmt)):
@@ -297,6 +301,7 @@ class ScriptObjects:
         if isinstance(node, ast.AlterTableStmt):
             table = resolver.relation(TableRef(node.relation.relname, node.relation.schemaname))[0]
             before = self.columns_of(resolver.table(table), table)
+        refused_other_names.note(self, node, resolver)
         self._note(stmt, node, resolver)
         own_names.note(self, node, resolver, before)
         constraint_names.note(self, node, resolver, before)
@@ -355,10 +360,10 @@ class ScriptObjects:
         ddl = stmt.ddl
         if ddl is None or not stmt.functions_called:
             return
-        if ddl.operation in {"CREATE TABLE", "CREATE INDEX", "ALTER TABLE"} and ddl.target_table is not None:
+        if ddl.operation in {"CREATE TABLE", "CREATE FOREIGN TABLE", "CREATE INDEX", "ALTER TABLE"} and ddl.target_table is not None:
             if ddl.subcommands and all(s.raw_type == "AT_AlterColumnType" for s in ddl.subcommands):
                 return      # USING runs once
-            name = resolver.new_name(ddl.target_table) if ddl.operation == "CREATE TABLE" else resolver.relation(ddl.target_table)[0]
+            name = resolver.new_name(ddl.target_table) if ddl.operation in {"CREATE TABLE", "CREATE FOREIGN TABLE"} else resolver.relation(ddl.target_table)[0]
         elif ddl.operation in {"CREATE DOMAIN", "ALTER DOMAIN"}:
             name = "domain " + (ddl.options.get("name") or ddl.object_name).rpartition(".")[2]
         else:
@@ -1175,7 +1180,8 @@ def _created_relations(stmt: Any) -> list[TableRef]:
         return new_relations(stmt)
     if ddl.operation == "CREATE INDEX":
         return [TableRef(ddl.object_name)] if ddl.object_name else []
-    if ddl.operation in {"CREATE TABLE", "CREATE TABLE AS", "CREATE MATERIALIZED VIEW", "CREATE VIEW", "CREATE OR REPLACE VIEW", "CREATE SEQUENCE"}:
+    if ddl.operation in {"CREATE TABLE", "CREATE TABLE AS", "CREATE MATERIALIZED VIEW", "CREATE VIEW", "CREATE OR REPLACE VIEW", "CREATE SEQUENCE",
+                         "CREATE FOREIGN TABLE"}:
         return [TableRef.parse(ddl.object_name)]
     return []
 

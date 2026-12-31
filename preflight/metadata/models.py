@@ -440,6 +440,9 @@ class Snapshot:
     policies: dict[str, list[str]] | None = None    # "schema.table" -> the names of its policies
     relation_names: list[str] | None = None    # "schema.name" of every relation in every schema, composite types included
     schema_names: list[str] | None = None
+    # since 0.4.64: collation, language, server, wrapper, access method, statistics, text search configuration and dictionary -> the
+    # names, "schema.name" for those that are in schemas; procedure -> one entry for each, also of the same name
+    other_names: dict[str, list[str]] | None = None
     own_operators: bool | None = None          # a comparison or cast between built-in types or enums was added to PostgreSQL's
     own_arithmetic: bool | None = None         # the same for + - * / % ||
     # operator classes that are not PostgreSQL's own: [access method, "schema.name", type, whether it is the default for the type]

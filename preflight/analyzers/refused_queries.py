@@ -796,15 +796,17 @@ class Queries:
 
     def _call(self, node: Any, level: _Level, ctes: dict) -> str | None:
         name = node.funcname[-1].sval
-        given = [self.expression(x, level, ctes) for x in node.args or ()]
+        values = [self.expression(x.arg if isinstance(x, ast.NamedArgExpr) else x, level, ctes) for x in node.args or ()]
+        given = [None if isinstance(x, ast.NamedArgExpr) else v for x, v in zip(node.args or (), values)]      # by position
         self.walk([node.agg_order, node.over], level, ctes)
         self.condition(node.agg_filter, level, ctes, "FILTER")
         if node.agg_within_group:
-            given += [self.expression(s.node, level, ctes) for s in node.agg_order or ()]
+            ordered = [self.expression(s.node, level, ctes) for s in node.agg_order or ()]
+            given, values = given + ordered, values + ordered
         refused_clauses.call(self, node, given)
         if name in _NOW and not given and not self.own_function(name):
             return "timestamp with time zone"
-        return refused_calls.check(self, node, given)
+        return refused_calls.check(self, node, values)
 
     def _array(self, elements: list[str | Constant | None]) -> str | None:
         """The type of ARRAY[...], when all elements have the same; quoted constants alone make a text[]."""
@@ -1132,6 +1134,10 @@ def check(c: "_Check", node: Any) -> None:
         queries.finish()
         if isinstance(node, (ast.ViewStmt, ast.CreateTableAsStmt)) or getattr(query, "intoClause", None) is not None:
             _names_of_new_relation(c, node, found)
+    elif isinstance(node, ast.CallStmt):
+        given = [queries.expression(x.arg if isinstance(x, ast.NamedArgExpr) else x, _Level([])) for x in node.funccall.args or ()]
+        refused_calls.check(queries, node.funccall, given, procedure=True)
+        queries.finish()
     elif isinstance(node, (ast.CreatePolicyStmt, ast.AlterPolicyStmt)):
         level = _Level([queries.table(node.table, {})])
         for expression, what in ((node.qual, "USING"), (node.with_check, "WITH CHECK")):

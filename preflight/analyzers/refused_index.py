@@ -133,6 +133,10 @@ def table_method(c: "_Check", method: str | None) -> None:
     if method in _METHODS:
         _fails(c, "WRONG_OBJECT_KIND", f"{method} indeksler için bir erişim yöntemi, tablo için kullanılamaz", f"{method} is an access method for indexes, not for tables")
     elif "extension" not in c.o.operators_created:
+        if getattr(c.r.snapshot, "other_names", None) is not None and ("access method", method) not in c.o.other_names:
+            if method not in c.r.snapshot.other_names["access method"]:
+                _fails(c, "DOES_NOT_EXIST", f"{method} diye bir erişim yöntemi yok", f"There is no access method {method}")
+            return
         c.report.warn("DOES_NOT_EXIST", msg(f"{method}, PostgreSQL'in tablo erişim yöntemi (heap) değil; bir eklenti eklemediyse ifade hata verir.",
                                             f"{method} is not PostgreSQL's access method for tables (heap); unless an extension has added it, the statement fails."))
 

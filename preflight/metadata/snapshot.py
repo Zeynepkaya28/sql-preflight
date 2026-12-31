@@ -583,7 +583,21 @@ def _names(conn: psycopg.Connection, schemas: list[str] | None) -> dict[str, Any
         FROM pg_opclass o JOIN pg_am a ON a.oid = o.opcmethod JOIN pg_namespace n ON n.oid = o.opcnamespace
         WHERE o.oid >= 16384 ORDER BY 1, 2
         """, {})]
-    return {**row, "policies": {p["relation"]: p["names"] for p in policies}}
+    named = "SELECT n.nspname || '.' || {0} FROM {1} o JOIN pg_namespace n ON n.oid = o.{2}"
+    # a collation of another encoding cannot be used: https://www.postgresql.org/docs/18/catalog-pg-collation.html
+    encoding = "(SELECT encoding FROM pg_database WHERE datname = current_database())"
+    others = _fetch(conn, f"""
+        SELECT ARRAY({named.format("collname", "pg_collation", "collnamespace")} WHERE collencoding IN (-1, {encoding}) ORDER BY 1) AS collation,
+               ARRAY({named.format("stxname", "pg_statistic_ext", "stxnamespace")} ORDER BY 1) AS statistics,
+               ARRAY({named.format("cfgname", "pg_ts_config", "cfgnamespace")} ORDER BY 1) AS "text search configuration",
+               ARRAY({named.format("dictname", "pg_ts_dict", "dictnamespace")} ORDER BY 1) AS "text search dictionary",
+               ARRAY({named.format("proname", "pg_proc", "pronamespace")} WHERE prokind = 'p' ORDER BY 1) AS procedure,
+               ARRAY(SELECT lanname::text FROM pg_language ORDER BY 1) AS language,
+               ARRAY(SELECT srvname::text FROM pg_foreign_server ORDER BY 1) AS server,
+               ARRAY(SELECT fdwname::text FROM pg_foreign_data_wrapper ORDER BY 1) AS wrapper,
+               ARRAY(SELECT amname::text FROM pg_am ORDER BY 1) AS "access method"
+        """, {})[0]
+    return {**row, "policies": {p["relation"]: p["names"] for p in policies}, "other_names": dict(others)}
 
 
 def _view_columns(conn: psycopg.Connection, oids: list[int]) -> dict[int, list[list[str]]]:

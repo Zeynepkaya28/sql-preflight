@@ -18,7 +18,7 @@ from pglast import ast, enums, parse_sql
 from pglast.parser import ParseError
 from pglast.stream import RawStream
 
-from preflight.analyzers import catalog, constraint_names, functions, own_functions, own_names, refused_bounds, refused_clauses, refused_content, refused_ddl, refused_index, refused_names, refused_objects, refused_options, refused_queries, refused_rules, refused_session, refused_types, refused_utility, type_names, view_writes
+from preflight.analyzers import catalog, constraint_names, functions, own_functions, own_names, refused_bounds, refused_clauses, refused_content, refused_ddl, refused_index, refused_names, refused_objects, refused_options, refused_other_names, refused_queries, refused_rules, refused_session, refused_types, refused_utility, type_names, view_writes
 from preflight.analyzers.dependents import USES_COLUMN_TYPE, Reached, Root, column_roots, drop_roots, family, is_temporary, names
 from preflight.analyzers.lock_catalog import Work
 from preflight.i18n import msg
@@ -88,6 +88,7 @@ def check(a: "LockAnalyzer", stmt: ParsedStatement, report: "LockReport", work: 
     c.node = node = parse_sql(stmt.sql)[0].stmt
     refused_queries.check(c, node)
     refused_names.check(c, node)
+    refused_other_names.check(c, node)
     refused_session.check(c, node)
     refused_utility.check(c, node)
     refused_types.check(c, node)
@@ -95,8 +96,9 @@ def check(a: "LockAnalyzer", stmt: ParsedStatement, report: "LockReport", work: 
     c.gone_relations(node)
     if stmt.statement_type == "EXPLAIN" and not stmt.modifications:
         return
-    refused_content.check(c, node)
-    refused_ddl.check(c, node)
+    table = node.base if isinstance(node, ast.CreateForeignTableStmt) else node
+    refused_content.check(c, table)
+    refused_ddl.check(c, table)
     refused_index.check(c, node)
     refused_options.check(c, node)
     refused_objects.check(c, node)
@@ -307,6 +309,9 @@ class _Check:
                     and _type_key(old.returnType) != _type_key(node.returnType):
                 self.fails("RETURN_TYPE_CHANGE", msg(f"CREATE OR REPLACE, {full} fonksiyonunun dönüş tipini değiştiremez; ifade hata verir. Önce DROP FUNCTION gerekir.",
                                                      f"CREATE OR REPLACE cannot change the return type of {full}; the statement fails. DROP FUNCTION is needed first."))
+            elif any(a.defexpr is not None and b.defexpr is None for a, b in zip(_input_parameters(old), _input_parameters(node))):
+                self.fails("PARAMETER_DEFAULT_REMOVED", msg(f"CREATE OR REPLACE, {full} fonksiyonunun bir parametresinin DEFAULT'unu kaldıramaz; ifade hata verir. Önce DROP gerekir.",
+                                                            f"CREATE OR REPLACE cannot remove the DEFAULT of a parameter of {full}; the statement fails. DROP is needed first."))
             elif any(a and a != b for a, b in zip(_input_names(old), _input_names(node))):
                 self.fails("PARAMETER_NAME_CHANGE", msg(f"CREATE OR REPLACE, {full} fonksiyonunun parametre adını değiştiremez; ifade hata verir. Önce DROP FUNCTION gerekir.",
                                                         f"CREATE OR REPLACE cannot change the name of a parameter of {full}; the statement fails. DROP FUNCTION is needed first."))
@@ -1571,8 +1576,12 @@ def _inputs(node: Any) -> list[tuple]:
     return [_type_key(p.argType) for p in node.parameters or () if p.mode not in _OUTPUTS]
 
 
+def _input_parameters(node: Any) -> list[Any]:
+    return [p for p in node.parameters or () if p.mode not in _OUTPUTS]
+
+
 def _input_names(node: Any) -> list[str | None]:
-    return [p.name for p in node.parameters or () if p.mode not in _OUTPUTS]
+    return [p.name for p in _input_parameters(node)]
 
 
 def _type_text(text: str) -> tuple:
