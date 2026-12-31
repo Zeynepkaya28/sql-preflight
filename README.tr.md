@@ -92,7 +92,8 @@ Yalnızca **PostgreSQL 18** desteklenir.
 
 ## Dil
 
-Mesajlar, raporlar ve üretilen SQL yorumları varsayılan olarak Türkçedir; İngilizce de seçilebilir:
+Mesajlar, raporlar ve üretilen SQL yorumları Türkçe ve İngilizcedir. Komut satırı, dili Türkçe olan bir bilgisayarda
+Türkçe, diğerlerinde İngilizce çıkar (0.4.62'ye kadar hep Türkçeydi). Seçmek için:
 
 ```bash
 preflight --lang en check migration.sql        # tek komut için
@@ -100,8 +101,8 @@ export PREFLIGHT_LANG=en                       # ortam değişkeni (--help metin
 ```
 
 ya da `.preflight.toml` içinde `lang = "en"`; GitHub Action'da `lang` girdisi. Öncelik: `--lang` >
-`PREFLIGHT_LANG` > `lang` > varsayılan. Varsayılan komut satırında Türkçe, GitHub Action'da İngilizce, VS Code
-eklentisinde editörün dilidir. Not kodları (ör. `LONG_BLOCKING_LOCK`), JSON alan adları ve rapor yapısı
+`PREFLIGHT_LANG` > `lang` > varsayılan. Varsayılan, komut satırında bilgisayarın dilidir (Windows'ta görüntüleme dili,
+diğerlerinde `LC_ALL`, `LC_MESSAGES`, `LANG`); GitHub Action'da İngilizce, VS Code eklentisinde editörün dilidir. Not kodları (ör. `LONG_BLOCKING_LOCK`), JSON alan adları ve rapor yapısı
 iki dilde de aynıdır.
 
 ## Kurulum

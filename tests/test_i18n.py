@@ -1,4 +1,4 @@
-"""Message language: Turkish (default) or English; codes and report structure never change."""
+"""Message language: Turkish or English; codes and report structure never change."""
 
 from __future__ import annotations
 
@@ -36,6 +36,7 @@ DO $$ BEGIN PERFORM 1; END $$;
 def _reset_language(monkeypatch):
     monkeypatch.delenv(i18n.ENV_VAR, raising=False)
     monkeypatch.delenv(i18n.DEFAULT_ENV_VAR, raising=False)
+    monkeypatch.setattr(i18n, "system_language", lambda: "tr")
     i18n._explicit.set(None)
     i18n._configured.set(None)
     yield
@@ -68,6 +69,56 @@ def test_precedence(monkeypatch, tmp_path):
     assert i18n.current() == "tr"                         # environment beats configuration
     i18n.set_language("en")
     assert i18n.current() == "en"                         # --lang beats both
+
+
+_system_language = i18n.system_language.__wrapped__      # the fixture replaces it, and it is cached
+
+
+@pytest.mark.parametrize("env, expected", [
+    ({"LANG": "tr_TR.UTF-8"}, "tr"), ({"LANG": "tr"}, "tr"), ({"LANG": "en_US.UTF-8"}, "en"), ({"LANG": "de_DE.UTF-8"}, "en"),
+    ({"LANG": "C.UTF-8"}, "en"), ({"LANG": "trv_TW"}, "en"), ({}, "en"),
+    ({"LANG": "tr_TR.UTF-8", "LC_ALL": "C"}, "en"), ({"LANG": "en_US.UTF-8", "LC_MESSAGES": "tr_TR.UTF-8"}, "tr"),
+    ({"LANG": "tr_TR.UTF-8", "LC_ALL": ""}, "tr"),
+])
+def test_the_language_of_the_computer(monkeypatch, env, expected):
+    monkeypatch.setattr(i18n.sys, "platform", "linux")
+    for name in ("LC_ALL", "LC_MESSAGES", "LANG"):
+        monkeypatch.delenv(name, raising=False)
+    for name, value in env.items():
+        monkeypatch.setenv(name, value)
+    assert _system_language() == expected
+
+
+@pytest.mark.parametrize("langid, expected", [(0x041F, "tr"), (0x0409, "en"), (0x0407, "en"), (0x0C1F, "tr")])
+def test_the_display_language_of_windows(monkeypatch, langid, expected):
+    import ctypes
+    from types import SimpleNamespace
+
+    monkeypatch.setattr(i18n.sys, "platform", "win32")
+    monkeypatch.setenv("LANG", "tr_TR.UTF-8")             # Git Bash sets it; the display language counts
+    kernel32 = SimpleNamespace(GetUserDefaultUILanguage=lambda: langid)
+    monkeypatch.setattr(ctypes, "windll", SimpleNamespace(kernel32=kernel32), raising=False)
+    assert _system_language() == expected
+
+
+def test_the_computers_language_is_only_the_default(monkeypatch):
+    monkeypatch.setattr(i18n, "system_language", lambda: "en")
+    assert i18n.current() == "en"
+    monkeypatch.setenv(i18n.DEFAULT_ENV_VAR, "tr")
+    assert i18n.current() == "tr"
+
+
+def test_a_new_process_speaks_the_language_of_the_computer():
+    import os
+    import subprocess
+    import sys
+
+    env = {k: v for k, v in os.environ.items() if k not in (i18n.ENV_VAR, i18n.DEFAULT_ENV_VAR, "LC_ALL", "LC_MESSAGES")}
+    env |= {"LANG": "en_US.UTF-8", "PYTHONIOENCODING": "utf-8"}
+    code = "from preflight import i18n; print(i18n.current(), i18n.msg('merhaba', 'hello'))"
+    out = subprocess.run([sys.executable, "-c", code], env=env, capture_output=True, text=True, encoding="utf-8", check=True).stdout.split()
+    language = _system_language() if sys.platform == "win32" else "en"
+    assert out == [language, {"tr": "merhaba", "en": "hello"}[language]]
 
 
 def test_a_wrapper_default_never_overrides_a_choice(monkeypatch, tmp_path):

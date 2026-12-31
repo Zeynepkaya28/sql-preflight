@@ -37,7 +37,7 @@ need a [snapshot](#preflight-snapshot--take-schema--statistics-from-production)*
 statistics (`snapshot: path/to/snapshot.json`); the complete workflows show how to keep one fresh. Reports are in English; `lang: tr` switches to
 Turkish. All inputs and complete workflows: [GitHub Action](#github-action).
 
-On the command line: `pip install sql-preflight`, then `preflight --lang en check migration.sql`.
+On the command line: `pip install sql-preflight`, then `preflight check migration.sql`.
 
 ## Access to production and accuracy
 
@@ -85,7 +85,8 @@ Only **PostgreSQL 18** is supported.
 
 ## Language
 
-Messages, reports and generated SQL comments are in Turkish by default and available in English:
+Messages, reports and generated SQL comments are available in English and Turkish. The command line uses Turkish on a
+computer whose language is Turkish and English on any other (up to 0.4.62 it was always Turkish). To choose one:
 
 ```bash
 preflight --lang en check migration.sql        # one command
@@ -93,8 +94,9 @@ export PREFLIGHT_LANG=en                       # environment (also the language 
 ```
 
 or `lang = "en"` in `.preflight.toml`; the GitHub Action takes a `lang` input. Precedence: `--lang` >
-`PREFLIGHT_LANG` > `lang` > the default. The default is Turkish on the command line, English in the GitHub
-Action and the editor's language in the VS Code extension. Note codes (e.g. `LONG_BLOCKING_LOCK`), JSON field names and the report
+`PREFLIGHT_LANG` > `lang` > the default. The default is the computer's language on the command line (Windows: the
+display language; elsewhere `LC_ALL`, `LC_MESSAGES`, `LANG`), English in the GitHub Action and the editor's language in
+the VS Code extension. Note codes (e.g. `LONG_BLOCKING_LOCK`), JSON field names and the report
 structure are the same in both languages.
 
 ## Installation

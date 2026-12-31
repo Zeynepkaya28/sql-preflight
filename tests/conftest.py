@@ -2,9 +2,13 @@
 
 from __future__ import annotations
 
+import os
 from pathlib import Path
 
 import pytest
+
+# the tests read Turkish messages, whatever the computer's language is; set before preflight builds the --help texts
+os.environ["PREFLIGHT_DEFAULT_LANG"] = "tr"
 
 FIXTURES = Path(__file__).parent / "fixtures"
 PG_IMAGE = "postgres:18"

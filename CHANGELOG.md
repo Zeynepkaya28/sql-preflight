@@ -26,6 +26,8 @@
 
 ### Changed
 
+- **The command line speaks the computer's language**: Turkish on a Turkish system, English on any other; it was always Turkish. `--lang`, `PREFLIGHT_LANG` and `lang` in `.preflight.toml` choose one as before. Set one of them on a build
+  server that should keep Turkish: its system language is usually not set, so it now gets English.
 - **`preflight ci` and `preflight gate` can give another answer**: "go" for a `DO` block, `CALL` or volatile function whose locks are now known and harmless, "wait" for one that takes a heavy lock, and an error for a name
   that does not exist.
 
