@@ -785,8 +785,7 @@ class LockAnalyzer:
                     self._to_rows(ref, STATEMENT_LOCKS["SELECT"], op, locks, report)
                     self.through_view(ref, STATEMENT_LOCKS["SELECT"], op, locks, report)
             if runs:
-                for sequence in functions.named_sequences(stmt.sql):
-                    locks.add(self.resolver.relation(sequence)[0], STATEMENT_LOCKS["SEQUENCE"], "nextval() / setval()")
+                self._named_in_calls(stmt.sql, locks, report)
             if stmt.modifications:          # WITH x AS (DELETE ... RETURNING ...)
                 self._dml(stmt, impact, locks, report)
             for ref in dependents.new_relations(stmt):
@@ -925,8 +924,7 @@ class LockAnalyzer:
         read_rule = STATEMENT_LOCKS["SELECT FOR"] if stmt.row_locking else STATEMENT_LOCKS["SELECT"]
         if stmt.statement_type != "EXPLAIN":
             self._stable_functions(stmt.functions_called, locks, report)
-            for sequence in functions.named_sequences(stmt.sql):
-                locks.add(self.resolver.relation(sequence)[0], STATEMENT_LOCKS["SEQUENCE"], "nextval() / setval()")
+            self._named_in_calls(stmt.sql, locks, report)
             for where, effects in hidden_calls.follow(self.resolver, hidden_calls.of_casts(self.resolver, stmt)):
                 self._effects(effects, where, locks, report)
         else:       # the planner runs some of them to estimate or to simplify the query
@@ -1226,17 +1224,18 @@ class LockAnalyzer:
         if columns:
             self._default_sequences(table.qualified, [c.name for c in table.columns if c.name not in columns], locks)
 
-    def _default_sequences(self, table: str, columns: list[str] | None, locks: _LockSet) -> None:
-        """The sequences that an INSERT takes the values of the columns it does not name from. ``columns``: None when they
-        are not known."""
+    def _default_sequences(self, table: str, columns: list[str] | None, locks: _LockSet, only: str | None = None) -> None:
+        """The sequences that an INSERT takes the values of the columns it does not name from. ``columns``: those it names, None when
+        they are not known. ``only``: the column that pg_get_serial_sequence() is asked for."""
+        reason = "nextval() / setval()" if only else None
         for u in self.resolver.current.sequence_usage or []:
-            if f"{u.table_schema}.{u.table}" == table and (columns is None or u.column not in columns):
+            if f"{u.table_schema}.{u.table}" == table and (columns is None or u.column not in columns) and only in (None, u.column):
                 locks.add(f"{u.schema}.{u.name}", STATEMENT_LOCKS["SEQUENCE"],
-                          msg(f"{u.column} kolonunun varsayılan değeri", f"default of the column {u.column}"), conditional=columns is None)
+                          reason or msg(f"{u.column} kolonunun varsayılan değeri", f"default of the column {u.column}"), conditional=columns is None)
         for e in self.resolver.objects.edges:       # also the defaults that the script sets or copies with LIKE
             if (e.kind, e.relation) == ("default", table) and self.resolver.kind(e.on) == "S" and (e.on not in self.resolver.objects.created or e.on in self.resolver.objects.names) \
-                    and (columns is None or e.name not in columns):
-                locks.add(e.on, STATEMENT_LOCKS["SEQUENCE"], msg(f"{e.name} kolonunun varsayılan değeri", f"default of the column {e.name}"),
+                    and (columns is None or e.name not in columns) and only in (None, e.name):
+                locks.add(e.on, STATEMENT_LOCKS["SEQUENCE"], reason or msg(f"{e.name} kolonunun varsayılan değeri", f"default of the column {e.name}"),
                           conditional=columns is None)
 
     def _is_view(self, ref: TableRef) -> bool:
@@ -1286,6 +1285,26 @@ class LockAnalyzer:
                     self.through_view(under, STATEMENT_LOCKS["SELECT"], reason, locks, report, conditional=conditional)
             for m in action.modifications:
                 self._indirect_write(m.table, m.operation, reason, locks, report, conditional, inner, seen | {table.qualified}, m.events)
+
+    def _named_in_calls(self, sql: str, locks: _LockSet, report: LockReport) -> None:
+        """The sequences of nextval() and setval(), and the tables of a query that a built-in function gets as a text."""
+        for sequence in functions.named_sequences(sql):
+            locks.add(self.resolver.relation(sequence)[0], STATEMENT_LOCKS["SEQUENCE"], "nextval() / setval()")
+        for table, column in functions.serial_columns(sql):
+            self._default_sequences(self.resolver.relation(table)[0], [], locks, only=column)
+        for name, query in functions.queries_in_texts(sql):
+            if query is None:
+                report.warn("FUNCTION_LOCKS_UNKNOWN", msg(f"{name}() fonksiyonunun hangi tabloları okuduğu belirlenemedi.",
+                                                          f"Which tables {name}() reads could not be determined."), incomplete=True)
+                continue
+            for inner in parse_sql_script(query).statements:
+                self._opaque_calls(inner, locks, report)
+                self._stable_functions(inner.functions_called, locks, report)
+                for ref in inner.tables_read:
+                    rule = STATEMENT_LOCKS["SELECT FOR" if inner.row_locking else "SELECT"]
+                    locks.add(self.resolver.qualified(ref), rule, f"{name}()")
+                    self._to_rows(ref, rule, f"{name}()", locks, report)
+                    self.through_view(ref, rule, f"{name}()", locks, report)
 
     def _stable_functions(self, names: list[str], locks: _LockSet, report: LockReport, lookup: Resolver | None = None) -> None:
         """The tables that STABLE and IMMUTABLE functions read: ACCESS SHARE, which only waits for ACCESS EXCLUSIVE.

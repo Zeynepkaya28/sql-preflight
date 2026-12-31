@@ -1,5 +1,15 @@
 # Changelog
 
+## Unreleased
+
+### Fixed
+
+- **Missing locks**: the tables of a query that a built-in function gets as a text (`query_to_xml()`, `table_to_xml()`, `schema_to_xml()`, `ts_stat()`, ...) were not listed, and `preflight gate` said "go". A constant is read now; anything
+  else makes the locks unknown. The sequence of `setval(pg_get_serial_sequence('t', 'id'), ...)` is listed too.
+- **A false error**: calling the constructor of a range type that the script creates (`CREATE TYPE r AS RANGE ...; SELECT r(1, 2)`).
+- More statements that PostgreSQL refuses: actions of `ALTER TABLE` and constraints that a foreign table cannot have, a subquery in an argument of `CALL`, and collations and dictionaries that do not exist in `'x'::regcollation` and
+  `'x'::regdictionary`.
+
 ## 0.4.64
 
 ### Added

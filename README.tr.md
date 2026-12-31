@@ -316,6 +316,7 @@ içerir. Örnekler:
   Hangi dalın çalışacağı bilinmediği için gövdedeki her şey listelenir. İçerideki bir şema değişikliği kilitleriyle listelenir, ama sonraki ifadeler
   değişiklikten önceki şemaya göre değerlendirilir (`CHANGES_NOT_FOLLOWED`). Dinamik SQL (bir değişkenin `EXECUTE` edilmesi), başka diller ve `search_path`'i ya da rolü değiştiren gövdeler okunamaz.
   Metni önceden belli olan bir `EXECUTE` ise herhangi bir ifade gibi okunur: bir sabit ya da sabitlerden `||`, `concat()`, `format()`, `quote_ident()` ve `quote_literal()` ile kurulan bir metin.
+  `query_to_xml()`, `table_to_xml()` ve `ts_stat()` fonksiyonlarına metin olarak verilen sorgu da okunur; sabit değilse kilitler bilinmez sayılır.
 - Ölçümle bulunan ve göz ardı edilmesi kolay bazı davranışlar:
   - Bir FK'yi kaldırmak (`DROP CONSTRAINT`, `DROP TABLE`) **referans verilen** tabloda da
     ACCESS EXCLUSIVE alır.

@@ -216,6 +216,80 @@ def named_sequences(sql: str, depended: bool = False) -> list[str]:
     return found
 
 
+def serial_columns(sql: str) -> list[tuple[Any, str]]:
+    """(table, column) of nextval() and setval() of pg_get_serial_sequence('table', 'column'). The table is written like an
+    identifier, the column is not: https://www.postgresql.org/docs/18/functions-info.html#FUNCTIONS-INFO-CATALOG"""
+    from preflight.parser import parse
+
+    if "pg_get_serial_sequence" not in sql.lower():
+        return []
+    found = []
+    for call in _calls_of(sql, {"nextval", "setval"}):
+        inner = _uncast(call.args[0]) if call.args else None
+        if isinstance(inner, ast.FuncCall) and inner.funcname[-1].sval == "pg_get_serial_sequence" and len(inner.args or ()) == 2:
+            table, column = (_constant(a) for a in inner.args)
+            try:
+                refs = parse(f"SELECT FROM {table}").statements[0].tables_read if table and column else []
+            except (ParseError, IndexError):
+                refs = []
+            found += [(ref, column) for ref in refs[:1]]
+    return found
+
+
+# "map the contents of relational tables to XML values", and ts_stat(), which "executes the query": what they read is in a text
+# https://www.postgresql.org/docs/18/functions-xml.html#FUNCTIONS-XML-MAPPING, textsearch-features.html#TEXTSEARCH-STATISTICS
+_RUN_A_QUERY = {"query_to_xml", "query_to_xmlschema", "query_to_xml_and_xmlschema", "ts_stat"}
+_READ_A_TABLE = {"table_to_xml", "table_to_xmlschema", "table_to_xml_and_xmlschema"}
+_READ_MANY = {f"{what}_to_{form}" for what in ("schema", "database") for form in ("xml", "xmlschema", "xml_and_xmlschema")}
+
+
+def queries_in_texts(sql: str) -> list[tuple[str, str | None]]:
+    """(function, query) of the built-in functions that run a query given as a text; None when it is not a constant."""
+    names = _RUN_A_QUERY | _READ_A_TABLE | _READ_MANY
+    if not any(n in sql.lower() for n in ("_to_xml", "ts_stat")):
+        return []
+    found: list[tuple[str, str | None]] = []
+    for call in _calls_of(sql, names):
+        name = call.funcname[-1].sval
+        named = [a for a in call.args or () if isinstance(a, ast.NamedArgExpr) and a.name in {"query", "tbl"}]
+        text = _constant((named or call.args)[0]) if call.args else None
+        if [p.sval for p in call.funcname[:-1]] not in ([], ["pg_catalog"]):
+            continue
+        query = None if text is None or name in _READ_MANY else f"SELECT * FROM {text}" if name in _READ_A_TABLE else text
+        try:
+            parse_sql(query or "")
+        except ParseError:
+            query = None
+        found.append((name, query))
+    return found
+
+
+def _calls_of(sql: str, names: set[str]) -> list[Any]:
+    found: list[Any] = []
+
+    def walk(n: Any) -> None:
+        if isinstance(n, ast.FuncCall) and n.funcname[-1].sval in names:
+            found.append(n)
+        if isinstance(n, (list, tuple)):
+            for x in n:
+                walk(x)
+        elif isinstance(n, ast.Node):
+            for attr in n:
+                walk(getattr(n, attr))
+
+    walk([s.stmt for s in parse_sql(sql)])
+    return found
+
+
+def _uncast(node: Any) -> Any:
+    return _uncast(node.arg) if isinstance(node, (ast.TypeCast, ast.NamedArgExpr)) else node
+
+
+def _constant(node: Any) -> str | None:
+    value = getattr(_uncast(node), "val", None)
+    return value.sval if isinstance(value, ast.String) else None
+
+
 def body_of(function: Any) -> tuple[str, str | None]:
     """(language, source) of a function of the snapshot; the source is None when it is not a string (BEGIN ATOMIC)."""
     try:
@@ -496,5 +570,5 @@ def column_refs(node: Any) -> set[str]:
 
 
 __all__ = ["BUILTIN_AGGREGATES", "Effects", "block_body", "body_of", "calls", "calls_in", "column_refs", "created_function", "declared_volatility",
-           "follow", "follow_body", "lookup", "may_write", "named_sequences", "own_search_path", "path_of", "reads",
-           "search_path", "search_paths", "source_of", "split_name", "volatility_index", "writing_calls", "written_body"]
+           "follow", "follow_body", "lookup", "may_write", "named_sequences", "own_search_path", "path_of", "queries_in_texts", "reads",
+           "search_path", "search_paths", "serial_columns", "source_of", "split_name", "volatility_index", "writing_calls", "written_body"]

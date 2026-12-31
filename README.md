@@ -306,6 +306,7 @@ Every entry in `notes` has a machine-readable `code` and a `message` in the sele
   Which branch runs is not known, so everything in the body is listed. A schema change inside is listed with its locks, but the statements after it are
   still judged by the schema before it (`CHANGES_NOT_FOLLOWED`). Dynamic SQL (`EXECUTE` of a variable), other languages and a body that changes `search_path` or the role cannot be read.
   An `EXECUTE` whose text is known beforehand is read like any other statement: a constant, or one put together from constants with `||`, `concat()`, `format()`, `quote_ident()` and `quote_literal()`.
+  The query that `query_to_xml()`, `table_to_xml()` or `ts_stat()` gets as a text is read too; if it is not a constant, the locks are unknown.
 - Behaviours found by measuring that are easy to miss:
   - Dropping an FK (`DROP CONSTRAINT`, `DROP TABLE`) also takes ACCESS EXCLUSIVE on the **referenced** table.
   - `ADD CONSTRAINT ... NOT VALID` does not scan but still takes ACCESS EXCLUSIVE (briefly).
