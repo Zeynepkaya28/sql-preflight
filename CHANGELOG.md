@@ -12,6 +12,9 @@
 - More statements that PostgreSQL refuses: `CALL` of a function and `DROP PROCEDURE` of one, a trigger whose function does not return `trigger`, an event trigger for an event that does not exist, `USING` or `WITH CHECK` in a
   policy that cannot have it, `ALTER FOREIGN TABLE` and `COMMENT ON DOMAIN` of something else, `OWNED BY` and `SET SCHEMA` of a sequence that belongs to a column, `MERGE` that updates a generated column.
 
+- **Durations with the default speeds show two figures**: `~2 s on a fast server, at most ~16 s` instead of only the upper bound, in the report, in the risk reason and for transactions (JSON: `fast_seconds`). The first one uses
+  the speeds measured in the benchmark (NVMe disk, data in memory); it is a typical value and no lower bound. The risk level still uses the upper bound, and measured or configured speeds work as before.
+
 ### Fixed
 
 - **Missing locks**: writing to a partition that the script created or attached also locks its parent, and fires the parent's row triggers. An

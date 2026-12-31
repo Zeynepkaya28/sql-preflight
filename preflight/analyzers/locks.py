@@ -110,6 +110,9 @@ class DurationEstimate:
     # 25% with one or two samples): what the statement typically takes. None when a speed was not
     # measured. The risk level still uses ``seconds``.
     expected_seconds: float | None = None
+    # when ``default_speed``: what the statement took on a fast server with the data in memory (lock_catalog.FAST_SERVER).
+    # A typical value for such a server, not a lower bound; the risk level does not use it.
+    fast_seconds: float | None = None
     # with a cold cache: the duration plus one random disk read per page the plan's index searches read
     # (random_read_ms). None when the plan has no index searches worth it.
     cold_seconds: float | None = None
@@ -127,6 +130,21 @@ class DurationEstimate:
     # when the row estimate may be too low (impact.rows_may_be_low_by): the duration with that many
     # rows; None otherwise
     upper_seconds: float | None = None
+
+    def settle(self, throughput: Throughput) -> None:
+        """``expected_seconds`` was added up with Throughput.usual_for: say which figure it is."""
+        usual, self.expected_seconds = self.expected_seconds, None
+        if not self.seconds or usual is None:
+            return
+        if not self.default_speed:
+            self.expected_seconds = usual if throughput.source == "ölçüldü" else None
+        elif usual < self.seconds:
+            self.fast_seconds = usual
+
+    @property
+    def usual_seconds(self) -> float | None:
+        """The figure below ``seconds``, if there is one."""
+        return self.fast_seconds if self.default_speed else self.expected_seconds
 
 
 @dataclass
@@ -356,6 +374,7 @@ class LockAnalyzer:
         partition_work = self._partition_duration(stmt, effects, report)
         if partition_work is not None:
             report.duration = partition_work
+        report.duration.settle(self.throughput)
         report.workload = self._blocked_workload(report)
         report.resources = self._resources(stmt, work, work_table, impact, report)
         self._advice(report, ctx)
@@ -1939,7 +1958,7 @@ class LockAnalyzer:
     def _scan_cost(self, tables: list[Table], what: str, cost: _Cost) -> None:
         cost.unknown |= {t.qualified for t in tables if t.size_bytes is None}
         mb, t = sum(x.size_bytes or 0 for x in tables) / 1024 / 1024, self.throughput
-        typical = t.typical_for("scan_mb_per_s")
+        typical = t.usual_for("scan_mb_per_s")
         cost.add(mb / t.scan_mb_per_s, mb / typical if typical else None, t.is_default("scan_mb_per_s"))
         cost.parts.append(what + msg(f": {mb:,.1f} MB / {t.scan_mb_per_s:,.0f} MB/sn", f": {mb:,.1f} MB / {t.scan_mb_per_s:,.0f} MB/s")
                           + f" ({t.label_for('scan_mb_per_s')})")
@@ -2066,7 +2085,7 @@ class LockAnalyzer:
             rate = self.throughput.dml_rows_per_s
             seconds = total / rate * (1 + 0.5 * row_triggers)
             rows_seconds = seconds
-            typical = self.throughput.typical_for("dml_rows_per_s")
+            typical = self.throughput.usual_for("dml_rows_per_s")
             expected = total / typical * (1 + 0.5 * row_triggers) if typical else None
             basis = (msg(f"~{total:,.0f} satır / {rate:,.0f} satır/sn ({self.throughput.label_for('dml_rows_per_s')})", f"~{total:,.0f} rows / {rate:,.0f} rows/s ({self.throughput.label_for('dml_rows_per_s')})")
                      + (msg(f", {row_triggers} satır seviyesi trigger", f", {row_triggers} row-level triggers") if row_triggers else ""))
@@ -2083,7 +2102,7 @@ class LockAnalyzer:
             if scanned_mb:
                 scan_rate = self.throughput.scan_mb_per_s
                 seconds += scanned_mb / scan_rate
-                typical_scan = self.throughput.typical_for("scan_mb_per_s")
+                typical_scan = self.throughput.usual_for("scan_mb_per_s")
                 expected = expected + scanned_mb / typical_scan if expected is not None and typical_scan else None
                 basis += msg(f" + tam tarama {scanned_mb:,.1f} MB / {scan_rate:,.0f} MB/sn "
                              f"({self.throughput.label_for('scan_mb_per_s')})",
@@ -2106,7 +2125,7 @@ class LockAnalyzer:
         mbps = self.throughput.mb_per_s(work)
         source = self.throughput.label_for(_SPEED_KEYS[work])
         seconds = size / 1024 / 1024 / mbps
-        typical = self.throughput.typical_for(_SPEED_KEYS[work])
+        typical = self.throughput.usual_for(_SPEED_KEYS[work])
         label = {Work.SCAN: msg("tam tarama", "full scan"), Work.INDEX_BUILD: msg("indeks oluşturma", "index build"), Work.REWRITE: msg("tablo yeniden yazımı", "table rewrite")}[work]
         return DurationEstimate(
             seconds, work.value,
@@ -2122,7 +2141,7 @@ class LockAnalyzer:
         if d.seconds is None or table is None or not table.size_bytes:
             return
         mb, rate = table.size_bytes / 1024 / 1024, self.throughput.scan_mb_per_s
-        label, typical = self.throughput.label_for("scan_mb_per_s"), self.throughput.typical_for("scan_mb_per_s")
+        label, typical = self.throughput.label_for("scan_mb_per_s"), self.throughput.usual_for("scan_mb_per_s")
         d.seconds += mb / rate
         d.expected_seconds = d.expected_seconds + mb / typical if d.expected_seconds is not None and typical else None
         d.default_speed = d.default_speed or self.throughput.is_default("scan_mb_per_s")
@@ -2235,7 +2254,7 @@ class LockAnalyzer:
     def _foreign_key_cost(self, checks: list[_FkCheck]) -> _Cost:
         """The time to verify the foreign keys; see _add_foreign_keys."""
         t = self.throughput
-        scan_typical, key_typical = t.typical_for("scan_mb_per_s"), t.typical_for("index_key_mb_per_s")
+        scan_typical, key_typical = t.usual_for("scan_mb_per_s"), t.usual_for("index_key_mb_per_s")
         scan_mb = entry_mb = lookups = seconds = 0.0
         expected: float | None = 0.0
         unknown: set[str] = set()
@@ -2423,7 +2442,7 @@ class LockAnalyzer:
                 # the same table, made the calibrated hash figure 9x too low.
                 rate = t.scan_mb_per_s
                 seconds += table_mb / rate
-                typical_scan = t.typical_for("scan_mb_per_s")
+                typical_scan = t.usual_for("scan_mb_per_s")
                 expected = expected + table_mb / typical_scan if expected is not None and typical_scan else None
                 default = default or t.is_default("scan_mb_per_s")
                 work_mb.append(("scan_mb_per_s", table_mb))
@@ -2439,7 +2458,7 @@ class LockAnalyzer:
                     what = msg("GIN değerleri", "GIN values")
                 rate = getattr(t, key)
                 seconds += table_mb / t.scan_mb_per_s + mb / rate
-                typical_scan, typical = t.typical_for("scan_mb_per_s"), t.typical_for(key)
+                typical_scan, typical = t.usual_for("scan_mb_per_s"), t.usual_for(key)
                 expected = expected + table_mb / typical_scan + mb / typical \
                     if expected is not None and typical_scan and typical else None
                 default = default or t.is_default(key) or t.is_default("scan_mb_per_s")
@@ -2463,7 +2482,7 @@ class LockAnalyzer:
                                          "column with few distinct values use a B-tree, or a partial index that "
                                          "leaves out the common value)"))
                 seconds += table_mb / rate
-                typical = t.typical_for("index_build_mb_per_s")
+                typical = t.usual_for("index_build_mb_per_s")
                 expected = expected + table_mb / typical if expected is not None and typical else None
                 default = default or t.is_default("index_build_mb_per_s")
                 work_mb.append(("index_build_mb_per_s", table_mb))
@@ -2651,6 +2670,14 @@ f"~{fmt_seconds(seconds)}: about {blocked:,.0f} queries ({source})."))
     def _not_in_tx(ctx: ScriptContext, report: LockReport, what: str) -> None:
         if ctx.in_transaction:
             report.error("NOT_ALLOWED_IN_TRANSACTION", msg(f"{what} bir transaction bloğu içinde çalıştırılamaz; hata verir.", f"{what} cannot run inside a transaction block; it fails."))
+
+
+def fmt_upper_bound(seconds: float, fast: float | None) -> str:
+    """A duration computed with built-in speeds; ``fast``: DurationEstimate.fast_seconds, left out when it reads the same."""
+    most = msg(f"en çok ~{fmt_seconds(seconds)} (varsayılan hızlarla üst sınır)", f"at most ~{fmt_seconds(seconds)} (upper bound, default speeds)")
+    if fast is None or fmt_seconds(fast) == fmt_seconds(seconds):
+        return most
+    return msg(f"hızlı bir sunucuda ~{fmt_seconds(fast)}, ", f"~{fmt_seconds(fast)} on a fast server, ") + most
 
 
 def fmt_seconds(seconds: float) -> str:

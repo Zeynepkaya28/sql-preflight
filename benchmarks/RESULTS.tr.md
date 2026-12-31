@@ -143,6 +143,20 @@ Yukarıdaki SF 1 tabloları önceki çalışmaya aittir.
   gerçeğin altında kalmadı, beklenen değer 22 ifadenin 8'inde kaldı. Instacart'ta temkinli değer D6'da (satırlar
   16 kat düşük, işaretli) ve D2'de (7,9 sn, gerçek 8,7 sn; aynı ifade önceki çalıştırmada 6,7 sn sürmüştü, yani bu
   uygun bir tahmin etrafındaki ölçüm oynaması) altında kaldı, beklenen değer 20 ifadenin 11'inde.
+- **Hızlı sunucu değeri** (0.4.63'ten beri, `fast_seconds`): canlıda hiçbir hız ölçülmediyse rapor bu makinedeki
+  hızların verdiği süreyi de gösterir. Hızlar `benchmarks/results/` altındaki yüksüz yedi çalıştırmadan gelir. Medyana
+  yakın olanlar: tarama 1.500 MB/sn, B-tree girdileri 75, diğer indeksler 250, yeniden yazım 140 MB/sn. GIN yalnızca iki
+  kez ölçüldü (30 ve 258 MB/sn), düşük olanı kullanılıyor. DML 17.000 ile 171.000 satır/sn arasında değişti (medyan
+  49.000); sürelere en iyi uyan değer 70.000 oldu. Kayıtlı sonuçlardan yeniden hesaplandı, 50 ms ve daha uzun süren ifadeler:
+
+  | Süre oranı (iki yönde) | Üst sınır: medyan | Hızlı sunucu: medyan | 2 kat içinde (üst sınır → hızlı) | Gerçek süre hızlı değerin üstünde |
+  |---|---:|---:|---:|---:|
+  | DDL (57) | 6,76 | 1,54 | %3 → %73 | 34 |
+  | DML (72) | 6,28 | 2,06 | %20 → %45 | 37 |
+
+  Hızlar aynı çalıştırmalara bakılarak seçildi; yalnızca *diğer* altı veri setinin medyanları kullanılırsa oranlar 1,71 ve 2,53 olur. Hepsi tek bir makineden, yani bu
+  değer yavaş bir disk hakkında bir şey söylemez; risk seviyesi üst sınıra göre belirlenmeye devam eder. Üst sınır 129
+  ifadenin 4'ünde düşük kaldı (satırlar az tahmin edilmişti).
 - D10'da (`IN (alt sorgu)`) süre az tahmin ediliyordu, çünkü satırları bulan tarama modelde yoktu. Tahmin artık
   planın sıralı taradığı her tablonun tam okunmasını ekliyor: 1,47 sn, gerçek 1,26 sn (kalibre).
 - D7'de 4,5 kat az satır tahmini ile temkinli varsayılan hız birbirini götürdü (39 sn, gerçek 35 sn). Bu bir

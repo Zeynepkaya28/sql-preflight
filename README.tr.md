@@ -340,7 +340,11 @@ içerir. Örnekler:
   ([benchmarks/RESULTS.tr.md](benchmarks/RESULTS.tr.md)) gerçek süreler bu varsayımlara göre 3–15 kat daha kısa
   çıktı; ölçüm sıcak önbellekte ve eşzamanlı yük olmadan yapıldı. Bu yüzden varsayılan bir hızla hesaplanan süre
   üst sınır olarak gösterilir (`en çok ~…`); kilit riskinin gerekçesi de bunu ve canlının hızlarının nasıl
-  verileceğini söyler. Risk seviyesi değişmez. Snapshot hızları canlının geçmişinden ölçtüyse rapor iki değer
+  verileceğini söyler. Risk seviyesi değişmez. Önünde benchmark'ta ölçülen hızların verdiği süre yazar: `hızlı bir
+  sunucuda ~2 sn, en çok ~16 sn`. Bu değer (tarama 1.500 MB/sn, B-tree girdileri 75, GIN değerleri 30, diğer indeksler
+  250, yeniden yazım 140 MB/sn, DML 70.000 satır/sn) NVMe diskli ve verisi bellekte olan bir sunucu içindir; tipik bir
+  değerdir, alt sınır değildir: benchmark ifadelerinin yaklaşık yarısı daha uzun sürdü
+  ([ayrıntılar](benchmarks/RESULTS.tr.md#4-süre-tahminleri-fazla-temkinli-315-kat-fazla)). Snapshot hızları canlının geçmişinden ölçtüyse rapor iki değer
   gösterir: `beklenen ~… (sıcak önbellekte)` geçmiş çalışmaların medyanıyla, `temkinli ~…` aşağıdaki paylarla hesaplanır
   (medyanın %50'si, yalnızca bir iki çalışma varsa %25'i). Beklenen değer bir sınır değil, tipik bir değerdir; risk
   seviyesi temkinli değere göre belirlenir. Beklenen değer, yoğun bir sunucuda genelde olduğu gibi verinin bellekte

@@ -142,6 +142,20 @@ rules **13 / 13**, M3, M10 and M13 now `metadata`. The SF 1 tables above are fro
   duration for no statement, the expected one for 8 of 22. On Instacart the cautious figure was below for D6
   (rows 16× too low, flagged) and D2 (7.9 s vs 8.7 s; the same statement took 6.7 s in the earlier run, so this
   is run-to-run noise around a figure that fits), the expected one for 11 of 20.
+- **Fast-server figure** (since 0.4.63, `fast_seconds`): when nothing was measured on production, the report also shows
+  what this machine's speeds give. They come from the seven quiet runs in `benchmarks/results/`. Close to the medians: scan
+  1,500 MB/s, B-tree entries 75, other indexes 250, rewrite 140 MB/s. GIN was measured only twice (30 and 258 MB/s), and
+  the lower one is used. DML ranged from 17,000 to 171,000 rows/s (median 49,000); 70,000 fitted the durations best.
+  Recomputed from the recorded results, statements of 50 ms and longer:
+
+  | Duration ratio (either direction) | Upper bound: median | Fast server: median | Within 2× (upper → fast) | Real duration above the fast figure |
+  |---|---:|---:|---:|---:|
+  | DDL (57) | 6.76 | 1.54 | 3% → 73% | 34 |
+  | DML (72) | 6.28 | 2.06 | 20% → 45% | 37 |
+
+  The speeds were chosen on these same runs; with the plain medians of the *other* six datasets the ratios are 1.71 and 2.53. All of this is one machine, so the figure says
+  nothing about a slow disk; the risk level keeps using the upper bound, which was too low for 4 of the 129 statements
+  (rows underestimated).
 - D10 (`IN (subquery)`) was underestimated because the model left out the scan that finds the rows. The
   estimate now adds a full read of each table the plan scans sequentially: 1.47 s vs 1.26 s real (calibrated).
 - In D7 the 4.5× row underestimate and the cautious default speed cancelled out (39 s vs 35 s). That is a
