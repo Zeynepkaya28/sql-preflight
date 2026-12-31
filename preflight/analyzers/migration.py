@@ -134,7 +134,7 @@ class MigrationAnalyzer:
         if ddl.operation == "CREATE INDEX" and not ddl.options.get("concurrent") and not new_table:
             if not (target is not None and target.only and table is not None and table.kind == "p"):
                 self._create_index(report, node, table)   # ON ONLY a partitioned table: catalog-only, instant
-        elif ddl.operation == "CREATE TABLE" and ddl.options.get("partition_of"):
+        elif ddl.operation in {"CREATE TABLE", "CREATE FOREIGN TABLE"} and ddl.options.get("partition_of"):
             for parent in ddl.options["partition_of"]:
                 self._default_partition_scan(report, self.resolver.table(parent), f"CREATE TABLE ... PARTITION OF {parent}")
         elif ddl.operation == "DROP INDEX" and not ddl.options.get("concurrent"):

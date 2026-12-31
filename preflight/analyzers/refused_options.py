@@ -38,6 +38,7 @@ _PRIVILEGES = {
 _COLUMN = {"select", "insert", "update", "references"}
 _INSERT, _DELETE, _UPDATE, _TRUNCATE, _BEFORE, _INSTEAD = 4, 8, 16, 32, 2, 64      # src/include/catalog/pg_trigger.h
 _COMMANDS = enums.CmdType
+_ROUTINES = {_OBJ.OBJECT_FUNCTION, _OBJ.OBJECT_PROCEDURE}
 
 
 def check(c: "_Check", node: Any) -> None:
@@ -61,9 +62,9 @@ def check(c: "_Check", node: Any) -> None:
             _fails(c, "NOT_ALLOWED_HERE", f"pg_ ile başlayan adlar ({name}) PostgreSQL'e ayrılmıştır", f"Names that begin with pg_ ({name}) are reserved for PostgreSQL")
     elif isinstance(node, (ast.DropStmt, ast.AlterFunctionStmt, ast.RenameStmt, ast.AlterOwnerStmt)):
         kind = getattr(node, "removeType", None) or getattr(node, "renameType", None) or getattr(node, "objectType", None) or getattr(node, "objtype", None)
-        if kind == _OBJ.OBJECT_FUNCTION and not getattr(node, "missing_ok", False):
+        if kind in _ROUTINES and not getattr(node, "missing_ok", False):
             objects = node.objects if isinstance(node, ast.DropStmt) else [node.func if isinstance(node, ast.AlterFunctionStmt) else node.object]
-            _functions_there(c, objects)
+            _functions_there(c, objects, kind == _OBJ.OBJECT_PROCEDURE)
 
 
 def _fails(c: "_Check", code: str, tr: str, en: str) -> None:
@@ -84,13 +85,18 @@ def _is_not(c: "_Check", name: str, wanted: str, operation: str) -> bool:
     return True
 
 
-def _functions_there(c: "_Check", objects: Iterable[Any]) -> None:
+def _functions_there(c: "_Check", objects: Iterable[Any], procedure: bool = False) -> None:
     queries = refused_queries.Queries(c.r)
     for o in objects or ():
-        if not isinstance(o, ast.ObjectWithArgs) or (wrong := refused_calls.named(queries, o)) is None:
+        if not isinstance(o, ast.ObjectWithArgs) or (wrong := refused_calls.named(queries, o, procedure)) is None:
             continue
         name = ".".join(p.sval for p in o.objname)
-        if wrong == "several":
+        if procedure:
+            label = f"{name}({', '.join(RawStream()(t) for t in o.objargs or ())})"
+            tr, en = (("adında birden fazla prosedür var; argüman tiplerini yazın", f"There are several procedures named {name}; write the argument types") if wrong == "several"
+                      else ("prosedürü yok (aynı adla başka argümanlı olanı var)", f"There is no procedure {label} (there is one with that name and other arguments)"))
+            _fails(c, "NOT_UNIQUE" if wrong == "several" else "DOES_NOT_EXIST", f"{name if wrong == 'several' else label} {tr}", en)
+        elif wrong == "several":
             _fails(c, "NOT_UNIQUE", f"{name} adında birden fazla fonksiyon var; argüman tiplerini yazın", f"There are several functions named {name}; write the argument types")
         else:
             label = f"{name}({', '.join(RawStream()(t) for t in o.objargs or ())})"
@@ -120,14 +126,14 @@ def _grant(c: "_Check", node: Any) -> None:
             kind = msg("bir kolona", "a column") if p.cols else {_OBJ.OBJECT_TABLE: msg("bir tabloya", "a table"), _OBJ.OBJECT_SEQUENCE: msg("bir sequence'e", "a sequence"),
                                                                 _OBJ.OBJECT_SCHEMA: msg("bir şemaya", "a schema")}.get(node.objtype, msg("bu tür bir nesneye", "an object of this kind"))
             _fails(c, "WRONG_OPTION", f"{what} yetkisi {kind} verilemez", f"The privilege {what} cannot be given on {kind}")
-    _functions_there(c, node.objects)
+    _functions_there(c, node.objects, node.objtype == _OBJ.OBJECT_PROCEDURE)
 
 
 def _comment(c: "_Check", node: Any) -> None:
     kind, target = node.objtype, node.object
     if isinstance(target, ast.ObjectWithArgs):
-        if kind == _OBJ.OBJECT_FUNCTION:
-            _functions_there(c, [target])
+        if kind in _ROUTINES:
+            _functions_there(c, [target], kind == _OBJ.OBJECT_PROCEDURE)
         return
     parts = [p.sval for p in target if isinstance(p, ast.String)] if isinstance(target, (list, tuple)) else []
     if not parts:

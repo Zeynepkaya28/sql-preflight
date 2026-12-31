@@ -29,11 +29,14 @@ def rows_of(conn: psycopg.Connection) -> dict[str, Any]:
     functions: dict[str, list[str]] = {}
     for name, *signature in fetch(f"""
             SELECT p.proname::text, ARRAY(SELECT t.typname::text FROM unnest(p.proargtypes) WITH ORDINALITY u(type, n) JOIN pg_type t ON t.oid = u.type ORDER BY n),
-                   r.typname::text, CASE WHEN p.proretset THEN 's' ELSE p.prokind::text END, p.provariadic <> 0, p.pronargdefaults, p.provolatile::text
+                   r.typname::text, CASE WHEN p.proretset THEN 's' ELSE p.prokind::text END, p.provariadic <> 0, p.pronargdefaults, p.provolatile::text,
+                   -- without the OUT ones, which have no place in a call
+                   coalesce((SELECT string_agg(n, ',' ORDER BY i) FROM unnest(p.proargnames, p.proargmodes) WITH ORDINALITY u(n, m, i)
+                             WHERE coalesce(m, 'i') IN ('i', 'b', 'v')), '')
             FROM pg_proc p JOIN pg_type r ON r.oid = p.prorettype
             WHERE p.{_OURS} AND p.pronamespace = 'pg_catalog'::regnamespace AND p.prokind <> 'p' ORDER BY 1, 2, 3"""):
-        arguments, result, kind, variadic, defaults, volatility = signature
-        functions.setdefault(name, []).append(f"{' '.join(arguments)};{result};{kind};{'v' if variadic else ''};{defaults};{volatility}")
+        arguments, result, kind, variadic, defaults, volatility, names = signature
+        functions.setdefault(name, []).append(f"{' '.join(arguments)};{result};{kind};{'v' if variadic else ''};{defaults};{volatility}" + (f";{names}" if names.strip(',') else ""))
     operators: dict[str, list[str]] = {}
     for name, left, right, result in fetch(f"""
             SELECT o.oprname::text, coalesce(l.typname::text, '-'), r.typname::text, t.typname::text FROM pg_operator o

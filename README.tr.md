@@ -228,7 +228,7 @@ içerir. Örnekler:
   (`FK_NOT_INDEXED`). PG18 `NOT ENFORCED` FK'ler etkisiz olarak gösterilir.
 - **Trigger'lar:** Olay ve `UPDATE OF` kolonlarına göre eşleştirilir. `WHEN` koşulu olanlar
   "koşullu" işaretlenir. PL/pgSQL gövdeleri PostgreSQL'in PL/pgSQL parser'ıyla çözülür ve
-  trigger'ın yazdığı tablolar bulunur, çağırdığı fonksiyonlar da izlenir; zincir 3 seviyeye kadar izlenir. Dinamik SQL
+  trigger'ın yazdığı tablolar bulunur, çağırdığı fonksiyonlar da izlenir; zincir 3 seviyeye kadar izlenir. Metni sabit olmayan dinamik SQL
   (`EXECUTE`), C/plpython gibi diller ve `RAISE EXCEPTION` ayrıca belirtilir.
 - **İlişkili kolonlar:** `WHERE` birden fazla kolonu `AND` ile koşulluyorsa planlayıcı bunları bağımsız
   sayar; kolonlar ilişkiliyse gerçek satır sayısı çok daha yüksek olabilir (benchmark'ta 4,5 kat).
@@ -288,10 +288,11 @@ içerir. Örnekler:
   miras alınan bir kolonun ya da kısıtın değiştirilmesi, unique indeksi olmayan bir materialized view için `REFRESH ... CONCURRENTLY`, `WITH NO DATA` ile oluşturulmuş bir
   materialized view'ın okunması, betikteki bir nesnenin kullandığı tipin ya da fonksiyonun düşürülmesi, yalnızca üst tabloda yapılabilen bir değişikliğin bölümde yapılması, ... Etkisi bilinmeyen bir ifadeden (`DO`, `CALL`, volatile fonksiyon) sonra
   bu yalnızca uyarıdır. Hata olmaması ifadenin başarılı olacağı anlamına gelmez. Denetlenmeyenler: satırlara bağlı her şey (yinelenen değerler, `NULL`'lar, FK değerleri),
-  yetkiler, fonksiyonların gövdeleri, eklentilerin fonksiyonları, adlandırılmış argümanlı çağrılar, prosedürler, collation, dil, encoding ve foreign server adları, jsonpath'lerin içeriği, bir view'ın altındaki `NOT NULL`
+  yetkiler, fonksiyonların gövdeleri, eklentilerin fonksiyonları, encoding adları, bir foreign server'a ya da collation'a bağlı nesneler, jsonpath'lerin içeriği, bir view'ın altındaki `NOT NULL`
   kolonlar, değeri metin olan ayarlar ve metin bölüm sınırlarının sırası. 0.4.54'ten önceki snapshot'larda rollerin, tiplerin, aggregate'lerin, tablespace'lerin ve policy'lerin adları ile view'ların
   kolonları yoktur; bunlar hakkında bir şey bildirilmez. 0.4.56'dan önceki snapshot'larda birbirine uymayan tipler
-  (`TYPE_MISMATCH`) yalnızca uyarıdır. 0.4.63'ten önceki snapshot'larda bulunmayan bir tablo yalnızca uyarıdır (`TABLE_NOT_IN_SNAPSHOT`), bulunmayan bir şema bildirilmez. Yeni bir snapshot alın.
+  (`TYPE_MISMATCH`) yalnızca uyarıdır. 0.4.63'ten önceki snapshot'larda bulunmayan bir tablo yalnızca uyarıdır (`TABLE_NOT_IN_SNAPSHOT`), bulunmayan bir şema bildirilmez. 0.4.64'ten önceki
+  snapshot'larda collation, dil, foreign server ve wrapper, access method, extended statistics ve text search nesnelerinin adları yoktur. Yeni bir snapshot alın.
 - **Betiğin hata vermeden bozduğu fonksiyonlar** (`FUNCTION_BREAKS`): PostgreSQL, metin olarak yazılmış bir gövdenin neleri kullandığını izlemez. Bir tabloyu,
   kolonu, sequence'i veya fonksiyonu düşürmek ya da adını değiştirmek başarılı olur, fonksiyon ise bir sonraki çağrısında hata verir. Rapor bu fonksiyonları ve onları
   trigger olarak çağıran tabloları adlandırır. Tam okunamayan bir gövde (dinamik SQL, başka diller) o adı içeriyorsa bildirilir (`FUNCTION_MAY_BREAK`).
@@ -313,7 +314,8 @@ içerir. Örnekler:
   `EVENT_TRIGGERS_NOT_CAPTURED` notu eklenir. `DO` bloğunun içindeki DDL'in onları çalıştırdığı hesaba katılmaz.
 - **`DO` blokları, `CALL` ve volatile fonksiyonlar** okunur: ifadelerinin kilitlediği tablolar, arkalarındaki trigger'lar ve foreign key'lerle birlikte listelenir.
   Hangi dalın çalışacağı bilinmediği için gövdedeki her şey listelenir. İçerideki bir şema değişikliği kilitleriyle listelenir, ama sonraki ifadeler
-  değişiklikten önceki şemaya göre değerlendirilir (`CHANGES_NOT_FOLLOWED`). Dinamik SQL (`EXECUTE`), başka diller ve `search_path`'i ya da rolü değiştiren gövdeler okunamaz.
+  değişiklikten önceki şemaya göre değerlendirilir (`CHANGES_NOT_FOLLOWED`). Dinamik SQL (bir değişkenin `EXECUTE` edilmesi), başka diller ve `search_path`'i ya da rolü değiştiren gövdeler okunamaz.
+  Metni önceden belli olan bir `EXECUTE` ise herhangi bir ifade gibi okunur: bir sabit ya da sabitlerden `||`, `concat()`, `format()`, `quote_ident()` ve `quote_literal()` ile kurulan bir metin.
 - Ölçümle bulunan ve göz ardı edilmesi kolay bazı davranışlar:
   - Bir FK'yi kaldırmak (`DROP CONSTRAINT`, `DROP TABLE`) **referans verilen** tabloda da
     ACCESS EXCLUSIVE alır.

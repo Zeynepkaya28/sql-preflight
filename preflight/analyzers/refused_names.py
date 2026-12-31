@@ -114,6 +114,10 @@ def _types(c: "_Check", node: Any, nodes: list[Any]) -> None:
     if isinstance(node, ast.DefineStmt):
         # the arguments of the other kinds are functions and options written like types
         nodes = [d.arg for d in node.definition or () if node.kind == _KINDS.OBJECT_TYPE and d.defname == "subtype"]
+    elif isinstance(node, (ast.AlterTSDictionaryStmt, ast.AlterOperatorStmt, ast.AlterTypeStmt)):     # their options are written like types
+        nodes = _all(getattr(node, "opername", None))
+    elif isinstance(node, ast.CreateRangeStmt):         # its other parameters are written like types too
+        nodes = [d.arg for d in node.params or () if d.defname == "subtype"]
     elif isinstance(node, ast.CreateFunctionStmt):
         language = next((o.arg.sval for o in node.options or () if o.defname == "language"), "sql")
         if language.lower() in {"c", "internal"}:

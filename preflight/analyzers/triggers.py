@@ -5,7 +5,8 @@
 * PL/pgSQL bodies are parsed with PostgreSQL's PL/pgSQL parser (pglast.parse_plpgsql);
   every embedded SQL statement is then analyzed with our own SQL parser, giving the
   tables a trigger reads and writes. ``LANGUAGE sql`` bodies are parsed directly.
-* Dynamic SQL (EXECUTE), other languages (C, plpython, ...) and parse failures are
+* EXECUTE of a text that is written out in the body, also with || and format() of constants, is read like any other
+  statement. Other dynamic SQL (EXECUTE), other languages (C, plpython, ...) and parse failures are
   reported as "not statically analyzable" - never as harmless.
 """
 
@@ -27,7 +28,8 @@ from preflight.parser.parse import PURE_BUILTINS
 
 # elog.h: ERROR = 21; RAISE EXCEPTION uses ERROR
 _ELOG_ERROR = 21
-_DYNAMIC_NODES = {"PLpgSQL_stmt_dynexecute", "PLpgSQL_stmt_dynfors"}
+# where the text that EXECUTE runs is: EXECUTE and FOR ... IN EXECUTE, and OPEN ... FOR EXECUTE and RETURN QUERY EXECUTE
+_DYNAMIC_NODES = {"PLpgSQL_stmt_dynexecute": "query", "PLpgSQL_stmt_dynfors": "query", "PLpgSQL_stmt_open": "dynquery", "PLpgSQL_stmt_return_query": "dynquery"}
 
 
 @dataclass(frozen=True)
@@ -140,10 +142,11 @@ def _walk_plpgsql(node: Any, result: FunctionBodyAnalysis) -> None:
     if not isinstance(node, dict):
         return
     for key, value in node.items():
-        if key in _DYNAMIC_NODES:
-            result.dynamic_sql = True
-        elif key == "PLpgSQL_stmt_open" and isinstance(value, dict) and "dynquery" in value:
-            result.dynamic_sql = True
+        if (runs := _dynamic(key, value)) is not None:
+            if (text := constant_text(runs)) is None or not parse_sql_script(text).ok:
+                result.dynamic_sql = True
+            else:
+                _absorb_sql(result, text)
         elif key == "PLpgSQL_stmt_raise" and isinstance(value, dict):
             if value.get("elog_level", _ELOG_ERROR) >= _ELOG_ERROR:
                 result.may_raise = True
@@ -152,6 +155,65 @@ def _walk_plpgsql(node: Any, result: FunctionBodyAnalysis) -> None:
             _absorb_sql(result, _as_statement(query, value.get("parseMode", 0)))
             continue
         _walk_plpgsql(value, result)
+
+
+def _dynamic(key: str, value: Any) -> str | None:
+    """The expression whose text a PL/pgSQL statement runs."""
+    given = value.get(_DYNAMIC_NODES[key]) if key in _DYNAMIC_NODES and isinstance(value, dict) else None
+    return given["PLpgSQL_expr"].get("query", "") if given else None
+
+
+def constant_text(expression: str) -> str | None:
+    """The text of an expression of constants, ||, concat(), format(), quote_ident() and quote_literal(); None when it is not one."""
+    try:
+        parsed = parse_sql(f"SELECT {expression}")
+        node = parsed[0].stmt
+        return _text(node.targetList[0].val) if len(parsed) == 1 and len(node.targetList or ()) == 1 and node.fromClause is None else None
+    except ParseError:
+        return None
+
+
+def _text(node: Any) -> str | None:
+    if isinstance(node, ast.A_Const) and not node.isnull:
+        value = node.val
+        return value.sval if isinstance(value, ast.String) else str(value.ival or 0) if isinstance(value, ast.Integer) else None
+    if isinstance(node, ast.TypeCast) and node.typeName.names[-1].sval in {"text", "varchar"} and not node.typeName.arrayBounds and not node.typeName.typmods:
+        return _text(node.arg)
+    if isinstance(node, ast.A_Expr) and [n.sval for n in node.name] == ["||"] and node.lexpr is not None:
+        left, right = _text(node.lexpr), _text(node.rexpr)
+        return None if left is None or right is None else left + right
+    if not isinstance(node, ast.FuncCall) or node.func_variadic or [p.sval for p in node.funcname[:-1]] not in ([], ["pg_catalog"]):
+        return None
+    name, given = node.funcname[-1].sval, [_text(a) for a in node.args or ()]
+    if None in given or not given:
+        return None
+    if name == "concat":
+        return "".join(given)
+    if name in {"quote_ident", "quote_literal"} and len(given) == 1:
+        return _quoted(given[0]) if name == "quote_ident" else _literal(given[0])
+    return _format(*given) if name == "format" else None
+
+
+def _format(form: str, *given: str) -> str | None:
+    """format() with %s, %I, %L, %1$s and %%; widths are not read
+    (https://www.postgresql.org/docs/18/functions-string.html#FUNCTIONS-STRING-FORMAT)."""
+    at = 0
+
+    def put(m: re.Match[str]) -> str:
+        nonlocal at
+        if m[0] == "%%":
+            return "%"
+        at = int(m[1] or at + 1) or len(given) + 1      # one without a position takes the value after the last one used
+        return {"s": str, "I": _quoted, "L": _literal}[m[2]](given[at - 1])
+
+    try:
+        return re.sub(r"%(?:(\d+)\$)?(.?)", put, form, flags=re.S)
+    except (KeyError, IndexError):
+        return None
+
+
+def _literal(text: str) -> str:
+    return ("E" if "\\" in text else "") + "'" + text.replace("\\", "\\\\").replace("'", "''") + "'"
 
 
 def _as_statement(query: str, mode: int) -> str:
@@ -229,8 +291,10 @@ def embedded_sql(language: str, source: str | None) -> tuple[list[str], list[str
                 walk(item)
         elif isinstance(node, dict):
             for key, value in node.items():
-                if key in _DYNAMIC_NODES or (key == "PLpgSQL_stmt_open" and "dynquery" in value):
-                    dynamic = True
+                if (runs := _dynamic(key, value)) is not None:
+                    text = constant_text(runs)
+                    dynamic = dynamic or text is None
+                    queries.extend([text] if text is not None else [])
                 if key == "PLpgSQL_type" and "%" in value.get("typname", ""):
                     types.append(value["typname"])
                 if key == "PLpgSQL_expr":

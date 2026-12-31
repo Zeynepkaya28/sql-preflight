@@ -11,7 +11,7 @@ from __future__ import annotations
 
 from typing import TYPE_CHECKING, Any
 
-from preflight.analyzers import dependents
+from preflight.analyzers import dependents, refused_other_names
 from preflight.analyzers.lock_catalog import STATEMENT_LOCKS, Work, alter_subcommand_lock
 from preflight.i18n import msg
 from preflight.metadata.models import Table
@@ -26,11 +26,15 @@ _NO_LOCKS = {
     "CreateRoleStmt", "AlterRoleStmt", "AlterRoleSetStmt", "DropRoleStmt", "GrantRoleStmt", "AlterDefaultPrivilegesStmt",
     "AlterDatabaseSetStmt", "CreateCastStmt", "AlterStatsStmt", "AlterFunctionStmt", "CreateEventTrigStmt",
     "NotifyStmt", "ListenStmt", "UnlistenStmt", "ConstraintsSetStmt", "DeallocateStmt", "FetchStmt", "ClosePortalStmt",
-    "DiscardStmt", "CheckPointStmt",
+    "DiscardStmt", "CheckPointStmt", "AlterCollationStmt", "AlterTSConfigurationStmt", "AlterTSDictionaryStmt", "CreatePLangStmt",
+    "CreateAmStmt", "CreateFdwStmt", "AlterFdwStmt", "CreateForeignServerStmt", "AlterForeignServerStmt", "CreateUserMappingStmt",
+    "AlterUserMappingStmt", "DropUserMappingStmt",
 }
 # objects that are not relations: renaming them, or dropping them without CASCADE (it fails when something depends on
 # them), locks no table
 _DROP_NO_LOCKS = {"FUNCTION", "PROCEDURE", "ROUTINE", "AGGREGATE", "TYPE", "DOMAIN", "SCHEMA", "COLLATION", "PUBLICATION"}
+# the same for these, under the names of the ObjectType
+_OTHERS = {"LANGUAGE", "FOREIGN SERVER", "FDW", "TSCONFIGURATION", "TSDICTIONARY", "ACCESS METHOD"}
 # those whose dependents the snapshot has
 _FOLLOWED = {"VIEW", "MATERIALIZED VIEW", "SEQUENCE", "FUNCTION", "PROCEDURE", "ROUTINE", "AGGREGATE", "TYPE", "DOMAIN", "SCHEMA"}
 _RENAME_NO_LOCKS = {"FUNCTION", "PROCEDURE", "ROUTINE", "AGGREGATE", "TYPE", "DOMAIN", "DOMCONSTRAINT", "SCHEMA", "ROLE",
@@ -40,7 +44,7 @@ _SET_SCHEMA_NO_LOCKS = {"FUNCTION", "PROCEDURE", "ROUTINE", "AGGREGATE", "TYPE",
 
 
 def rename_locks_nothing(object_type: str | None) -> bool:
-    return object_type in _RENAME_NO_LOCKS
+    return object_type in _RENAME_NO_LOCKS | _OTHERS | {"STATISTIC EXT"}
 
 
 def index_locks(tables: list[Table], locks: Any) -> None:
@@ -84,8 +88,8 @@ def analyze(a: "LockAnalyzer", stmt: ParsedStatement, locks: Any, report: "LockR
             add(name, key, "DEPENDS ON EXTENSION")
         return Work.METADATA
 
-    if (node == "AlterOwnerStmt" and ddl.object_type in _OWNER_NO_LOCKS) or (
-            node == "AlterObjectSchemaStmt" and ddl.object_type in _SET_SCHEMA_NO_LOCKS):
+    if (node == "AlterOwnerStmt" and ddl.object_type in _OWNER_NO_LOCKS | _OTHERS | {"STATISTIC EXT"}) or (
+            node == "AlterObjectSchemaStmt" and ddl.object_type in _SET_SCHEMA_NO_LOCKS | _OTHERS | {"STATISTIC EXT"}):
         return Work.METADATA
 
     if node == "AlterDomainStmt":
@@ -169,15 +173,12 @@ def _drop(a: "LockAnalyzer", stmt: ParsedStatement, locks: Any, report: "LockRep
         return Work.METADATA                # nothing depends on them that CASCADE could reach
     if kind == "STATISTIC EXT":
         for name in objects:
-            ref = TableRef.parse(name)
-            known = {f"{s.schema}.{s.name}": s for s in resolver.snapshot.extended_statistics}
-            found = known.get(f"{ref.schema or resolver.schema_of(ref.name, known.__contains__)}.{ref.name}")
-            if found is None:
+            known, table = refused_other_names.statistics_table(resolver, name)
+            if not known:
                 report.warn("LOCKS_UNKNOWN", msg(f"{name} istatistiği snapshot'ta yok; kilitlenecek tablo bilinmiyor.",
                                                  f"Statistics object {name} is not in the snapshot; the table to be locked is unknown."),
                             incomplete=True)
-            else:
-                table = found.table if "." in found.table else f"{found.schema}.{found.table}"
+            elif table is not None:
                 locks.add(table, STATEMENT_LOCKS["STATISTICS"], ddl.operation)
         return Work.METADATA
     if kind in {"VIEW", "MATERIALIZED VIEW", "SEQUENCE"}:
@@ -195,7 +196,7 @@ def _drop(a: "LockAnalyzer", stmt: ParsedStatement, locks: Any, report: "LockRep
         for r in (*resolver.snapshot.views, *resolver.snapshot.sequences):
             if r.schema in objects:
                 locks.add(f"{r.schema}.{r.name}", rule, ddl.operation)
-    elif kind not in _DROP_NO_LOCKS:
+    elif kind not in _DROP_NO_LOCKS | _OTHERS:
         return None
     if cascade and kind in _FOLLOWED:
         if not a._dependents_unknown(report):

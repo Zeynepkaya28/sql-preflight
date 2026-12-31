@@ -384,7 +384,7 @@ class LockAnalyzer:
         """A column can have the row type of a table (https://www.postgresql.org/docs/18/rowtypes.html); making one reads
         that table's columns under ACCESS SHARE."""
         builtin = getattr(self.resolver.snapshot, "type_names", None)
-        if stmt.ddl is None or builtin is None or stmt.ddl.operation not in {"CREATE TABLE", "ALTER TABLE", "CREATE TYPE"}:
+        if stmt.ddl is None or builtin is None or stmt.ddl.operation not in {"CREATE TABLE", "CREATE FOREIGN TABLE", "ALTER TABLE", "CREATE TYPE"}:
             return
         node = _parse_sql(stmt.sql)[0].stmt
         columns = [getattr(e, "def_", None) or e for e in
@@ -739,10 +739,10 @@ class LockAnalyzer:
                 report.error("LOCK_OUTSIDE_TRANSACTION", msg("LOCK TABLE yalnızca bir transaction bloğu içinde kullanılabilir; aksi halde hata verir.", "LOCK TABLE can only be used inside a transaction block; otherwise it fails."))
             return Work.NONE, None, []
 
-        if op == "DROP TABLE":
+        if op in {"DROP TABLE", "DROP FOREIGN TABLE"}:
             return self._drop_table(stmt, locks, report)
 
-        if op == "CREATE TABLE":
+        if op in {"CREATE TABLE", "CREATE FOREIGN TABLE"}:
             partition_parents = set(ddl.options.get("partition_of") or [])
             inherited = set(ddl.options.get("inherits") or []) - set(ddl.options.get("references") or [])
             like = set(ddl.options.get("like") or []) - set(ddl.options.get("references") or [])
@@ -1861,7 +1861,7 @@ class LockAnalyzer:
         measured = set(effects.scanned) if effects is not None else None
         sub = next((s for s in ddl.subcommands if s.raw_type in {
             "AT_AttachPartition", "AT_DetachPartition", "AT_DetachPartitionFinalize"}), None)
-        if ddl.operation == "CREATE TABLE" and ddl.options.get("partition_of"):
+        if ddl.operation in {"CREATE TABLE", "CREATE FOREIGN TABLE"} and ddl.options.get("partition_of"):
             for name in ddl.options["partition_of"]:
                 self._scan_default(self.resolver.table(name), measured, cost)
         elif ddl.operation != "ALTER TABLE" or sub is None or not sub.target:

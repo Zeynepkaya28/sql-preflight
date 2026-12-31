@@ -3,8 +3,8 @@ uses another one or a function that is not IMMUTABLE, a key on a virtual column,
 parent, the labels of an enum.
 
 Part of refused.py, with the same limits. Measured on PostgreSQL 18 (tests/test_against_postgres.py).
-Indexes, keys and storage are in refused_index.py, GRANT, COMMENT and other objects in refused_options.py. Not covered: names of
-collations and the value a sequence has reached.
+Indexes, keys and storage are in refused_index.py, GRANT, COMMENT and other objects in refused_options.py. Not covered: the
+value a sequence has reached.
 https://www.postgresql.org/docs/18/sql-createsequence.html, sql-altersequence.html, ddl-generated-columns.html, ddl-inherit.html
 """
 

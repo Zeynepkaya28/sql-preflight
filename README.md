@@ -220,7 +220,7 @@ Every entry in `notes` has a machine-readable `code` and a `message` in the sele
   FKs are shown as inactive.
 - **Triggers:** matched by event and `UPDATE OF` columns; those with a `WHEN` condition are marked
   "conditional". PL/pgSQL bodies are parsed with PostgreSQL's own PL/pgSQL parser to find the tables a trigger
-  writes, and so are the functions it calls; chains are followed up to 3 levels. Dynamic SQL (`EXECUTE`), languages such as C/plpython and
+  writes, and so are the functions it calls; chains are followed up to 3 levels. Dynamic SQL (`EXECUTE`) whose text is not a constant, languages such as C/plpython and
   `RAISE EXCEPTION` are reported separately.
 - **Correlated columns:** when `WHERE` combines conditions on several columns with `AND`, the planner treats them
   as independent; if the columns are correlated the real row count can be far higher (4.5× in the benchmark).
@@ -277,10 +277,11 @@ Every entry in `notes` has a machine-readable `code` and a `message` in the sele
   a change to a table that an open cursor reads, a write in a `READ ONLY` transaction, a change to an inherited column or constraint, `REFRESH ... CONCURRENTLY` without a unique index,
   reading a materialized view made `WITH NO DATA`, dropping a type or function that something of the script uses, a change to a partition that only its parent allows, ... After a statement with an unknown
   effect (`DO`, `CALL`, a volatile function) such an error is only a warning. No error does not mean that the statement succeeds. Not checked: anything that depends
-  on the rows (duplicates, `NULL`s, foreign key values), privileges, the bodies of functions, functions of extensions, calls with named arguments, procedures,
-  `NOT NULL` columns under a view, names of collations, languages, encodings and foreign servers, what is in a jsonpath, values of settings that are texts, and the order of text partition bounds. A snapshot from before 0.4.54 does not have the names of roles,
+  on the rows (duplicates, `NULL`s, foreign key values), privileges, the bodies of functions, functions of extensions,
+  `NOT NULL` columns under a view, names of encodings, what depends on a foreign server or a collation, what is in a jsonpath, values of settings that are texts, and the order of text partition bounds. A snapshot from before 0.4.54 does not have the names of roles,
   types, aggregates, tablespaces and policies nor the columns of views, so nothing is reported about them; with one from
-  before 0.4.56 types that do not go together (`TYPE_MISMATCH`) are only a warning; with one from before 0.4.63 a table that is not there is only a warning (`TABLE_NOT_IN_SNAPSHOT`), and a schema that is not there is not reported. Take a new one.
+  before 0.4.56 types that do not go together (`TYPE_MISMATCH`) are only a warning; with one from before 0.4.63 a table that is not there is only a warning (`TABLE_NOT_IN_SNAPSHOT`), and a schema that is not there is not reported; one from
+  before 0.4.64 does not have the names of collations, languages, foreign servers and their wrappers, access methods, extended statistics and text search objects. Take a new one.
 - **Functions that the script breaks without an error** (`FUNCTION_BREAKS`): PostgreSQL does not track what a body written as a string uses, so
   dropping or renaming a table, column, sequence or function succeeds and the function fails the next time it is called. The report names the functions,
   and the tables whose triggers call them. A body that cannot be read in full (dynamic SQL, other languages) is reported if it contains the
@@ -303,7 +304,8 @@ Every entry in `notes` has a machine-readable `code` and a `message` in the sele
   gets the note `EVENT_TRIGGERS_NOT_CAPTURED`. The DDL inside a `DO` block does not count as firing them.
 - **`DO` blocks, `CALL` and volatile functions** are read: the tables that their statements lock are listed, with the triggers and foreign keys behind them.
   Which branch runs is not known, so everything in the body is listed. A schema change inside is listed with its locks, but the statements after it are
-  still judged by the schema before it (`CHANGES_NOT_FOLLOWED`). Dynamic SQL (`EXECUTE`), other languages and a body that changes `search_path` or the role cannot be read.
+  still judged by the schema before it (`CHANGES_NOT_FOLLOWED`). Dynamic SQL (`EXECUTE` of a variable), other languages and a body that changes `search_path` or the role cannot be read.
+  An `EXECUTE` whose text is known beforehand is read like any other statement: a constant, or one put together from constants with `||`, `concat()`, `format()`, `quote_ident()` and `quote_literal()`.
 - Behaviours found by measuring that are easy to miss:
   - Dropping an FK (`DROP CONSTRAINT`, `DROP TABLE`) also takes ACCESS EXCLUSIVE on the **referenced** table.
   - `ADD CONSTRAINT ... NOT VALID` does not scan but still takes ACCESS EXCLUSIVE (briefly).

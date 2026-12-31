@@ -44,6 +44,7 @@ class Signature(NamedTuple):
     variadic: bool
     defaults: int
     volatility: str
+    names: tuple[str, ...] = ()     # of the arguments; "": without one
 
 
 class Setting(NamedTuple):
@@ -96,8 +97,8 @@ def functions(name: str) -> tuple[Signature, ...]:
 
 
 def _signature(text: str) -> Signature:
-    arguments, result, kind, variadic, defaults, volatility = text.split(";")
-    return Signature(tuple(arguments.split()), result, kind, variadic == "v", int(defaults), volatility)
+    arguments, result, kind, variadic, defaults, volatility, *names = text.split(";")
+    return Signature(tuple(arguments.split()), result, kind, variadic == "v", int(defaults), volatility, tuple(names[0].split(",")) if names else ())
 
 
 @cache
@@ -180,21 +181,30 @@ def implicit(source: str, target: str) -> bool:
 # ----------------------------------------------------------------- calls
 
 
-def matching(signatures: tuple[Signature, ...], given: list[str | None]) -> list[Signature]:
-    return [s for s in signatures if fits(s, given)]
+def matching(signatures: tuple[Signature, ...], given: list[str | None], names: tuple[str, ...] = ()) -> list[Signature]:
+    return [s for s in signatures if fits(s, given, names)]
 
 
-def fits(signature: Signature, given: list[str | None]) -> bool:
-    wanted = arguments(signature, len(given))
+def fits(signature: Signature, given: list[str | None], names: tuple[str, ...] = ()) -> bool:
+    wanted = arguments(signature, len(given), names)
     if wanted is None:
         return False
     pairs = [(g, w) for g, w in zip(given, wanted) if g is not None]
     return all(implicit(g, w) for g, w in pairs if not _polymorphic(w)) and _consistent([p for p in pairs if _polymorphic(p[1])])
 
 
-def arguments(signature: Signature, count: int) -> list[str] | None:
-    """The argument types for a call with ``count`` values: defaults may be left out, VARIADIC takes one or more."""
+def arguments(signature: Signature, count: int, names: tuple[str, ...] = ()) -> list[str] | None:
+    """The argument types for a call with ``count`` values: defaults may be left out, VARIADIC takes one or more. ``names``: the
+    last values are given by name (https://www.postgresql.org/docs/18/sql-syntax-calling-funcs.html); they cannot stand for one
+    that has a value already, nor go to a VARIADIC function (FuncnameGetCandidates, src/backend/catalog/namespace.c)."""
     wanted = list(signature.arguments)
+    if names:
+        plain, own = count - len(names), signature.names
+        if signature.variadic or len(own) != len(wanted) or len(set(names)) != len(names) or not set(names) <= {n for n in own[plain:] if n}:
+            return None
+        if any(n not in names for n in own[plain:len(wanted) - signature.defaults]):
+            return None
+        return [*wanted[:plain], *(wanted[own.index(n, plain)] for n in names)]
     if signature.variadic and count >= len(wanted):
         last = {"any": "any", "anyarray": "anyelement", "anycompatiblearray": "anycompatible"}.get(wanted[-1]) or element_of(wanted[-1])
         return None if last is None else [*wanted[:-1], *[last] * (count - len(wanted) + 1)]
@@ -240,17 +250,17 @@ def _consistent(pairs: list[tuple[str, str]]) -> bool:
     return True
 
 
-def best(found: list[Signature], given: list[str | None]) -> list[Signature]:
+def best(found: list[Signature], given: list[str | None], names: tuple[str, ...] = ()) -> list[Signature]:
     """"Run through all candidates and keep those with the most exact matches on input types" (typeconv-func.html, step 4.b)."""
     if None in given or len(found) < 2:
         return found
-    exact = [sum(g == w for g, w in zip(given, arguments(s, len(given)) or ())) for s in found]
+    exact = [sum(g == w for g, w in zip(given, arguments(s, len(given), names) or ())) for s in found]
     return [s for s, n in zip(found, exact) if n == max(exact)]
 
 
-def result_of(found: list[Signature], given: list[str | None]) -> str | None:
+def result_of(found: list[Signature], given: list[str | None], names: tuple[str, ...] = ()) -> str | None:
     """The type a call returns when that is certain: all functions that may be meant return the same."""
-    found = best(found, given)
+    found = best(found, given, names)
     results = {s.result for s in found}
     only = results.pop() if len(results) == 1 else None
     return only if only in types() and types()[only].kind != "p" else None
