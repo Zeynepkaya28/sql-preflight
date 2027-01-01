@@ -1,6 +1,6 @@
 # Changelog
 
-## Unreleased
+## 0.4.66
 
 ### Security
 
@@ -9,6 +9,8 @@
 - `--redact` warns about a pattern that matches no column.
 
 ## 0.4.65
+
+Tagged but not published to PyPI or ghcr.io; 0.4.66 has all of it.
 
 ### Fixed
 
