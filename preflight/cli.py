@@ -5,6 +5,7 @@ from __future__ import annotations
 from preflight.i18n import msg, count
 
 import contextlib
+import glob
 import os
 import sys
 from pathlib import Path
@@ -37,10 +38,30 @@ def _tolerate_code_page() -> None:
                 pass
 
 
+# Options whose value is a text and never a path
+_TEXT_OPTIONS = {"--redact", "--dsn", "--shadow-dsn", "--dsn-env", "--schema", "-s", "--search-path", "--role", "--shadow-image",
+                 "--shadow-allow-extension", "--base-ref"}
+
+
+def _expand_arguments(arguments: list[str]) -> list[str]:
+    """``~``, environment variables and wildcards in paths, which a Windows shell leaves to the program. Typer does this for
+    every argument, and so turned ``--redact '*'`` into the names of the files in the current directory."""
+    found: list[str] = []
+    for i, written in enumerate(arguments):
+        if (i and arguments[i - 1] in _TEXT_OPTIONS) or written.partition("=")[0] in _TEXT_OPTIONS:
+            found.append(written)
+            continue
+        path = os.path.expandvars(os.path.expanduser(written))
+        found += glob.glob(path, recursive=True) or [path]
+    return found
+
+
 class _App(typer.Typer):
     def __call__(self, *args, **kwargs):
         # Typer prints --help and usage errors itself, before any command (and its _console()) runs
         _tolerate_code_page()
+        if os.name == "nt" and not args and kwargs.get("args") is None:
+            kwargs["args"] = _expand_arguments(sys.argv[1:])
         return super().__call__(*args, **kwargs)
 
 
@@ -471,7 +492,7 @@ def snapshot(
 ) -> None:
     """Canlı veritabanından salt-okunur bağlantıyla şema + istatistik snapshot'ı alır."""
     from preflight.metadata import take_snapshot
-    from preflight.metadata.redact import auto_redact_snapshot, redact_snapshot, scan_definitions
+    from preflight.metadata.redact import auto_redact_snapshot, redact_snapshot, scan_definitions, unmatched_patterns
 
     dsn = dsn or os.environ.get("PREFLIGHT_DSN")
     console = _console()
@@ -491,6 +512,9 @@ def snapshot(
         render_snapshot_summary(console, snap, str(output))
     # in --json mode stdout is the snapshot itself, so messages go to stderr
     target = Console(stderr=True, highlight=False) if json_output else console
+    for pattern in unmatched_patterns(snap, redact or []):
+        target.print(msg(f"[yellow]⚠ --redact '{escape(pattern)}' hiçbir kolona uymuyor; bu kalıpla hiçbir değer çıkarılmadı. Biçim: şema.tablo.kolon[/yellow]",
+                         f"[yellow]⚠ --redact '{escape(pattern)}' matches no column; no values were removed for it. Format: schema.table.column[/yellow]"))
     if auto_redacted:
         target.print(msg(f"🔒 Hassas görünen {len(auto_redacted)} kolonun örnek değerleri otomatik çıkarıldı "
                          "(kapatmak için --no-auto-redact).",

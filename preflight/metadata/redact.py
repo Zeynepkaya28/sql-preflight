@@ -35,6 +35,12 @@ def _strip(stats: ColumnStats) -> bool:
     return changed
 
 
+def unmatched_patterns(snapshot: Snapshot, patterns: list[str]) -> list[str]:
+    """Those of ``patterns`` that no column of the snapshot matches: a typing error, most likely."""
+    columns = [f"{t.schema}.{t.name}.{c.name}".lower() for t in snapshot.tables for c in t.columns]
+    return [p for p in patterns if columns and not any(fnmatch.fnmatchcase(c, p.lower()) for c in columns)]
+
+
 def redact_snapshot(snapshot: Snapshot, patterns: list[str]) -> int:
     """Strip sampled values of every column matching one of ``patterns``
     (``schema.table.column`` globs, case-insensitive, e.g. ``*.users.email``, ``public.*.*``,

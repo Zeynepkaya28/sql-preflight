@@ -1,5 +1,13 @@
 # Changelog
 
+## Unreleased
+
+### Security
+
+- **On Windows, `preflight snapshot --redact '*'` could keep every sampled value.** The `*` became the names of the files in the current directory: with one file there the command succeeded and removed nothing, with more it failed. If you
+  made a snapshot like that on Windows and shared it, take it again. Values of `--redact`, `--dsn` and other options that are not paths are no longer changed.
+- `--redact` warns about a pattern that matches no column.
+
 ## 0.4.65
 
 ### Fixed
